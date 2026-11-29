@@ -70,9 +70,6 @@ export function setupPackageManager({
   transport,
   nativeAvailable = () => false,
   t,
-  getWorkspaceId,
-  getSessionId,
-  onRestarted,
   onUpdatesChecked,
   configGateway = null,
 }) {
@@ -84,7 +81,6 @@ export function setupPackageManager({
   let packages = [];
   let selectedKey = null;
   let busyKey = null;
-  let restarting = false;
   let updatingAll = false;
   let pendingLoad = null;
   let notice = null;
@@ -413,24 +409,17 @@ export function setupPackageManager({
       ? RESOURCE_GROUPS.map(([key, label]) => `${totals[key]} ${label}`).join(" · ")
       : t("extensions.noPackagesSummary");
     footerEl.appendChild(summary);
-    const reload = button(
-      root,
-      restarting ? t("extensions.reloadingAgent") : t("extensions.reloadAgent"),
-      { disabled: !packages.length || Boolean(busyKey) || restarting || updatingAll },
-    );
-    reload.id = "pkg-manager-reload-btn";
-    reload.addEventListener("click", restartRuntime);
     const updatable = updateCount();
     const updateAllBtn = button(root, t("extensions.updateAll", { count: updatable }), {
-      disabled: updatingAll || restarting || Boolean(busyKey) || updatable === 0,
+      disabled: updatingAll || Boolean(busyKey) || updatable === 0,
     });
     updateAllBtn.id = "pkg-manager-update-all-btn";
     updateAllBtn.addEventListener("click", () => void updateAll());
     const refresh = button(root, t("extensions.refresh"), {
-      disabled: updatingAll || restarting,
+      disabled: updatingAll,
     });
     refresh.addEventListener("click", () => load());
-    footerEl.append(reload, updateAllBtn, refresh);
+    footerEl.append(updateAllBtn, refresh);
   }
 
   async function setDisabled(pkg, key) {
@@ -472,7 +461,7 @@ export function setupPackageManager({
   }
 
   async function updateAll() {
-    if (busyKey || restarting || updatingAll) return;
+    if (busyKey || updatingAll) return;
     const targets = packages.filter((pkg) => pkg.updateAvailable === true);
     if (!targets.length) return;
     updatingAll = true;
@@ -511,27 +500,6 @@ export function setupPackageManager({
       notice = errorText(error);
     } finally {
       busyKey = null;
-      render();
-    }
-  }
-
-  async function restartRuntime() {
-    if (restarting || busyKey || updatingAll) return;
-    // The host resolves the workspace and active session from the authenticated
-    // owner, so a missing client-side session id must not block the reload.
-    const workspaceId = getWorkspaceId?.() || "";
-    const sessionId = getSessionId?.() || "";
-    restarting = true;
-    notice = t("extensions.reloadingAgent");
-    render();
-    try {
-      await transport.restartRuntime(workspaceId, sessionId);
-      notice = null;
-      onRestarted?.();
-    } catch (error) {
-      notice = errorText(error);
-    } finally {
-      restarting = false;
       render();
     }
   }

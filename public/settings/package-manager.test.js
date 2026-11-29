@@ -407,33 +407,20 @@ describe("Installed package manager", () => {
     );
   });
 
-  it("reloads the runtime without requiring a session id", async () => {
+  it("does not offer to reload an existing runtime", async () => {
     const root = createRoot();
     const transport = {
       listPiPackages: vi.fn().mockResolvedValue(records),
       checkPiPackageUpdates: vi.fn().mockResolvedValue([]),
-      restartRuntime: vi.fn().mockResolvedValue({ instanceId: "5001" }),
     };
-    let restarted = false;
     const manager = setupPackageManager({
       root,
       transport,
       nativeAvailable: () => true,
       t,
-      getWorkspaceId: () => "workspace:/tmp/demo",
-      getSessionId: () => null,
-      onRestarted: () => {
-        restarted = true;
-      },
     });
     await manager.load();
-
-    await root.querySelector("#pkg-manager-reload-btn").click();
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(transport.restartRuntime).toHaveBeenCalledWith("workspace:/tmp/demo", "");
-    expect(restarted).toBe(true);
-    expect(root.querySelector("#pkg-manager-footer").textContent).not.toContain("Reloading");
+    expect(root.querySelector("#pkg-manager-reload-btn")).toBeNull();
   });
 
   it("keeps loaded packages silently when native capability drops mid-session", async () => {
@@ -578,7 +565,6 @@ describe("Installed package manager", () => {
       updatePiPackage: vi.fn().mockReturnValueOnce(firstUpdate).mockResolvedValue({}),
       removePiPackage: vi.fn().mockResolvedValue({}),
       setPiPackageDisabled: vi.fn().mockResolvedValue({}),
-      restartRuntime: vi.fn().mockResolvedValue({}),
     };
     const manager = setupPackageManager({
       root,
@@ -602,22 +588,18 @@ describe("Installed package manager", () => {
     sidebarRows[0].click();
     const toggle = root.querySelector(".pkg-manager-toggle");
     const [updateBtn, removeBtn] = root.querySelectorAll(".pkg-manager-actions button");
-    const reloadBtn = root.querySelector("#pkg-manager-reload-btn");
 
     expect(toggle.disabled).toBe(true);
     expect(updateBtn.disabled).toBe(true);
     expect(removeBtn.disabled).toBe(true);
-    expect(reloadBtn.disabled).toBe(true);
 
     toggle.click();
     removeBtn.click();
     updateBtn.click();
-    reloadBtn.click();
     await settle();
 
     expect(transport.setPiPackageDisabled).not.toHaveBeenCalled();
     expect(transport.removePiPackage).not.toHaveBeenCalled();
-    expect(transport.restartRuntime).not.toHaveBeenCalled();
     expect(transport.updatePiPackage).toHaveBeenCalledTimes(1);
 
     resolveFirstUpdate({});
