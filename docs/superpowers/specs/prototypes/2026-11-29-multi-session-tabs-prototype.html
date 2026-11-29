@@ -1,0 +1,1095 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="night">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Picot · 多页签聊天交互原型</title>
+    <style>
+      /* Picot Dusk tokens, derived from public/style-theme.css and public/design-system.css. */
+      :root {
+        color-scheme: dark;
+        --canvas: #212121;
+        --sidebar: #282826;
+        --surface: rgba(255, 255, 255, 0.04);
+        --surface-hover: rgba(255, 255, 255, 0.06);
+        --surface-active: rgba(255, 255, 255, 0.08);
+        --raised: #30302e;
+        --text: rgba(255, 255, 255, 0.88);
+        --secondary: rgba(255, 255, 255, 0.5);
+        --dim: rgba(255, 255, 255, 0.3);
+        --accent: #a0a0a0;
+        --accent-text: #c0c0c0;
+        --border: rgba(255, 255, 255, 0.06);
+        --border-hover: rgba(255, 255, 255, 0.1);
+        --danger: #f87171;
+        --success: #34d399;
+        --warning: #fbbf24;
+        --space-1: 4px;
+        --space-2: 8px;
+        --space-3: 12px;
+        --space-4: 16px;
+        --space-5: 20px;
+        --space-6: 24px;
+        --radius-xs: 4px;
+        --radius-sm: 6px;
+        --radius-md: 10px;
+        --radius-lg: 16px;
+        --duration: 160ms;
+        --ease: cubic-bezier(0.2, 0, 0, 1);
+        --sidebar-width: 264px;
+      }
+
+      * { box-sizing: border-box; }
+      html, body { width: 100%; height: 100%; margin: 0; }
+      body {
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+        background: var(--canvas);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Noto Sans SC", sans-serif;
+        font-size: 14px;
+        line-height: 1.5;
+        -webkit-font-smoothing: antialiased;
+      }
+      button, input, textarea { font: inherit; }
+      button { color: inherit; }
+      button:focus-visible, input:focus-visible, textarea:focus-visible, a:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+      button { touch-action: manipulation; }
+      [hidden], .hidden { display: none !important; }
+      .skip-link {
+        position: fixed;
+        z-index: 100;
+        top: 8px;
+        left: 8px;
+        transform: translateY(-160%);
+        padding: 8px 12px;
+        border-radius: var(--radius-sm);
+        background: var(--text);
+        color: var(--canvas);
+      }
+      .skip-link:focus { transform: translateY(0); }
+      .prototype-note {
+        position: relative;
+        z-index: 3;
+        width: 100%;
+        margin: 0;
+        padding: 5px 12px;
+        border: 0;
+        border-bottom: 1px solid var(--border);
+        background: #292927;
+        color: var(--secondary);
+        font-size: 12px;
+        line-height: 1.4;
+        text-align: center;
+      }
+      .prototype-note strong { color: var(--accent-text); font-weight: 600; }
+      .app-shell { display: flex; width: 100%; min-height: 440px; flex: 1; }
+      .sidebar {
+        display: flex;
+        flex: 0 0 var(--sidebar-width);
+        flex-direction: column;
+        min-width: 0;
+        padding: 24px 12px 12px;
+        background: var(--sidebar);
+      }
+      .brand-row {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-height: 40px;
+        padding: 0 8px;
+        margin-bottom: 28px;
+      }
+      .brand-mark {
+        display: grid;
+        width: 25px;
+        height: 25px;
+        grid-template: 1fr 1fr / 1fr 1fr;
+        gap: 2px;
+      }
+      .brand-mark i { display: block; border-radius: 2px; background: var(--accent); }
+      .brand-mark i:nth-child(2) { opacity: .72; }
+      .brand-mark i:nth-child(3) { opacity: .48; }
+      .brand-name { font-size: 15px; font-weight: 650; letter-spacing: .01em; }
+      .brand-caption { margin-left: auto; color: var(--dim); font-size: 11px; }
+      .sidebar-section-heading {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0 9px;
+        margin-bottom: 8px;
+        color: var(--secondary);
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: .06em;
+        text-transform: uppercase;
+      }
+      .section-count { color: var(--dim); font-variant-numeric: tabular-nums; letter-spacing: 0; }
+      .project-list { display: flex; flex-direction: column; gap: 4px; }
+      .project-card {
+        display: grid;
+        width: 100%;
+        min-height: 72px;
+        grid-template-columns: 20px minmax(0, 1fr) auto;
+        align-items: start;
+        gap: 8px;
+        padding: 10px 9px;
+        border: 1px solid transparent;
+        border-radius: var(--radius-md);
+        background: transparent;
+        text-align: left;
+        cursor: pointer;
+      }
+      .project-card:hover { background: var(--surface-hover); }
+      .project-card[aria-current="page"] {
+        border-color: var(--border);
+        background: var(--surface-active);
+      }
+      .project-folder { margin-top: 2px; color: var(--secondary); }
+      .project-copy { display: flex; min-width: 0; flex-direction: column; gap: 2px; }
+      .project-name { overflow: hidden; color: var(--text); font-weight: 550; text-overflow: ellipsis; white-space: nowrap; }
+      .project-path { overflow-wrap: anywhere; color: var(--dim); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; line-height: 1.45; }
+      .project-git { display: flex; min-width: 0; align-items: center; gap: 5px; margin-top: 3px; color: var(--secondary); font-size: 11px; }
+      .project-git svg { flex: 0 0 auto; color: var(--dim); }
+      .git-branch { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .git-changes { flex: 0 0 auto; color: var(--warning); font-size: 10px; }
+      .project-tab-count { padding: 1px 6px; border-radius: 10px; color: var(--dim); font-size: 11px; font-variant-numeric: tabular-nums; }
+      .sidebar-spacer { flex: 1; }
+      .sidebar-footer { padding-top: 12px; border-top: 1px solid var(--border); }
+      .settings-button, .mobile-menu-button, .back-button {
+        display: inline-flex;
+        min-height: 40px;
+        align-items: center;
+        gap: 9px;
+        padding: 0 10px;
+        border: 1px solid transparent;
+        border-radius: var(--radius-md);
+        background: transparent;
+        color: var(--secondary);
+        cursor: pointer;
+        text-align: left;
+      }
+      .settings-button { width: 100%; }
+      .settings-button:hover, .back-button:hover, .mobile-menu-button:hover { background: var(--surface-hover); color: var(--text); }
+      .workspace { display: flex; min-width: 0; min-height: 0; flex: 1; flex-direction: column; background: var(--canvas); }
+      .workspace-header {
+        display: flex;
+        min-height: 56px;
+        align-items: center;
+        gap: 12px;
+        padding: 12px 22px 8px;
+        border-bottom: 1px solid var(--border);
+      }
+      .mobile-menu-button { display: none; width: 40px; justify-content: center; padding: 0; }
+      .project-context { display: flex; min-width: 0; flex: 1; flex-direction: column; }
+      .context-title { overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+      .context-path { overflow: hidden; color: var(--dim); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+      .runtime-summary { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 7px; color: var(--secondary); font-size: 12px; }
+      .status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--success); }
+      .workspace-body { display: flex; min-width: 0; min-height: 0; flex: 1; flex-direction: column; }
+      .session-toolbar {
+        display: flex;
+        min-height: 58px;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 8px 22px;
+        border-bottom: 1px solid var(--border);
+      }
+      .tab-list { display: flex; min-width: 0; flex: 1; align-items: center; gap: 3px; overflow-x: auto; scrollbar-width: thin; }
+      .tab-pair { display: flex; min-width: 0; flex: 0 1 auto; align-items: center; border: 1px solid transparent; border-radius: var(--radius-sm); }
+      .tab-pair[aria-current="true"] { border-color: var(--border); background: var(--surface); }
+      .session-tab {
+        display: flex;
+        min-width: 72px;
+        max-width: 218px;
+        min-height: 36px;
+        align-items: center;
+        gap: 7px;
+        padding: 0 9px;
+        border: 0;
+        border-radius: var(--radius-sm);
+        background: transparent;
+        color: var(--secondary);
+        cursor: pointer;
+        text-align: left;
+      }
+      .session-tab:hover { color: var(--text); background: var(--surface-hover); }
+      .tab-pair[aria-current="true"] .session-tab { color: var(--text); }
+      .tab-status { flex: 0 0 auto; width: 6px; height: 6px; border-radius: 50%; background: var(--dim); }
+      .tab-status.is-running { background: var(--success); }
+      .tab-status.is-restored { background: var(--warning); }
+      .tab-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .tab-close {
+        display: grid;
+        width: 30px;
+        height: 30px;
+        flex: 0 0 auto;
+        place-items: center;
+        border: 0;
+        border-radius: var(--radius-xs);
+        background: transparent;
+        color: var(--dim);
+        cursor: pointer;
+      }
+      .tab-close:hover { background: var(--surface-hover); color: var(--text); }
+      .tab-pair[aria-current="true"] .tab-close { color: var(--secondary); }
+      .toolbar-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 7px; }
+      .button {
+        display: inline-flex;
+        min-height: 36px;
+        align-items: center;
+        justify-content: center;
+        gap: 7px;
+        padding: 0 11px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        background: var(--surface);
+        color: var(--text);
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .button:hover:not(:disabled) { border-color: var(--border-hover); background: var(--surface-hover); }
+      .button:active:not(:disabled) { opacity: .72; }
+      .button-primary { border-color: var(--accent); background: var(--accent); color: #171717; font-weight: 600; }
+      .button-primary:hover:not(:disabled) { border-color: #b5b5b5; background: #b5b5b5; }
+      .button-danger { border-color: color-mix(in srgb, var(--danger) 38%, transparent); background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+      .button-quiet { border-color: transparent; background: transparent; color: var(--secondary); }
+      .button:disabled { cursor: not-allowed; opacity: .5; }
+      .startup-note {
+        display: flex;
+        min-height: 34px;
+        align-items: center;
+        gap: 8px;
+        padding: 0 24px;
+        color: var(--dim);
+        font-size: 11px;
+      }
+      .startup-note svg { flex: 0 0 auto; }
+      .chat-panel { display: flex; min-width: 0; min-height: 0; flex: 1; flex-direction: column; }
+      .conversation-heading { display: flex; min-height: 55px; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 26px 4px; }
+      .conversation-title { overflow: hidden; margin: 0; font-size: 15px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+      .conversation-state { flex: 0 0 auto; color: var(--secondary); font-size: 11px; }
+      .messages {
+        display: flex;
+        width: min(100%, 850px);
+        flex: 1;
+        flex-direction: column;
+        gap: 22px;
+        align-self: center;
+        overflow-y: auto;
+        padding: 24px 24px 36px;
+        scrollbar-width: thin;
+      }
+      .message { display: flex; flex-direction: column; gap: 8px; }
+      .message-meta { display: flex; align-items: center; gap: 8px; color: var(--dim); font-size: 11px; }
+      .message-author { color: var(--secondary); font-weight: 550; }
+      .message-user { align-self: flex-end; max-width: min(82%, 610px); padding: 11px 14px; border-radius: 12px 12px 3px 12px; background: rgba(255, 255, 255, .07); color: var(--text); white-space: pre-wrap; }
+      .message-assistant { max-width: 760px; color: var(--text); line-height: 1.75; white-space: pre-wrap; }
+      .message-assistant p { margin: 0; }
+      .message-assistant code { padding: 1px 5px; border-radius: 4px; background: var(--surface); color: var(--accent-text); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .92em; }
+      .message-assistant ul { display: grid; gap: 5px; margin: 10px 0 0; padding-left: 19px; color: var(--secondary); }
+      .new-session-state { display: grid; flex: 1; place-content: center; gap: 8px; padding: 30px; color: var(--secondary); text-align: center; }
+      .new-session-state strong { color: var(--text); font-size: 16px; font-weight: 550; }
+      .new-session-state p { margin: 0; }
+      .composer-wrap { display: flex; justify-content: center; padding: 0 24px 20px; }
+      .composer { width: min(100%, 790px); padding: 10px 12px 8px; border: 1px solid var(--border-hover); border-radius: var(--radius-lg); background: rgba(255, 255, 255, .035); }
+      .composer textarea { display: block; width: 100%; min-height: 48px; max-height: 180px; resize: vertical; border: 0; background: transparent; color: var(--text); line-height: 1.6; outline: none; }
+      .composer textarea::placeholder { color: var(--dim); }
+      .composer-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 6px; color: var(--dim); font-size: 11px; }
+      .composer-send { display: inline-flex; min-width: 36px; min-height: 32px; align-items: center; justify-content: center; gap: 6px; padding: 0 10px; border: 0; border-radius: var(--radius-sm); background: #e5e5e5; color: #202020; cursor: pointer; font-weight: 600; }
+      .composer-send:hover { background: white; }
+      .composer-send:disabled { cursor: not-allowed; opacity: .45; }
+      .empty-workspace { display: grid; flex: 1; place-content: center; justify-items: center; gap: 12px; padding: 32px; text-align: center; }
+      .empty-mark { display: grid; width: 42px; height: 42px; place-items: center; border: 1px solid var(--border); border-radius: 12px; color: var(--secondary); }
+      .empty-workspace h1 { margin: 3px 0 0; font-size: 19px; font-weight: 560; }
+      .empty-workspace p { max-width: 350px; margin: 0; color: var(--secondary); }
+      .empty-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 5px; }
+      .settings-view { min-height: 0; flex: 1; overflow-y: auto; }
+      .settings-page { width: min(100%, 760px); margin: 0 auto; padding: 25px 30px 50px; }
+      .settings-page-head { display: flex; align-items: center; gap: 12px; margin-bottom: 28px; }
+      .settings-page-head h1 { margin: 0; font-size: 20px; font-weight: 600; }
+      .settings-section { padding: 0 0 22px; border-bottom: 1px solid var(--border); }
+      .settings-section + .settings-section { padding-top: 24px; }
+      .settings-section h2 { margin: 0 0 4px; font-size: 13px; font-weight: 600; }
+      .settings-help { margin: 0 0 14px; color: var(--secondary); font-size: 12px; }
+      .interface-options { display: grid; gap: 8px; }
+      .interface-option { display: flex; min-height: 64px; align-items: center; gap: 12px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius-md); cursor: pointer; }
+      .interface-option:hover { border-color: var(--border-hover); background: var(--surface); }
+      .interface-option:has(input:checked) { border-color: rgba(255, 255, 255, .24); background: var(--surface); }
+      .interface-option input { width: 16px; height: 16px; accent-color: #d0d0d0; }
+      .option-copy { display: flex; flex-direction: column; gap: 2px; }
+      .option-title { font-weight: 550; }
+      .option-description { color: var(--secondary); font-size: 12px; }
+      .launch-notice { display: flex; align-items: flex-start; gap: 9px; margin-top: 14px; padding: 11px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--secondary); font-size: 12px; }
+      .launch-notice svg { flex: 0 0 auto; margin-top: 1px; color: var(--accent-text); }
+      .prototype-setting-status { min-height: 20px; margin-top: 8px; color: var(--dim); font-size: 11px; }
+      .settings-restoration { margin-top: 22px; padding: 15px 0 0; }
+      .settings-restoration h2 { margin: 0 0 6px; font-size: 13px; }
+      .settings-restoration p { margin: 0; color: var(--secondary); font-size: 12px; }
+      .settings-restoration code { color: var(--accent-text); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+      dialog {
+        width: min(660px, calc(100vw - 28px));
+        max-height: min(760px, calc(100dvh - 32px));
+        padding: 0;
+        overflow: auto;
+        border: 1px solid var(--border-hover);
+        border-radius: var(--radius-lg);
+        background: #282826;
+        color: var(--text);
+        box-shadow: 0 18px 60px rgba(0, 0, 0, .42);
+      }
+      dialog::backdrop { background: rgba(0, 0, 0, .58); }
+      dialog[open] { animation: dialog-in 150ms var(--ease) both; }
+      @keyframes dialog-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+      .dialog-content { padding: 22px; }
+      .dialog-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
+      .dialog-header h2 { margin: 0; font-size: 17px; font-weight: 600; }
+      .dialog-subtitle { margin: 4px 0 0; color: var(--secondary); font-size: 12px; }
+      .icon-button { display: inline-grid; width: 40px; height: 40px; flex: 0 0 auto; place-items: center; border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; color: var(--secondary); cursor: pointer; }
+      .icon-button:hover { border-color: var(--border); background: var(--surface-hover); color: var(--text); }
+      .search-label { display: block; margin-bottom: 6px; color: var(--secondary); font-size: 12px; }
+      .search-field { display: flex; min-height: 42px; align-items: center; gap: 9px; padding: 0 12px; border: 1px solid var(--border-hover); border-radius: var(--radius-sm); background: rgba(255, 255, 255, .035); }
+      .search-field svg { flex: 0 0 auto; color: var(--dim); }
+      .search-field input { width: 100%; border: 0; outline: 0; background: transparent; color: var(--text); }
+      .search-field input::placeholder { color: var(--dim); }
+      .history-summary { min-height: 32px; padding: 9px 1px 4px; color: var(--dim); font-size: 11px; }
+      .history-list { display: flex; flex-direction: column; }
+      .history-row { display: flex; min-height: 62px; align-items: center; gap: 10px; border-top: 1px solid var(--border); }
+      .history-open { display: flex; min-width: 0; min-height: 58px; flex: 1; flex-direction: column; justify-content: center; gap: 3px; padding: 5px 3px; border: 0; background: transparent; color: var(--text); cursor: pointer; text-align: left; }
+      .history-open:hover .history-title { color: white; }
+      .history-title { overflow: hidden; font-weight: 550; text-overflow: ellipsis; white-space: nowrap; }
+      .history-meta { color: var(--dim); font-size: 11px; }
+      .history-actions { display: flex; flex: 0 0 auto; gap: 2px; }
+      .history-actions .icon-button { width: 36px; height: 36px; }
+      .history-empty { display: grid; min-height: 150px; place-content: center; gap: 5px; color: var(--secondary); text-align: center; }
+      .history-empty strong { color: var(--text); font-weight: 550; }
+      .history-empty p { margin: 0; font-size: 12px; }
+      .dialog-footer { display: flex; min-height: 54px; align-items: center; justify-content: space-between; gap: 12px; padding-top: 12px; }
+      .dialog-footer-note { color: var(--dim); font-size: 11px; }
+      .confirm-copy { margin: 0; color: var(--secondary); line-height: 1.65; }
+      .confirm-target { display: block; overflow-wrap: anywhere; margin-top: 8px; color: var(--text); font-weight: 550; }
+      .confirm-warning { margin: 12px 0 0; color: var(--danger); font-size: 12px; }
+      .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 22px; }
+      .rename-form label { display: block; margin-bottom: 6px; color: var(--secondary); font-size: 12px; }
+      .rename-form input { width: 100%; min-height: 42px; padding: 0 11px; border: 1px solid var(--border-hover); border-radius: var(--radius-sm); background: rgba(255, 255, 255, .035); color: var(--text); }
+      .prototype-footnote { margin: 12px 0 0; color: var(--dim); font-size: 11px; line-height: 1.5; }
+      .toast { position: fixed; z-index: 20; right: 20px; bottom: 18px; max-width: min(420px, calc(100vw - 40px)); padding: 10px 13px; border: 1px solid var(--border-hover); border-radius: var(--radius-sm); background: #30302e; color: var(--text); box-shadow: 0 6px 24px rgba(0,0,0,.3); }
+
+      @media (max-width: 860px) {
+        :root { --sidebar-width: 240px; }
+        .project-card { grid-template-columns: 18px minmax(0, 1fr) auto; padding-inline: 7px; }
+        .workspace-header { padding-inline: 16px; }
+        .session-toolbar { padding-inline: 14px; }
+        .session-tab { max-width: 170px; }
+        .startup-note { padding-inline: 16px; }
+        .conversation-heading { padding-inline: 18px; }
+      }
+      @media (max-width: 680px) {
+        .prototype-note { padding-inline: 8px; font-size: 10px; }
+        .sidebar { position: fixed; z-index: 12; inset: 0 auto 0 0; width: min(280px, 84vw); transform: translateX(-102%); transition: transform var(--duration) var(--ease); box-shadow: 14px 0 34px rgba(0,0,0,.24); }
+        body.sidebar-open .sidebar { transform: translateX(0); }
+        .sidebar-scrim { position: fixed; z-index: 11; inset: 0; display: none; border: 0; background: rgba(0,0,0,.5); }
+        body.sidebar-open .sidebar-scrim { display: block; }
+        .mobile-menu-button { display: inline-flex; }
+        .workspace-header { min-height: 55px; gap: 7px; padding: 8px 12px; }
+        .runtime-summary { max-width: 122px; font-size: 10px; }
+        .runtime-summary .runtime-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .session-toolbar { min-height: 54px; flex-wrap: wrap; padding: 6px 10px; }
+        .tab-list { flex-basis: 100%; order: 1; }
+        .toolbar-actions { width: 100%; order: 2; justify-content: flex-end; }
+        .startup-note { min-height: 30px; padding-inline: 12px; font-size: 10px; }
+        .conversation-heading { min-height: 46px; padding-inline: 14px; }
+        .messages { padding: 18px 14px 30px; }
+        .composer-wrap { padding: 0 12px 14px; }
+        .message-user { max-width: 92%; }
+        .settings-page { padding: 18px 16px 42px; }
+      }
+      @media (max-width: 360px) {
+        .runtime-summary { display: none; }
+        .button { min-height: 36px; padding-inline: 8px; font-size: 12px; }
+        .button svg { display: none; }
+        .toolbar-actions { gap: 5px; }
+        .history-actions .icon-button { width: 32px; }
+        .dialog-content { padding: 17px; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+      }
+    </style>
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">跳到工作区</a>
+    <p class="prototype-note" role="status"><strong>交互原型</strong> · 示例数据，不执行真实 runtime、历史记录、设置或删除操作</p>
+    <div class="app-shell">
+      <aside class="sidebar" id="sidebar" aria-label="项目列表">
+        <div class="brand-row">
+          <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+          <span class="brand-name">Picot</span>
+          <span class="brand-caption">聊天</span>
+        </div>
+        <div class="sidebar-section-heading"><h2 style="margin:0;font:inherit">项目</h2><span class="section-count" id="project-count">3</span></div>
+        <nav class="project-list" id="project-list" aria-label="切换项目"></nav>
+        <div class="sidebar-spacer"></div>
+        <footer class="sidebar-footer">
+          <button class="settings-button" id="settings-button" type="button" aria-label="打开设置">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-1.7 2.94-.08-.02a1.7 1.7 0 0 0-1.75.42l-.06.06h-3.4l-.03-.08a1.7 1.7 0 0 0-1.43-1.2l-.09-.01-1.7-2.94.06-.06A1.7 1.7 0 0 0 9.4 14.3l-.08-.03v-3.4l.08-.03a1.7 1.7 0 0 0 1.2-1.43l.01-.09 2.94-1.7.06.06a1.7 1.7 0 0 0 1.88.34l.06-.03 2.94 1.7-.02.08a1.7 1.7 0 0 0 .42 1.75l.06.06v3.4Z" transform="translate(-2 -1)"/></svg>
+            <span>设置</span>
+          </button>
+        </footer>
+      </aside>
+      <button class="sidebar-scrim" id="sidebar-scrim" type="button" aria-label="关闭项目列表" tabindex="-1"></button>
+
+      <main class="workspace" id="main-content">
+        <header class="workspace-header">
+          <button class="mobile-menu-button" id="mobile-menu" type="button" aria-label="打开项目列表" aria-expanded="false">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+          </button>
+          <div class="project-context">
+            <span class="context-title" id="context-title">Picot</span>
+            <span class="context-path" id="context-path">~/Projects/picot-v3</span>
+          </div>
+          <div class="runtime-summary" id="runtime-summary" aria-live="polite"><span class="status-dot" aria-hidden="true"></span><span class="runtime-text" id="runtime-text">Runtime 已激活 · 原型状态</span></div>
+        </header>
+
+        <div class="workspace-body" id="chat-view">
+          <section class="session-toolbar" aria-label="当前项目的页签与操作">
+            <div class="tab-list" id="tab-list" role="tablist" aria-label="当前项目已打开的任务"></div>
+            <div class="toolbar-actions">
+              <button class="button" id="open-session-button" type="button">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M10 4H4v16h16v-6M14 4h6v6M20 4l-9 9"/></svg>
+                <span>Open session</span>
+              </button>
+              <button class="button button-primary" id="new-session-button" type="button">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                <span>New session</span>
+              </button>
+            </div>
+          </section>
+          <p class="startup-note" id="startup-note">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M20 11a8 8 0 1 1-2.34-5.66L20 8"/><path d="M20 3v5h-5"/></svg>
+            <span id="startup-note-text">已恢复 3 个页签。仅当前页签激活 runtime，其余页签在首次切换时启动。</span>
+          </p>
+          <section class="chat-panel" id="chat-panel" role="tabpanel" aria-label="聊天内容" aria-live="polite"></section>
+          <section class="empty-workspace" id="empty-workspace" hidden aria-labelledby="empty-title">
+            <span class="empty-mark" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 5h16v14H4zM8 9h8M8 13h5"/></svg></span>
+            <h1 id="empty-title">这个项目还没有打开的 session</h1>
+            <p>打开一条历史任务，或创建新 session。页签和草稿按项目分别保留。</p>
+            <div class="empty-actions">
+              <button class="button" type="button" data-action="open-session">Open session</button>
+              <button class="button button-primary" type="button" data-action="new-session">New session</button>
+            </div>
+          </section>
+        </div>
+
+        <section class="settings-view" id="settings-view" hidden aria-labelledby="settings-title">
+          <div class="settings-page">
+            <div class="settings-page-head">
+              <button class="back-button" id="settings-back" type="button" aria-label="返回聊天">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m15 18-6-6 6-6M9 12h11"/></svg>
+                <span>返回聊天</span>
+              </button>
+              <h1 id="settings-title" tabindex="-1">设置</h1>
+            </div>
+            <section class="settings-section" aria-labelledby="interface-heading">
+              <h2 id="interface-heading">聊天界面</h2>
+              <p class="settings-help">选择 Picot 启动时使用的聊天界面。</p>
+              <fieldset class="interface-options" style="padding:0;border:0;margin:0" aria-describedby="launch-notice">
+                <legend class="visually-hidden" style="position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0">聊天界面版本</legend>
+                <label class="interface-option">
+                  <input type="radio" name="chat-interface" value="tabs" checked />
+                  <span class="option-copy"><span class="option-title">新版 · 多页签聊天</span><span class="option-description">每个项目保留独立页签，切换项目时保持原有状态。</span></span>
+                </label>
+                <label class="interface-option">
+                  <input type="radio" name="chat-interface" value="classic" />
+                  <span class="option-copy"><span class="option-title">旧版 · 单一会话列表</span><span class="option-description">恢复当前的侧栏会话列表与单会话工作区。</span></span>
+                </label>
+              </fieldset>
+              <div class="launch-notice" id="launch-notice">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>
+                <span>界面选择会保存为下次启动使用。本次运行不会切换；重启 Picot 后生效。</span>
+              </div>
+              <p class="prototype-setting-status" id="setting-status" role="status" aria-live="polite">当前原型展示新版界面；设置值不会写入磁盘。</p>
+            </section>
+            <section class="settings-restoration" aria-labelledby="restore-heading">
+              <h2 id="restore-heading">页签恢复</h2>
+              <p>启动时恢复上次打开的页签和各自选中位置。只有当前激活的页签启动 runtime，其他页签保持待启动状态，直到用户切换过去。</p>
+            </section>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <dialog id="open-session-dialog" aria-labelledby="open-session-title">
+      <div class="dialog-content">
+        <div class="dialog-header">
+          <div><h2 id="open-session-title">Open session</h2><p class="dialog-subtitle" id="open-session-project">当前项目的历史任务</p></div>
+          <button class="icon-button" type="button" data-close="open-session-dialog" aria-label="关闭 Open session 对话框"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+        </div>
+        <label class="search-label" for="history-search">搜索未打开的历史任务</label>
+        <div class="search-field"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 4.5 4.5"/></svg><input id="history-search" type="search" autocomplete="off" placeholder="按任务名称搜索" /></div>
+        <div class="history-summary" id="history-summary" role="status" aria-live="polite"></div>
+        <div class="history-list" id="history-list"></div>
+        <div class="dialog-footer"><span class="dialog-footer-note">仅列出当前项目中尚未打开的历史任务</span><button class="button" id="load-more-button" type="button" hidden>Load more</button></div>
+      </div>
+    </dialog>
+
+    <dialog id="rename-dialog" aria-labelledby="rename-title">
+      <div class="dialog-content">
+        <div class="dialog-header"><div><h2 id="rename-title">重命名历史任务</h2><p class="dialog-subtitle">仅修改本原型中的示例名称</p></div><button class="icon-button" type="button" data-close="rename-dialog" aria-label="取消重命名"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+        <form class="rename-form" id="rename-form">
+          <label for="rename-input">任务名称</label>
+          <input id="rename-input" name="title" maxlength="120" required />
+          <div class="dialog-actions"><button class="button" type="button" data-close="rename-dialog">取消</button><button class="button button-primary" type="submit">保存名称</button></div>
+        </form>
+      </div>
+    </dialog>
+
+    <dialog id="delete-dialog" aria-labelledby="delete-title">
+      <div class="dialog-content">
+        <div class="dialog-header"><div><h2 id="delete-title">永久删除历史任务？</h2><p class="dialog-subtitle">物理删除确认 · 原型只改示例数据</p></div><button class="icon-button" type="button" data-close="delete-dialog" aria-label="取消删除"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+        <p class="confirm-copy">将永久删除这条历史任务及其 session 文件。此操作不可撤销。<span class="confirm-target" id="delete-target"></span></p>
+        <p class="confirm-warning">此处仅从内存中的示例列表移除，不会访问或删除真实文件。</p>
+        <div class="dialog-actions"><button class="button" type="button" data-close="delete-dialog">取消</button><button class="button button-danger" id="confirm-delete-button" type="button">永久删除</button></div>
+      </div>
+    </dialog>
+
+    <dialog id="close-running-dialog" aria-labelledby="close-running-title">
+      <div class="dialog-content">
+        <div class="dialog-header"><div><h2 id="close-running-title">关闭运行中的页签？</h2><p class="dialog-subtitle">确认前可以取消，避免误关当前任务。</p></div><button class="icon-button" type="button" data-close="close-running-dialog" aria-label="取消关闭页签"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+        <p class="confirm-copy">关闭页签将停止此任务的 runtime，中断正在执行的任务。确认关闭？<span class="confirm-target" id="close-running-target"></span></p>
+        <p class="prototype-footnote">原型只移除示例页签，不操作真实 runtime。</p>
+        <div class="dialog-actions"><button class="button" type="button" data-close="close-running-dialog">继续保留</button><button class="button" id="confirm-close-tab" type="button">关闭页签</button></div>
+      </div>
+    </dialog>
+
+    <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+    <script>
+      (() => {
+        const projects = [
+          {
+            id: "picot",
+            name: "Picot",
+            path: "~/Projects/picot-v3",
+            branch: "feature/session-tabs",
+            changes: "2 个未提交变更",
+            activeId: "s-design",
+            tabs: [
+              { id: "s-design", title: "Restore project tab state", runtime: "running", draft: "", messages: [{ role: "user", text: "设计多页签启动恢复流程，确认 inactive tabs 不会提前启动 runtime。" }, { role: "assistant", text: "恢复状态需要区分页签元数据和 runtime 生命周期。启动时载入每个项目的页签集合，只为当前激活页签准备 runtime。\n\n其余页签保持待激活状态；用户切换到某个页签时，再启动或绑定该 session 的 runtime。", bullets: ["项目切换保留各自 active tab 和 composer 草稿", "关闭运行中页签先确认", "Open session 只列当前项目尚未打开的历史任务"] }] },
+              { id: "s-registry", title: "Review workspace registry", runtime: "restored", draft: "", messages: [{ role: "user", text: "检查 workspace registry 注册流程的边界条件。" }, { role: "assistant", text: "已有注册项目应保持稳定顺序；移除项目只影响列表，不删除 session 文件。", bullets: ["目录路径来自 workspace 元数据", "Git 分支在项目组摘要中显示"] }] },
+              { id: "s-empty", title: "New-session empty states", runtime: "restored", draft: "", messages: [{ role: "user", text: "空项目第一次打开时应该给出什么操作？" }, { role: "assistant", text: "保留 Open session 和 New session 两个明确入口，不放搜索框，也不把历史任务误当成已打开页签。" }] },
+            ],
+            history: [
+              { id: "s-design", title: "Restore project tab state", updated: "今天 · 10:24", preview: "页签恢复与 runtime 延迟激活" },
+              { id: "s-registry", title: "Review workspace registry", updated: "今天 · 09:18", preview: "注册制 workspace 边界" },
+              { id: "s-empty", title: "New-session empty states", updated: "昨天 · 18:42", preview: "空状态和首个操作" },
+              { id: "h-git", title: "Fix git branch refresh after project switch", updated: "昨天 · 16:07", preview: "项目切换后刷新 Git 状态" },
+              { id: "h-startup", title: "Persist active tab per project", updated: "昨天 · 14:31", preview: "重启后恢复选中页签" },
+              { id: "h-open", title: "Open history without duplicating tabs", updated: "周一 · 17:09", preview: "已打开任务从历史列表排除" },
+              { id: "h-dialog", title: "Tune session picker keyboard flow", updated: "周一 · 11:56", preview: "焦点返回和 Escape 退出" },
+              { id: "h-sidebar", title: "Trim project sidebar metadata", updated: "周日 · 15:23", preview: "目录、Git 和项目分组" },
+              { id: "h-close", title: "Confirm closing a live session tab", updated: "周日 · 10:12", preview: "运行中页签的关闭提示" },
+              { id: "h-restore", title: "Restore tabs lazily", updated: "周五 · 19:44", preview: "未激活 session 不启动 runtime" },
+            ],
+          },
+          {
+            id: "waza",
+            name: "datarx-waza-waza",
+            path: "~/Projects/datarx-waza-waza",
+            branch: "main",
+            changes: "工作区干净",
+            activeId: "s-routing",
+            tabs: [
+              { id: "s-routing", title: "Review skill routing rules", runtime: "restored", draft: "", messages: [{ role: "user", text: "核对 UI skill 的任务路由说明。" }, { role: "assistant", text: "UI 页面和组件任务优先使用 ui skill；实现前先确认目标仓库的框架、主题 token 和现有组件惯例。" }] },
+              { id: "s-clarity", title: "Tighten Chinese copy checks", runtime: "restored", draft: "", messages: [{ role: "user", text: "检查中文提示的可读性和边界条件。" }, { role: "assistant", text: "把动作、结果和回退路径写清楚，避免把原型状态表达成真实保存结果。" }] },
+            ],
+            history: [
+              { id: "s-routing", title: "Review skill routing rules", updated: "今天 · 08:45", preview: "Waza 技能分派规则" },
+              { id: "s-clarity", title: "Tighten Chinese copy checks", updated: "昨天 · 15:03", preview: "中文文案边界" },
+              { id: "waza-tests", title: "Add focused UI skill examples", updated: "周一 · 12:20", preview: "前端交互行为示例" },
+              { id: "waza-index", title: "Refresh skill index", updated: "周日 · 16:08", preview: "维护技能总表" },
+              { id: "waza-notes", title: "Summarize accessibility findings", updated: "周五 · 09:36", preview: "键盘和对话框检查" },
+              { id: "waza-roles", title: "Clarify reviewer role boundaries", updated: "周四 · 17:14", preview: "评审职责区分" },
+            ],
+          },
+          {
+            id: "scratch",
+            name: "agent-scratch",
+            path: "~/tmp/agent-scratch",
+            branch: "未初始化 Git",
+            changes: "",
+            activeId: null,
+            tabs: [],
+            history: [],
+          },
+        ];
+
+        const $ = (selector, root = document) => root.querySelector(selector);
+        const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+        const icons = {
+          folder: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h5l2 2h8A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/></svg>',
+          branch: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M6 8.5v7M18 15.5v-2a5 5 0 0 0-5-5H8.5"/></svg>',
+          pencil: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m14 5 5 5M4 20l4.2-.8L20 7.4 16.6 4 4.8 15.8z"/></svg>',
+          trash: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',
+          chevron: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>',
+        };
+        const state = { projectId: "picot", page: "chat", interfaceChoice: "tabs", visibleHistory: 4, editing: null, deleting: null, closing: null, newSessionNumber: 1, toastTimer: null };
+        const dialogFocus = new WeakMap();
+        const dialogIds = ["open-session-dialog", "rename-dialog", "delete-dialog", "close-running-dialog"];
+        const projectList = $("#project-list");
+
+        function currentProject() { return projects.find((project) => project.id === state.projectId); }
+        function currentTab() { const project = currentProject(); return project.tabs.find((tab) => tab.id === project.activeId) || null; }
+        function setText(selector, value) { $(selector).textContent = String(value ?? ""); }
+        function openDialog(dialog, focusTarget, invoker = document.activeElement) {
+          dialogFocus.set(dialog, invoker);
+          if (typeof dialog.showModal === "function") dialog.showModal();
+          else dialog.setAttribute("open", "");
+          if (focusTarget) requestAnimationFrame(() => focusTarget.focus());
+        }
+        function closeDialog(dialog) {
+          if (typeof dialog.close === "function" && dialog.open) dialog.close();
+          else dialog.removeAttribute("open");
+        }
+        function showToast(message) {
+          const toast = $("#toast");
+          toast.textContent = message;
+          toast.hidden = false;
+          clearTimeout(state.toastTimer);
+          state.toastTimer = setTimeout(() => { toast.hidden = true; }, 2600);
+        }
+        function renderProjects() {
+          projectList.replaceChildren();
+          for (const project of projects) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "project-card";
+            button.dataset.projectId = project.id;
+            button.setAttribute("aria-current", String(project.id === state.projectId ? "page" : "false"));
+
+            const folder = document.createElement("span");
+            folder.className = "project-folder";
+            folder.innerHTML = icons.folder;
+            const copy = document.createElement("span");
+            copy.className = "project-copy";
+            const name = document.createElement("span");
+            name.className = "project-name";
+            name.textContent = project.name;
+            const path = document.createElement("span");
+            path.className = "project-path";
+            path.textContent = project.path;
+            const git = document.createElement("span");
+            git.className = "project-git";
+            git.innerHTML = icons.branch;
+            const branch = document.createElement("span");
+            branch.className = "git-branch";
+            branch.textContent = project.branch;
+            branch.title = project.branch;
+            git.append(branch);
+            if (project.changes && project.changes !== "工作区干净") {
+              const changes = document.createElement("span");
+              changes.className = "git-changes";
+              changes.textContent = "· " + project.changes;
+              git.append(changes);
+            }
+            copy.append(name, path, git);
+            const count = document.createElement("span");
+            count.className = "project-tab-count";
+            count.textContent = project.tabs.length ? String(project.tabs.length) : "";
+            count.setAttribute("aria-label", project.tabs.length + " 个已打开页签");
+            button.append(folder, copy, count);
+            button.addEventListener("click", () => {
+              state.projectId = project.id;
+              state.page = "chat";
+              const tab = currentTab();
+              if (tab) activateTab(project, tab.id);
+              render();
+              document.body.classList.remove("sidebar-open");
+              $("#mobile-menu").setAttribute("aria-expanded", "false");
+              if (window.innerWidth <= 680) $("#mobile-menu").focus();
+              else [...projectList.querySelectorAll(".project-card")].find((item) => item.dataset.projectId === project.id)?.focus();
+            });
+            projectList.append(button);
+          }
+        }
+        function activateTab(project, sessionId) {
+          const tab = project.tabs.find((item) => item.id === sessionId);
+          if (!tab) return;
+          project.activeId = sessionId;
+          if (tab.runtime !== "running") tab.runtime = "running";
+        }
+        function renderTabs(project) {
+          const list = $("#tab-list");
+          list.replaceChildren();
+          for (const tab of project.tabs) {
+            const pair = document.createElement("div");
+            pair.className = "tab-pair";
+            pair.setAttribute("role", "presentation");
+            const active = tab.id === project.activeId;
+            pair.setAttribute("aria-current", String(active));
+            const select = document.createElement("button");
+            select.type = "button";
+            select.className = "session-tab";
+            select.dataset.sessionId = tab.id;
+            select.setAttribute("role", "tab");
+            select.setAttribute("aria-selected", String(active));
+            select.setAttribute("aria-label", tab.title + (tab.runtime === "running" ? "，runtime 已激活" : "，已恢复，尚未启动 runtime"));
+            select.tabIndex = active ? 0 : -1;
+            select.setAttribute("aria-controls", "chat-panel");
+            select.title = tab.title;
+            const status = document.createElement("span");
+            status.className = "tab-status" + (tab.runtime === "running" ? " is-running" : " is-restored");
+            status.setAttribute("aria-hidden", "true");
+            const label = document.createElement("span");
+            label.className = "tab-name";
+            label.textContent = tab.title;
+            select.append(status, label);
+            select.addEventListener("click", () => { activateTab(project, tab.id); render(); requestAnimationFrame(() => $("#tab-list [role='tab'][tabindex='0']")?.focus()); });
+            const close = document.createElement("button");
+            close.type = "button";
+            close.className = "tab-close";
+            close.setAttribute("aria-label", "关闭页签：" + tab.title);
+            close.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>';
+            close.addEventListener("click", () => requestCloseTab(project, tab, close));
+            pair.append(select, close);
+            list.append(pair);
+          }
+        }
+        function renderConversation(project, tab) {
+          const panel = $("#chat-panel");
+          panel.replaceChildren();
+          if (!tab) return;
+          panel.setAttribute("aria-label", tab.title + " · 聊天内容");
+          const heading = document.createElement("div");
+          heading.className = "conversation-heading";
+          const title = document.createElement("h1");
+          title.className = "conversation-title";
+          title.textContent = tab.title;
+          const stateLabel = document.createElement("span");
+          stateLabel.className = "conversation-state";
+          stateLabel.textContent = tab.runtime === "running" ? "Runtime 已激活 · 原型" : "已恢复 · 尚未启动";
+          heading.append(title, stateLabel);
+          panel.append(heading);
+
+          const messages = document.createElement("div");
+          messages.className = "messages";
+          messages.id = "messages";
+          messages.setAttribute("aria-label", "对话消息");
+          for (const message of tab.messages || []) {
+            const item = document.createElement("article");
+            item.className = "message";
+            const meta = document.createElement("div");
+            meta.className = "message-meta";
+            const author = document.createElement("span");
+            author.className = "message-author";
+            author.textContent = message.role === "user" ? "你" : "Pi";
+            const time = document.createElement("span");
+            time.textContent = message.role === "user" ? "刚刚" : "示例回复";
+            meta.append(author, time);
+            const body = document.createElement("div");
+            body.className = message.role === "user" ? "message-user" : "message-assistant";
+            const paragraphs = message.text.split("\n\n");
+            for (const text of paragraphs) {
+              const paragraph = document.createElement("p");
+              paragraph.textContent = text;
+              body.append(paragraph);
+            }
+            item.append(meta, body);
+            if (message.bullets?.length) {
+              const list = document.createElement("ul");
+              for (const text of message.bullets) {
+                const li = document.createElement("li");
+                li.textContent = text;
+                list.append(li);
+              }
+              body.append(list);
+            }
+            messages.append(item);
+          }
+          if (!(tab.messages || []).length) {
+            const blank = document.createElement("div");
+            blank.className = "new-session-state";
+            const strong = document.createElement("strong");
+            strong.textContent = "新 session 已创建";
+            const hint = document.createElement("p");
+            hint.textContent = "写下任务，开始与 Pi 对话。此输入框只保留本次原型中的草稿。";
+            blank.append(strong, hint);
+            messages.append(blank);
+          }
+          panel.append(messages);
+
+          const wrap = document.createElement("div");
+          wrap.className = "composer-wrap";
+          const form = document.createElement("form");
+          form.className = "composer";
+          const input = document.createElement("textarea");
+          input.setAttribute("aria-label", "发送消息");
+          input.placeholder = "Message… 输入消息（原型不会发送）";
+          input.value = tab.draft || "";
+          input.addEventListener("input", () => { tab.draft = input.value; });
+          const footer = document.createElement("div");
+          footer.className = "composer-footer";
+          const hint = document.createElement("span");
+          hint.textContent = "示例草稿按页签保留 · Enter 不会触发真实发送";
+          const send = document.createElement("button");
+          send.type = "submit";
+          send.className = "composer-send";
+          send.textContent = "发送";
+          form.addEventListener("submit", (event) => { event.preventDefault(); showToast("原型不会发送消息；草稿仍保留在当前页签。"); });
+          footer.append(hint, send);
+          form.append(input, footer);
+          wrap.append(form);
+          panel.append(wrap);
+        }
+        function render() {
+          const project = currentProject();
+          renderProjects();
+          setText("#context-title", project.name);
+          setText("#context-path", project.path + "  ·  " + project.branch);
+          renderTabs(project);
+          const active = currentTab();
+          const chatView = $("#chat-view");
+          const settingsView = $("#settings-view");
+          chatView.hidden = state.page !== "chat";
+          settingsView.hidden = state.page !== "settings";
+          if (state.page === "settings") return;
+          $("#empty-workspace").hidden = Boolean(active);
+          $("#chat-panel").hidden = !active;
+          if (active) renderConversation(project, active);
+          const isRunning = Boolean(active && active.runtime === "running");
+          $("#runtime-summary").querySelector(".status-dot").style.background = isRunning ? "var(--success)" : "var(--warning)";
+          setText("#runtime-text", isRunning ? "Runtime 已激活 · 原型状态" : "等待页签激活");
+          const sleeping = project.tabs.filter((tab) => tab.runtime !== "running").length;
+          setText("#startup-note-text", project.tabs.length ? `已恢复 ${project.tabs.length} 个页签。仅已激活页签运行 runtime，其余 ${sleeping} 个在切换后启动。` : "当前项目没有恢复页签；打开历史任务或创建新 session。Runtime 仅在激活页签时启动。");
+        }
+        function addSession(project, record) {
+          const session = { id: record.id, title: record.title, runtime: "restored", draft: "", messages: record.messages || [] };
+          project.tabs.push(session);
+          activateTab(project, session.id);
+          render();
+        }
+        function newSession() {
+          const project = currentProject();
+          const id = "new-" + state.newSessionNumber;
+          const title = "新建任务 " + state.newSessionNumber++;
+          const session = { id, title, runtime: "restored", draft: "", messages: [] };
+          project.tabs.push(session);
+          activateTab(project, id);
+          render();
+          showToast("已在原型中创建新页签；未启动真实 runtime。");
+        }
+        function requestCloseTab(project, tab, trigger) {
+          if (tab.runtime === "running") {
+            state.closing = { project, tab };
+            setText("#close-running-target", tab.title);
+            openDialog($("#close-running-dialog"), $("#confirm-close-tab"), trigger);
+            return;
+          }
+          removeTab(project, tab, false);
+        }
+        function removeTab(project, tab, wasRunning) {
+          const oldIndex = project.tabs.findIndex((item) => item.id === tab.id);
+          project.tabs = project.tabs.filter((item) => item.id !== tab.id);
+          if (project.activeId === tab.id) {
+            const next = project.tabs[Math.min(oldIndex, project.tabs.length - 1)] || null;
+            project.activeId = next?.id || null;
+            if (next) activateTab(project, next.id);
+          }
+          render();
+          if (!wasRunning) requestAnimationFrame(() => $("#tab-list [role='tab'][tabindex='0']")?.focus() || $("#open-session-button").focus());
+          if (wasRunning) showToast("原型已移除页签；未操作真实 runtime。");
+        }
+        function openSessionDialog(trigger = $("#open-session-button")) {
+          const project = currentProject();
+          setText("#open-session-project", project.name + " · 仅显示未打开的历史任务");
+          $("#history-search").value = "";
+          state.visibleHistory = 4;
+          renderHistory();
+          openDialog($("#open-session-dialog"), $("#history-search"), trigger);
+        }
+        function renderHistory() {
+          const project = currentProject();
+          const opened = new Set(project.tabs.map((tab) => tab.id));
+          const query = $("#history-search").value.trim().toLocaleLowerCase();
+          const available = project.history.filter((item) => !opened.has(item.id));
+          const matches = query ? available.filter((item) => (item.title + " " + item.preview).toLocaleLowerCase().includes(query)) : available;
+          const shown = matches.slice(0, state.visibleHistory);
+          const list = $("#history-list");
+          list.replaceChildren();
+          setText("#history-summary", query ? `${matches.length} 条匹配 · 已排除 ${opened.size} 个已打开页签` : `${available.length} 条未打开的历史任务`);
+          $("#load-more-button").hidden = matches.length <= state.visibleHistory;
+          if (!matches.length) {
+            const empty = document.createElement("div");
+            empty.className = "history-empty";
+            const title = document.createElement("strong");
+            const detail = document.createElement("p");
+            if (query && available.length) {
+              title.textContent = "没有匹配的历史任务";
+              detail.textContent = "试试其他关键词，或清空搜索。";
+            } else if (available.length) {
+              title.textContent = "没有未打开的历史任务";
+              detail.textContent = "此项目的历史任务都已在页签中打开。";
+            } else {
+              title.textContent = "此项目没有历史任务";
+              detail.textContent = "创建新 session 后，历史任务会出现在这里。";
+            }
+            empty.append(title, detail);
+            if (query) {
+              const clear = document.createElement("button");
+              clear.type = "button";
+              clear.className = "button button-quiet";
+              clear.textContent = "清空搜索";
+              clear.addEventListener("click", () => { $("#history-search").value = ""; state.visibleHistory = 4; renderHistory(); $("#history-search").focus(); });
+              empty.append(clear);
+            }
+            list.append(empty);
+            return;
+          }
+          for (const record of shown) {
+            const row = document.createElement("div");
+            row.className = "history-row";
+            const open = document.createElement("button");
+            open.type = "button";
+            open.className = "history-open";
+            const title = document.createElement("span");
+            title.className = "history-title";
+            title.textContent = record.title;
+            const meta = document.createElement("span");
+            meta.className = "history-meta";
+            meta.textContent = record.updated + "  ·  " + record.preview;
+            open.append(title, meta);
+            open.setAttribute("aria-label", "打开历史任务：" + record.title);
+            open.addEventListener("click", () => {
+              addSession(project, record);
+              closeDialog($("#open-session-dialog"));
+              showToast("已在原型中打开历史任务。");
+            });
+            const actions = document.createElement("div");
+            actions.className = "history-actions";
+            const rename = document.createElement("button");
+            rename.type = "button";
+            rename.className = "icon-button";
+            rename.innerHTML = icons.pencil;
+            rename.setAttribute("aria-label", "重命名：" + record.title);
+            rename.addEventListener("click", () => startRename(record, rename));
+            const del = document.createElement("button");
+            del.type = "button";
+            del.className = "icon-button";
+            del.innerHTML = icons.trash;
+            del.setAttribute("aria-label", "永久删除：" + record.title);
+            del.addEventListener("click", () => startDelete(record, del));
+            actions.append(rename, del);
+            row.append(open, actions);
+            list.append(row);
+          }
+        }
+        function startRename(record, trigger) {
+          state.editing = { project: currentProject(), record };
+          $("#rename-input").value = record.title;
+          openDialog($("#rename-dialog"), $("#rename-input"), trigger);
+          $("#rename-input").select();
+        }
+        function startDelete(record, trigger) {
+          state.deleting = { project: currentProject(), record };
+          setText("#delete-target", record.title);
+          openDialog($("#delete-dialog"), $("#confirm-delete-button"), trigger);
+        }
+
+        $("#open-session-button").addEventListener("click", (event) => openSessionDialog(event.currentTarget));
+        $("#new-session-button").addEventListener("click", newSession);
+        $$("[data-action='open-session']").forEach((button) => button.addEventListener("click", (event) => openSessionDialog(event.currentTarget)));
+        $$("[data-action='new-session']").forEach((button) => button.addEventListener("click", newSession));
+        $("#history-search").addEventListener("input", () => { state.visibleHistory = 4; renderHistory(); });
+        $("#load-more-button").addEventListener("click", () => { state.visibleHistory += 4; renderHistory(); });
+        $("#rename-form").addEventListener("submit", (event) => {
+          event.preventDefault();
+          const title = $("#rename-input").value.trim();
+          if (!title || !state.editing) { $("#rename-input").focus(); return; }
+          const { project, record } = state.editing;
+          record.title = title;
+          const tab = project.tabs.find((item) => item.id === record.id);
+          if (tab) tab.title = title;
+          state.editing = null;
+          closeDialog($("#rename-dialog"));
+          renderHistory();
+          render();
+          requestAnimationFrame(() => $("#history-search").focus());
+          showToast("示例任务名称已更新；未写入真实历史记录。");
+        });
+        $("#rename-input").addEventListener("input", (event) => event.currentTarget.setCustomValidity(""));
+        $("#confirm-delete-button").addEventListener("click", () => {
+          if (!state.deleting) return;
+          const { project, record } = state.deleting;
+          project.history = project.history.filter((item) => item.id !== record.id);
+          state.deleting = null;
+          closeDialog($("#delete-dialog"));
+          renderHistory();
+          requestAnimationFrame(() => $("#history-search").focus());
+          showToast("已从本原型的示例历史中移除；未删除任何文件。");
+        });
+        $("#confirm-close-tab").addEventListener("click", () => {
+          if (!state.closing) return;
+          const { project, tab } = state.closing;
+          state.closing = null;
+          closeDialog($("#close-running-dialog"));
+          removeTab(project, tab, true);
+          requestAnimationFrame(() => $("#tab-list [role='tab']")?.focus() || $("#open-session-button").focus());
+        });
+        $$("[data-close]").forEach((button) => button.addEventListener("click", () => closeDialog($("#" + button.dataset.close))));
+        for (const id of dialogIds) {
+          const dialog = $("#" + id);
+          dialog.addEventListener("close", () => {
+            const target = dialogFocus.get(dialog);
+            if (target?.isConnected) requestAnimationFrame(() => target.focus());
+          });
+          dialog.addEventListener("click", (event) => { if (event.target === dialog) closeDialog(dialog); });
+        }
+        $("#settings-button").addEventListener("click", () => { state.page = "settings"; render(); $("#settings-title").focus?.(); });
+        $("#settings-back").addEventListener("click", () => { state.page = "chat"; render(); $("#new-session-button").focus(); });
+        $$("input[name='chat-interface']").forEach((input) => input.addEventListener("change", (event) => {
+          state.interfaceChoice = event.currentTarget.value;
+          const label = state.interfaceChoice === "tabs" ? "新版多页签界面" : "旧版单一会话列表";
+          setText("#setting-status", `已选择${label}，下次启动生效。设置仅在本原型内变化。`);
+        }));
+        $("#mobile-menu").addEventListener("click", () => {
+          const open = !document.body.classList.contains("sidebar-open");
+          document.body.classList.toggle("sidebar-open", open);
+          $("#mobile-menu").setAttribute("aria-expanded", String(open));
+        });
+        $("#sidebar-scrim").addEventListener("click", () => {
+          document.body.classList.remove("sidebar-open");
+          $("#mobile-menu").setAttribute("aria-expanded", "false");
+        });
+        $("#tab-list").addEventListener("keydown", (event) => {
+          const selected = event.target.closest("[role='tab']");
+          if (!selected || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+          const tabs = $$("[role='tab']", $("#tab-list"));
+          const index = tabs.indexOf(selected);
+          const nextIndex = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+          event.preventDefault();
+          const project = currentProject();
+          const sessionId = tabs[nextIndex]?.dataset.sessionId;
+          if (!sessionId) return;
+          activateTab(project, sessionId);
+          render();
+          requestAnimationFrame(() => $("#tab-list [role='tab'][tabindex='0']")?.focus());
+        });
+        document.addEventListener("keydown", (event) => {
+          if (event.key === "Escape" && !dialogIds.some((id) => $("#" + id).open)) {
+            document.body.classList.remove("sidebar-open");
+            $("#mobile-menu").setAttribute("aria-expanded", "false");
+          }
+        });
+
+        render();
+      })();
+    </script>
+  </body>
+</html>
