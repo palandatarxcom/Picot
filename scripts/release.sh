@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# ABOUTME: Synchronizes Picot and daemon crate versions, refreshes lockfiles, then tags and pushes a release.
+# ABOUTME: The shared version keeps daemon identity checks aligned with the app release.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -70,26 +72,31 @@ for (const file of jsonFiles) {
   writeFileSync(file, JSON.stringify(content, null, 2) + "\n");
 }
 
-const cargoPath = resolve(root, "src-tauri", "Cargo.toml");
-const cargo = readFileSync(cargoPath, "utf8");
-const updated = cargo.replace(
-  /(\[package\][\s\S]*?\nversion\s*=\s*")([^"]+)(")/,
-  `$1${version}$3`,
-);
-if (updated === cargo) {
-  throw new Error("Failed to update version in src-tauri/Cargo.toml");
+for (const relativePath of [
+  "src-tauri/Cargo.toml",
+  "src-tauri/crates/picot-daemon/Cargo.toml",
+  "src-tauri/crates/picot-host/Cargo.toml",
+]) {
+  const cargoPath = resolve(root, relativePath);
+  const cargo = readFileSync(cargoPath, "utf8");
+  const updated = cargo.replace(
+    /(\[package\][\s\S]*?\nversion\s*=\s*")([^"]+)(")/,
+    `$1${version}$3`,
+  );
+  if (updated === cargo) {
+    throw new Error(`Failed to update version in ${relativePath}`);
+  }
+  writeFileSync(cargoPath, updated);
 }
-writeFileSync(cargoPath, updated);
 EOF
 
 echo "Regenerating bun.lock..."
 bun install --lockfile-only
 
 echo "Refreshing src-tauri/Cargo.lock..."
-# Cargo.lock contains a `picot` entry whose version tracks Cargo.toml.
-# Run `cargo update -p pi-studio` so the lockfile is in sync with the bumped
-# Cargo.toml *before* we commit, otherwise the next local cargo invocation
-# will leave a dirty Cargo.lock behind after the release commit is pushed.
+# Cargo.lock records the app and both daemon workspace package versions.
+# Update all three entries before committing so the next Cargo invocation
+# does not leave a dirty lockfile after the release commit is pushed.
 # Ensure ~/.cargo/bin is on PATH (rustup default install location), since
 # `bun run release` is often launched from a shell where it isn't sourced.
 CARGO_BIN=""
@@ -99,15 +106,15 @@ elif [[ -x "$HOME/.cargo/bin/cargo" ]]; then
   CARGO_BIN="$HOME/.cargo/bin/cargo"
 fi
 if [[ -n "$CARGO_BIN" ]]; then
-  ( cd src-tauri && "$CARGO_BIN" update -p picot --offline >/dev/null 2>&1 \
-      || "$CARGO_BIN" update -p picot >/dev/null 2>&1 \
+  ( cd src-tauri && "$CARGO_BIN" update -p picot -p picot-daemon -p picot-host --offline >/dev/null 2>&1 \
+      || "$CARGO_BIN" update -p picot -p picot-daemon -p picot-host >/dev/null 2>&1 \
       || true )
 else
   echo "  (cargo not found; skipping Cargo.lock refresh)"
 fi
 
 echo "Committing release version bump..."
-git add src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock package.json bun.lock
+git add src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/crates/picot-daemon/Cargo.toml src-tauri/crates/picot-host/Cargo.toml src-tauri/Cargo.lock package.json bun.lock
 git commit -m "chore(release): $TAG"
 
 echo "Creating tag $TAG..."

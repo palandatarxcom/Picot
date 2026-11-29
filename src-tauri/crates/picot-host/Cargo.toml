@@ -1,6 +1,6 @@
 [package]
 name = "picot-host"
-version = "0.5.0"
+version = "0.6.0"
 description = "Picot host stack (host server, Pi runtimes, metadata, terminals) with zero Tauri coupling"
 authors = ["Pi Desktop"]
 edition = "2021"
