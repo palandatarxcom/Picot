@@ -39,6 +39,7 @@ export function buildSessionItem({
   isActive = false,
   isUnread = false,
   isStreaming = false,
+  attention = null,
   showDeleteButton = false,
   deletionBlockedReason = null,
   renameBlockedReason = null,
@@ -63,6 +64,10 @@ export function buildSessionItem({
   if (isActive) item.classList.add("active");
   if (isUnread) item.classList.add("unread");
   if (isStreaming) item.classList.add("streaming");
+  // Pending-view states beyond "unread": an unread failure or a blocked
+  // request. CSS orders them above the running/unread dot.
+  if (attention === "failed") item.classList.add("failed");
+  if (attention === "waiting") item.classList.add("waiting");
 
   const title = getSessionDisplayTitle(session);
   const titleRow = document.createElement("div");

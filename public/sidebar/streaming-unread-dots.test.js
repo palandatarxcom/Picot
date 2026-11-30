@@ -1,5 +1,5 @@
-// ABOUTME: Locks the upstream session-row dot semantics — streaming (green),
-// ABOUTME: unread (blue), cleared by selecting the session.
+// ABOUTME: Locks the session-row dot semantics — running (blue), unread (green),
+// ABOUTME: failed (red), waiting for the user (yellow) — cleared by selecting it.
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -77,14 +77,14 @@ describe("session-row streaming/unread dots", () => {
     const row = document.querySelector('.session-item[data-file-path="/sessions/a.jsonl"]');
     expect(row).not.toBeNull();
 
-    // agent_start on a background workspace: streaming (green dot) plus the
+    // agent_start on a background workspace: streaming (blue, running) plus the
     // unread marker that outlives the turn.
     sidebar.setStreaming("/sessions/a.jsonl", true);
     sidebar.markUnread("/sessions/a.jsonl");
     expect(row.classList.contains("streaming")).toBe(true);
     expect(row.classList.contains("unread")).toBe(true);
 
-    // agent_end: the green dot stops; unread (blue dot) remains.
+    // agent_end: the running light stops; unread (green, finished) remains.
     sidebar.setStreaming("/sessions/a.jsonl", false);
     expect(row.classList.contains("streaming")).toBe(false);
     expect(row.classList.contains("unread")).toBe(true);
@@ -97,14 +97,79 @@ describe("session-row streaming/unread dots", () => {
     expect(activeRow.classList.contains("active")).toBe(true);
   });
 
-  test("style.css defines green streaming over blue unread in the shared dot slot", () => {
+  test("a failure and a waiting request paint their own row states until seen", () => {
+    const sidebar = new SessionSidebar(document.getElementById("sessions"), vi.fn(), vi.fn(), {});
+    sidebar.projects = [registryProject()];
+    sidebar.render();
+    sidebar.rebuildStatusIndex();
+    const file = "/sessions/a.jsonl";
+    const row = () => document.querySelector(`.session-item[data-file-path="${file}"]`);
+
+    sidebar.setAttention(file, "failed");
+    expect(sidebar.attentionFor(file)).toBe("failed");
+    expect(row().classList.contains("failed")).toBe(true);
+    expect(row().classList.contains("waiting")).toBe(false);
+
+    // A question outranks the older failure: the user must answer it.
+    sidebar.setAttention(file, "waiting");
+    expect(row().classList.contains("failed")).toBe(false);
+    expect(row().classList.contains("waiting")).toBe(true);
+
+    // Seeing the session is what clears it, exactly like unread.
+    sidebar.setActive(file);
+    expect(sidebar.attentionFor(file)).toBeNull();
+    const activeRow = row();
+    expect(activeRow.classList.contains("waiting")).toBe(false);
+    expect(activeRow.classList.contains("failed")).toBe(false);
+  });
+
+  test("the row the user is looking at is never flagged", () => {
+    const sidebar = new SessionSidebar(document.getElementById("sessions"), vi.fn(), vi.fn(), {});
+    sidebar.projects = [registryProject()];
+    sidebar.render();
+    sidebar.setActive("/sessions/a.jsonl");
+    sidebar.setAttention("/sessions/a.jsonl", "failed");
+    expect(sidebar.attentionFor("/sessions/a.jsonl")).toBeNull();
+  });
+
+  test("style.css paints running blue over green unread, then failure and waiting", () => {
     const css = readFileSync(join(process.cwd(), "public", "style.css"), "utf8");
+    const rule = (selector) => {
+      const at = css.indexOf(selector);
+      expect(at).toBeGreaterThan(-1);
+      return css.slice(at, css.indexOf("}", at));
+    };
+    // A finished-but-unseen run is the green (success) dot; the run itself is
+    // the blue one — the reason it is not green is that "busy" asks nothing of
+    // the user, so it must not share the "look at me" colour.
+    expect(rule(".session-item.unread .session-title::before")).toContain("var(--success");
+    expect(rule(".session-item.streaming .session-title::before")).toContain("#3b82f6");
+    // Later rule wins the cascade: while both classes are present the running
+    // dot stays blue until the turn ends.
     const unreadAt = css.indexOf(".session-item.unread .session-title::before");
     const streamingAt = css.indexOf(".session-item.streaming .session-title::before");
-    expect(unreadAt).toBeGreaterThan(-1);
-    expect(streamingAt).toBeGreaterThan(-1);
-    // Later rule wins the cascade: while both classes are present, the dot
-    // stays green until the turn ends.
     expect(streamingAt).toBeGreaterThan(unreadAt);
+    // A failure outranks a merely finished run; a waiting question outranks it.
+    expect(rule(".session-item.failed .session-title::before")).toContain("var(--error");
+    expect(rule(".session-item.waiting .session-title::before")).toContain("var(--warning");
+    expect(css.indexOf(".session-item.failed .session-title::before")).toBeGreaterThan(streamingAt);
+    expect(css.indexOf(".session-item.waiting .session-title::before")).toBeGreaterThan(
+      css.indexOf(".session-item.failed .session-title::before"),
+    );
+  });
+
+  test("style.css keeps the same scheme on the tab lights and paints nothing by default", () => {
+    const css = readFileSync(join(process.cwd(), "public", "style.css"), "utf8");
+    const rule = (selector) => {
+      const at = css.indexOf(selector);
+      expect(at).toBeGreaterThan(-1);
+      return css.slice(at, css.indexOf("}", at));
+    };
+    // Starting, idle and unknown runtimes show no icon at all.
+    expect(rule(".chat-tab-status {")).toContain("background: transparent");
+    expect(rule('.chat-tab-status[data-state="working"]')).toContain("#3b82f6");
+    expect(rule('.chat-tab-status[data-state="unread"]')).toContain("var(--success");
+    expect(rule('.chat-tab-status[data-state="failed"]')).toContain("var(--error");
+    expect(rule('.chat-tab-status[data-state="waiting"]')).toContain("var(--warning");
   });
 });

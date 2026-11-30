@@ -1419,7 +1419,13 @@
     "chat": {
       "title": "Chat",
       "fontSize": "Tamaño de fuente",
-      "fontSizeDescription": "Tamaño del texto de los mensajes del chat."
+      "fontSizeDescription": "Tamaño del texto de los mensajes del chat.",
+      "interfaceMode": "Interfaz de chat",
+      "interfaceModeDescription": "Elige la interfaz de sesiones del próximo inicio.",
+      "interfaceModeClassic": "Clásica (lista de sesiones)",
+      "interfaceModeTabs": "Pestañas (por proyecto)",
+      "interfaceModeNextLaunch": "Se aplica en el próximo inicio de la aplicación.",
+      "interfaceModeSaveFailed": "No se pudo guardar la elección de interfaz: {reason}"
     },
     "fontLevel": {
       "small": "Pequeño",
@@ -1836,7 +1842,12 @@
     "showMore": "Mostrar más",
     "focusedExisting": "Esa sesión ya está abierta en otra ventana; se ha enfocado esa ventana.",
     "sessionStopped": "Esta sesión se ha detenido",
-    "sessionEnded": "Esta sesión ha finalizado"
+    "sessionEnded": "Esta sesión ha finalizado",
+    "restoredNotice": {
+      "interrupted": "La ejecución anterior terminó durante una tarea; puede haber quedado interrumpida. No se reanudó nada automáticamente.",
+      "unknown": "No se pudo confirmar el resultado de la última ejecución; puede haber quedado interrumpida. No se reanudó nada automáticamente.",
+      "reconnected": "La tarea sigue en ejecución y se ha reconectado."
+    }
   },
   "migrated": {
     "index": {
@@ -1953,5 +1964,72 @@
     "aiFailed": "El análisis falló.",
     "aiNoTurns": "Aún no hay nada que analizar en esta sesión. Envía un mensaje e inténtalo de nuevo.",
     "aiBusy": "Disponible cuando termine la tarea actual"
+  },
+  "tabs": {
+    "empty": "No hay ninguna sesión abierta",
+    "openAction": "Abrir sesión",
+    "projectGitChanges": "{branch} · {count} cambios",
+    "newAction": "Nueva sesión",
+    "untitled": "Sesión sin título",
+    "closeAction": "Cerrar {name}",
+    "status": {
+      "working": "En ejecución",
+      "idle": "Inactiva (viva)",
+      "unread": "Finalizada en segundo plano",
+      "failed": "Falló: abre para ver el error",
+      "waiting": "Esperando tu respuesta",
+      "none": "Detenida"
+    },
+    "openTitle": "Abrir sesión",
+    "openClose": "Cerrar",
+    "openSearchPlaceholder": "Buscar títulos de sesión",
+    "openLoading": "Cargando sesiones…",
+    "openRetry": "Reintentar",
+    "openMore": "Cargar más",
+    "openEmpty": {
+      "no-history": "Este proyecto aún no tiene historial de sesiones.",
+      "all-open": "Todas las sesiones de este proyecto ya están abiertas.",
+      "no-match": "Ningún título de sesión coincide con la búsqueda.",
+      "bucket-unknown": "La ubicación del historial de este proyecto aún no está registrada."
+    },
+    "renameTitle": "Renombrar sesión",
+    "renameLabel": "Nombre de la sesión",
+    "renameAction": "Renombrar",
+    "renameActionFor": "Renombrar {name}",
+    "renameSave": "Guardar",
+    "renameInvalid": "El nombre debe tener entre 1 y 200 caracteres.",
+    "deleteTitle": "¿Eliminar esta sesión de forma permanente?",
+    "deleteWarning": "Esta acción no se puede deshacer.",
+    "deleteAction": "Eliminar",
+    "deleteActionFor": "Eliminar {name} permanentemente",
+    "deleteConfirm": "¿Eliminar definitivamente el archivo de sesión de {name}? No se puede deshacer y no elimina archivos del proyecto.",
+    "deleteConfirmAction": "Eliminar definitivamente",
+    "deleteFailed": "El archivo de sesión no se eliminó.",
+    "dialogCancel": "Cancelar",
+    "notice": {
+      "revisionConflict": "Las pestañas cambiaron en otra ventana; se muestra la versión guardada.",
+      "saveFailed": "No se guardó la posición de las pestañas.",
+      "activateFailed": "No se pudo abrir esta sesión: {reason}",
+      "stopFailed": "No se detuvo el runtime: {reason}",
+      "stateUnknown": "No se pudo confirmar el estado del runtime; la pestaña sigue abierta.",
+      "remoteRuntimeUntouched": "Pestaña cerrada. Una conexión remota no puede detener el runtime, así que la sesión sigue ejecutándose en segundo plano.",
+      "busyNotClosable": "Esta sesión sigue en ejecución y no se puede cerrar.",
+      "closeUnavailable": "Esta conexión no puede detener un runtime, así que las pestañas no ofrecen cierre.",
+      "activateFailedReason": {
+        "notAdopted": "la sesión no pasó a ser el runtime activo (cancelada, enfocada en otra ventana o fallo al iniciar)"
+      },
+      "stopInProgress": "Esta sesión ya se está cerrando; espera a que termine."
+    },
+    "busyTitle": "¿Detener una tarea en ejecución?",
+    "busyMessage": "{name} sigue en ejecución. Cerrar la pestaña la detiene y no se puede deshacer.",
+    "remoteManageUnavailable": "Gestionar sesiones requiere la aplicación de escritorio.",
+    "deleteFailedReason": {
+      "running": "Esta sesión está en uso, así que no se eliminó.",
+      "indeterminate": "No se pudo verificar el archivo de una sesión en ejecución, así que no se eliminó nada.",
+      "failed": "El archivo de sesión no se eliminó."
+    },
+    "newUnavailable": "Esta conexión no puede iniciar una sesión independiente, así que no se creó ninguna sesión nueva.",
+    "restoreUnavailable": "No se pudo restaurar la sesión anterior de las pestañas; abre una sesión de la lista.",
+    "selectProjectFirst": "Selecciona un proyecto primero."
   }
 }

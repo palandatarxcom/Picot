@@ -527,6 +527,14 @@
         <div class="workspace-content">
           <!-- Main Chat Area -->
           <div class="main">
+            <!-- Session tabs (tabbed chat interface only) -->
+            <div class="session-tab-bar" id="session-tab-bar" hidden></div>
+            <section
+              class="chat-empty-state"
+              id="tabs-empty-state"
+              aria-labelledby="tabs-empty-title"
+              hidden
+            ></section>
             <div
               class="quick-chat-dialog-root"
               id="quick-chat-dialog-root"
@@ -1771,6 +1779,41 @@
             </div>
 
             <div class="settings-section">
+              <div class="settings-section-title" data-i18n="settings.chat.interfaceMode">
+                Chat interface
+              </div>
+              <div class="settings-row" id="setting-chat-interface-mode">
+                <span class="settings-label settings-label-stack">
+                  <span class="settings-label-main" data-i18n="settings.chat.interfaceMode"
+                    >Chat interface</span
+                  >
+                  <span class="settings-label-sub" data-i18n="settings.chat.interfaceModeDescription"
+                    >Choose the next launch's session interface.</span
+                  >
+                </span>
+                <span class="settings-control-stack">
+                  <select
+                    id="settings-chat-interface-mode"
+                    aria-label="Chat interface"
+                    data-i18n-aria-label="settings.chat.interfaceMode"
+                  >
+                    <option value="classic" data-i18n="settings.chat.interfaceModeClassic">
+                      Classic (session list)
+                    </option>
+                    <option value="tabs" selected data-i18n="settings.chat.interfaceModeTabs">
+                      Tabs (per project)
+                    </option>
+                  </select>
+                  <span
+                    class="settings-label-sub"
+                    id="settings-chat-interface-mode-note"
+                    ></span
+                  >
+                </span>
+              </div>
+            </div>
+
+            <div class="settings-section">
               <div class="settings-section-title" data-i18n="settings.preview.title">
                 File preview
               </div>
@@ -2852,6 +2895,7 @@
 
     <!-- Dialog Container -->
     <div id="dialog-container" class="hidden"></div>
+    <div id="tabs-open-dialog" class="tabs-open-dialog-root"></div>
 
     <!-- Scripts -->
     <!-- Import map: redirects @codemirror/* and pdfjs-dist specifiers to

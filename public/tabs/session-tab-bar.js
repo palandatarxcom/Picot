@@ -1,0 +1,151 @@
+// ABOUTME: Renders the session tab bar: name + runtime status per tab, x only when closable.
+// ABOUTME: A working tab has no close affordance at all, so no path closes it silently.
+
+const STATUS_STATE = {
+  working: "working",
+  idle: "idle",
+  unread: "unread",
+  // Dr. Lin 2026-11-30: a final failure and a request that waits for the user
+  // are their own lights, not another shade of "finished".
+  failed: "failed",
+  waiting: "waiting",
+};
+
+/**
+ * @param {{
+ *   root: HTMLElement,
+ *   t: (key: string, params?: object) => string,
+ *   onActivate: (sessionId: string) => void,
+ *   onClose: (sessionId: string) => void,
+ *   onOpen: () => void,
+ *   onNew: () => void,
+ * }} options
+ */
+export function createSessionTabBar({ root, t, onActivate, onClose, onOpen, onNew }) {
+  function actionButton(action, labelKey) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "chat-tab-action";
+    button.dataset.action = action;
+    button.textContent = t(labelKey);
+    return button;
+  }
+
+  function renderEmpty() {
+    const empty = document.createElement("div");
+    empty.className = "chat-tabs-empty";
+    const text = document.createElement("p");
+    text.className = "chat-tabs-empty-text";
+    text.textContent = t("tabs.empty");
+    empty.appendChild(text);
+    const actions = document.createElement("div");
+    actions.className = "chat-tabs-empty-actions";
+    const open = actionButton("open", "tabs.openAction");
+    open.addEventListener("click", () => onOpen());
+    const create = actionButton("new", "tabs.newAction");
+    create.addEventListener("click", () => onNew());
+    actions.append(open, create);
+    empty.appendChild(actions);
+    root.appendChild(empty);
+  }
+
+  function renderTab({ tab, active, status, canClose }) {
+    const item = document.createElement("div");
+    item.className = "chat-tab-item";
+    item.classList.toggle("active", active);
+    item.dataset.sessionId = tab.sessionId;
+
+    const main = document.createElement("div");
+    main.className = "chat-tab";
+    main.setAttribute("role", "tab");
+    main.tabIndex = active ? 0 : -1;
+    main.setAttribute("aria-selected", String(active));
+    main.dataset.sessionId = tab.sessionId;
+    if (tab.unavailable) main.dataset.unavailable = "true";
+
+    const dot = document.createElement("span");
+    dot.className = "chat-tab-status";
+    dot.dataset.state = STATUS_STATE[status] ?? "none";
+    dot.setAttribute("aria-label", t(`tabs.status.${dot.dataset.state}`));
+    dot.title = t(`tabs.status.${dot.dataset.state}`);
+    main.appendChild(dot);
+
+    const label = document.createElement("span");
+    label.className = "chat-tab-label";
+    label.textContent = tab.title || t("tabs.untitled");
+    main.appendChild(label);
+
+    const activate = () => {
+      // An unavailable tab stays clickable: selecting it is the documented
+      // retry after a failed restore, including when it is already active.
+      if (active && !tab.unavailable) return;
+      onActivate(tab.sessionId);
+    };
+    main.addEventListener("click", activate);
+    main.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      activate();
+    });
+    item.appendChild(main);
+
+    // The x replaces the status dot on hover, and exists only while the exact
+    // runtime is not executing AND this shell has a real close path. A working
+    // tab offers no close control, and a shell without exact-stop (a paired
+    // device) renders none at all — the controller refuses either way, so no
+    // stale control can look like a close.
+    if (status !== "working" && canClose) {
+      const close = document.createElement("button");
+      close.type = "button";
+      close.className = "chat-tab-close";
+      close.setAttribute("aria-label", t("tabs.closeAction", { name: label.textContent }));
+      close.title = t("tabs.closeAction", { name: label.textContent });
+      close.addEventListener("click", (event) => {
+        event.stopPropagation();
+        onClose(tab.sessionId);
+      });
+      item.appendChild(close);
+    }
+
+    root.appendChild(item);
+  }
+
+  return {
+    /**
+     * @param {{
+     *   tabs: Array<{sessionId: string, title?: string, unavailable?: boolean}>,
+     *   activeSessionId: string|null,
+     *   statusBySessionId: Record<string, "working"|"unread"|"failed"|"waiting"|"idle">,
+     *   canClose?: boolean,
+     * }} view
+     */
+    render({ tabs = [], activeSessionId = null, statusBySessionId = {}, canClose = true } = {}) {
+      root.textContent = "";
+      if (tabs.length === 0) {
+        renderEmpty();
+        return;
+      }
+      const list = document.createElement("div");
+      list.className = "chat-tab-list";
+      list.setAttribute("role", "tablist");
+      for (const tab of tabs) {
+        renderTab({
+          tab,
+          active: tab.sessionId === activeSessionId,
+          status: statusBySessionId[tab.sessionId] ?? null,
+          canClose,
+        });
+      }
+      root.appendChild(list);
+
+      const actions = document.createElement("div");
+      actions.className = "chat-tab-actions";
+      const open = actionButton("open", "tabs.openAction");
+      open.addEventListener("click", () => onOpen());
+      const create = actionButton("new", "tabs.newAction");
+      create.addEventListener("click", () => onNew());
+      actions.append(open, create);
+      root.appendChild(actions);
+    },
+  };
+}

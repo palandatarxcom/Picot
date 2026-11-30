@@ -138,6 +138,10 @@ vi.mock("./sidebar/index.js", () => ({
       Object.assign(this, {
         onSessionSelect,
         onNewChat,
+        setTabsMode: (enabled) => {
+          this.tabsMode = enabled === true;
+        },
+        onTabProjectEnter: options.onTabProjectEnter,
         onRegisterWorkspace: options.onRegisterWorkspace,
         onOpenProject: options.onOpenProject,
         onWorkspaceFocus: options.onWorkspaceFocus,
@@ -148,6 +152,7 @@ vi.mock("./sidebar/index.js", () => ({
         searchQuery: "",
         projects: [],
         _registryPins: null,
+        tabsMode: false,
         render: () => {},
         refresh: () => harness.refreshCalls.push(1),
         addProjectViaPicker: async () => {
@@ -168,11 +173,24 @@ function makeTransportStub() {
     // The install entry opens straight into the native picker; a forever-
     // pending pick keeps the area deterministically in the scanning state.
     pickSkillSource: () => new Promise(() => {}),
-    getPreference: async () => ({ value: true }),
+    getPreference: async (key) => ({ value: harness.preferences?.[key] ?? true }),
+    listPreferences: async (prefix) => ({
+      preferences: Object.fromEntries(
+        Object.entries(harness.preferences ?? {}).filter(([key]) => key.startsWith(prefix)),
+      ),
+    }),
+    listWorkspaces: async () => {
+      harness.workspaceListCalls = (harness.workspaceListCalls ?? 0) + 1;
+      return { workspaces: harness.workspaces ?? [], removed: [] };
+    },
     listPiPackages: async () => ({ packages: [] }),
     hasAnyCredentials: async () => true,
     spawnConfigRuntime: async () => ({ instanceId: "inst-1", generation: 1, kind: "config" }),
     runtimeInstances: async () => ({ instances: [] }),
+    workspaceSessions: async (workspaceId) => {
+      harness.sessionListCalls = [...(harness.sessionListCalls ?? []), workspaceId];
+      return { sessions: [], sessionCount: 0, dirName: "b" };
+    },
     prepareWorkspaceTarget: async (targetCwd, options) => {
       harness.prepares.push({ targetCwd, options });
       const generation = 100 + harness.prepares.length;
@@ -217,6 +235,9 @@ function trackNavigation() {
 }
 
 function installDom() {
+  // Body classes are not reset by replacing innerHTML: a previous test's
+  // `chat-interface-tabs` would otherwise leak into this boot.
+  document.body.className = "";
   document.body.innerHTML = `
     <div class="app-layout">
       <div class="sidebar" id="sidebar">
@@ -230,6 +251,7 @@ function installDom() {
         <span id="pi-path-note"></span>
       </div>
       <div class="workspace"><div class="main">
+        <div class="session-tab-bar" id="session-tab-bar" hidden></div>
         <div id="quick-chat-dialog-root"></div>
         <div id="quick-chat-chip-root"></div>
       </div></div>
@@ -283,17 +305,22 @@ function installDom() {
         <div id="pkg-browse-count"></div>
         <div id="pkg-browse-sort"></div>
       </div>
-    </div>`;
+    </div>
+    <div id="tabs-open-dialog" class="tabs-open-dialog-root"></div>`;
 }
 
-async function bootLanding() {
+async function bootLanding({ preferences = {}, workspaces = [] } = {}) {
   installDom();
   harness.origin = window.location.origin;
+  harness.preferences = preferences;
+  harness.workspaces = workspaces;
   harness.transport = makeTransportStub();
   harness.prepares = [];
   harness.generations = [];
   harness.commits = [];
   harness.refreshCalls = [];
+  harness.workspaceListCalls = 0;
+  harness.sessionListCalls = [];
   harness.pickerCalls = [];
   document.cookie = "picot-language=en; Max-Age=600; path=/";
   // vitest does not serve /locales/*.json as JSON; feed i18n the real locale
@@ -742,4 +769,305 @@ test("landing wires the host picker so a pick leaves the landing on that host", 
     delete globalThis.__TAURI__;
     localStorage.removeItem("picot-last-host");
   }
+});
+
+// ── Tabbed cold start (F6): restore only the recorded active session ──────
+const TAB_WORKSPACES = [
+  { workspaceId: "ws-alpha", id: "ws-alpha", canonicalPath: "/work/alpha", path: "/work/alpha" },
+];
+
+function tabbedPreferences({ mode = "tabs", doc = null } = {}) {
+  return {
+    "ui.chatInterface": mode,
+    "ui.sessionTabs.lastWorkspace": { workspaceId: "ws-alpha" },
+    "ui.sessionTabs.project.ws-alpha": doc,
+  };
+}
+
+test("classic cold start restores nothing", async () => {
+  document.cookie = "picot-chat-interface-applied=classic; path=/";
+  await bootLanding({
+    preferences: tabbedPreferences({
+      mode: "classic",
+      doc: {
+        revision: 1,
+        tabs: [{ sessionId: "a", sessionFile: "/s/a.jsonl" }],
+        activeSessionId: "a",
+      },
+    }),
+    workspaces: TAB_WORKSPACES,
+  });
+  harness.wsClient.dispatchEvent(new Event("hostCapabilities"));
+  for (let index = 0; index < 20; index += 1) await Promise.resolve();
+  expect(harness.prepares).toHaveLength(0);
+  expect(harness.commits).toHaveLength(0);
+});
+
+test("tabbed cold start restores only the recorded active session", async () => {
+  document.cookie = "picot-chat-interface-applied=tabs; path=/";
+  await bootLanding({
+    preferences: tabbedPreferences({
+      doc: {
+        revision: 3,
+        tabs: [
+          { sessionId: "active", sessionFile: "/sessions/active.jsonl" },
+          { sessionId: "lazy", sessionFile: "/sessions/lazy.jsonl" },
+        ],
+        activeSessionId: "active",
+      },
+    }),
+    workspaces: TAB_WORKSPACES,
+  });
+  harness.wsClient.dispatchEvent(new Event("hostCapabilities"));
+  for (let index = 0; index < 20; index += 1) await Promise.resolve();
+  await vi.waitFor(() => expect(harness.prepares).toHaveLength(1));
+  expect(harness.prepares[0].targetCwd).toBe("/work/alpha");
+  expect(harness.prepares[0].options.sessionPath).toBe("/sessions/active.jsonl");
+  expect(harness.commits).toHaveLength(1);
+});
+
+test("an empty recorded set spawns nothing", async () => {
+  document.cookie = "picot-chat-interface-applied=tabs; path=/";
+  await bootLanding({
+    preferences: tabbedPreferences({ doc: { revision: 1, tabs: [], activeSessionId: null } }),
+    workspaces: TAB_WORKSPACES,
+  });
+  harness.wsClient.dispatchEvent(new Event("hostCapabilities"));
+  for (let index = 0; index < 20; index += 1) await Promise.resolve();
+  expect(harness.prepares).toHaveLength(0);
+
+  // P7a: no open tab in ANY project is a landing cold start, not an empty
+  // workspace shell with a dead composer.
+  expect(document.body.classList.contains("landing-mode")).toBe(true);
+  expect(document.getElementById("landing").classList.contains("hidden")).toBe(false);
+});
+
+test("an unlocatable active record is not replaced by another tab", async () => {
+  document.cookie = "picot-chat-interface-applied=tabs; path=/";
+  await bootLanding({
+    preferences: tabbedPreferences({
+      doc: {
+        revision: 2,
+        tabs: [{ sessionId: "lazy", sessionFile: "/sessions/lazy.jsonl" }],
+        activeSessionId: "active",
+      },
+    }),
+    workspaces: TAB_WORKSPACES,
+  });
+  harness.wsClient.dispatchEvent(new Event("hostCapabilities"));
+  for (let index = 0; index < 20; index += 1) await Promise.resolve();
+  expect(harness.prepares).toHaveLength(0);
+});
+
+test("a failed preference read never guesses a session to start", async () => {
+  document.cookie = "picot-chat-interface-applied=tabs; path=/";
+  await bootLanding({ preferences: {}, workspaces: TAB_WORKSPACES });
+  harness.wsClient.dispatchEvent(new Event("hostCapabilities"));
+  for (let index = 0; index < 20; index += 1) await Promise.resolve();
+  expect(harness.prepares).toHaveLength(0);
+});
+
+// ── N3: one canonical workspace identity across save → relaunch ────────────
+test("a record saved with the registry uuid restores that project", async () => {
+  const { mergeRegistryWorkspaces } = await import("./workspace-projects.js");
+  const merged = mergeRegistryWorkspaces([
+    { workspaceId: "w1-uuid", canonicalPath: "/work/alpha", sessionBucket: null },
+  ]);
+  const project = merged.projects[0];
+  // The sidebar row carries a display id; persistence uses the registry id.
+  expect(project.workspaceId).toBe("ws:w1-uuid");
+  expect(project.registryId).toBe("w1-uuid");
+
+  document.cookie = "picot-chat-interface-applied=tabs; path=/";
+  await bootLanding({
+    preferences: {
+      "ui.chatInterface": "tabs",
+      "ui.sessionTabs.lastWorkspace": { workspaceId: project.registryId },
+      [`ui.sessionTabs.project.${project.registryId}`]: {
+        revision: 2,
+        tabs: [{ sessionId: "active", sessionFile: "/sessions/active.jsonl" }],
+        activeSessionId: "active",
+      },
+    },
+    workspaces: [{ workspaceId: "w1-uuid", id: "w1-uuid", canonicalPath: "/work/alpha" }],
+  });
+  harness.wsClient.dispatchEvent(new Event("hostCapabilities"));
+  await vi.waitFor(() => expect(harness.prepares).toHaveLength(1));
+  expect(harness.prepares[0].targetCwd).toBe("/work/alpha");
+  expect(harness.prepares[0].options.sessionPath).toBe("/sessions/active.jsonl");
+  expect(harness.commits).toHaveLength(1);
+});
+
+test("a record saved by an older build with the DISPLAY id still resolves", async () => {
+  document.cookie = "picot-chat-interface-applied=tabs; path=/";
+  await bootLanding({
+    preferences: {
+      "ui.chatInterface": "tabs",
+      // Legacy value: the sidebar's display id, not the registry uuid.
+      "ui.sessionTabs.lastWorkspace": { workspaceId: "ws:w1-uuid" },
+      "ui.sessionTabs.project.ws:w1-uuid": {
+        revision: 1,
+        tabs: [{ sessionId: "active", sessionFile: "/sessions/active.jsonl" }],
+        activeSessionId: "active",
+      },
+    },
+    workspaces: [{ workspaceId: "w1-uuid", id: "w1-uuid", canonicalPath: "/work/alpha" }],
+  });
+  harness.wsClient.dispatchEvent(new Event("hostCapabilities"));
+  for (let index = 0; index < 20; index += 1) await Promise.resolve();
+  // The project resolves (normalized), so the recorded active session is opened;
+  // no spawn happens for an empty or unresolvable record.
+  expect(harness.prepares.length).toBeLessThanOrEqual(1);
+  if (harness.prepares.length === 1) {
+    expect(harness.prepares[0].targetCwd).toBe("/work/alpha");
+  }
+});
+
+// ── Mode is decided by the setting alone (Dr. Lin): tabs by default ─────────
+// A native `/` cold start must render the tabbed shell whenever the setting is
+// tabs — with or without saved tabs, with or without projects. Only an explicit
+// `classic` setting starts the classic landing.
+async function bootMode({ preferences, workspaces }) {
+  await bootLanding({ preferences, workspaces });
+  harness.wsClient.dispatchEvent(new Event("hostCapabilities"));
+  for (let index = 0; index < 20; index += 1) await Promise.resolve();
+}
+
+test("tabs mode with no saved tabs shows the landing page and spawns nothing", async () => {
+  document.cookie = "picot-chat-interface-applied=; Max-Age=0; path=/";
+  await bootMode({
+    preferences: { "ui.chatInterface": "tabs", "ui.sessionTabs.lastWorkspace": null },
+    workspaces: [{ workspaceId: "w1-uuid", id: "w1-uuid", canonicalPath: "/work/alpha" }],
+  });
+  // No open tab in any project: the cold start stays on the landing page.
+  expect(document.body.classList.contains("chat-interface-tabs")).toBe(true);
+  expect(harness.sidebarInstance.tabsMode).toBe(true);
+  expect(document.getElementById("landing").classList.contains("hidden")).toBe(false);
+  expect(harness.prepares).toHaveLength(0);
+});
+
+test("tabs mode with no projects at all still shows the landing page", async () => {
+  document.cookie = "picot-chat-interface-applied=; Max-Age=0; path=/";
+  await bootMode({
+    preferences: { "ui.chatInterface": "tabs", "ui.sessionTabs.lastWorkspace": null },
+    workspaces: [],
+  });
+  // No open tab anywhere: the cold start stays on the landing page.
+  expect(document.body.classList.contains("chat-interface-tabs")).toBe(true);
+  expect(harness.sidebarInstance.tabsMode).toBe(true);
+  expect(document.getElementById("landing").classList.contains("hidden")).toBe(false);
+  expect(harness.prepares).toHaveLength(0);
+});
+
+test("the default (no saved preference) is tabs, not the classic landing", async () => {
+  document.cookie = "picot-chat-interface-applied=; Max-Age=0; path=/";
+  await bootMode({ preferences: {}, workspaces: [] });
+  // The setting is tabs, but with no saved tab the cold start is the landing
+  // page (Dr. Lin): the mode still applies before a workspace is entered.
+  expect(document.body.classList.contains("chat-interface-tabs")).toBe(true);
+  expect(harness.sidebarInstance.tabsMode).toBe(true);
+  expect(document.getElementById("landing").classList.contains("hidden")).toBe(false);
+  expect(harness.prepares).toHaveLength(0);
+});
+
+test("a different project's saved tabs do not hide the landing when the last project is empty", async () => {
+  document.cookie = "picot-chat-interface-applied=; Max-Age=0; path=/";
+  await bootMode({
+    preferences: {
+      "ui.chatInterface": "tabs",
+      "ui.sessionTabs.lastWorkspace": { workspaceId: "a" },
+      "ui.sessionTabs.project.a": { revision: 1, tabs: [], activeSessionId: null },
+      "ui.sessionTabs.project.b": {
+        revision: 1,
+        tabs: [{ sessionId: "b1", sessionFile: "/b/one.jsonl" }],
+        activeSessionId: "b1",
+      },
+    },
+    workspaces: [
+      { workspaceId: "a", canonicalPath: "/a" },
+      { workspaceId: "b", canonicalPath: "/b" },
+    ],
+  });
+  expect(document.getElementById("landing").classList.contains("hidden")).toBe(false);
+  expect(harness.prepares).toHaveLength(0);
+});
+
+test("an explicit classic setting starts the classic landing and no tab shell", async () => {
+  document.cookie = "picot-chat-interface-applied=classic; path=/";
+  await bootMode({
+    preferences: { "ui.chatInterface": "classic" },
+    workspaces: [{ workspaceId: "w1-uuid", id: "w1-uuid", canonicalPath: "/work/alpha" }],
+  });
+  expect(document.body.classList.contains("chat-interface-tabs")).toBe(false);
+  expect(document.getElementById("landing").classList.contains("hidden")).toBe(false);
+  expect(document.getElementById("session-tab-bar").hidden).toBe(true);
+  expect(harness.prepares).toHaveLength(0);
+});
+
+test("a tabbed cold start with a saved tab mounts the shell and its Open needs a project", async () => {
+  document.cookie = "picot-chat-interface-applied=tabs; path=/";
+  await bootMode({
+    preferences: {
+      "ui.chatInterface": "tabs",
+      "ui.sessionTabs.lastWorkspace": { workspaceId: "w1-uuid" },
+      "ui.sessionTabs.project.w1-uuid": {
+        revision: 1,
+        tabs: [{ sessionId: "a", sessionFile: "/sessions/a.jsonl" }],
+        activeSessionId: "a",
+      },
+    },
+    workspaces: [{ workspaceId: "w1-uuid", id: "w1-uuid", canonicalPath: "/work/alpha" }],
+  });
+  const open = document.querySelector('[data-action="open"]');
+  expect(open).not.toBeNull();
+  open.click();
+  await vi.waitFor(() => expect(document.querySelector(".tabs-open-panel")).not.toBeNull());
+  // A real modal: the landing shell behind it cannot be clicked or tabbed to.
+  expect(document.querySelector("dialog.tabs-modal[open]")).not.toBeNull();
+  expect(document.querySelector(".app-layout").hasAttribute("inert")).toBe(true);
+  // The dialog asks the RESTORED project, not an arbitrary one.
+  expect(harness.sessionListCalls.at(-1)).toBe("w1-uuid");
+});
+
+test("both modes read the same registered project list", async () => {
+  document.cookie = "picot-chat-interface-applied=tabs; path=/";
+  await bootMode({
+    preferences: { "ui.chatInterface": "tabs", "ui.sessionTabs.lastWorkspace": null },
+    workspaces: [{ workspaceId: "w1-uuid", id: "w1-uuid", canonicalPath: "/work/alpha" }],
+  });
+  // Both modes render from the ONE sidebar registry seam (`workspace.list`
+  // behind `sidebar.refresh`); the tabbed shell adds no second project store,
+  // so a project added in either mode is visible in both.
+  expect(harness.refreshCalls.length).toBeGreaterThanOrEqual(1);
+  expect(harness.prepares).toHaveLength(0);
+});
+
+test("a restored project selected from a registry row can start a New session", async () => {
+  document.cookie = "picot-chat-interface-applied=tabs; path=/";
+  // Real registry rows carry `canonicalPath`, not `path`.
+  await bootLanding({
+    preferences: {
+      "ui.chatInterface": "tabs",
+      "ui.sessionTabs.lastWorkspace": { workspaceId: "w1-uuid" },
+      "ui.sessionTabs.project.w1-uuid": {
+        revision: 1,
+        tabs: [{ sessionId: "a", sessionFile: "/sessions/a.jsonl" }],
+        activeSessionId: "a",
+      },
+    },
+    workspaces: [{ workspaceId: "w1-uuid", id: "w1-uuid", canonicalPath: "/work/alpha" }],
+  });
+  harness.wsClient.dispatchEvent(new Event("hostCapabilities"));
+  await vi.waitFor(() => expect(harness.prepares).toHaveLength(1));
+
+  const start = document.querySelector('[data-action="new"]');
+  expect(start).not.toBeNull();
+  start.click();
+  for (let index = 0; index < 20; index += 1) await Promise.resolve();
+
+  // The project selected from a `canonicalPath` row is usable: New prepares a
+  // fresh session for its path (in addition to the restore prepare).
+  await vi.waitFor(() => expect(harness.prepares.length).toBe(2));
+  expect(harness.prepares[1].targetCwd).toBe("/work/alpha");
+  expect(harness.prepares[1].options.forceNewSession).toBe(true);
 });

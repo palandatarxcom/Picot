@@ -1104,6 +1104,12 @@ async fn run_op_inner(
         .state()
         .ok_or_else(|| "the admin channel is not attached to a daemon state".to_string())?;
     match op {
+        // Authoritative occupancy: live + closing runtimes and claimed session
+        // files. A close decision reads THIS, not a display/summary list.
+        "agent.occupancy" => {
+            require_lease(inner, conn_id)?;
+            Ok(json!({ "occupancy": state.runtimes.occupancy_snapshot()? }))
+        }
         "daemon.status" => Ok(json!({
             "version": DAEMON_VERSION,
             "buildId": crate::BUILD_ID,
@@ -1151,12 +1157,25 @@ async fn run_op_inner(
                          no running runtime matches the full identity"
                     )
                 })?;
+            // The Settings → Daemon panel stops a confirmed `Working` runtime on
+            // purpose, so a global refusal here would break that feature. Only a
+            // caller that explicitly asks for the non-busy guarantee (session tab
+            // close) is refused, atomically, inside the daemon.
+            let require_idle = args
+                .get("requireIdle")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            guard_stop_request(state.runtimes.is_working(&target), require_idle)?;
             // `NativePiManager::stop` is the one ordered teardown path every
             // lifecycle caller uses: admission closed, child process group
             // killed and reaped, coordinator set to `Stopped` and unregistered.
-            // It does not special-case `Working` — no interruption logic is
-            // invented here that the daemon does not already have.
-            state.runtimes.stop(&target)?;
+            // The non-busy guarantee is enforced INSIDE the manager's admission
+            // (B1): a check here would leave the read-then-stop window open.
+            if require_idle {
+                state.runtimes.stop_if_idle(&target)?;
+            } else {
+                state.runtimes.stop(&target)?;
+            }
             Ok(json!({
                 "stopped": {
                     "workspaceId": target.workspace_id,
@@ -1586,5 +1605,40 @@ mod tests {
         // Plan Task 3: the mirror_ack deadline is a fixed 5s constant.
         assert_eq!(MIRROR_ACK_TIMEOUT, Duration::from_secs(5));
         assert_eq!(DEAD_ATTACHMENT_GRACE, Duration::from_secs(2));
+    }
+}
+
+/// Whether one `agent.stop` request may proceed.
+///
+/// Settings → Daemon deliberately stops a **confirmed** `Working` runtime, so the
+/// default must stay permissive. Only a caller that asks for the non-busy
+/// guarantee (session tab close) is refused, and the refusal happens inside the
+/// daemon so no read-then-stop window can kill a run that just started.
+fn guard_stop_request(is_working: bool, require_idle: bool) -> Result<(), String> {
+    if require_idle && is_working {
+        return Err("runtime is working; refusing to stop it".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod stop_guard_tests {
+    use super::guard_stop_request;
+
+    #[test]
+    fn settings_may_still_stop_a_confirmed_working_runtime() {
+        // The existing Settings → Daemon flow must keep working: it stops after
+        // the user confirms, and does not ask for the idle guarantee.
+        assert!(guard_stop_request(true, false).is_ok());
+        assert!(guard_stop_request(false, false).is_ok());
+    }
+
+    #[test]
+    fn a_tab_close_is_refused_while_the_runtime_is_working() {
+        assert_eq!(
+            guard_stop_request(true, true).unwrap_err(),
+            "runtime is working; refusing to stop it"
+        );
+        assert!(guard_stop_request(false, true).is_ok());
     }
 }

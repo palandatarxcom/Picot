@@ -1728,7 +1728,12 @@ html.macos-overlay .sidebar-header {
 }
 
 /* Status dot shared by mirror-live, unread and streaming indicators.
-   Unread overrides mirror-live's dot in the same slot; streaming overrides both. */
+   Unread overrides mirror-live's dot in the same slot; streaming overrides both.
+   Dr. Lin 2026-11-30 state scheme, shared with the tab lights: a finished run
+   nobody has read is green, the run itself is blue (busy asks nothing of the
+   user, so it must not wear the "look at me" colour). An unread failure is red
+   and a request that waits for the user is yellow; those two outrank the
+   running and finished dots, so their rules come last in this block. */
 .session-item .session-title::before {
   content: "";
   display: inline-block;
@@ -1746,11 +1751,19 @@ html.macos-overlay .sidebar-header {
 }
 
 .session-item.unread .session-title::before {
-  background: #3b82f6;
+  background: var(--success, #34d399);
 }
 
 .session-item.streaming .session-title::before {
-  background: var(--success, #34d399);
+  background: #3b82f6;
+}
+
+.session-item.failed .session-title::before {
+  background: var(--error, #f87171);
+}
+
+.session-item.waiting .session-title::before {
+  background: var(--warning, #fbbf24);
 }
 
 /* Mirror mode: read-only input */
@@ -2792,7 +2805,6 @@ html.macos-overlay .settings-drag-region {
   margin-bottom: var(--space-2);
 }
 
-/* biome-ignore lint/style/noDescendingSpecificity: overrides fields only appear inside this form; the broader label rule never competes for the same element. */
 .subagents-view .subagents-overrides .subagents-field {
   margin-bottom: 0;
 }
@@ -12274,4 +12286,450 @@ button.skills-group-status:disabled {
 .input-area.session-stopped {
   opacity: 0.7;
   pointer-events: none;
+}
+
+/* ── Session tabs (tabbed chat interface) ─────────────────────────────── */
+/* Hidden until app.js samples the launch mode; classic keeps the old shell. */
+/* P2: the tabbed sidebar is project/Git only — no session rows and no search
+   box (session search lives in the Open dialog). */
+body.chat-interface-tabs .sidebar-search-wrap {
+  display: none;
+}
+
+/* P2/A3: a tabbed project row shows its directory (and, for the current
+   project only, the real Git line) under the name, and marks the project the
+   workspace currently shows. */
+.workspace-copy {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+}
+.workspace-copy .workspace-name {
+  flex: 0 1 auto;
+}
+.workspace-path,
+.workspace-git {
+  overflow: hidden;
+  color: var(--text-dim);
+  font-size: var(--font-size-sm);
+  line-height: 1.45;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace-path {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+}
+.workspace-group.tabs-current > .workspace-header {
+  background: var(--bg-glass-active);
+  color: var(--text-primary);
+}
+
+.session-tab-bar[hidden] {
+  display: none;
+}
+.session-tab-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: 0 0 auto;
+  padding: var(--space-1) var(--space-2);
+  border-bottom: 1px solid var(--border);
+  overflow: hidden;
+}
+.chat-tab-list {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.chat-tab-item {
+  display: flex;
+  align-items: center;
+  flex: 0 1 auto;
+  min-width: 0;
+  border-radius: var(--radius-sm);
+  position: relative;
+}
+.chat-tab-item:hover {
+  background: var(--bg-glass-hover);
+}
+.chat-tab-item.active {
+  background: var(--bg-glass-active);
+}
+.chat-tab {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  padding: var(--space-1) var(--space-2);
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+.chat-tab-item.active .chat-tab {
+  color: var(--text-primary);
+}
+.chat-tab-label {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-tab[data-unavailable="true"] .chat-tab-label {
+  color: var(--text-dim);
+  text-decoration: line-through;
+}
+.chat-tab-status {
+  flex: 0 0 auto;
+  width: var(--space-2);
+  height: var(--space-2);
+  border-radius: var(--radius-pill);
+  background: transparent;
+}
+/* Same semantics as the classic session rows (Dr. Lin 2026-11-30): a running
+   session is blue, a finished-but-unseen one is green, a final failure is red,
+   a request waiting for the user is yellow. Starting, idle and unknown run
+   times paint nothing at all, and selection never colours a light — only the
+   tab background. */
+.chat-tab-status[data-state="working"] {
+  background: #3b82f6;
+  animation: pulse 2s infinite;
+}
+.chat-tab-status[data-state="unread"] {
+  background: var(--success, #34d399);
+  animation: pulse 2s infinite;
+}
+.chat-tab-status[data-state="failed"] {
+  background: var(--error, #f87171);
+  animation: pulse 2s infinite;
+}
+.chat-tab-status[data-state="waiting"] {
+  background: var(--warning, #fbbf24);
+  animation: pulse 2s infinite;
+}
+.chat-tab-close {
+  position: absolute;
+  inset-block-start: 50%;
+  inset-inline-start: 0;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--control-height-xs);
+  height: var(--control-height-xs);
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  opacity: 0;
+}
+.chat-tab-item:has(.chat-tab-close):hover .chat-tab-status,
+.chat-tab-item:has(.chat-tab-close):focus-within .chat-tab-status {
+  opacity: 0;
+}
+.chat-tab-item:hover .chat-tab-close,
+.chat-tab-close:focus-visible {
+  opacity: 1;
+}
+.chat-tab-close::before {
+  content: "×";
+  font-size: var(--font-size-md);
+  line-height: 1;
+}
+.chat-tab-close:hover {
+  color: var(--text-primary);
+  background: var(--bg-glass-hover);
+}
+.chat-tab-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin-left: auto;
+}
+.chat-tab-action,
+.tabs-open-more,
+.tabs-open-retry {
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.chat-tab-action:hover,
+.tabs-open-more:hover,
+.tabs-open-retry:hover {
+  color: var(--text-primary);
+  border-color: var(--border-hover);
+}
+.chat-tabs-empty {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-1) 0;
+}
+/* P5: a project with no open tab shows this static surface instead of an
+   empty chat. The tab bar keeps its own inline empty row. */
+.chat-empty-state {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  padding: var(--space-6);
+  text-align: center;
+}
+/* display: flex overrides the UA [hidden] rule; keep attribute hiding working.
+   Without this the static empty state also covered a project WITH an open tab,
+   leaving the empty copy above that tab's history (field defect). */
+.chat-empty-state[hidden] {
+  display: none;
+}
+.chat-empty-new {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--bg-solid);
+  font-weight: 600;
+}
+.chat-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-2);
+  /* The landing's own wordmark → entries rhythm, so an empty project reads as
+     the same surface as a cold start. */
+  margin-top: var(--space-8);
+}
+body.tabs-empty-project .messages,
+body.tabs-empty-project .input-area {
+  display: none;
+}
+.chat-tabs-empty-text {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: var(--font-size-sm);
+}
+.chat-tabs-empty-actions {
+  display: flex;
+  gap: var(--space-1);
+}
+
+/* Open-session dialog (tabbed interface) */
+.tabs-open-dialog-root:empty {
+  display: none;
+}
+/* Open / rename / delete are real modal dialogs. The WebView uses the
+   platform <dialog>.showModal() top layer; the positioning below also covers
+   the plain `open` fallback. */
+dialog.tabs-modal {
+  position: fixed;
+  inset: 0;
+  width: min(560px, 90vw);
+  max-width: min(560px, 90vw);
+  max-height: 70vh;
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border-bright);
+  border-radius: var(--radius);
+  background: var(--bg-solid);
+  color: var(--text-primary);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+  z-index: 60;
+}
+dialog.tabs-modal:not([open]) {
+  display: none;
+}
+dialog.tabs-modal::backdrop {
+  background: rgba(0, 0, 0, 0.45);
+}
+.tabs-modal-content {
+  display: flex;
+  min-height: 0;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-4);
+  overflow: auto;
+}
+.tabs-open-panel {
+  display: flex;
+  min-height: 0;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.tabs-modal-rename,
+.tabs-modal-delete {
+  width: min(440px, 90vw);
+  max-width: min(440px, 90vw);
+}
+.tabs-modal-heading {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: var(--font-size-lg);
+}
+.tabs-modal-label {
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+}
+.tabs-modal-copy,
+.tabs-modal-warning,
+.tabs-modal-error {
+  margin: 0;
+  font-size: var(--font-size-sm);
+}
+.tabs-modal-copy {
+  color: var(--text-secondary);
+}
+.tabs-modal-warning,
+.tabs-modal-error {
+  color: var(--danger, #f87171);
+}
+.tabs-modal-input {
+  width: 100%;
+  padding: var(--space-2);
+  border: 1px solid var(--border-hover);
+  border-radius: var(--radius-xs);
+  background: var(--bg-glass);
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+}
+.tabs-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
+}
+.tabs-modal-quiet,
+.tabs-modal-primary,
+.tabs-modal-danger {
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+.tabs-modal-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--bg-solid);
+}
+.tabs-modal-danger {
+  border-color: var(--danger, #f87171);
+  color: var(--danger, #f87171);
+}
+.tabs-modal-quiet:hover,
+.tabs-modal-primary:hover,
+.tabs-modal-danger:hover {
+  border-color: var(--border-bright);
+}
+.tabs-open-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.tabs-open-heading {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: var(--font-size-lg);
+}
+.tabs-open-close {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xl);
+  cursor: pointer;
+}
+.tabs-open-search {
+  width: 100%;
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-glass);
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+}
+.tabs-open-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-height: 0;
+  overflow-y: auto;
+}
+.tabs-open-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-sm);
+}
+.tabs-open-row:hover {
+  background: var(--bg-glass-hover);
+}
+.tabs-open-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  text-align: left;
+  cursor: pointer;
+}
+/* The row's last-updated label: the sidebar's relative wording, dimmed and
+   never truncated away by a long title. */
+.tabs-open-time {
+  flex: 0 0 auto;
+  color: var(--text-dim);
+  font-size: var(--font-size-sm);
+  white-space: nowrap;
+}
+.tabs-open-row-actions {
+  display: flex;
+  gap: var(--space-1);
+}
+.tabs-open-row-action {
+  display: inline-grid;
+  width: 30px;
+  height: 30px;
+  flex: 0 0 auto;
+  place-items: center;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.tabs-open-row-action:hover {
+  color: var(--text-primary);
+  border-color: var(--border);
+  background: var(--bg-glass-hover);
+}
+.tabs-open-empty,
+.tabs-open-loading,
+.tabs-open-error {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+}
+.tabs-open-error {
+  color: var(--text-primary);
 }

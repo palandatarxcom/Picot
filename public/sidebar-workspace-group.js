@@ -176,6 +176,10 @@ export function buildSidebarWorkspaceGroup({
   workspacePath,
   sessionCount = 0,
   expanded = false,
+  entryOnly = false,
+  current = false,
+  metaPath = "",
+  gitLabel = "",
   onToggle = null,
   onNewChat = null,
   onContextMenu = null,
@@ -189,6 +193,7 @@ export function buildSidebarWorkspaceGroup({
 }) {
   const group = document.createElement("div");
   group.className = "project-group workspace-group";
+  if (current) group.classList.add("tabs-current");
   if (workspaceId) {
     group.dataset.workspaceId = workspaceId;
   }
@@ -204,7 +209,28 @@ export function buildSidebarWorkspaceGroup({
   if (workspacePath) {
     nameEl.title = displayNativePath(workspacePath);
   }
-  header.appendChild(nameEl);
+  // Tabbed rows carry the project's real directory and Git status under the
+  // name; the classic row keeps its single-line header untouched.
+  if (metaPath || gitLabel) {
+    const copy = document.createElement("span");
+    copy.className = "workspace-copy";
+    copy.appendChild(nameEl);
+    if (metaPath) {
+      const pathEl = document.createElement("span");
+      pathEl.className = "workspace-path";
+      pathEl.textContent = displayNativePath(metaPath);
+      copy.appendChild(pathEl);
+    }
+    if (gitLabel) {
+      const gitEl = document.createElement("span");
+      gitEl.className = "workspace-git";
+      gitEl.textContent = gitLabel;
+      copy.appendChild(gitEl);
+    }
+    header.appendChild(copy);
+  } else {
+    header.appendChild(nameEl);
+  }
 
   const countEl = document.createElement("span");
   countEl.className = "project-count workspace-count";
@@ -279,7 +305,26 @@ export function buildSidebarWorkspaceGroup({
     renderSessions(sessionsContainer);
   }
 
-  wireDisclosure(header, sessionsContainer, expanded, onToggle);
+  if (entryOnly) {
+    // Tabs mode: the row is an entry action, not a disclosure. Without an
+    // aria-expanded flip the folder icon never toggles on click.
+    header.setAttribute("role", "button");
+    header.tabIndex = 0;
+    if (current) header.setAttribute("aria-current", "page");
+    const enter = () => onToggle?.(true);
+    header.addEventListener("click", (event) => {
+      if (event.target.closest("button")) return;
+      enter();
+    });
+    header.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      enter();
+    });
+    sessionsContainer.classList.add("collapsed");
+  } else {
+    wireDisclosure(header, sessionsContainer, expanded, onToggle);
+  }
 
   group.appendChild(sessionsContainer);
 

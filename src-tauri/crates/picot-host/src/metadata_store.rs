@@ -115,6 +115,16 @@ pub struct MetadataStore {
     runtime_audit_events: Vec<String>,
 }
 
+/// Outcome of one run-observation write.
+///
+/// `Stale` is not a failure: it means a newer runtime for the same session owns
+/// the record, so the fact was correctly dropped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ObservationWrite {
+    Applied,
+    Stale,
+}
+
 /// App-level single store handle. One SQLite connection per process; every
 /// consumer (RemoteAuth pairing, broker workspace/preference controls,
 /// lifecycle touch) shares this exact instance.
@@ -940,7 +950,7 @@ impl MetadataStore {
         // `relay.*` joins `runtime.*` as reserved (spec relay-phase2 §2.3):
         // the public preference face must not reach the daemon identity
         // secret or the relay enable state.
-        if key.starts_with("runtime.") || key.starts_with("relay.") {
+        if key.starts_with("runtime.") || key.starts_with("relay.") || key.starts_with("run.") {
             return Err("reserved preference namespace".to_string());
         }
         Ok(())
@@ -999,8 +1009,98 @@ impl MetadataStore {
         Ok(deleted > 0)
     }
 
+    /// Persist one host-observed run fact for a session.
+    ///
+    /// Minimal by design (spec §5.2): identity, last observed lifecycle state
+    /// and an optional reason. No prompt, transcript or tool arguments. The key
+    /// namespace is internal — the public preference face reserves `runtime.`
+    /// and `relay.`, and `run.` is not exposed through it.
+    pub fn record_session_run_observation(
+        &self,
+        observation: &serde_json::Value,
+    ) -> Result<ObservationWrite, String> {
+        let workspace_id = observation
+            .get("workspaceId")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("workspaceId is required")?;
+        let session_id = observation
+            .get("sessionId")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("sessionId is required")?;
+        let key = Self::session_run_observation_key(workspace_id, session_id)?;
+        // A binding generation orders the instances that owned one history: a
+        // teardown from the previous runtime must never overwrite the facts of
+        // the one that replaced it. The comparison uses the host-assigned
+        // generation, never a UUID ordering or a wall clock.
+        let incoming = observation
+            .get("bindingGeneration")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if let Some(previous) = self.read_preference(&key)? {
+            let current = previous
+                .get("bindingGeneration")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            if current > incoming {
+                // Older binding: the row stays as the newer runtime left it.
+                return Ok(ObservationWrite::Stale);
+            }
+        }
+        self.write_preference(&key, observation)?;
+        Ok(ObservationWrite::Applied)
+    }
+
+    /// Last host-observed run fact for a session, if one was ever recorded.
+    pub fn session_run_observation(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<Option<serde_json::Value>, String> {
+        self.read_preference(&Self::session_run_observation_key(
+            workspace_id,
+            session_id,
+        )?)
+    }
+
+    fn session_run_observation_key(workspace_id: &str, session_id: &str) -> Result<String, String> {
+        for value in [workspace_id, session_id] {
+            if value.is_empty()
+                || value.len() > 200
+                || value.contains('/')
+                || value.contains('\\')
+                || value.contains("..")
+                || value.contains('\0')
+            {
+                return Err("invalid session run observation identity".to_string());
+            }
+        }
+        Ok(format!("run.observation.{workspace_id}.{session_id}"))
+    }
+
+    /// Read-modify-write one preference inside a single store call, so two
+    /// windows cannot both read revision N and both write N+1. The shared
+    /// `Arc<Mutex<MetadataStore>>` serializes every caller (all windows share
+    /// this daemon), which makes the comparison and the write one step.
+    ///
+    /// The closure receives the current value (`None` when absent) and returns
+    /// the value to store; returning `Err` aborts without writing, which is how
+    /// callers report a revision conflict.
+    pub fn pref_update<F>(&self, key: &str, update: F) -> Result<serde_json::Value, String>
+    where
+        F: FnOnce(Option<serde_json::Value>) -> Result<serde_json::Value, String>,
+    {
+        Self::validate_public_preference_key(key)?;
+        let current = self.read_preference(key)?;
+        let next = update(current)?;
+        self.write_preference(key, &next)?;
+        Ok(next)
+    }
+
     pub fn pref_list(&self, prefix: &str) -> Result<BTreeMap<String, serde_json::Value>, String> {
-        if prefix.starts_with("runtime.") || prefix.starts_with("relay.") {
+        if prefix.starts_with("runtime.")
+            || prefix.starts_with("relay.")
+            || prefix.starts_with("run.")
+        {
             return Err("reserved preference namespace".to_string());
         }
         // Escape LIKE metacharacters so caller-supplied prefixes match
@@ -1023,7 +1123,10 @@ impl MetadataStore {
         for entry in mapped {
             let (key, json) =
                 entry.map_err(|error| format!("Cannot list Picot preferences: {error}"))?;
-            if key.starts_with("runtime.") || key.starts_with("relay.") {
+            // Reserved namespaces stay invisible even in an unfiltered list:
+            // `run.` holds host-produced run facts the page must not read or
+            // overwrite through the public face.
+            if key.starts_with("runtime.") || key.starts_with("relay.") || key.starts_with("run.") {
                 continue;
             }
             let value: serde_json::Value = serde_json::from_str(&json)
@@ -1078,8 +1181,8 @@ fn token_hash(token: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AddWorkspaceError, MetadataStore, RemovedWorkspace, WorkspaceLookupError, SCHEMA_VERSION,
-        WRITTEN_SCHEMA_VERSION,
+        AddWorkspaceError, MetadataStore, ObservationWrite, RemovedWorkspace, WorkspaceLookupError,
+        SCHEMA_VERSION, WRITTEN_SCHEMA_VERSION,
     };
     use rusqlite::Connection;
     use std::fs;
@@ -1835,6 +1938,195 @@ mod tests {
             "reserved preference namespace"
         );
         assert!(store.pref_list("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_older_binding_generation_cannot_overwrite_a_newer_runtime() {
+        let (_temp, store) = fresh_store("run-generations.sqlite");
+        let record = |generation: u64, state: &str| {
+            serde_json::json!({
+                "workspaceId": "ws-1",
+                "sessionId": "session-a",
+                "instanceId": format!("instance-{generation}"),
+                "state": state,
+                "bindingGeneration": generation,
+            })
+        };
+        assert_eq!(
+            store
+                .record_session_run_observation(&record(5, "working"))
+                .unwrap(),
+            ObservationWrite::Applied
+        );
+        // The previous runtime's teardown arrives late: it must not rewrite the
+        // facts of the runtime that replaced it.
+        assert_eq!(
+            store
+                .record_session_run_observation(&record(3, "stopped"))
+                .unwrap(),
+            ObservationWrite::Stale
+        );
+        let stored = store
+            .session_run_observation("ws-1", "session-a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored["bindingGeneration"], 5);
+        assert_eq!(stored["state"], "working");
+
+        // A newer binding (a later spawn) does replace it.
+        assert_eq!(
+            store
+                .record_session_run_observation(&record(6, "settled"))
+                .unwrap(),
+            ObservationWrite::Applied
+        );
+        let stored = store
+            .session_run_observation("ws-1", "session-a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored["state"], "settled");
+    }
+
+    #[test]
+    fn the_public_preference_face_cannot_touch_host_run_facts() {
+        // Run observations are host-produced facts (spec §5.2). A WebView that
+        // could write them would forge an "interrupted"/"settled" claim.
+        let (_temp, store) = fresh_store("run-namespace.sqlite");
+        let key = "run.observation.ws-1.session-a";
+        assert_eq!(
+            store.pref_get(key).unwrap_err(),
+            "reserved preference namespace"
+        );
+        assert_eq!(
+            store
+                .pref_set(key, &serde_json::json!({ "state": "settled" }))
+                .unwrap_err(),
+            "reserved preference namespace"
+        );
+        assert_eq!(
+            store.pref_delete(key).unwrap_err(),
+            "reserved preference namespace"
+        );
+        assert_eq!(
+            store.pref_list("run.").unwrap_err(),
+            "reserved preference namespace"
+        );
+        // The host's own writer still works.
+        store
+            .record_session_run_observation(&serde_json::json!({
+                "workspaceId": "ws-1",
+                "sessionId": "session-a",
+                "instanceId": "i",
+                "state": "settled",
+            }))
+            .unwrap();
+        assert!(store
+            .session_run_observation("ws-1", "session-a")
+            .unwrap()
+            .is_some());
+        // Listing every preference must not leak the internal row either.
+        let listed = store.pref_list("").unwrap();
+        assert!(!listed.keys().any(|key| key.starts_with("run.")));
+    }
+
+    #[test]
+    fn session_run_observations_round_trip_per_session_and_reject_bad_ids() {
+        let (_temp, store) = fresh_store("run-observations.sqlite");
+        assert_eq!(
+            store.session_run_observation("ws-1", "session-a").unwrap(),
+            None
+        );
+
+        let record = serde_json::json!({
+            "workspaceId": "ws-1",
+            "sessionId": "session-a",
+            "instanceId": "instance-1",
+            "state": "working",
+            "reason": null,
+            "observedAt": "2026-11-29T00:00:00.000Z",
+        });
+        store.record_session_run_observation(&record).unwrap();
+        assert_eq!(
+            store.session_run_observation("ws-1", "session-a").unwrap(),
+            Some(record)
+        );
+        // Another session keeps its own row (no cross-session bleed).
+        assert_eq!(
+            store.session_run_observation("ws-1", "session-b").unwrap(),
+            None
+        );
+
+        // Identity components that could escape the key namespace are refused.
+        for (workspace, session) in [("ws/1", "s"), ("ws", "s/1"), ("ws", "../s"), ("", "s")] {
+            assert!(
+                store
+                    .record_session_run_observation(&serde_json::json!({
+                        "workspaceId": workspace,
+                        "sessionId": session,
+                        "instanceId": "i",
+                        "state": "working",
+                    }))
+                    .is_err(),
+                "{workspace}/{session} must be refused"
+            );
+        }
+        // The reserved public faces stay closed to this internal namespace.
+        assert_eq!(
+            store
+                .pref_get("run.observation.ws-1.session-a")
+                .unwrap_err(),
+            "reserved preference namespace"
+        );
+    }
+
+    #[test]
+    fn pref_update_is_atomic_and_aborts_without_writing() {
+        let (_temp, store) = fresh_store("pref-update.sqlite");
+        let key = "ui.sessionTabs.project.ws-1";
+
+        // First write: no current value, revision bumps 0 -> 1.
+        let next = store
+            .pref_update(key, |current| {
+                assert_eq!(current, None);
+                Ok(serde_json::json!({ "revision": 1, "tabs": [] }))
+            })
+            .unwrap();
+        assert_eq!(next["revision"], 1);
+
+        // A conflicting expectation aborts: the stored value is untouched.
+        let conflict = store.pref_update(key, |current| {
+            let revision = current
+                .as_ref()
+                .and_then(|value| value.get("revision"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            assert_eq!(revision, 1);
+            Err("revision_conflict".to_string())
+        });
+        assert_eq!(conflict.unwrap_err(), "revision_conflict");
+        assert_eq!(store.pref_get(key).unwrap().unwrap()["revision"], 1);
+
+        // A matching expectation writes revision 2.
+        store
+            .pref_update(key, |current| {
+                let revision = current
+                    .as_ref()
+                    .and_then(|value| value.get("revision"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                assert_eq!(revision, 1);
+                Ok(serde_json::json!({ "revision": 2, "tabs": [] }))
+            })
+            .unwrap();
+        assert_eq!(store.pref_get(key).unwrap().unwrap()["revision"], 2);
+
+        // The reserved namespaces stay closed through this entry point too.
+        assert_eq!(
+            store
+                .pref_update("runtime.native_origin", |_| Ok(serde_json::json!(1)))
+                .unwrap_err(),
+            "reserved preference namespace"
+        );
     }
 
     #[test]

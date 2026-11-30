@@ -102,6 +102,20 @@ impl ProcessTree {
                     return Err(error.to_string());
                 }
             }
+            // Reaping the direct child is NOT proof the tree is gone: a descendant
+            // may still hold the file. Only an empty process group confirms it;
+            // anything else stays unconfirmed so the caller keeps the file claim.
+            // SIGKILL delivery is asynchronous, so poll briefly before declaring
+            // the termination unconfirmed.
+            let mut group_alive = Self::process_group_alive(self.pgid);
+            for _ in 0..40 {
+                if !group_alive {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                group_alive = Self::process_group_alive(self.pgid);
+            }
+            termination_is_confirmed(group_alive)?;
             Ok(true)
         }
         #[cfg(windows)]
@@ -110,6 +124,11 @@ impl ProcessTree {
                 child.kill().map_err(|child_error| {
                     format!("{job_error}; direct-child fallback failed: {child_error}")
                 })?;
+                // The Job could not be terminated: descendants may survive, so
+                // this is not a confirmed tree death.
+                return Err(format!(
+                    "{job_error}; job termination unconfirmed after direct-child kill"
+                ));
             }
             return Ok(true);
         }
@@ -245,5 +264,31 @@ mod tests {
         tree.terminate(&mut child).unwrap();
         thread::sleep(Duration::from_millis(100));
         assert!(!ProcessTree::process_group_alive(pgid));
+    }
+}
+
+/// Is a terminated runtime's whole tree confirmed gone?
+///
+/// Signals sent, a reaped direct child and an `ESRCH` from one kill are all
+/// weaker than "the group is empty". Callers that release a file claim or delete
+/// a session file must use this answer, not the kill result.
+pub(crate) fn termination_is_confirmed(group_still_alive: bool) -> Result<(), String> {
+    if group_still_alive {
+        return Err("runtime process group is still alive after termination".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod termination_tests {
+    use super::termination_is_confirmed;
+
+    #[test]
+    fn only_an_empty_process_group_confirms_termination() {
+        assert_eq!(termination_is_confirmed(false), Ok(()));
+        assert_eq!(
+            termination_is_confirmed(true).unwrap_err(),
+            "runtime process group is still alive after termination"
+        );
     }
 }

@@ -757,6 +757,7 @@ async fn a_second_live_owner_cannot_claim_a_running_session() {
             other_owner.as_str(),
             Some("saved"),
             false,
+            None,
         ),
         PrepareReuse::Blocked(resident.clone())
     );

@@ -508,6 +508,31 @@ export class WsTransport {
     return this._control("session_delete_batch", { filePaths });
   }
 
+  /** Tabbed interface only: permanent (unlink) session-file deletion. */
+  sessionDeletePermanent(filePaths) {
+    return this._control("session_delete_permanent", { filePaths });
+  }
+
+  /** Tabbed interface: revision-checked tab set write (atomic in the daemon). */
+  sessionTabsPut({ workspaceId, expectedRevision, tabs, activeSessionId }) {
+    return this._control("session_tabs_put", {
+      workspaceId,
+      expectedRevision,
+      tabs,
+      activeSessionId,
+    });
+  }
+
+  /** Tabbed interface: which recorded session files still exist. */
+  sessionFilesStatus(filePaths) {
+    return this._control("session_files_status", { filePaths });
+  }
+
+  /** Tabbed interface: the last host-observed run state for a session. */
+  sessionRunObservation(workspaceId, sessionId) {
+    return this._control("session_run_observation_get", { workspaceId, sessionId });
+  }
+
   workspaceInfo() {
     return this.wsClient.sendData("workspace_info", {});
   }
@@ -721,15 +746,23 @@ export class WsTransport {
         sessionPath: options.sessionPath ?? null,
         forceNewSession: options.forceNewSession ?? false,
         reuseExisting: options.reuseExisting ?? false,
+        // Empty-project entry: bind only, never select or spawn a runtime.
+        bindOnly: options.bindOnly ?? false,
       },
       { timeoutMs: SPAWN_TIMEOUT_MS },
     );
   }
-  commitWorkspaceTransition(transitionGeneration) {
-    return this._control("workspace_transition_commit", { transitionGeneration });
+  commitWorkspaceTransition(transitionGeneration, { permitId } = {}) {
+    return this._control("workspace_transition_commit", {
+      transitionGeneration,
+      ...(permitId ? { permitId } : {}),
+    });
   }
-  cancelWorkspaceTransition(transitionGeneration) {
-    return this._control("workspace_transition_cancel", { transitionGeneration });
+  cancelWorkspaceTransition(transitionGeneration, { permitId } = {}) {
+    return this._control("workspace_transition_cancel", {
+      transitionGeneration,
+      ...(permitId ? { permitId } : {}),
+    });
   }
   approveWindowClose(requestId) {
     return this._control("window_close_approve", { requestId });

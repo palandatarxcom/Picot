@@ -158,6 +158,7 @@ pub async fn daemon_agent_stop(
     workspace_id: String,
     session_id: String,
     instance_id: String,
+    require_idle: Option<bool>,
 ) -> Result<Value, String> {
     let link = caller_link(&app, &window)?;
     let reply = link
@@ -168,10 +169,30 @@ pub async fn daemon_agent_stop(
                 "workspaceId": workspace_id,
                 "sessionId": session_id,
                 "instanceId": instance_id,
+                // Session-tab close asks for the non-busy guarantee; the Settings
+                // panel omits it and keeps its confirm-then-stop semantics.
+                "requireIdle": require_idle.unwrap_or(false),
             }),
         )
         .await;
     agent_stop_payload(reply)
+}
+
+/// Authoritative runtime occupancy for close decisions: live and **closing**
+/// runtimes plus claimed session files. The Settings/runtime summaries are a
+/// display surface and deliberately do not carry closing entries, so a tab must
+/// not read them to decide whether its runtime is gone.
+#[tauri::command]
+pub async fn daemon_agent_occupancy(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+) -> Result<Value, String> {
+    let link = caller_link(&app, &window)?;
+    let reply = link.client().request("agent.occupancy", json!({})).await;
+    match reply {
+        Ok(value) => Ok(value),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// The Pair Device block's state read (relay Phase 2, plan T6): the daemon's

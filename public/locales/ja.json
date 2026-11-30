@@ -1419,7 +1419,13 @@
     "chat": {
       "title": "チャット",
       "fontSize": "フォントサイズ",
-      "fontSizeDescription": "チャットメッセージの文字サイズ。"
+      "fontSizeDescription": "チャットメッセージの文字サイズ。",
+      "interfaceMode": "チャット画面",
+      "interfaceModeDescription": "次回起動時のセッション画面を選択します。",
+      "interfaceModeClassic": "クラシック（セッション一覧）",
+      "interfaceModeTabs": "タブ（プロジェクト別）",
+      "interfaceModeNextLaunch": "次回の起動時に反映されます。",
+      "interfaceModeSaveFailed": "画面の選択を保存できませんでした: {reason}"
     },
     "fontLevel": {
       "small": "小",
@@ -1836,7 +1842,12 @@
     "showMore": "もっと表示",
     "focusedExisting": "このセッションは別のウィンドウで開いています。そのウィンドウにフォーカスしました",
     "sessionStopped": "このセッションは停止されました",
-    "sessionEnded": "このセッションは終了しました"
+    "sessionEnded": "このセッションは終了しました",
+    "restoredNotice": {
+      "interrupted": "前回のタスク実行中にプロセスが終了しました。中断した可能性があります。自動再開はしていません。",
+      "unknown": "前回のタスク状態を確認できませんでした。中断した可能性があります。自動再開はしていません。",
+      "reconnected": "タスクは実行中です。再接続しました。"
+    }
   },
   "migrated": {
     "index": {
@@ -1953,5 +1964,72 @@
     "aiFailed": "分析に失敗しました。",
     "aiNoTurns": "このセッションにはまだ分析できる内容がありません。メッセージを送ってから再試行してください。",
     "aiBusy": "現在のタスクが終わると利用できます"
+  },
+  "tabs": {
+    "empty": "開いているセッションはありません",
+    "openAction": "セッションを開く",
+    "projectGitChanges": "{branch} · {count} 件の変更",
+    "newAction": "新しいセッション",
+    "untitled": "無題のセッション",
+    "closeAction": "{name} を閉じる",
+    "status": {
+      "working": "実行中",
+      "idle": "待機中（起動）",
+      "unread": "バックグラウンドで完了",
+      "failed": "失敗（開いて確認してください）",
+      "waiting": "あなたの操作待ち",
+      "none": "未起動"
+    },
+    "openTitle": "セッションを開く",
+    "openClose": "閉じる",
+    "openSearchPlaceholder": "セッション名を検索",
+    "openLoading": "セッションを読み込み中…",
+    "openRetry": "再試行",
+    "openMore": "さらに読み込む",
+    "openEmpty": {
+      "no-history": "このプロジェクトにはまだセッション履歴がありません。",
+      "all-open": "このプロジェクトのセッションはすべて開いています。",
+      "no-match": "検索に一致するセッション名はありません。",
+      "bucket-unknown": "このプロジェクトの履歴の場所はまだ登録されていません。"
+    },
+    "renameTitle": "セッション名を変更",
+    "renameLabel": "セッション名",
+    "renameAction": "名前を変更",
+    "renameActionFor": "{name} の名前を変更",
+    "renameSave": "保存",
+    "renameInvalid": "名前は 1〜200 文字で指定してください。",
+    "deleteTitle": "このセッションを完全に削除しますか？",
+    "deleteWarning": "この操作は取り消せません。",
+    "deleteAction": "削除",
+    "deleteActionFor": "{name} を完全に削除",
+    "deleteConfirm": "{name} のセッションファイルを完全に削除しますか？元に戻せません。プロジェクトのファイルは削除されません。",
+    "deleteConfirmAction": "完全に削除",
+    "deleteFailed": "セッションファイルは削除されませんでした。",
+    "dialogCancel": "キャンセル",
+    "notice": {
+      "revisionConflict": "別ウィンドウでタブが変更されたため、保存済みの状態を表示しています。",
+      "saveFailed": "タブの位置を保存できませんでした。",
+      "activateFailed": "このセッションを開けませんでした: {reason}",
+      "stopFailed": "ランタイムを停止できませんでした: {reason}",
+      "stateUnknown": "ランタイムの状態を確認できないため、タブは開いたままです。",
+      "remoteRuntimeUntouched": "タブを閉じました。リモート接続ではランタイムを停止できないため、このセッションはバックグラウンドで動作を続けます。",
+      "busyNotClosable": "このセッションは実行中のため閉じられません。",
+      "closeUnavailable": "この接続ではランタイムを停止できないため、タブを閉じる操作はありません。",
+      "activateFailedReason": {
+        "notAdopted": "このセッションは現在のランタイムになりませんでした（中止・他ウィンドウにフォーカス・起動失敗）"
+      },
+      "stopInProgress": "このセッションは終了処理中です。完了までお待ちください。"
+    },
+    "busyTitle": "実行中のタスクを停止しますか？",
+    "busyMessage": "{name} はまだ実行中です。タブを閉じると停止し、元に戻せません。",
+    "remoteManageUnavailable": "セッションの管理にはデスクトップアプリが必要です。",
+    "deleteFailedReason": {
+      "running": "このセッションは使用中のため削除されませんでした。",
+      "indeterminate": "実行中セッションのファイルを確認できないため、何も削除していません。",
+      "failed": "セッションファイルは削除されませんでした。"
+    },
+    "newUnavailable": "この接続では独立したセッションを開始できないため、新しいセッションは作成しませんでした。",
+    "restoreUnavailable": "前回のタブのセッションを復元できませんでした。一覧からセッションを開いてください。",
+    "selectProjectFirst": "先にプロジェクトを選択してください。"
   }
 }

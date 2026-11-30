@@ -1419,7 +1419,13 @@
     "chat": {
       "title": "聊天",
       "fontSize": "字体大小",
-      "fontSizeDescription": "聊天消息的文字大小。"
+      "fontSizeDescription": "聊天消息的文字大小。",
+      "interfaceMode": "聊天界面",
+      "interfaceModeDescription": "选择下次启动使用的会话界面。",
+      "interfaceModeClassic": "经典（会话列表）",
+      "interfaceModeTabs": "多页签（按项目）",
+      "interfaceModeNextLaunch": "下次启动应用后生效。",
+      "interfaceModeSaveFailed": "无法保存界面选择：{reason}"
     },
     "fontLevel": {
       "small": "小",
@@ -1836,7 +1842,12 @@
     "showMore": "显示更多",
     "focusedExisting": "该会话已在另一窗口打开，已为你聚焦该窗口",
     "sessionStopped": "会话已停止",
-    "sessionEnded": "会话已结束"
+    "sessionEnded": "会话已结束",
+    "restoredNotice": {
+      "interrupted": "上次任务执行期间进程已结束，任务可能中断；未自动继续。",
+      "unknown": "无法确认上次任务状态，可能已中断；未自动继续。",
+      "reconnected": "任务仍在运行，已重新连接。"
+    }
   },
   "migrated": {
     "native": {
@@ -1953,5 +1964,72 @@
     "aiFailed": "分析失败。",
     "aiNoTurns": "本次会话还没有可分析的内容。发送一条消息后再试。",
     "aiBusy": "当前任务结束后可用"
+  },
+  "tabs": {
+    "empty": "没有打开的会话",
+    "openAction": "打开会话",
+    "projectGitChanges": "{branch} · {count} 项变更",
+    "newAction": "新建会话",
+    "untitled": "未命名会话",
+    "closeAction": "关闭 {name}",
+    "status": {
+      "working": "执行中",
+      "idle": "空闲（运行中）",
+      "unread": "后台已完成",
+      "failed": "失败，打开查看错误",
+      "waiting": "等待你操作",
+      "none": "未运行"
+    },
+    "openTitle": "打开会话",
+    "openClose": "关闭",
+    "openSearchPlaceholder": "搜索会话标题",
+    "openLoading": "正在加载会话…",
+    "openRetry": "重试",
+    "openMore": "加载更多",
+    "openEmpty": {
+      "no-history": "该项目还没有会话历史。",
+      "all-open": "该项目的会话都已打开。",
+      "no-match": "没有标题匹配的会话。",
+      "bucket-unknown": "该项目的会话历史位置尚未登记。"
+    },
+    "renameTitle": "重命名会话",
+    "renameLabel": "会话名称",
+    "renameAction": "重命名",
+    "renameActionFor": "重命名 {name}",
+    "renameSave": "保存",
+    "renameInvalid": "名称需为 1-200 个字符。",
+    "deleteTitle": "永久删除这个会话？",
+    "deleteWarning": "此操作不可撤销。",
+    "deleteAction": "删除",
+    "deleteActionFor": "永久删除 {name}",
+    "deleteConfirm": "永久删除 {name} 的会话文件？此操作无法撤销，也不会删除项目文件。",
+    "deleteConfirmAction": "永久删除",
+    "deleteFailed": "会话文件未被删除。",
+    "dialogCancel": "取消",
+    "notice": {
+      "revisionConflict": "页签在另一个窗口已变化，已显示保存的版本。",
+      "saveFailed": "页签位置未保存。",
+      "activateFailed": "无法打开该会话：{reason}",
+      "stopFailed": "运行时未停止：{reason}",
+      "stateUnknown": "无法确认运行时状态，页签保持打开。",
+      "remoteRuntimeUntouched": "页签已关闭。远程连接无法停止运行时，该会话仍在后台运行。",
+      "busyNotClosable": "该会话仍在执行，不能关闭。",
+      "closeUnavailable": "此连接无法停止运行时，因此页签不提供关闭。",
+      "activateFailedReason": {
+        "notAdopted": "该会话未成为当前运行时（被取消、焦点在其他窗口，或启动失败）"
+      },
+      "stopInProgress": "该会话正在关闭，请等待完成。"
+    },
+    "busyTitle": "停止正在执行的任务？",
+    "busyMessage": "{name} 仍在执行。关闭页签会停止它，且无法撤销。",
+    "remoteManageUnavailable": "管理会话需要桌面应用。",
+    "deleteFailedReason": {
+      "running": "该会话正在使用中，未删除。",
+      "indeterminate": "无法确认运行中会话使用的文件，未删除任何内容。",
+      "failed": "会话文件未被删除。"
+    },
+    "newUnavailable": "此连接无法启动独立会话，因此未新建会话。",
+    "restoreUnavailable": "上次的页签会话无法恢复，请从列表中打开会话。",
+    "selectProjectFirst": "请先选择一个项目。"
   }
 }

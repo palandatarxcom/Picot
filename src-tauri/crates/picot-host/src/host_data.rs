@@ -668,6 +668,203 @@ impl HostDataPlane {
         Ok(result)
     }
 
+    /// Permanent removal for the tabbed interface's Open dialog: the file is
+    /// unlinked, never moved to `.picot-session-trash`. Every path is
+    /// re-validated (containment, `.jsonl`, regular file, identity) and any
+    /// path a live runtime still owns is protected instead of deleted.
+    #[allow(dead_code)]
+    pub fn delete_session_permanent(
+        &self,
+        file_paths: &[String],
+        running_session_files: &[String],
+        liveness_indeterminate: bool,
+        expected_identities: &[(String, u64, u64)],
+    ) -> Result<serde_json::Value, HostDataError> {
+        let Some(session_root) = &self.session_root else {
+            return Ok(serde_json::json!({ "deleted": 0, "errors": [], "running": [] }));
+        };
+        let resolved_root = session_root
+            .canonicalize()
+            .unwrap_or_else(|_| session_root.clone());
+        let mut result = serde_json::json!({
+            "deleted": 0,
+            "errors": [],
+            "running": [],
+            "indeterminate": liveness_indeterminate,
+        });
+        // A live runtime whose session file the host cannot prove blocks every
+        // path in this request: an irreversible unlink must never guess which
+        // file a running session is using.
+        if liveness_indeterminate {
+            if let Some(errors) = result["errors"].as_array_mut() {
+                errors.extend(
+                    file_paths
+                        .iter()
+                        .map(|path| serde_json::Value::String(path.clone())),
+                );
+            }
+            return Ok(result);
+        }
+        for path in file_paths {
+            let path: &str = path;
+            let original = std::path::PathBuf::from(path);
+            let Ok(canonical) = original.canonicalize() else {
+                if let Some(errors) = result["errors"].as_array_mut() {
+                    errors.push(serde_json::Value::String(path.to_owned()));
+                }
+                continue;
+            };
+            let identity_ok = canonical
+                .strip_prefix(&resolved_root)
+                .map(|rest| !rest.as_os_str().is_empty())
+                .unwrap_or(false)
+                && canonical
+                    .extension()
+                    .map(|extension| extension == "jsonl")
+                    .unwrap_or(false)
+                && std::fs::symlink_metadata(&original)
+                    .map(|metadata| !metadata.file_type().is_symlink())
+                    .unwrap_or(false)
+                && std::fs::metadata(&canonical)
+                    .map(|metadata| metadata.is_file())
+                    .unwrap_or(false);
+            if !identity_ok {
+                if let Some(errors) = result["errors"].as_array_mut() {
+                    errors.push(serde_json::Value::String(path.to_owned()));
+                }
+                continue;
+            }
+            let running_hit = running_session_files.iter().any(|running| {
+                std::path::PathBuf::from(running)
+                    .canonicalize()
+                    .map(|running_canonical| running_canonical == canonical)
+                    .unwrap_or(false)
+            });
+            if running_hit {
+                if let Some(running) = result["running"].as_array_mut() {
+                    running.push(serde_json::Value::String(path.to_owned()));
+                }
+                continue;
+            }
+            // The file must still be the exact file the caller authorized: a
+            // replaced or re-created path is refused instead of deleted.
+            let expected = expected_identities
+                .iter()
+                .find(|(expected_path, _, _)| expected_path == path)
+                .map(|(_, dev, ino)| (*dev, *ino));
+            match expected {
+                Some((dev, ino)) => {
+                    if Self::session_file_identity(&canonical) != Some((dev, ino)) {
+                        if let Some(errors) = result["errors"].as_array_mut() {
+                            errors.push(serde_json::Value::String(path.to_owned()));
+                        }
+                        continue;
+                    }
+                }
+                None => {
+                    if let Some(errors) = result["errors"].as_array_mut() {
+                        errors.push(serde_json::Value::String(path.to_owned()));
+                    }
+                    continue;
+                }
+            }
+            match std::fs::remove_file(&canonical) {
+                Ok(()) => {
+                    result["deleted"] =
+                        serde_json::Value::from(result["deleted"].as_u64().unwrap_or(0) + 1);
+                }
+                Err(_) => {
+                    if let Some(errors) = result["errors"].as_array_mut() {
+                        errors.push(serde_json::Value::String(path.to_owned()));
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Filesystem identity of a session file, used to prove that the file the
+    /// caller authorized is still the same file at unlink time. `None` means the
+    /// identity cannot be established (missing, unreadable), which callers must
+    /// treat as "not provable" rather than "unchanged".
+    pub fn session_file_identity(path: &Path) -> Option<(u64, u64)> {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        if metadata.file_type().is_symlink() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some((metadata.dev(), metadata.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            Some((
+                metadata.len(),
+                metadata.modified().ok()?.elapsed().ok()?.as_secs(),
+            ))
+        }
+    }
+
+    /// Existence answer for recorded session files (tab reconciliation).
+    ///
+    /// The sidebar's visible list is NOT proof of absence: it drops files that
+    /// fail to parse or classify. Only `NotFound` from the filesystem proves a
+    /// file is gone, so that is the single input a caller may treat as
+    /// "delete the stale tab". Anything else — permission error, not-a-directory,
+    /// a symlink, a path outside the session root — is `Unknown`.
+    pub fn session_file_states(&self, paths: &[String]) -> Vec<serde_json::Value> {
+        let resolved_root = self
+            .session_root
+            .as_ref()
+            .and_then(|root| root.canonicalize().ok());
+        paths
+            .iter()
+            .map(|path| {
+                let state = Self::session_file_state(resolved_root.as_deref(), path);
+                serde_json::json!({ "path": path, "state": state })
+            })
+            .collect()
+    }
+
+    fn session_file_state(root: Option<&std::path::Path>, path: &str) -> &'static str {
+        let Some(root) = root else {
+            return "unknown";
+        };
+        let candidate = std::path::PathBuf::from(path);
+        if candidate.extension().map(|ext| ext == "jsonl") != Some(true) {
+            return "unknown";
+        }
+        // A symlink is never proof: the delete path refuses it, so the answer
+        // about the link target must not become a tab deletion either.
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return "unknown",
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Missing file: containment must be decided on the parent, or a
+                // stray path outside the root would be reported "absent".
+                let parent_ok = candidate
+                    .parent()
+                    .and_then(|parent| parent.canonicalize().ok())
+                    .map(|parent| parent.strip_prefix(root).is_ok())
+                    .unwrap_or(false);
+                return if parent_ok { "absent" } else { "unknown" };
+            }
+            Err(_) => return "unknown",
+        }
+        let Ok(canonical) = candidate.canonicalize() else {
+            return "unknown";
+        };
+        if canonical.strip_prefix(root).is_err() {
+            return "unknown";
+        }
+        if canonical.is_file() {
+            "present"
+        } else {
+            "unknown"
+        }
+    }
+
     /// Legacy `/api/cost-dashboard` payload (P4 parity): full aggregation
     /// with range/granularity/scope/models parameters over the shared
     /// session tree.
@@ -1379,6 +1576,38 @@ fn scan_session_sidebar_visibility(path: &Path) -> Result<SidebarScan, HostDataE
         })
     });
     Ok(SidebarScan { header })
+}
+
+/// The header identity of a session file, without the sidebar's visibility
+/// rules. Resuming history and protecting a delete must accept any file Pi can
+/// open — including a session that holds only its header — so this reads the
+/// first `{"type":"session"}` line and nothing else.
+pub fn parse_session_root_header(path: &Path) -> Option<(String, Option<String>)> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(path).ok()?;
+    for line in std::io::BufReader::new(file).lines() {
+        let Ok(line) = line else { return None };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<serde_json::Value>(&line) else {
+            return None;
+        };
+        if entry.get("type").and_then(serde_json::Value::as_str) != Some("session") {
+            return None;
+        }
+        let id = entry
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())?
+            .to_string();
+        let cwd = entry
+            .get("cwd")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        return Some((id, cwd));
+    }
+    None
 }
 
 pub fn parse_session_header(path: &Path) -> Option<SessionHeader> {
@@ -2949,6 +3178,202 @@ mod tests {
         // Trash-first: the free file survives in the staging trash directory.
         let trash = sessions.parent().unwrap().join(".picot-session-trash");
         assert_eq!(fs::read_dir(&trash).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn delete_session_permanent_unlinks_without_trash_and_protects_identity() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("picot-tabs-delete-{nonce}"));
+        let workspace = temp.join("workspace");
+        let sessions = temp.join("sessions");
+        let project = sessions.join("--workspace-project--");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        let free = project.join("free.jsonl");
+        let running = project.join("running.jsonl");
+        let not_a_session = project.join("notes.txt");
+        fs::write(&free, "{\"type\":\"session\",\"id\":\"free\"}\n").unwrap();
+        fs::write(&running, "{\"type\":\"session\",\"id\":\"running\"}\n").unwrap();
+        fs::write(&not_a_session, "keep me\n").unwrap();
+        let outside = temp.join("outside.jsonl");
+        fs::write(&outside, "{}").unwrap();
+        let sibling_prefix = temp.join("sessions-evil.jsonl");
+        fs::write(&sibling_prefix, "{}").unwrap();
+
+        let (data, _workspace_id) = test_data(&workspace);
+        let data = data.with_session_root(sessions.clone());
+
+        let result = data
+            .delete_session_permanent(
+                &[
+                    free.to_string_lossy().into_owned(),
+                    running.to_string_lossy().into_owned(),
+                    not_a_session.to_string_lossy().into_owned(),
+                    outside.to_string_lossy().into_owned(),
+                    sibling_prefix.to_string_lossy().into_owned(),
+                    project.join("missing.jsonl").to_string_lossy().into_owned(),
+                ],
+                &[running.to_string_lossy().into_owned()],
+                false,
+                &[(
+                    free.to_string_lossy().into_owned(),
+                    HostDataPlane::session_file_identity(&free).unwrap().0,
+                    HostDataPlane::session_file_identity(&free).unwrap().1,
+                )],
+            )
+            .unwrap();
+
+        assert_eq!(result["deleted"], 1);
+        assert_eq!(result["running"].as_array().unwrap().len(), 1);
+        assert_eq!(result["errors"].as_array().unwrap().len(), 4);
+        assert!(!free.exists(), "permanent delete removes the session file");
+        assert!(running.exists(), "a live runtime protects its session file");
+        assert!(
+            not_a_session.exists(),
+            "non-session files are never deleted"
+        );
+        assert!(
+            outside.exists(),
+            "paths outside the session root are refused"
+        );
+        assert!(
+            sibling_prefix.exists(),
+            "a sibling prefix outside the root is refused"
+        );
+        // Unlike the classic path, nothing is staged: no trash directory appears.
+        assert!(!sessions
+            .parent()
+            .unwrap()
+            .join(".picot-session-trash")
+            .exists());
+    }
+
+    #[test]
+    fn delete_session_permanent_refuses_every_path_when_liveness_is_indeterminate() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("picot-tabs-indeterminate-{nonce}"));
+        let workspace = temp.join("workspace");
+        let sessions = temp.join("sessions");
+        let project = sessions.join("--workspace-project--");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        let target = project.join("live.jsonl");
+        fs::write(&target, "{\"type\":\"session\",\"id\":\"live\"}\n").unwrap();
+
+        let (data, _workspace_id) = test_data(&workspace);
+        let data = data.with_session_root(sessions.clone());
+
+        // A live runtime whose session file the host cannot prove must make the
+        // whole request refuse: an irreversible unlink never guesses.
+        let result = data
+            .delete_session_permanent(&[target.to_string_lossy().into_owned()], &[], true, &[])
+            .unwrap();
+
+        assert_eq!(result["deleted"], 0);
+        assert_eq!(result["indeterminate"], true);
+        assert_eq!(result["errors"].as_array().unwrap().len(), 1);
+        assert!(target.exists(), "an indeterminate request deletes nothing");
+
+        // The same request with a resolved liveness snapshot still deletes.
+        let result = data
+            .delete_session_permanent(
+                &[target.to_string_lossy().into_owned()],
+                &[],
+                false,
+                &[(
+                    target.to_string_lossy().into_owned(),
+                    HostDataPlane::session_file_identity(&target).unwrap().0,
+                    HostDataPlane::session_file_identity(&target).unwrap().1,
+                )],
+            )
+            .unwrap();
+        assert_eq!(result["deleted"], 1);
+        assert_eq!(result["indeterminate"], false);
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn session_file_states_only_notfound_proves_absence() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let sessions = temp.path().join("sessions");
+        let project = sessions.join("--project--");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        let present = project.join("present.jsonl");
+        fs::write(&present, "{\"type\":\"session\",\"id\":\"p\"}\n").unwrap();
+        let missing = project.join("missing.jsonl");
+        // A path whose parent is a regular file: the stat fails with something
+        // that is NOT NotFound, so the answer must stay unknown.
+        let not_a_dir = present.join("child.jsonl");
+        let outside = temp.path().join("outside.jsonl");
+        let symlink = project.join("link.jsonl");
+        std::os::unix::fs::symlink(&present, &symlink).unwrap();
+
+        let (data, _workspace_id) = test_data(&workspace);
+        let data = data.with_session_root(sessions);
+
+        let states = data.session_file_states(&[
+            present.to_string_lossy().into_owned(),
+            missing.to_string_lossy().into_owned(),
+            not_a_dir.to_string_lossy().into_owned(),
+            outside.to_string_lossy().into_owned(),
+            symlink.to_string_lossy().into_owned(),
+            project.join("notes.txt").to_string_lossy().into_owned(),
+        ]);
+
+        assert_eq!(states[0]["state"], "present");
+        assert_eq!(states[1]["state"], "absent");
+        assert_eq!(states[2]["state"], "unknown");
+        assert_eq!(states[3]["state"], "unknown");
+        assert_eq!(states[4]["state"], "unknown");
+        assert_eq!(states[5]["state"], "unknown");
+    }
+
+    #[test]
+    fn delete_session_permanent_refuses_a_replaced_file_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let sessions = temp.path().join("sessions");
+        let project = sessions.join("--project--");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        let target = project.join("session.jsonl");
+        fs::write(&target, "{\"type\":\"session\",\"id\":\"a\"}\n").unwrap();
+        let proof = HostDataPlane::session_file_identity(&target).expect("identity");
+
+        // The path is re-created with different content: same path, different
+        // file. The delete must refuse instead of removing the new file.
+        fs::remove_file(&target).unwrap();
+        fs::write(&target, "{\"type\":\"session\",\"id\":\"b\"}\nsecond\n").unwrap();
+
+        let (data, _workspace_id) = test_data(&workspace);
+        let data = data.with_session_root(sessions.clone());
+        let result = data
+            .delete_session_permanent(
+                &[target.to_string_lossy().into_owned()],
+                &[],
+                false,
+                &[(target.to_string_lossy().into_owned(), proof.0, proof.1)],
+            )
+            .unwrap();
+
+        assert_eq!(result["deleted"], 0);
+        assert_eq!(result["errors"].as_array().unwrap().len(), 1);
+        assert!(target.exists(), "a replaced file is never deleted");
+
+        // A path with no captured identity is likewise refused, never deleted.
+        let result = data
+            .delete_session_permanent(&[target.to_string_lossy().into_owned()], &[], false, &[])
+            .unwrap();
+        assert_eq!(result["deleted"], 0);
+        assert!(target.exists());
     }
 
     #[test]

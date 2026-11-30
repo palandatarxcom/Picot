@@ -124,7 +124,22 @@ export class SessionSidebar {
     this.pinnedCollapsed = false;
     this.projectsCollapsed = false;
     this.searchQuery = "";
+    // Tabbed interface: the sidebar keeps project/Git rows only. No session
+    // rows, no search box, no per-project history preload — session history
+    // belongs to the Open dialog and the tab set.
+    this.tabsMode = options.tabsMode === true;
+    // Tabbed sidebar facts: per-project unclosed tab counts and a resolver for
+    // the current project's Git line. They are pushed by the shell, which is
+    // the only layer that knows the tab sets and the live Git snapshot.
+    this.tabsProjectMeta = { counts: new Map(), gitLabel: () => "" };
+    // Tabbed interface: a project header click enters that project, so its own
+    // tab set (and active tab) is restored without spawning a runtime.
+    this.onTabProjectEnter = options.onTabProjectEnter || null;
     this.unread = new Set(readJsonArray("pi-studio-unread"));
+    // Pending-view states that outlive a run: "failed" (the run ended in an
+    // error) and "waiting" (a blocking request needs this session). Cleared by
+    // the same act as unread — viewing the session. Dr. Lin 2026-11-30 scheme.
+    this.attention = new Map();
     this.transport = options.transport || null;
     // Per-workspace lazy session cache keyed by canonical path; invalidated
     // by local session mutations and refreshed per workspace on demand.
@@ -192,6 +207,22 @@ export class SessionSidebar {
     return this.unread.has(filePath);
   }
 
+  attentionFor(filePath) {
+    return this.attention.get(filePath) ?? null;
+  }
+
+  setAttention(filePath, kind) {
+    if (!filePath || filePath === this.activeSessionFile) return;
+    if (this.attention.get(filePath) === kind) return;
+    this.attention.set(filePath, kind);
+    this.applyStatusToItem(filePath);
+  }
+
+  clearAttention(filePath) {
+    if (!filePath || !this.attention.delete(filePath)) return;
+    this.applyStatusToItem(filePath);
+  }
+
   isStreaming(filePath) {
     return this.streamingFiles.has(filePath);
   }
@@ -207,9 +238,10 @@ export class SessionSidebar {
 
   markRead(filePath) {
     if (!filePath) return;
-    if (!this.unread.has(filePath)) return;
-    this.unread.delete(filePath);
-    this.saveUnread();
+    const hadUnread = this.unread.delete(filePath);
+    const hadAttention = this.attention.delete(filePath);
+    if (!hadUnread && !hadAttention) return;
+    if (hadUnread) this.saveUnread();
     this.applyStatusToItem(filePath);
   }
 
@@ -253,6 +285,8 @@ export class SessionSidebar {
       el.classList.toggle("unread", this.unread.has(filePath));
       el.classList.toggle("streaming", this.streamingFiles.has(filePath));
       el.classList.toggle("mirror-live", this.streamingFiles.has(filePath));
+      el.classList.toggle("failed", this.attention.get(filePath) === "failed");
+      el.classList.toggle("waiting", this.attention.get(filePath) === "waiting");
     });
     // Streaming/live flips re-evaluate the action gate on the rendered row,
     // so a session that just started working loses its buttons in place.
@@ -541,7 +575,7 @@ export class SessionSidebar {
    * and busy-row contention are ignored.
    */
   scheduleRegistryWarmup() {
-    if (this._registryWarmupScheduled) return;
+    if (this._registryWarmupScheduled || this.tabsMode) return;
     this._registryWarmupScheduled = true;
     // One-shot per page: readdir-only counts so every row shows its real
     // badge immediately. Full session lists stay lazy — they load when the
@@ -569,6 +603,8 @@ export class SessionSidebar {
    * Cache key is the canonical path; invalidation clears exactly that path.
    */
   async ensureWorkspaceSessions(project, { force = false, countOnly = false } = {}) {
+    // Tabbed interface: history is loaded on demand by the Open dialog instead.
+    if (this.tabsMode) return;
     if (project?.source !== "registry") return;
     const loadGeneration = this._registrySessionLoadGeneration;
     const cacheKey = workspacePathKey(project.path);
@@ -1129,6 +1165,9 @@ export class SessionSidebar {
       this.unread.delete(filePath);
       this.saveUnread();
     }
+    // Opening a session is reading it: a failure or a waiting request it was
+    // flagged for is now in front of the user.
+    if (filePath) this.attention.delete(filePath);
     // Workspace header actions depend on which project owns the active
     // session. Render through the keyed row cache so the Focus button appears
     // immediately without a sidebar data refresh.
@@ -1907,6 +1946,7 @@ export class SessionSidebar {
       isActive: session?.provisional === true || session.filePath === this.activeSessionFile,
       isUnread: this.unread.has(session.filePath),
       isStreaming: this.streamingFiles.has(session.filePath),
+      attention: this.attention.get(session.filePath) ?? null,
       showPinButton: false,
       showDeleteButton: isProvisional ? false : showDeleteButton,
       deletionBlockedReason: deletionBlockedReason ?? this.deletionBlockedReason(session.filePath),
@@ -1959,6 +1999,36 @@ export class SessionSidebar {
   isWorkspaceExpanded(workspace) {
     const key = this.getWorkspaceExpansionKey(workspace);
     return Boolean(key) && this.expandedWorkspaces.has(key);
+  }
+
+  /** Launch mode is sampled after transport attach, so it lands post-construct. */
+  setTabsMode(enabled) {
+    const next = enabled === true;
+    if (this.tabsMode === next) return;
+    this.tabsMode = next;
+    this.workspaceSessionsCache.clear();
+    // Row signatures do not include the mode, so cached project rows would keep
+    // their classic session children drawn. Drop the cache on a mode change.
+    this._projectRowCache.clear();
+    this._pinnedSectionCache = null;
+    this.render();
+  }
+
+  /** Per-project unclosed tab counts and the current project's Git line. */
+  setTabsProjectMeta({ counts = null, gitLabel = null } = {}) {
+    const next = { ...this.tabsProjectMeta };
+    if (counts) next.counts = counts instanceof Map ? counts : new Map(Object.entries(counts));
+    if (gitLabel) next.gitLabel = gitLabel;
+    this.tabsProjectMeta = next;
+    this._projectRowCache.clear();
+    this.render();
+  }
+
+  /** Tabs mode: treat opening a project row as entering that project. */
+  enterTabProject(workspace) {
+    if (!this.tabsMode || !workspace?.workspaceId) return;
+    this.setWorkspaceExpanded(workspace, true);
+    this.onTabProjectEnter?.(workspace);
   }
 
   setWorkspaceExpanded(workspace, expanded) {
@@ -2087,6 +2157,9 @@ export class SessionSidebar {
             workspace,
             pinnedActive || pinnedCurrent,
           );
+          const pinnedTabsCount = this.tabsMode
+            ? (this.tabsProjectMeta.counts.get(workspaceId) ?? 0)
+            : null;
           const { group } = buildSidebarWorkspaceGroup({
             workspaceId,
             folderName,
@@ -2094,12 +2167,23 @@ export class SessionSidebar {
             // Pinned and Projects sections render the same workspace object;
             // use host's authoritative count in both places. The array may be
             // a lazy cache and can lag one session behind the registry count.
-            sessionCount:
-              workspace?.sessionCount === null
+            // Tabs mode counts unclosed tabs instead (P2).
+            sessionCount: this.tabsMode
+              ? (pinnedTabsCount ?? 0)
+              : workspace?.sessionCount === null
                 ? null
                 : (workspace?.sessionCount ?? pinned.sessions.length),
             expanded: this.isWorkspaceExpanded(expansionWorkspace),
-            onToggle: (expanded) => this.setWorkspaceExpanded(expansionWorkspace, expanded),
+            entryOnly: this.tabsMode,
+            current: this.tabsMode && Boolean(pinnedCurrent),
+            metaPath: this.tabsMode ? workspacePath : "",
+            gitLabel: this.tabsMode ? (this.tabsProjectMeta.gitLabel(workspace) ?? "") : "",
+            onToggle: (expanded) => {
+              this.setWorkspaceExpanded(expansionWorkspace, expanded);
+              // Pinned rows are project entries too; leaving them fold-only hid
+              // the project's tab set behind a dead click.
+              if (expanded) this.enterTabProject(expansionWorkspace);
+            },
             onNewChat: !pinned.unavailable && workspace ? () => this.onNewChat(workspace) : null,
             onContextMenu:
               !pinned.unavailable && workspace
@@ -2112,6 +2196,7 @@ export class SessionSidebar {
             focusEnabled,
             onFocus: focusEnabled ? () => this.onWorkspaceFocus?.(workspace) : null,
             renderSessions: (container) => {
+              if (this.tabsMode) return;
               if (pinned.unavailable) {
                 const unavailable = document.createElement("div");
                 unavailable.className = "pinned-unavailable";
@@ -2179,6 +2264,13 @@ export class SessionSidebar {
     // history item node replaced — which read as the list blanking and
     // repainting on "+" (field defect).
     const searchMode = this.searchQuery ? "searching" : "browse";
+    // Tabbed rows report the project's open tab set, not its history: a
+    // restored-but-never-started tab counts, a closed one does not.
+    const tabsCount = this.tabsMode
+      ? (this.tabsProjectMeta.counts.get(project.workspaceId) ?? 0)
+      : null;
+    const tabsCurrent = this.tabsMode && Boolean(this.isCurrentWorkspace?.(project));
+    const tabsGitLabel = this.tabsMode ? (this.tabsProjectMeta.gitLabel(project) ?? "") : "";
     const rowSignature = JSON.stringify([
       project.workspaceId,
       project.folderName || "",
@@ -2187,6 +2279,9 @@ export class SessionSidebar {
       project.sessionCount ?? null,
       project.hiddenSubagentCount ?? null,
       searchMode,
+      tabsCount,
+      tabsCurrent,
+      tabsGitLabel,
       project.workspaceId === "" ? String(Math.random()) : "stable", // live rows always rebuild
     ]);
     const sessionsSignature = JSON.stringify([
@@ -2235,18 +2330,36 @@ export class SessionSidebar {
       // Collapsed rows that have not loaded details yet show the cheap
       // readdir count; expanded rows show the precise loaded-session count.
       // Running-instance rows always count so a live window never shows 0.
-      sessionCount:
-        project.sessionCount === null
+      // Tabs mode instead counts the project's unclosed tabs (P2).
+      sessionCount: this.tabsMode
+        ? (tabsCount ?? 0)
+        : project.sessionCount === null
           ? null
           : Math.max(project.sessionCount ?? 0, visibleSessions.length),
       expanded: this.isWorkspaceExpanded(project),
-      onToggle: (expanded) => this.setWorkspaceExpanded(project, expanded),
+      // Tabs mode: directory + Git under the name, an entry-only header, and
+      // a highlighted current project.
+      entryOnly: this.tabsMode,
+      current: tabsCurrent,
+      metaPath: this.tabsMode ? project.path || "" : "",
+      gitLabel: tabsGitLabel,
+      onToggle: (expanded) => {
+        if (this.tabsMode) {
+          // Tabs mode: the project row IS the entry action. Collapsing it would
+          // make a second visit to the same project take two clicks (A→B→A).
+          this.setWorkspaceExpanded(project, true);
+          this.enterTabProject(project);
+          return;
+        }
+        this.setWorkspaceExpanded(project, expanded);
+      },
       onNewChat: this.onNewChat ? () => this.onNewChat(project) : null,
       onContextMenu: (event) => this.showWorkspaceContextMenu(event, project),
       onMoreActions: (event) => this.showWorkspaceContextMenu(event, project),
       focusEnabled,
       onFocus: focusEnabled ? () => this.onWorkspaceFocus?.(project) : null,
       renderSessions: (sessionsDiv) => {
+        if (this.tabsMode) return;
         sessionsContainer = sessionsDiv;
         reconcileChildren(
           sessionsDiv,

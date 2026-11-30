@@ -54,7 +54,11 @@ export function tauriDaemonTransport() {
     restart: () => call("daemon_restart"),
     // The one-runtime stop (plan B2). The triple is forwarded verbatim: the
     // daemon refuses anything it cannot identify exactly.
+    // The Settings panel may stop a `Working` runtime after the user confirms
+    // it, so it deliberately omits `requireIdle` (session tabs pass `true`).
     stopAgent: (args) => call("daemon_agent_stop", args),
+    /** Authoritative occupancy (live + closing + claimed files) for close decisions. */
+    occupancy: () => call("daemon_agent_occupancy"),
   };
 }
 

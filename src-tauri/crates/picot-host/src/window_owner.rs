@@ -200,6 +200,26 @@ struct OwnerRecord {
     session_route: Option<String>,
 }
 
+/// What a prepared navigation is for. `WorkspaceOnly` is the empty-project
+/// entry: it binds this window to a registered workspace WITHOUT spawning a
+/// runtime, so the tab surface has a legitimate Registered context.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PendingKind {
+    Session,
+    WorkspaceOnly,
+}
+
+/// Snapshot returned by the one-time commit of a pending navigation.
+#[derive(Clone, Debug)]
+pub struct CommittedPendingNavigation {
+    pub kind: PendingKind,
+    pub target_cwd: PathBuf,
+    pub target_session_id: Option<String>,
+    pub target_origin: String,
+    pub transition_generation: u64,
+    pub created_instance: Option<String>,
+}
+
 struct PendingNavigation {
     /// Mirror permit id handed to the app (`navigation_permit.permitId`).
     permit_id: String,
@@ -215,6 +235,11 @@ struct PendingNavigation {
     /// Set only when this transition SPAWNED its runtime. Cancel may stop
     /// that instance; a reused live runtime must survive cancellation.
     created_instance: Option<String>,
+    /// Session navigation vs the empty-project binding.
+    kind: PendingKind,
+    /// The owner's generation when the prepare was issued: a commit may only
+    /// land if the binding has not moved since.
+    source_generation: u64,
 }
 
 struct WorkspaceTransition {
@@ -367,6 +392,26 @@ impl WindowOwnerRegistry {
         origin: String,
         ttl: Duration,
     ) -> Result<(u64, String), String> {
+        self.prepare_navigation_with_kind(
+            owner,
+            port,
+            canonical_cwd,
+            origin,
+            ttl,
+            PendingKind::Session,
+        )
+    }
+
+    /// Same as [`Self::prepare_navigation_with_permit`], with an explicit kind.
+    pub fn prepare_navigation_with_kind(
+        &self,
+        owner: &OwnerId,
+        port: u16,
+        canonical_cwd: PathBuf,
+        origin: String,
+        ttl: Duration,
+        kind: PendingKind,
+    ) -> Result<(u64, String), String> {
         let target_session_id = origin
             .split_once("/sessions/")
             .and_then(|(_, session_id)| session_id.trim_end_matches('/').split('/').next())
@@ -405,6 +450,7 @@ impl WindowOwnerRegistry {
             .owners
             .get_mut(owner)
             .ok_or_else(|| "unknown owner".to_string())?;
+        let source_generation = record.workspace_generation;
         record.pending = Some(PendingNavigation {
             permit_id: permit_id.clone(),
             origin,
@@ -415,6 +461,8 @@ impl WindowOwnerRegistry {
             expires_at,
             consumed: false,
             created_instance: None,
+            kind,
+            source_generation,
         });
         let sink = state.mirror_sink.clone();
         // Emitted after the lock is released: the sink forwards over the admin
@@ -633,6 +681,38 @@ impl WindowOwnerRegistry {
 
     /// The pending navigation permit's target origin, if one is prepared but not
     /// yet committed. Used by the workspace-transition commit path.
+    /// Non-consuming snapshot of the pending navigation. Callers that must
+    /// verify something outside this registry (e.g. "the project is still
+    /// registered") read it first: consuming the permit and then failing would
+    /// leave the window with no usable transition and no way to retry.
+    pub fn pending_snapshot(&self, owner: &OwnerId) -> Option<(PendingKind, PathBuf, u64, String)> {
+        let state = self.inner.lock().expect("owner registry lock poisoned");
+        state
+            .owners
+            .get(owner)
+            .and_then(|record| record.pending.as_ref())
+            .filter(|pending| !pending.consumed)
+            .map(|pending| {
+                (
+                    pending.kind,
+                    pending.target_cwd.clone(),
+                    pending.transition_generation,
+                    pending.permit_id.clone(),
+                )
+            })
+    }
+
+    /// Kind of the pending navigation, if one exists (cancel needs it to refuse
+    /// consuming an empty-project binding with a legacy numeric cancel).
+    pub fn pending_kind(&self, owner: &OwnerId) -> Option<PendingKind> {
+        let state = self.inner.lock().expect("owner registry lock poisoned");
+        state
+            .owners
+            .get(owner)
+            .and_then(|record| record.pending.as_ref())
+            .map(|pending| pending.kind)
+    }
+
     pub fn pending_target_origin(&self, owner: &OwnerId) -> Option<String> {
         let state = self.inner.lock().expect("owner registry lock poisoned");
         state
@@ -731,6 +811,62 @@ impl WindowOwnerRegistry {
         } else {
             Err("transition generation mismatch".to_string())
         }
+    }
+
+    /// Commit a pending navigation exactly once, verifying what made it valid.
+    ///
+    /// The caller passes the generation it was told about and, for a
+    /// `WorkspaceOnly` pending, the permit id: a legacy numeric commit must not
+    /// silently consume an empty-project binding, and a permit that was cancelled
+    /// or expired must not land.
+    pub fn commit_pending_navigation(
+        &self,
+        owner: &OwnerId,
+        transition_generation: u64,
+        permit_id: Option<&str>,
+    ) -> Result<CommittedPendingNavigation, String> {
+        let mut state = self.inner.lock().expect("owner registry lock poisoned");
+        let record = state
+            .owners
+            .get_mut(owner)
+            .ok_or_else(|| "unknown owner".to_string())?;
+        let pending = record
+            .pending
+            .as_mut()
+            .ok_or_else(|| "no pending workspace transition".to_string())?;
+        if pending.consumed {
+            return Err("workspace transition already committed".to_string());
+        }
+        if Instant::now() > pending.expires_at {
+            return Err("workspace transition expired".to_string());
+        }
+        if pending.transition_generation != transition_generation {
+            return Err("transition generation mismatch".to_string());
+        }
+        if record.workspace_generation != pending.source_generation {
+            // The binding moved between prepare and commit: this pending is
+            // stale, so committing it would resurrect an old target.
+            return Err("owner binding changed since this transition was prepared".to_string());
+        }
+        match (pending.kind, permit_id) {
+            (PendingKind::WorkspaceOnly, Some(permit)) if permit == pending.permit_id => {}
+            (PendingKind::WorkspaceOnly, _) => {
+                return Err("empty-project transitions require their permit id".to_string())
+            }
+            (PendingKind::Session, Some(permit)) if permit != pending.permit_id => {
+                return Err("permit id mismatch".to_string())
+            }
+            (PendingKind::Session, _) => {}
+        }
+        pending.consumed = true;
+        Ok(CommittedPendingNavigation {
+            kind: pending.kind,
+            target_cwd: pending.target_cwd.clone(),
+            target_session_id: pending.target_session_id.clone(),
+            target_origin: pending.origin.clone(),
+            transition_generation,
+            created_instance: pending.created_instance.clone(),
+        })
     }
 
     pub fn cancel_workspace_transition(
@@ -1680,5 +1816,199 @@ mod tests {
             )
             .unwrap();
         assert_eq!(gen, 0, "same registered workspace retains its generation");
+    }
+}
+
+#[cfg(test)]
+mod pending_commit_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn registry_with_owner(port: u16) -> (WindowOwnerRegistry, OwnerId) {
+        let registry = WindowOwnerRegistry::default();
+        let (owner, _capability) = registry
+            .create_owner(
+                "main".to_string(),
+                PathBuf::from("/workspace"),
+                port,
+                format!("http://127.0.0.1:{port}"),
+            )
+            .expect("owner is created");
+        (registry, owner)
+    }
+
+    /// B5: an empty-project binding commits exactly once, and only with its own
+    /// permit — a legacy numeric commit must not consume it.
+    #[test]
+    fn a_workspace_only_pending_commits_once_with_its_permit() {
+        let (registry, owner) = registry_with_owner(4100);
+        let (generation, permit) = registry
+            .prepare_navigation_with_kind(
+                &owner,
+                4100,
+                PathBuf::from("/workspace-b"),
+                "http://127.0.0.1:4100/".to_string(),
+                Duration::from_secs(30),
+                PendingKind::WorkspaceOnly,
+            )
+            .expect("prepare");
+
+        assert_eq!(
+            registry
+                .commit_pending_navigation(&owner, generation, None)
+                .unwrap_err(),
+            "empty-project transitions require their permit id"
+        );
+        assert_eq!(
+            registry
+                .commit_pending_navigation(&owner, generation, Some("not-the-permit"))
+                .unwrap_err(),
+            "empty-project transitions require their permit id"
+        );
+
+        let committed = registry
+            .commit_pending_navigation(&owner, generation, Some(&permit))
+            .expect("commit with the permit");
+        assert_eq!(committed.kind, PendingKind::WorkspaceOnly);
+        assert_eq!(committed.target_cwd, PathBuf::from("/workspace-b"));
+
+        // One-shot: a second commit cannot resurrect the binding.
+        assert_eq!(
+            registry
+                .commit_pending_navigation(&owner, generation, Some(&permit))
+                .unwrap_err(),
+            "workspace transition already committed"
+        );
+    }
+
+    /// B5 rollback: a failed verification attempt must NOT burn the one-shot
+    /// permit — the caller can fix the external fact and retry.
+    #[test]
+    fn a_failed_pre_commit_check_does_not_consume_the_permit() {
+        let (registry, owner) = registry_with_owner(4103);
+        let (generation, permit) = registry
+            .prepare_navigation_with_kind(
+                &owner,
+                4103,
+                PathBuf::from("/workspace-b"),
+                "http://127.0.0.1:4103/".to_string(),
+                Duration::from_secs(30),
+                PendingKind::WorkspaceOnly,
+            )
+            .expect("prepare");
+
+        // Non-consuming reads (the registration check runs before the commit).
+        assert!(registry.pending_snapshot(&owner).is_some());
+        assert!(registry.pending_snapshot(&owner).is_some());
+        // A wrong permit is refused and leaves the pending usable.
+        assert!(registry
+            .commit_pending_navigation(&owner, generation, Some("wrong"))
+            .is_err());
+        assert!(registry.pending_snapshot(&owner).is_some());
+
+        // The real permit still lands: nothing was consumed by the failures.
+        let committed = registry
+            .commit_pending_navigation(&owner, generation, Some(&permit))
+            .expect("the permit survived the failed attempts");
+        assert_eq!(committed.kind, PendingKind::WorkspaceOnly);
+    }
+
+    /// A pending prepared against an older binding must not land after the
+    /// window moved on.
+    #[test]
+    fn a_stale_source_generation_cannot_be_committed() {
+        let (registry, owner) = registry_with_owner(4101);
+        let (generation, permit) = registry
+            .prepare_navigation_with_kind(
+                &owner,
+                4101,
+                PathBuf::from("/workspace-b"),
+                "http://127.0.0.1:4101/".to_string(),
+                Duration::from_secs(30),
+                PendingKind::WorkspaceOnly,
+            )
+            .expect("prepare");
+
+        // Another commit moves the owner's binding.
+        registry
+            .commit_workspace_transition_with_workspace(
+                &owner,
+                generation,
+                "http://127.0.0.1:4101/".to_string(),
+                None,
+                TemporaryKind::DefaultStartup,
+            )
+            .expect("first binding moves");
+
+        // The competing commit consumed the pending, so the old one can no
+        // longer land: whatever the exact reason, it is refused.
+        assert!(registry
+            .commit_pending_navigation(&owner, generation, Some(&permit))
+            .is_err());
+    }
+
+    /// B5: a workspace-only commit moves the window's workspace ROOT, not just
+    /// its workspace id. Without the transition record the owner would claim
+    /// project B while its cwd (and every path-scoped panel) stayed on A.
+    #[test]
+    fn a_workspace_only_commit_moves_the_workspace_root() {
+        let (registry, owner) = registry_with_owner(4104);
+        let port = 4104;
+        let generation = registry
+            .begin_workspace_transition(&owner, PathBuf::from("/workspace-b"), port)
+            .expect("transition begins");
+        let (_generation, permit) = registry
+            .prepare_navigation_with_kind(
+                &owner,
+                port,
+                PathBuf::from("/workspace-b"),
+                "http://127.0.0.1:4104/workspaces/b".to_string(),
+                Duration::from_secs(30),
+                PendingKind::WorkspaceOnly,
+            )
+            .expect("prepare");
+        let committed = registry
+            .commit_pending_navigation(&owner, generation, Some(&permit))
+            .expect("commit");
+        registry
+            .commit_workspace_transition_with_workspace(
+                &owner,
+                generation,
+                committed.target_origin.clone(),
+                Some("workspace-b-id".to_string()),
+                TemporaryKind::DefaultStartup,
+            )
+            .expect("binding commits");
+
+        let (cwd, _port) = registry.current_workspace(&owner).expect("workspace");
+        assert_eq!(cwd, PathBuf::from("/workspace-b"));
+        // The id moved with the root: the binding names project B everywhere.
+        match registry.owner_current_workspace(&owner) {
+            OwnerWorkspaceSnapshot::Registered { wid, root, .. } => {
+                assert_eq!(wid, "workspace-b-id");
+                assert_eq!(root, PathBuf::from("/workspace-b"));
+            }
+            other => panic!("expected a registered binding, got {other:?}"),
+        }
+    }
+
+    /// Session navigations keep working with a numeric commit (legacy callers).
+    #[test]
+    fn a_session_pending_still_commits_without_a_permit() {
+        let (registry, owner) = registry_with_owner(4102);
+        let (generation, _permit) = registry
+            .prepare_navigation_with_permit(
+                &owner,
+                4102,
+                PathBuf::from("/workspace"),
+                "http://127.0.0.1:4102/workspaces/w/sessions/s".to_string(),
+                Duration::from_secs(30),
+            )
+            .expect("prepare");
+        let committed = registry
+            .commit_pending_navigation(&owner, generation, None)
+            .expect("legacy session commit");
+        assert_eq!(committed.kind, PendingKind::Session);
+        assert_eq!(committed.target_session_id.as_deref(), Some("s"));
     }
 }

@@ -33,7 +33,7 @@ Picot 是一个 Tauri 桌面应用，为每个工作区派生一个 headless `pi
 └──────────────────────────┬────────────────────────────┘
                            │ stdin/stdout RPC（每 workspace 一个）
 ┌──────────────────────────▼────────────────────────────┐
-│  pi --mode rpc（进程 3-N，每 workspace 一个）         │
+│  pi --mode rpc（进程 3-N，每 live session 一个）      │
 │  --extension picot-bridge.mjs                         │
 │  子进程注册表按 daemon pid 分文件                     │
 └───────────────────────────────────────────────────────┘
@@ -44,7 +44,7 @@ Picot 是一个 Tauri 桌面应用，为每个工作区派生一个 headless `pi
 1. **picot（Tauri app 进程）**：窗口与菜单、系统对话框、更新器、child webview（browser pane）、设置界面、退出策略、daemon 管理器（只读探测 / detached spawn / 版本与 build 身份比对 / attach）、admin 客户端及其导航镜像与 app-surface 执行器。只保留与 Tauri 强耦合的关注点；不再承载 host 栈，也不再是 SQLite 写者。原生菜单装在 macOS（系统菜单栏）与 Windows（窗口内菜单栏：File/Edit/Window/Help）；Windows 的 New Session 不绑 Ctrl+T——Webview 自处理该键，避免双派发——Linux 不装菜单（维持 upstream 行为）。
 2. **picot-daemon（纯 tokio 进程）**：host 栈全部——`HostServer`（axum 的 HTTP/WS 路由与 WebView 静态资源服务）、`NativePiManager`、`MetadataStore`（**唯一 SQLite 写者**）、`RemoteAuth`、`EphemeralRegistry`、`SkillSourceRegistry`、`GitService`、`TerminalManager`，外加仅 `127.0.0.1` 的 admin RPC（manager lease + attachment epoch）。capability 签发与 owner 记录是 daemon 侧的授权权威；pi 子进程由 daemon 监管（`child_supervision` 注册表按 daemon pid 分文件）。它只依赖共享库 `picot-host`，而该库在 Cargo 层零 Tauri 依赖（guard 脚本持续强制，见「Phase 1 不变量」）——这条边界是 daemon 能独立运行的前提。
 3. **WebView**：窗口内容仍是既有前端，加载 daemon 的 host origin（`WebviewUrl::External`）；数据面 HTTP/WS 协议、静态资源 `/v/<fingerprint>/` 版本化与 no-store 语义不变。origin 会随 daemon 重启变化，跨重启的落位由 app 侧的受控导航迁移承担（见下节）。
-4. **pi 子进程（Bun standalone，每 workspace 一个）**：headless `--mode rpc`，加载 `picot-bridge.mjs`。宿主是 daemon：关窗或 app 挂掉都不再终止它，只有显式停止动作或 daemon 自身退出才停。
+4. **pi 子进程（Bun standalone，每 live session 一个）**：headless `--mode rpc`，加载 `picot-bridge.mjs`。宿主是 daemon：关窗或 app 挂掉都不再终止它，只有显式停止动作或 daemon 自身退出才停。
 
 ### 边界与通道
 
@@ -432,6 +432,19 @@ pi runtime 的存活不依赖 Picot 的 teardown：`pi` 在 stdin EOF 时退出�
 `azure-openai-responses` → `azure`，`extensions/picot-config.ts` 保留旧串映射
 兼容、`public/settings/models-page.js` 图标 alias 新旧并存。完整分析见
 `docs/superpowers/specs/process-evidence/2026-10-06-pi-1.0.4-impact.md`。
+
+## 会话页签（tabbed 接口，2026-11-29 设计）
+
+Settings 的 `ui.chatInterface` = `classic | tabs` 决定**下次启动**的会话界面；本窗口在 attach 时采样一次并固定（`public/app/chat-interface-mode.js`），保存偏好不热切换，也不 stop 任何 runtime。缺键或读取失败一律 classic。
+
+- 持久化：tabs 集合按 workspace 存于 `preferences` 表的 `ui.sessionTabs.project.<workspaceId>`（有序 `[{sessionId, sessionFile?}]` + `activeSessionId` + `revision`）与 `ui.sessionTabs.lastWorkspace`；写入带 revision 比较，冲突时读回已存版本而不是覆盖。桌面经 `preference.*` 控制面；远程/浏览器 shell 无 host_control，改用本机 `localStorage`，文档结构相同。
+- 生命周期不新增系统：打开走既有 `prepare → commit → adopt`（`handleSessionSelect`），关闭复用 Settings 的 exact-runtime stop（Tauri `daemon_agent_stop` → admin `agent.stop`）。页面组进入时用 `workspace_sessions` 核对已记录文件，**只在列举成功且确认不存在时**删除失效 tab；列举失败保留（未知不等于不存在）。
+- 关闭规则：无 live 只删记录；idle 直接停 exact triple；working 先确认；状态无法确认时保持 tab。关闭活动 tab 选右邻，无右邻选左邻，最后一项关闭后显示静态空状态。
+- 关闭的非忙判定在 daemon 内做成原子条件（`agent.stop` 的 `requireIdle`，`NativePiManager::stop_if_idle`）：只拒绝 `Working`、已接受但未开始的 turn、以及状态未知/非 live；**`Ready`（spawn 后尚未跑过任何 turn）视为非忙、可停**——只认 `Idle` 会让「打开但未发过消息」的 tab 关闭变成静默无效、进程常驻（2026-11-29 实测缺陷）。Settings 面板仍不带 `requireIdle`，保留确认后停 working 的语义。
+- 远程（Dr. Lin 2026-11-29 裁决的暂缓边界）：远程 device principal 被 host_control 通道级永拒。远程 tabs 可查看、打开、切换；**不提供关闭 ×，也不保留可调用的关闭路径**（`sessionTabController.close()` 对无 exact-stop 能力的连接直接拒绝），rename / 永久删除不渲染，远程 stop runtime、DB 持久化均暂缓。远程 tab 集合是本 shell 的本地 UI 状态（按 host 隔离的本地存储），不是数据库持久化。管理面不因该功能对 relay 开放；恢复这些能力需先有获批的授权契约。
+- 空项目绑定（B5）：`workspace_target_prepare` 的 `bindOnly:true` 只为窗口建立 Registered 绑定，**不 spawn、不造占位 Session**；它与 `sessionPath`/`forceNewSession` 互斥。提交走 `WindowOwnerRegistry::commit_pending_navigation`，在同一个 registry 临界区内核对 permit、generation、pending 有效期/未消费、prepare 时捕获的来源代次；`WorkspaceOnly` 必须带 permit，旧式纯数字 commit 不得消费它，旧式 cancel 同样被拒。提交边界仍在 metadata 锁内复核项目仍已注册，失败即拒绝，不回退成 Temporary。
+- 迁移票据（B2，已实现核心）：`fork`/`clone`/`switch_session`/`new_session` 在 `request_scoped_receipt` 内于**发出 RPC 前**（admission 内）开启票据 `{instance_id, file_epoch, operation_id}` 并标记可能已派发；RPC 有终态后用 `get_state` 探测文件，再在 admission 内校验票据代次/身份/未 Closing 后原子提交 claim；任何 RPC 错误、探测失败、票据过期或文件冲突都保持 Unknown（fail closed，不自动重发、不自动杀进程）。Unknown 期间：显式历史 spawn、永久删除（indeterminate）、rename、带 sessionPath 的 prepare 全部拒绝。守卫覆盖：桌面与 device 的显式历史打开、`session_rename`、永久删除（indeterminate）、显式历史 `spawn`。legacy `request()` 与 `request_scoped_receipt()` 共用同一执行器（`send_with_file_identity_guard`），没有无票据的 fork/clone 入口。**未覆盖**：`note_session_file`/snapshot 回写的代次戳（目前只在提交点校验，旧 probe 依靠票据代次在提交时被拒）、Session 导航提交仍用旧式校验。
+- 物理永久删除：`session_delete_permanent`（control op，`require_native_owner` + per-path 授权 + 全 daemon live 保护）调用 `HostDataPlane::delete_session_permanent` 直接 unlink，不建 `.picot-session-trash`；classic 的 `session_delete_batch` 仍 trash-first。仅 `.jsonl`、canonical 且位于 session root 内、非 symlink、非 live 的文件会被删除，被拒路径进 `errors`。
 
 ## 模块清单
 

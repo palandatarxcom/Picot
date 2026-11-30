@@ -18,8 +18,8 @@ mod host_client;
 
 use daemon_client::admin_client::{AdminClient, SurfaceExecutor};
 use daemon_client::commands::{
-    daemon_agent_stop, daemon_restart, daemon_set_keep_running, daemon_status, relay_offer,
-    relay_set_enabled, relay_status,
+    daemon_agent_occupancy, daemon_agent_stop, daemon_restart, daemon_set_keep_running,
+    daemon_status, relay_offer, relay_set_enabled, relay_status,
 };
 use daemon_client::exit_waiter::{ExitWaiter, ProcessIdentity};
 use daemon_client::manager::{DaemonManager, EnsureOutcome, ManagerConfig};
@@ -310,7 +310,13 @@ fn open_native_window(
 ) -> Result<(), String> {
     let icon = Image::from_bytes(include_bytes!("../icons/32x32.png"))
         .map_err(|error| format!("Failed to load window icon: {error}"))?;
-    let init_script = window_owner::capability_initialization_script(capability);
+    static APP_LAUNCH_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let launch_id = APP_LAUNCH_ID.get_or_init(|| uuid::Uuid::new_v4().simple().to_string());
+    let init_script = format!(
+        "{}\nwindow.__PICOT_APP_LAUNCH_ID__ = '{}';",
+        window_owner::capability_initialization_script(capability),
+        launch_id
+    );
     // The synchronous delegate reads the daemon-fed mirror (plan D4/Task 5 R1):
     // fail-closed, with the opaque `about:` exceptions as the only survivors of
     // a dropped admin channel.
@@ -898,6 +904,7 @@ mod tests {
                 "owner-a",
                 Some("saved"),
                 false,
+                None,
             ),
             PrepareReuse::Rebind(target),
         );
@@ -909,6 +916,7 @@ mod tests {
                 "owner-a",
                 Some("saved"),
                 true,
+                None,
             ),
             PrepareReuse::Spawn,
         );
@@ -1343,6 +1351,7 @@ mod tests {
                 "owner-a",
                 Some("saved-session"),
                 false,
+                None,
             ),
             PrepareReuse::Rebind(prior.clone()),
         );
@@ -3355,6 +3364,7 @@ fn main() {
             daemon_set_keep_running,
             daemon_restart,
             daemon_agent_stop,
+            daemon_agent_occupancy,
             relay_status,
             relay_set_enabled,
             relay_offer,

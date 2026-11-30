@@ -1,5 +1,5 @@
-// ABOUTME: Shared modal-dialog focus management for the Skills settings tabs.
-// ABOUTME: Adds focus trap, Escape-to-cancel, background inert, and opener focus restoration.
+// ABOUTME: Shared modal-dialog focus management (Skills settings tabs, tabbed Open dialog).
+// ABOUTME: Focus trap, Escape-to-cancel, background inert, opener focus restoration, nesting.
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -12,7 +12,9 @@ function focusableWithin(root) {
   return [...root.querySelectorAll(FOCUSABLE_SELECTOR)];
 }
 
-let activeModal = null;
+// A stack, not a single slot: a modal may open its own child modal (the tabbed
+// Open dialog's rename/delete steps), and the child must not disarm its parent.
+const modalStack = [];
 
 /**
  * Drive a single inline modal dialog across re-renders. Call after every
@@ -34,21 +36,34 @@ let activeModal = null;
  * @param {HTMLElement} [options.inertRoot] - ancestor whose background is inerted.
  * @param {string} [options.owner] - stable owner preventing another tab's render from closing this dialog.
  * @param {() => void} [options.onCancel] - invoked on Escape.
+ * @param {boolean} [options.nest] - keep the current modal armed and layer this
+ *   one above it (a child dialog); closing the child restores the parent.
  */
 export function manageModalDialog(dialog, options = {}) {
   if (!dialog) {
+    const top = modalStack[modalStack.length - 1] ?? null;
+    if (!top) return;
     // An inactive tab can re-render on locale changes; it must not close the
     // modal owned by the currently active Skills tab.
-    if (!options.owner || activeModal?.owner === options.owner) {
-      activeModal?.cleanup();
-      activeModal = null;
-    }
+    if (options.owner && top.owner !== options.owner) return;
+    modalStack.pop();
+    top.cleanup();
     return;
   }
 
-  activeModal?.cleanup();
-  activeModal = null;
-  const { initialFocus, restoreFocusTo, inertRoot, owner, onCancel } = options;
+  const top = modalStack[modalStack.length - 1] ?? null;
+  if (options.nest && top) {
+    // A child dialog keeps its parent armed: the parent's inert background and
+    // focus trap stay in force, and closing the child restores the parent.
+    modalStack.push(mountModal(dialog, options));
+    return;
+  }
+  while (modalStack.length > 0) modalStack.pop().cleanup();
+  modalStack.push(mountModal(dialog, options));
+}
+
+function mountModal(dialog, options) {
+  const { initialFocus, restoreFocusTo, inertRoot, owner, onCancel, nest = false } = options;
 
   // Inert siblings at every level from the dialog to the Skills settings root.
   // The dialog itself stays connected while the surrounding panels, tablist,
@@ -88,11 +103,11 @@ export function manageModalDialog(dialog, options = {}) {
   };
   dialog.addEventListener("keydown", onKeydown);
 
-  // Move focus into the dialog.
-  const target = initialFocus ?? focusableWithin(dialog)[0];
-  target?.focus();
+  // A nested child does not steal focus from wherever the parent put it unless
+  // the caller names a target.
+  if (!nest || initialFocus) (initialFocus ?? focusableWithin(dialog)[0])?.focus();
 
-  activeModal = {
+  return {
     owner,
     cleanup: () => {
       dialog.removeEventListener("keydown", onKeydown);

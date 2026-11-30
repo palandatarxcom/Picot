@@ -1419,7 +1419,13 @@
     "chat": {
       "title": "Chat",
       "fontSize": "Font size",
-      "fontSizeDescription": "Text size for chat messages."
+      "fontSizeDescription": "Text size for chat messages.",
+      "interfaceMode": "Chat interface",
+      "interfaceModeDescription": "Choose the next launch's session interface.",
+      "interfaceModeClassic": "Classic (session list)",
+      "interfaceModeTabs": "Tabs (per project)",
+      "interfaceModeNextLaunch": "Applies on the next app launch.",
+      "interfaceModeSaveFailed": "Could not save the interface choice: {reason}"
     },
     "fontLevel": {
       "small": "Small",
@@ -1836,7 +1842,12 @@
     "showMore": "Show more",
     "focusedExisting": "That session is already open in another window — focused it for you.",
     "sessionStopped": "This session has been stopped",
-    "sessionEnded": "This session has ended"
+    "sessionEnded": "This session has ended",
+    "restoredNotice": {
+      "interrupted": "The previous run ended while a task was executing; it may be interrupted. Nothing was resumed automatically.",
+      "unknown": "The last run's outcome could not be confirmed; it may be interrupted. Nothing was resumed automatically.",
+      "reconnected": "The task is still running and has been reconnected."
+    }
   },
   "migrated": {
     "native": {
@@ -1953,5 +1964,72 @@
     "aiFailed": "Analysis failed.",
     "aiNoTurns": "Nothing to analyse in this session yet. Send a message and try again.",
     "aiBusy": "Available when the current task finishes"
+  },
+  "tabs": {
+    "empty": "No open session",
+    "openAction": "Open session",
+    "projectGitChanges": "{branch} · {count} changed",
+    "newAction": "New session",
+    "untitled": "Untitled session",
+    "closeAction": "Close {name}",
+    "status": {
+      "working": "Running",
+      "idle": "Idle (live)",
+      "unread": "Finished in the background",
+      "failed": "Failed — open to see the error",
+      "waiting": "Waiting for your input",
+      "none": "Not running"
+    },
+    "openTitle": "Open session",
+    "openClose": "Close",
+    "openSearchPlaceholder": "Search session titles",
+    "openLoading": "Loading sessions…",
+    "openRetry": "Retry",
+    "openMore": "Load more",
+    "openEmpty": {
+      "no-history": "This project has no session history yet.",
+      "all-open": "Every session in this project is already open.",
+      "no-match": "No session title matches your search.",
+      "bucket-unknown": "This project's history location is not registered yet."
+    },
+    "renameTitle": "Rename session",
+    "renameLabel": "Session name",
+    "renameAction": "Rename",
+    "renameActionFor": "Rename {name}",
+    "renameSave": "Save",
+    "renameInvalid": "Name must be 1-200 characters.",
+    "deleteTitle": "Permanently delete this session?",
+    "deleteWarning": "This action cannot be undone.",
+    "deleteAction": "Delete",
+    "deleteActionFor": "Permanently delete {name}",
+    "deleteConfirm": "Permanently delete the session file for {name}? This cannot be undone and does not delete project files.",
+    "deleteConfirmAction": "Delete permanently",
+    "deleteFailed": "The session file was not deleted.",
+    "dialogCancel": "Cancel",
+    "notice": {
+      "revisionConflict": "The tab set changed in another window; showing the saved version.",
+      "saveFailed": "Tab position was not saved.",
+      "activateFailed": "This session could not be opened: {reason}",
+      "stopFailed": "The runtime was not stopped: {reason}",
+      "stateUnknown": "Runtime state could not be confirmed; the tab stays open.",
+      "remoteRuntimeUntouched": "Tab closed. A remote connection cannot stop the runtime, so this session keeps running in the background.",
+      "busyNotClosable": "This session is still running and cannot be closed.",
+      "closeUnavailable": "This connection cannot stop a runtime, so tabs have no close control.",
+      "activateFailedReason": {
+        "notAdopted": "the session did not become the active runtime (cancelled, focused elsewhere, or failed to start)"
+      },
+      "stopInProgress": "This session is already shutting down; wait for it to finish."
+    },
+    "busyTitle": "Stop a running task?",
+    "busyMessage": "{name} is still running. Closing the tab stops it; this cannot be undone.",
+    "remoteManageUnavailable": "Managing sessions requires the desktop app.",
+    "deleteFailedReason": {
+      "running": "This session is in use, so it was not deleted.",
+      "indeterminate": "A running session's file could not be verified, so nothing was deleted.",
+      "failed": "The session file was not deleted."
+    },
+    "newUnavailable": "This connection cannot start an independent session, so no new session was created.",
+    "restoreUnavailable": "The previous tabbed session could not be restored; open a session from the list.",
+    "selectProjectFirst": "Select a project first."
   }
 }

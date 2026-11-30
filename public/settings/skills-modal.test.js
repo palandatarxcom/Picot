@@ -72,6 +72,31 @@ describe("manageModalDialog", () => {
     expect(outside.hasAttribute("inert")).toBe(true);
   });
 
+  it("a nested child keeps the parent modal armed and hands focus back on close", () => {
+    const { bg, dialog: parent, first } = mountDialog();
+    const trigger = document.createElement("button");
+    parent.appendChild(trigger);
+    manageModalDialog(parent, { initialFocus: first });
+    expect(bg.hasAttribute("inert")).toBe(true);
+
+    const child = document.createElement("div");
+    const childButton = document.createElement("button");
+    childButton.id = "child";
+    child.appendChild(childButton);
+    container.appendChild(child);
+    manageModalDialog(child, { nest: true, initialFocus: childButton, restoreFocusTo: trigger });
+
+    // The parent dialog itself is background now; the shell stays inert.
+    expect(parent.hasAttribute("inert")).toBe(true);
+    expect(bg.hasAttribute("inert")).toBe(true);
+    expect(document.activeElement).toBe(childButton);
+
+    manageModalDialog(null);
+    expect(parent.hasAttribute("inert")).toBe(false);
+    expect(bg.hasAttribute("inert")).toBe(true);
+    expect(document.activeElement).toBe(trigger);
+  });
+
   it("removes inert and restores focus through a post-render resolver", () => {
     const { bg, dialog, first } = mountDialog();
     let opener = document.createElement("button");

@@ -23,6 +23,11 @@ description = "Allow running the app-managed daemon restart transaction (Setting
 commands.allow = ["daemon_restart"]
 
 [[permission]]
+identifier = "allow-daemon-agent-occupancy"
+description = "Allow reading the authoritative runtime occupancy (live + closing runtimes and claimed session files) for close decisions"
+commands.allow = ["daemon_agent_occupancy"]
+
+[[permission]]
 identifier = "allow-daemon-agent-stop"
 description = "Allow stopping one exact Pi runtime by its full identity (closing a session tab)"
 commands.allow = ["daemon_agent_stop"]
@@ -96,6 +101,7 @@ permissions = [
   "allow-daemon-set-keep-running",
   "allow-daemon-restart",
   "allow-daemon-agent-stop",
+  "allow-daemon-agent-occupancy",
   "allow-relay-status",
   "allow-relay-set-enabled",
   "allow-relay-offer",
