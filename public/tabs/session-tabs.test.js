@@ -160,11 +160,32 @@ describe("tab status lights", () => {
     });
   });
 
-  // Dr. Lin 2026-11-30 state scheme: running is blue, a finished-but-unseen run
-  // is green, a final failure is red, a blocking request for the user is
-  // yellow. A waiting request outranks everything (the user must act), a
-  // failure outranks a run that is still going (its output is already wrong),
-  // and running outranks unread.
+  // Dr. Lin 2026-11-30 state scheme (revised): running is green, a
+  // finished-but-unseen run is blue, a final failure is red, a blocking request
+  // for the user is yellow. A waiting request outranks everything (the user
+  // must act), a failure outranks a run that is still going (its output is
+  // already wrong), and running outranks unread.
+  test("running, finished-unread and read-idle stay three distinct states", () => {
+    const statuses = tabStatuses(tabs, {
+      runtimeBySessionId: { b: "working", c: "idle" },
+      // `a` finished and was already read; `b` is running and also unseen.
+      isUnread: (file) => file === "/s/b.jsonl",
+    });
+    expect(statuses).toEqual({ b: "working", c: "idle" });
+  });
+
+  test("a run that settled and was read falls from unread to idle", () => {
+    const finished = tabStatuses(tabs, {
+      runtimeBySessionId: { a: "idle" },
+      isUnread: () => true,
+    });
+    const read = tabStatuses(tabs, {
+      runtimeBySessionId: { a: "idle" },
+      isUnread: () => false,
+    });
+    expect(finished.a).toBe("unread");
+    expect(read.a).toBe("idle");
+  });
   test("a blocking request outranks running and unread", () => {
     const statuses = tabStatuses(tabs, {
       runtimeBySessionId: { a: "working", b: "working" },

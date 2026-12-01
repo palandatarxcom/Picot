@@ -78,21 +78,16 @@ impl ProcessTree {
                 }
                 return Err(error.to_string());
             }
+            // Graceful window. The DIRECT child exiting here is NOT tree death:
+            // a descendant that ignores SIGTERM keeps the session file writable,
+            // so only the group check below may confirm the teardown.
             if !child_exited {
                 for _ in 0..20 {
                     if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-                        return Ok(true);
+                        break;
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                if unsafe { libc::kill(-self.pgid, libc::SIGKILL) } != 0 {
-                    let error = std::io::Error::last_os_error();
-                    if error.raw_os_error() != Some(libc::ESRCH) {
-                        return Err(error.to_string());
-                    }
-                }
-                let _ = child.wait();
-                return Ok(true);
             }
             if Self::process_group_alive(self.pgid)
                 && unsafe { libc::kill(-self.pgid, libc::SIGKILL) } != 0
@@ -101,6 +96,9 @@ impl ProcessTree {
                 if error.raw_os_error() != Some(libc::ESRCH) {
                     return Err(error.to_string());
                 }
+            }
+            if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+                let _ = child.wait();
             }
             // Reaping the direct child is NOT proof the tree is gone: a descendant
             // may still hold the file. Only an empty process group confirms it;
@@ -264,6 +262,78 @@ mod tests {
         tree.terminate(&mut child).unwrap();
         thread::sleep(Duration::from_millis(100));
         assert!(!ProcessTree::process_group_alive(pgid));
+    }
+
+    fn process_alive(pid: libc::pid_t) -> bool {
+        unsafe {
+            libc::kill(pid, 0) == 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+    }
+
+    /// Review 2026-12-01: the direct child exiting on SIGTERM used to be read as
+    /// "tree proven dead". A descendant that ignores SIGTERM kept the session
+    /// file writable while the host released its claim and reported the project
+    /// closed. The whole group must be gone before `terminate` confirms.
+    #[test]
+    fn terminate_kills_a_descendant_that_ignores_sigterm() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pid_file = std::env::temp_dir().join(format!(
+            "picot-tree-descendant-{}-{nonce}.pid",
+            std::process::id()
+        ));
+        let script = format!(
+            "sh -c 'trap \"\" TERM; sleep 30' & echo $! > {}; trap 'exit 0' TERM; wait",
+            pid_file.display()
+        );
+        let mut command = Command::new("sh");
+        command.args(["-c", script.as_str()]);
+        super::configure_child(&mut command);
+        let mut child = command.spawn().unwrap();
+        let mut tree = ProcessTree::attach(&mut child).unwrap();
+
+        let mut descendant = 0;
+        for _ in 0..200 {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse::<libc::pid_t>() {
+                    descendant = pid;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(descendant > 0, "the descendant never reported its pid");
+        // The descendant installs its SIGTERM trap before it starts sleeping;
+        // wait for that so the graceful signal cannot be what kills it.
+        thread::sleep(Duration::from_millis(200));
+
+        let confirmed = tree.terminate(&mut child);
+        let mut alive = process_alive(descendant);
+        for _ in 0..100 {
+            if !alive {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+            alive = process_alive(descendant);
+        }
+        if alive {
+            unsafe {
+                libc::kill(descendant, libc::SIGKILL);
+            }
+        }
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&pid_file);
+        assert!(
+            !alive,
+            "a descendant that ignores SIGTERM must not survive the teardown"
+        );
+        assert!(
+            confirmed.is_ok(),
+            "the teardown must prove the group empty: {confirmed:?}"
+        );
     }
 }
 

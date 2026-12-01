@@ -135,6 +135,9 @@ export class SessionSidebar {
     // Tabbed interface: a project header click enters that project, so its own
     // tab set (and active tab) is restored without spawning a runtime.
     this.onTabProjectEnter = options.onTabProjectEnter || null;
+    // Tabbed interface: the shell takes the window out of a project the host
+    // just closed (tab projection, chat surface, landing).
+    this.onProjectClosed = options.onProjectClosed || null;
     this.unread = new Set(readJsonArray("pi-studio-unread"));
     // Pending-view states that outlive a run: "failed" (the run ended in an
     // error) and "waiting" (a blocking request needs this session). Cleared by
@@ -1257,11 +1260,27 @@ export class SessionSidebar {
             },
           ]
         : []),
-      {
-        iconKind: "trash-2",
-        label: t("sidebar.deleteWorkspaceMainSessions"),
-        action: () => this.deleteWorkspaceSessions(workspace),
-      },
+      // Tabbed mode: one entry that closes the project as a whole (every open
+      // tab and its runtime, Side Chats, then the list row) replaces the batch
+      // session delete, which would delete history behind the open tabs.
+      ...(registryRow && this.tabsMode
+        ? [
+            {
+              iconKind: "x",
+              label: t("sidebar.closeProject"),
+              action: () => void this.closeProject(workspace),
+            },
+          ]
+        : []),
+      ...(this.tabsMode
+        ? []
+        : [
+            {
+              iconKind: "trash-2",
+              label: t("sidebar.deleteWorkspaceMainSessions"),
+              action: () => this.deleteWorkspaceSessions(workspace),
+            },
+          ]),
     ];
 
     const menu = document.createElement("div");
@@ -1359,6 +1378,99 @@ export class SessionSidebar {
     );
   }
 
+  /**
+   * Confirm dialog for closing a project. Names the project and says what the
+   * close ends: every open tab and running session (Side Chats included), and
+   * the row itself. History is kept, so the message never claims deletion.
+   */
+  confirmProjectClose(workspaceName, live) {
+    return new Promise((resolve) => {
+      const overlay = document.createElement("div");
+      overlay.className = "sidebar-confirm-overlay";
+      const dialog = document.createElement("div");
+      dialog.className = "sidebar-confirm-dialog";
+      dialog.setAttribute("role", "dialog");
+      dialog.setAttribute("aria-modal", "true");
+      dialog.setAttribute("aria-label", t("sidebar.closeProject"));
+
+      const message = document.createElement("div");
+      message.className = "sidebar-confirm-message";
+      message.textContent = t("sidebar.closeProjectConfirm", { workspace: workspaceName });
+      dialog.appendChild(message);
+      if (live.some((instance) => instance?.streaming)) {
+        const busy = document.createElement("div");
+        busy.className = "sidebar-confirm-message";
+        busy.textContent = t("sidebar.closeProjectWorking");
+        dialog.appendChild(busy);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "sidebar-confirm-actions";
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.className = "sidebar-confirm-no";
+      cancel.textContent = t("actions.cancel");
+      const confirm = document.createElement("button");
+      confirm.type = "button";
+      confirm.className = "sidebar-confirm-yes";
+      confirm.textContent = t("sidebar.closeProject");
+      actions.append(cancel, confirm);
+      dialog.appendChild(actions);
+      overlay.appendChild(dialog);
+
+      let settled = false;
+      let releaseConfirm = () => {};
+      const cleanup = (result) => {
+        if (settled) return;
+        settled = true;
+        document.removeEventListener("keydown", onKeyDown);
+        overlay.remove();
+        releaseConfirm();
+        resolve(result);
+      };
+      const onKeyDown = (event) => {
+        if (event.key === "Escape") cleanup(false);
+      };
+      cancel.addEventListener("click", () => cleanup(false));
+      confirm.addEventListener("click", () => cleanup(true));
+      overlay.addEventListener("click", (event) => {
+        if (event.target === overlay) cleanup(false);
+      });
+      document.addEventListener("keydown", onKeyDown);
+      document.body.appendChild(overlay);
+      releaseConfirm = this.openConfirmDialog(() => cleanup(false));
+    });
+  }
+
+  /**
+   * Close one project (Dr. Lin 2026-11-30): the host stops every runtime it
+   * owns and clears its tab record and registry row in one step. Cancel writes
+   * nothing; a refusal keeps the row and reports why, and this window only
+   * leaves the project once the host confirmed the close.
+   */
+  async closeProject(workspace) {
+    if (workspace?.source !== "registry" || !this.canManageRegistry()) return;
+    if (typeof this.transport?.projectClose !== "function") return;
+    const live = this.workspaceRunningInstances(workspace);
+    const workspaceName = this.workspaceDisplayName(workspace);
+    if (!(await this.confirmProjectClose(workspaceName, live))) return;
+    try {
+      await this.transport.projectClose(workspace.registryId);
+    } catch (error) {
+      console.error("[Sidebar] close project failed:", error);
+      this.onSessionNotice?.(
+        t("sidebar.closeProjectPartial", { reason: String(error?.message || error) }),
+      );
+      return;
+    }
+    this.invalidateWorkspaceSessions(workspace.path);
+    this.expandedWorkspaces.delete(workspace.workspaceId);
+    this._projectRowCache.delete(workspace.workspaceId);
+    // The shell takes the window out of the closed project (the tab set and
+    // the chat surface cannot outlive the row).
+    await this.onProjectClosed?.(workspace);
+    await this.refresh().catch(() => null);
+  }
   /**
    * Confirm dialog for the stop entry: names the workspace and what is running
    * there, because stopping ends whatever the runtime was doing. The confirm
@@ -2195,6 +2307,9 @@ export class SessionSidebar {
                 : null,
             focusEnabled,
             onFocus: focusEnabled ? () => this.onWorkspaceFocus?.(workspace) : null,
+            // Tabs mode creates a session (a tab), so the "+" says so in the
+            // tooltip and the accessible name; classic keeps "New chat".
+            newChatTitleKey: this.tabsMode ? "sidebar.newSessionIn" : "sidebar.newChat",
             renderSessions: (container) => {
               if (this.tabsMode) return;
               if (pinned.unavailable) {
@@ -2358,6 +2473,7 @@ export class SessionSidebar {
       onMoreActions: (event) => this.showWorkspaceContextMenu(event, project),
       focusEnabled,
       onFocus: focusEnabled ? () => this.onWorkspaceFocus?.(project) : null,
+      newChatTitleKey: this.tabsMode ? "sidebar.newSessionIn" : "sidebar.newChat",
       renderSessions: (sessionsDiv) => {
         if (this.tabsMode) return;
         sessionsContainer = sessionsDiv;

@@ -341,6 +341,65 @@ describe("close", () => {
 });
 
 describe("persistence", () => {
+  test("an adoption that re-activates the tab is not mistaken for another window", async () => {
+    // Real CAS store: a save built on a revision the store already moved past
+    // is rejected. The adoption hook (app.js) re-shows the session without
+    // awaiting it, so the two saves of one switch used to overlap.
+    let stored = {
+      revision: 4,
+      tabs: [{ sessionId: "a" }, { sessionId: "b" }],
+      activeSessionId: "a",
+    };
+    // Same queueing shape as `createSessionTabStore`: the revision check runs
+    // when the queued write executes, not when the caller handed it over.
+    let chain = Promise.resolve();
+    const saveProject = (_workspaceId, next) => {
+      const run = chain.then(() => {
+        if (next.revision !== stored.revision) {
+          return { ok: false, reason: "revision_conflict", current: { ...stored } };
+        }
+        stored = {
+          revision: stored.revision + 1,
+          tabs: [...next.tabs],
+          activeSessionId: next.activeSessionId,
+        };
+        return { ok: true, revision: stored.revision };
+      });
+      chain = run.then(
+        () => {},
+        () => {},
+      );
+      return run;
+    };
+    const store = {
+      loadProject: vi.fn(async () => ({ ...stored, tabs: [...stored.tabs] })),
+      saveProject: vi.fn(saveProject),
+      loadLastWorkspaceId: vi.fn(async () => "ws-1"),
+      saveLastWorkspaceId: vi.fn(async () => ({ ok: true })),
+    };
+    const notify = vi.fn();
+    let controller = null;
+    controller = createSessionTabController({
+      store,
+      // The real adoption chain: prepare → commit → adopt → the tab is shown
+      // again. It is fire-and-forget (app.js `void syncSessionTabsAfterAdoption`).
+      activateSession: vi.fn(async ({ sessionId }) => {
+        void controller.activate(sessionId, { start: false });
+      }),
+      runtimeStateFor: () => null,
+      runtimeTargetFor: () => null,
+      stopRuntime: vi.fn(async () => {}),
+      listSessions: vi.fn(async () => []),
+      notify,
+    });
+    await controller.enterWorkspace({ workspaceId: "ws-1", cwd: "/w" });
+    await controller.activate("b");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(notify).not.toHaveBeenCalled();
+    expect(controller.view().activeSessionId).toBe("b");
+    expect(stored.activeSessionId).toBe("b");
+  });
+
   test("a revision conflict re-reads the stored set instead of overwriting it", async () => {
     const { controller, store, deps } = setup();
     await controller.enterWorkspace({ workspaceId: "ws-1", cwd: "/w" });
@@ -622,5 +681,184 @@ describe("close reads authoritative occupancy (B7)", () => {
     expect(deps.confirmStopWorking).toHaveBeenCalled();
     expect(deps.stopRuntime).toHaveBeenCalled();
     expect(controller.view().tabs).toHaveLength(0);
+  });
+});
+
+describe("a save in flight when another window closes the project", () => {
+  function deferred() {
+    let resolve;
+    const promise = new Promise((settle) => {
+      resolve = settle;
+    });
+    return { promise, resolve };
+  }
+
+  const replies = [
+    ["applied", { ok: true, revision: 9 }],
+    [
+      "revision conflict",
+      {
+        ok: false,
+        reason: "revision_conflict",
+        current: { revision: 9, tabs: [{ sessionId: "z" }], activeSessionId: "z" },
+      },
+    ],
+    ["written failure", { ok: false, reason: "write_failed" }],
+  ];
+
+  test.each(replies)("an %s reply after forget() is dropped, not applied", async (_name, reply) => {
+    // Dr. Lin 2026-12-01: the project was closed in another window while the
+    // save was pending. `forget` released the document; the reply used to read
+    // it (`current.doc`) and threw, so the deferred save rejected.
+    const pending = deferred();
+    const { controller, store, deps } = setup();
+    await controller.enterWorkspace({ workspaceId: "ws-1", cwd: "/w" });
+    store.saveProject.mockReturnValueOnce(pending.promise);
+    const saving = controller.addSession({ sessionId: "a", sessionFile: "/s/a.jsonl" });
+    // The save must be genuinely in flight (handed to the store) before the
+    // other window's close lands.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(store.saveProject).toHaveBeenCalledTimes(1);
+
+    controller.forget("ws-1");
+    pending.resolve(reply);
+
+    await expect(saving).resolves.toBeTruthy();
+    expect(deps.notify).not.toHaveBeenCalled();
+    expect(controller.currentWorkspaceId()).toBeNull();
+    expect(controller.view().tabs).toEqual([]);
+  });
+
+  test("a queued save is dropped when the project was forgotten meanwhile", async () => {
+    const pending = deferred();
+    const { controller, store } = setup();
+    await controller.enterWorkspace({ workspaceId: "ws-1", cwd: "/w" });
+    store.saveProject.mockReturnValueOnce(pending.promise);
+    const first = controller.addSession({ sessionId: "a", sessionFile: "/s/a.jsonl" });
+    // Let the first save reach the store so the second one is genuinely queued
+    // behind an in-flight write.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(store.saveProject).toHaveBeenCalledTimes(1);
+    const second = controller.addSession({ sessionId: "b", sessionFile: "/s/b.jsonl" });
+    controller.forget("ws-1");
+    pending.resolve({ ok: true, revision: 9 });
+    await Promise.all([first, second]);
+    expect(store.saveProject).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("lifecycle actions that outlive their project (Dr. Lin 2026-12-01)", () => {
+  function deferred() {
+    let resolve;
+    let reject;
+    const promise = new Promise((settle, fail) => {
+      resolve = settle;
+      reject = fail;
+    });
+    return { promise, resolve, reject };
+  }
+
+  const empty = { tabs: [], activeSessionId: null };
+
+  test("an activation that lands after forget() does not throw", async () => {
+    // Reproduced field crash: activate() awaited the activation, the other
+    // window closed the project, and the success branch read the released
+    // document -> "Cannot read properties of null (reading 'unavailable')".
+    const pending = deferred();
+    const { controller, deps } = setup({
+      doc: { revision: 0, tabs: [{ sessionId: "a" }], activeSessionId: "a" },
+    });
+    await controller.enterWorkspace({ workspaceId: "ws-1", cwd: "/w" });
+    deps.activateSession.mockReturnValueOnce(pending.promise);
+    const activating = controller.activate("a");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(deps.activateSession).toHaveBeenCalledTimes(1);
+
+    controller.forget("ws-1");
+    pending.resolve();
+
+    await expect(activating).resolves.toEqual(empty);
+    expect(deps.notify).not.toHaveBeenCalled();
+  });
+
+  test("an activation failure after forget() is dropped, not reported to a closed project", async () => {
+    const pending = deferred();
+    const { controller, deps } = setup({
+      doc: { revision: 0, tabs: [{ sessionId: "a" }], activeSessionId: "a" },
+    });
+    await controller.enterWorkspace({ workspaceId: "ws-1", cwd: "/w" });
+    deps.activateSession.mockReturnValueOnce(pending.promise);
+    const activating = controller.activate("a");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    controller.forget("ws-1");
+    pending.reject(new Error("ipc down"));
+
+    await expect(activating).resolves.toEqual(empty);
+    expect(deps.notify).not.toHaveBeenCalled();
+  });
+
+  test("an occupancy answer that lands after forget() does not throw on close", async () => {
+    const pending = deferred();
+    const stored = { revision: 0, tabs: [{ sessionId: "a" }], activeSessionId: "a" };
+    const controller = createSessionTabController({
+      store: {
+        loadProject: async () => ({ ...stored }),
+        saveProject: async (_workspaceId, next) => ({ ok: true, revision: next.revision + 1 }),
+        saveLastWorkspaceId: async () => ({ ok: true }),
+      },
+      activateSession: vi.fn(async () => {}),
+      runtimeStateFor: () => null,
+      runtimeTargetFor: () => null,
+      stopRuntime: vi.fn(async () => {}),
+      listSessions: vi.fn(async () => []),
+      notify: vi.fn(),
+      occupancyFor: vi.fn(() => pending.promise),
+    });
+    await controller.enterWorkspace({ workspaceId: "ws-1", cwd: "/w" });
+    const closing = controller.close("a");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    controller.forget("ws-1");
+    pending.resolve({ present: false });
+
+    await expect(closing).resolves.toEqual(empty);
+  });
+
+  test("a file-existence answer that lands after forget() does not throw", async () => {
+    const pending = deferred();
+    const stored = {
+      revision: 0,
+      tabs: [{ sessionId: "a", sessionFile: "/s/a.jsonl" }],
+      activeSessionId: "a",
+    };
+    const controller = createSessionTabController({
+      store: {
+        loadProject: async () => ({ ...stored }),
+        saveProject: vi.fn(async (_workspaceId, next) => ({
+          ok: true,
+          revision: next.revision + 1,
+        })),
+        saveLastWorkspaceId: async () => ({ ok: true }),
+      },
+      activateSession: vi.fn(async () => {}),
+      runtimeStateFor: () => null,
+      runtimeTargetFor: () => null,
+      stopRuntime: vi.fn(async () => {}),
+      listSessions: vi.fn(async () => []),
+      filesStatus: vi.fn(() => pending.promise),
+      notify: vi.fn(),
+    });
+    const entering = controller.enterWorkspace({
+      workspaceId: "ws-1",
+      cwd: "/w",
+      verifySessions: true,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    controller.forget("ws-1");
+    pending.resolve([{ path: "/s/a.jsonl", state: "absent" }]);
+
+    await expect(entering).resolves.toEqual(empty);
   });
 });

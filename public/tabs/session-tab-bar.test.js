@@ -1,4 +1,6 @@
 // ABOUTME: Pins the session tab bar: name + runtime status per tab, x only when closable.
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { createSessionTabBar } from "./session-tab-bar.js";
 
@@ -136,6 +138,59 @@ describe("session tab bar", () => {
       statusBySessionId: {},
     });
     expect(document.querySelector(".chat-tab-status").dataset.state).toBe("none");
+  });
+
+  test("only the active idle tab carries the still ring, never an inactive one", () => {
+    const { bar } = mount();
+    bar.render({
+      tabs: [
+        { sessionId: "s1", title: "A" },
+        { sessionId: "s2", title: "B" },
+      ],
+      activeSessionId: "s1",
+      statusBySessionId: { s1: "idle", s2: "idle" },
+    });
+    // The mark is "you are here": the CSS only paints it under .active.
+    const active = document.querySelector('.chat-tab-item[data-session-id="s1"]');
+    const other = document.querySelector('.chat-tab-item[data-session-id="s2"]');
+    expect(active.classList.contains("active")).toBe(true);
+    expect(active.querySelector(".chat-tab-status").dataset.state).toBe("idle");
+    expect(other.querySelector(".chat-tab-status").dataset.state).toBe("idle");
+    expect(other.classList.contains("active")).toBe(false);
+    const css = readFileSync(join(process.cwd(), "public/style.css"), "utf8");
+    const rule =
+      css.match(
+        /\.chat-tab-item\.active\s+\.chat-tab-status\[data-state="idle"\]\s*\{[^}]*\}/,
+      )?.[0] ?? "";
+    // Same graphic as the running agent turn's spinner, held still.
+    expect(rule).toContain("border-top-color: var(--accent)");
+    expect(rule).not.toContain("animation");
+  });
+
+  test("the tab lights state the same thing as the classic session rows", () => {
+    const css = readFileSync(join(process.cwd(), "public/style.css"), "utf8");
+    const rule = (selector) => {
+      const at = css.indexOf(selector);
+      expect(at).toBeGreaterThan(-1);
+      return css.slice(at, css.indexOf("}", at));
+    };
+    const colour = (selector) =>
+      rule(selector)
+        .match(/background:\s*([^;]+);/)?.[1]
+        .trim();
+    // Dr. Lin 2026-11-30 (revised): green = the agent is running, blue = it
+    // finished and the result waits to be read. The tab bar must not invent its
+    // own mapping: each state reads the same colour as its classic row, and the
+    // two states never share one.
+    expect(colour('.chat-tab-status[data-state="working"]')).toBe(
+      colour(".session-item.streaming .session-title::before"),
+    );
+    expect(colour('.chat-tab-status[data-state="unread"]')).toBe(
+      colour(".session-item.unread .session-title::before"),
+    );
+    expect(colour('.chat-tab-status[data-state="working"]')).not.toBe(
+      colour('.chat-tab-status[data-state="unread"]'),
+    );
   });
 
   test("activating another tab never rewrites the other tabs' lights", () => {

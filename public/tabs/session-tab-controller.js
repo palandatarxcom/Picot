@@ -49,22 +49,59 @@ export function createSessionTabController({
     activeSessionId: current?.doc.activeSessionId ?? null,
   });
 
-  async function persist() {
+  async function persistNow() {
     if (!current) return;
-    const saved = await store.saveProject(current.workspaceId, current.doc);
-    if (saved?.ok) {
-      current.doc = { ...current.doc, revision: saved.revision };
+    // The save belongs to one document of one project. Another window can close
+    // the project while it is in flight (`forget` drops `current`), and the user
+    // can switch projects or sessions: a late reply must not touch whatever is
+    // current by then, and must not read a released document.
+    const savedWorkspaceId = current.workspaceId;
+    const savedDoc = current.doc;
+    const saved = await store.saveProject(savedWorkspaceId, savedDoc);
+    if (!saved?.ok) {
+      if (saved?.reason === "revision_conflict") {
+        // Another window moved this set: adopt the stored truth instead of
+        // overwriting it, and say so rather than silently dropping the edit.
+        // A newer local edit (a queued save) is not superseded by a stale
+        // reply, so the adoption only happens for the same document.
+        if (!current || current.doc !== savedDoc) return;
+        current.doc = normalizeTabDoc(saved.current);
+        current.unavailable.clear();
+        notify("tabs.notice.revisionConflict", { tone: "warning" });
+        return;
+      }
+      if (!current || current.workspaceId !== savedWorkspaceId) return;
+      notify("tabs.notice.saveFailed", { tone: "error" });
       return;
     }
-    if (saved?.reason === "revision_conflict") {
-      // Another window moved this set: adopt the stored truth instead of
-      // overwriting it, and say so rather than silently dropping the edit.
-      current.doc = normalizeTabDoc(saved.current);
-      current.unavailable.clear();
-      notify("tabs.notice.revisionConflict", { tone: "warning" });
-      return;
-    }
-    notify("tabs.notice.saveFailed", { tone: "error" });
+    // The write landed: the stored revision is now the one the next save must
+    // build on, even when the local document moved on while this save ran (the
+    // queued save would otherwise write a pre-adoption revision and be rejected
+    // as a conflict in a single window).
+    if (!current || current.workspaceId !== savedWorkspaceId) return;
+    current.doc = { ...current.doc, revision: saved.revision };
+  }
+
+  // Saves are serialized and each one writes the revision the previous save
+  // produced. One user switch legitimately persists twice (the adoption chain
+  // re-shows the session without awaiting it), and the second save built on the
+  // pre-adoption revision was rejected as a revision conflict — the user saw
+  // "changed in another window" in a single window. Genuine cross-window writes
+  // still lose the compare-and-set in the store.
+  let persistChain = Promise.resolve();
+  function persist() {
+    const workspaceId = current?.workspaceId ?? null;
+    const run = persistChain.then(() => {
+      // The project may have changed while this save was queued: a late write
+      // must never land on the set that is now on screen.
+      if (!current || current.workspaceId !== workspaceId) return;
+      return persistNow();
+    });
+    persistChain = run.then(
+      () => {},
+      () => {},
+    );
+    return run;
   }
 
   /**
@@ -91,27 +128,31 @@ export function createSessionTabController({
    * fails, nothing is dropped — a read error must never masquerade as absence.
    */
   async function dropProvenAbsentTabs() {
-    const recorded = current.doc.tabs
+    const loaded = current;
+    if (!loaded) return false;
+    const recorded = loaded.doc.tabs
       .map((tab) => tab.sessionFile)
       .filter((file) => typeof file === "string" && file);
     if (recorded.length === 0 || typeof filesStatus !== "function") return false;
     const answers = await Promise.resolve(filesStatus(recorded)).catch(() => null);
-    if (!Array.isArray(answers)) return false;
+    // The project can be closed (or another set loaded) while the answer is
+    // pending: a reply may only be applied to the document it asked about.
+    if (!Array.isArray(answers) || current?.doc !== loaded.doc) return false;
     const stateOf = new Map(answers.map((entry) => [entry?.path, entry?.state]));
     const kept = [];
     let dropped = false;
-    for (const tab of current.doc.tabs) {
+    for (const tab of loaded.doc.tabs) {
       const state = tab.sessionFile ? stateOf.get(tab.sessionFile) : undefined;
       if (state === "absent") {
         dropped = true;
         continue;
       }
       kept.push(tab);
-      if (state === "unknown") current.unavailable.add(tab.sessionId);
+      if (state === "unknown") loaded.unavailable.add(tab.sessionId);
     }
     if (!dropped) return false;
-    const active = kept.some((tab) => tab.sessionId === current.doc.activeSessionId)
-      ? current.doc.activeSessionId
+    const active = kept.some((tab) => tab.sessionId === loaded.doc.activeSessionId)
+      ? loaded.doc.activeSessionId
       : (kept[0]?.sessionId ?? null);
     apply({ tabs: kept, activeSessionId: active });
     return true;
@@ -124,15 +165,17 @@ export function createSessionTabController({
    * both open and listed as history.
    */
   async function migrateAndRelinkFromListing({ dropMissing = true } = {}) {
-    const listed = await listSessions(current.workspaceId).catch(() => null);
-    if (!Array.isArray(listed)) return false;
+    const loaded = current;
+    if (!loaded) return false;
+    const listed = await listSessions(loaded.workspaceId).catch(() => null);
+    if (!Array.isArray(listed) || current?.doc !== loaded.doc) return false;
     const byId = new Map(listed.map((entry) => [entry.id, entry]));
     const byPath = new Map(
       listed.filter((entry) => entry?.filePath).map((entry) => [entry.filePath, entry]),
     );
     const tabs = [];
     const migrated = new Map();
-    for (const tab of current.doc.tabs) {
+    for (const tab of loaded.doc.tabs) {
       let found = byId.get(tab.sessionId);
       let sessionId = tab.sessionId;
       if (!found && tab.sessionFile) {
@@ -156,11 +199,11 @@ export function createSessionTabController({
       if (foundTitle) titles.set(sessionId, foundTitle);
       tabs.push({ sessionId, ...(found.filePath ? { sessionFile: found.filePath } : {}) });
     }
-    const activeId = migrated.get(current.doc.activeSessionId) ?? current.doc.activeSessionId;
+    const activeId = migrated.get(loaded.doc.activeSessionId) ?? loaded.doc.activeSessionId;
     const active = tabs.some((tab) => tab.sessionId === activeId)
       ? activeId
       : (tabs[0]?.sessionId ?? null);
-    const changed = migrated.size > 0 || tabs.length !== current.doc.tabs.length;
+    const changed = migrated.size > 0 || tabs.length !== loaded.doc.tabs.length;
     apply({ tabs, activeSessionId: active });
     return changed;
   }
@@ -178,6 +221,17 @@ export function createSessionTabController({
     /** The project whose set is currently loaded (null before entry). */
     currentWorkspaceId() {
       return current?.workspaceId ?? null;
+    },
+    /**
+     * Stop coordinating a project's set (its registry row is gone). A queued
+     * save finds no current document and is dropped, so a closed project can
+     * never be written back into the database from this window.
+     */
+    forget(workspaceId) {
+      if (!current) return;
+      if (workspaceId && current.workspaceId !== workspaceId) return;
+      current = null;
+      titles = new Map();
     },
     /** Ids of every open tab: the Open dialog hides exactly these. */
     openSessionIds() {
@@ -275,6 +329,10 @@ export function createSessionTabController({
       const tab = findTab(current.doc, sessionId);
       if (!tab) return view();
       apply(activateTab(current.doc, sessionId));
+      // This call owns one document: another window can close the project
+      // while the activation runs, so the reply may only be applied to the
+      // document this call started on.
+      const doc = current.doc;
       if (start) {
         try {
           await activateSession({
@@ -283,12 +341,16 @@ export function createSessionTabController({
             workspaceId: current.workspaceId,
             cwd: current.cwd ?? getCwd(),
           });
-          current.unavailable.delete(sessionId);
+          if (current?.doc === doc) current.unavailable.delete(sessionId);
         } catch (error) {
-          current.unavailable.add(sessionId);
-          notify(`tabs.notice.activateFailed:${String(error?.message || error)}`, {
-            tone: "error",
-          });
+          if (current?.doc === doc) {
+            current.unavailable.add(sessionId);
+            notify(`tabs.notice.activateFailed:${String(error?.message || error)}`, {
+              tone: "error",
+            });
+          }
+          // A closed project has nothing left to report to.
+          if (!current) return view();
           await persist();
           return view();
         }
@@ -344,6 +406,9 @@ export function createSessionTabController({
         const occupancy = await Promise.resolve(
           occupancyFor({ sessionId, sessionFile: tab.sessionFile ?? "" }),
         ).catch(() => null);
+        // Another window can close the project while the probe runs; a released
+        // document has no tab left to close.
+        if (!current) return view();
         if (occupancy === null) {
           notify("tabs.notice.stateUnknown", { tone: "error" });
           return view();
@@ -354,6 +419,7 @@ export function createSessionTabController({
           titles.delete(sessionId);
           current.unavailable.delete(sessionId);
           await persist();
+          if (!current) return view();
           if (current.doc.activeSessionId === null) await onEmptyActive?.();
           return view();
         }
@@ -365,6 +431,7 @@ export function createSessionTabController({
         if (occupancy.present === true && occupancy.instanceId) {
           const approvedByOccupancy = runtimeStateFor(sessionId);
           if (approvedByOccupancy === "working" && !(await confirmStopWorking())) return view();
+          if (!current) return view();
           try {
             await stopRuntime({
               workspaceId: occupancy.workspaceId ?? current.workspaceId,
@@ -377,11 +444,13 @@ export function createSessionTabController({
             });
             return view();
           }
+          if (!current) return view();
           const wasActiveOccupancy = current.doc.activeSessionId === sessionId;
           apply(closeTab(current.doc, sessionId));
           titles.delete(sessionId);
           current.unavailable.delete(sessionId);
           await persist();
+          if (!current) return view();
           if (wasActiveOccupancy) {
             const next = current.doc.activeSessionId;
             if (next) await controller.activate(next);
@@ -397,6 +466,7 @@ export function createSessionTabController({
         return view();
       }
       if (state === "working" && !(await confirmStopWorking())) return view();
+      if (!current) return view();
       if (state === "idle" || state === "working") {
         const target = runtimeTargetFor(sessionId);
         if (!target?.instanceId) {
@@ -416,12 +486,14 @@ export function createSessionTabController({
           notify(`tabs.notice.stopFailed:${String(error?.message || error)}`, { tone: "error" });
           return view();
         }
+        if (!current) return view();
       }
       const wasActive = current.doc.activeSessionId === sessionId;
       apply(closeTab(current.doc, sessionId));
       titles.delete(sessionId);
       current.unavailable.delete(sessionId);
       await persist();
+      if (!current) return view();
       // Closing the active tab must move the foreground to the neighbour the
       // rules picked, or leave a real empty state; renaming the label is not a
       // session switch.

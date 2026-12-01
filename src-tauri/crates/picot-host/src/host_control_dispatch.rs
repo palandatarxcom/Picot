@@ -211,6 +211,32 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                     return workspace_controls::handle_workspace_close(&args, &metadata, &runtimes);
                 }
 
+                // Tabbed interface: close one project — stop every runtime it
+                // owns (Side Chat included), then clear its tab record,
+                // last-workspace pointer and registry row in one transaction.
+                // Its own op: `workspace.remove` stays list-removal-only and
+                // `workspace_close` stays runtime-stop-only.
+                if command == "project_close" {
+                    workspace_controls::require_native_owner(&ctx)?;
+                    let result = workspace_controls::handle_project_close(
+                        &args,
+                        &metadata,
+                        &runtimes,
+                        // Runs inside the close, right after the runtimes are
+                        // proven dead and BEFORE the record delete: a delete
+                        // that fails must still leave no zombie Side Chat
+                        // routing or quota behind.
+                        |workspace_id| ephemeral_hub.forget_workspace(workspace_id),
+                    )?;
+                    // Other windows must learn the project left the list; their
+                    // own registry reload is what sends them back to landing.
+                    host_events.broadcast_native_event(serde_json::json!({
+                        "type": "registry_changed",
+                        "reason": "removed",
+                    }));
+                    return Ok(result);
+                }
+
                 // App-global registry and preferences: strictly Native desktop
                 // owners; every successful mutation broadcasts to ALL native
                 // clients so other windows stay in sync.
@@ -1257,9 +1283,15 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         // revision afterwards (a conflict returns the stored
                         // revision, which used to look like success).
                         let applied = std::cell::Cell::new(false);
-                        let stored = metadata
+                        let mut store = metadata
                             .lock()
-                            .map_err(|_| "Metadata lock poisoned".to_string())?
+                            .map_err(|_| "Metadata lock poisoned".to_string())?;
+                        // A closed project must not be resurrected by a late
+                        // save from a window that was still open when it went
+                        // away. The row check and the write share one metadata
+                        // critical section, so no close can land in between.
+                        workspace_controls::ensure_tab_workspace_open(&mut store, &workspace_id)?;
+                        let stored = store
                             .pref_update(&key, |current| {
                                 let current_revision = current
                                     .as_ref()

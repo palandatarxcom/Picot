@@ -1,4 +1,4 @@
-// ABOUTME: Locks the session-row dot semantics — running (blue), unread (green),
+// ABOUTME: Locks the session-row dot semantics — running (green), unread (blue),
 // ABOUTME: failed (red), waiting for the user (yellow) — cleared by selecting it.
 
 import { readFileSync } from "node:fs";
@@ -77,14 +77,14 @@ describe("session-row streaming/unread dots", () => {
     const row = document.querySelector('.session-item[data-file-path="/sessions/a.jsonl"]');
     expect(row).not.toBeNull();
 
-    // agent_start on a background workspace: streaming (blue, running) plus the
+    // agent_start on a background workspace: streaming (green, running) plus the
     // unread marker that outlives the turn.
     sidebar.setStreaming("/sessions/a.jsonl", true);
     sidebar.markUnread("/sessions/a.jsonl");
     expect(row.classList.contains("streaming")).toBe(true);
     expect(row.classList.contains("unread")).toBe(true);
 
-    // agent_end: the running light stops; unread (green, finished) remains.
+    // agent_end: the running light stops; unread (blue, finished) remains.
     sidebar.setStreaming("/sessions/a.jsonl", false);
     expect(row.classList.contains("streaming")).toBe(false);
     expect(row.classList.contains("unread")).toBe(true);
@@ -132,20 +132,20 @@ describe("session-row streaming/unread dots", () => {
     expect(sidebar.attentionFor("/sessions/a.jsonl")).toBeNull();
   });
 
-  test("style.css paints running blue over green unread, then failure and waiting", () => {
+  test("style.css paints running green over blue unread, then failure and waiting", () => {
     const css = readFileSync(join(process.cwd(), "public", "style.css"), "utf8");
     const rule = (selector) => {
       const at = css.indexOf(selector);
       expect(at).toBeGreaterThan(-1);
       return css.slice(at, css.indexOf("}", at));
     };
-    // A finished-but-unseen run is the green (success) dot; the run itself is
-    // the blue one — the reason it is not green is that "busy" asks nothing of
-    // the user, so it must not share the "look at me" colour.
-    expect(rule(".session-item.unread .session-title::before")).toContain("var(--success");
-    expect(rule(".session-item.streaming .session-title::before")).toContain("#3b82f6");
+    // Dr. Lin 2026-11-30 (revised): the dot describes the AGENT. Green while it
+    // runs (the same green as a live mirror); blue once it finished and the
+    // result is waiting to be read. The two are never the same colour.
+    expect(rule(".session-item.unread .session-title::before")).toContain("#3b82f6");
+    expect(rule(".session-item.streaming .session-title::before")).toContain("var(--success");
     // Later rule wins the cascade: while both classes are present the running
-    // dot stays blue until the turn ends.
+    // dot stays green until the turn ends.
     const unreadAt = css.indexOf(".session-item.unread .session-title::before");
     const streamingAt = css.indexOf(".session-item.streaming .session-title::before");
     expect(streamingAt).toBeGreaterThan(unreadAt);
@@ -167,8 +167,10 @@ describe("session-row streaming/unread dots", () => {
     };
     // Starting, idle and unknown runtimes show no icon at all.
     expect(rule(".chat-tab-status {")).toContain("background: transparent");
-    expect(rule('.chat-tab-status[data-state="working"]')).toContain("#3b82f6");
-    expect(rule('.chat-tab-status[data-state="unread"]')).toContain("var(--success");
+    // The tab light must state the same thing as the classic row: running is
+    // green, finished-but-unread is blue.
+    expect(rule('.chat-tab-status[data-state="working"]')).toContain("var(--success");
+    expect(rule('.chat-tab-status[data-state="unread"]')).toContain("#3b82f6");
     expect(rule('.chat-tab-status[data-state="failed"]')).toContain("var(--error");
     expect(rule('.chat-tab-status[data-state="waiting"]')).toContain("var(--warning");
   });

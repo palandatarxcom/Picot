@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { JSDOM } from "jsdom";
 import { beforeEach, describe, expect, test, vi } from "vitest";
+import { initI18n } from "./i18n.js";
 import { SessionSidebar } from "./sidebar/index.js";
 
 const enMessages = JSON.parse(readFileSync(join(process.cwd(), "public/locales/en.json"), "utf8"));
@@ -38,13 +39,15 @@ function setup(options = {}) {
   return { dom, container, sidebar, transport };
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   global.fetch = vi.fn(async () => ({
     ok: true,
     status: 200,
     json: async () => enMessages,
   }));
   globalThis.requestAnimationFrame = (callback) => callback();
+  // Real strings, not key names: these tests assert the copy the user reads.
+  await initI18n("en");
 });
 
 describe("tabbed sidebar mode", () => {
@@ -226,13 +229,15 @@ describe("tabs mode project rows carry real project facts (A3)", () => {
     const { container, sidebar } = twoProjects({ onTabProjectEnter });
     sidebar.render();
     const header = container.querySelector(".workspace-header");
-    expect(header.classList.contains("collapsed")).toBe(false);
+    // No open tab in this project: the folder reads closed …
+    expect(header.classList.contains("collapsed")).toBe(true);
     header.click();
     expect(onTabProjectEnter).toHaveBeenCalledWith(
       expect.objectContaining({ workspaceId: "ws-alpha" }),
     );
     const after = container.querySelector(".workspace-header");
-    expect(after.classList.contains("collapsed")).toBe(false);
+    // … and clicking is an entry, never a fold: the icon and the row stay put.
+    expect(after.classList.contains("collapsed")).toBe(true);
     expect(after.getAttribute("aria-expanded")).toBeNull();
     expect(after.querySelector(".folder-open-icon")).not.toBeNull();
     // The row is no longer a disclosure: its history region stays closed.
@@ -240,5 +245,173 @@ describe("tabs mode project rows carry real project facts (A3)", () => {
       true,
     );
     expect(sidebar.tabsMode).toBe(true);
+  });
+
+  test("the folder icon follows the project's open tab count, pinned rows included", () => {
+    const { container, sidebar } = twoProjects();
+    sidebar.setTabsProjectMeta({ counts: { "ws-alpha": 2, "ws-beta": 0 } });
+    const headers = () => [...container.querySelectorAll(".workspace-header")];
+    expect(headers()[0].classList.contains("collapsed")).toBe(false);
+    expect(headers()[0].querySelector(".folder-open-icon")).not.toBeNull();
+    expect(headers()[1].classList.contains("collapsed")).toBe(true);
+    expect(headers()[1].querySelector(".folder-closed-icon")).not.toBeNull();
+    // Both rows are entry actions either way.
+    expect(headers()[1].getAttribute("aria-expanded")).toBeNull();
+  });
+
+  test("with the search box gone the toolbar buttons sit against the right edge", () => {
+    const css = readFileSync(join(process.cwd(), "public/style.css"), "utf8");
+    const rule = css.match(/body\.chat-interface-tabs\s+\.sidebar-actions\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(rule).toContain("margin-left: auto");
+  });
+
+  test("the tabs toolbar is the same element the classic sidebar uses", () => {
+    // Guards the selector above: a markup rename would silently unalign it.
+    const html = readFileSync(join(process.cwd(), "public/index.html"), "utf8");
+    expect(html).toContain('class="sidebar-actions"');
+  });
+});
+
+describe("tabbed project row affordances (Dr. Lin 2026-11-30)", () => {
+  function twoProjects(options = {}) {
+    const result = setup({ tabsMode: true, ...options });
+    result.sidebar.projects = [
+      project({ path: "/work/alpha", workspaceId: "ws-alpha" }),
+      project({ path: "/work/beta", workspaceId: "ws-beta", dirName: "--work-beta--" }),
+    ];
+    return result;
+  }
+
+  test("the new-session button names the session and reads the project path", () => {
+    const { container, sidebar } = twoProjects();
+    sidebar.render();
+    const button = container.querySelector(".workspace-new-chat-btn");
+    expect(button.title).toBe("New session in alpha");
+    expect(button.getAttribute("aria-label")).toBe("New session in alpha");
+  });
+
+  test("classic mode keeps the new-chat wording", () => {
+    const { container, sidebar } = setup();
+    sidebar.render();
+    const button = container.querySelector(".workspace-new-chat-btn");
+    expect(button.title).toBe("New chat in alpha");
+  });
+
+  test("hovering a project names it and shows its full directory", () => {
+    const { container, sidebar } = twoProjects();
+    sidebar.render();
+    const name = container.querySelector(".workspace-name");
+    expect(name.title).toBe("alpha\n/work/alpha");
+  });
+
+  test("classic rows keep the path-only tooltip", () => {
+    const { container, sidebar } = setup();
+    sidebar.projects = [project({ path: "/work/alpha", workspaceId: "ws-alpha" })];
+    sidebar.render();
+    expect(container.querySelector(".workspace-name").title).toBe("/work/alpha");
+  });
+
+  test("the project menu offers closing the project and no batch session delete", () => {
+    const { sidebar, container } = twoProjects();
+    sidebar.projects[0].registryId = "w-alpha";
+    sidebar._registryPins = [];
+    sidebar.render();
+    sidebar.showWorkspaceContextMenu(
+      { preventDefault() {}, clientX: 0, clientY: 0 },
+      sidebar.projects[0],
+    );
+    const labels = [...container.ownerDocument.querySelectorAll(".context-menu-item")].map((node) =>
+      node.textContent.trim(),
+    );
+    expect(labels).toContain("Close project");
+    expect(labels).not.toContain("Delete all main sessions");
+    sidebar.closeContextMenu();
+  });
+
+  test("each menu entry appears exactly once (no duplicated remove-from-list)", () => {
+    // A second, identical registry block used to be appended after the project
+    // close entry, so the user saw "Remove from list" twice in both modes.
+    for (const tabsMode of [true, false]) {
+      const { sidebar, container } = setup({ tabsMode });
+      sidebar.projects = [{ ...project({ path: "/work/alpha", workspaceId: "ws-alpha" }) }];
+      sidebar.projects[0].registryId = "w-alpha";
+      sidebar._registryPins = [];
+      sidebar.render();
+      sidebar.showWorkspaceContextMenu(
+        { preventDefault() {}, clientX: 0, clientY: 0 },
+        sidebar.projects[0],
+      );
+      const labels = [...container.ownerDocument.querySelectorAll(".context-menu-item")].map(
+        (node) => node.textContent.trim(),
+      );
+      expect(labels.filter((label) => label === "Remove from list")).toHaveLength(1);
+      expect(new Set(labels).size).toBe(labels.length);
+      sidebar.closeContextMenu();
+    }
+  });
+
+  test("classic mode keeps the batch session delete and no project close", () => {
+    const { sidebar, container } = setup();
+    sidebar.projects = [{ ...project({ registryId: "w-alpha" }) }];
+    sidebar.render();
+    sidebar.showWorkspaceContextMenu(
+      { preventDefault() {}, clientX: 0, clientY: 0 },
+      sidebar.projects[0],
+    );
+    const labels = [...container.ownerDocument.querySelectorAll(".context-menu-item")].map((node) =>
+      node.textContent.trim(),
+    );
+    expect(labels).toContain("Delete all main sessions");
+    expect(labels).not.toContain("Close project");
+    sidebar.closeContextMenu();
+  });
+});
+
+describe("closing a project (Dr. Lin 2026-11-30)", () => {
+  function closeSetup(options = {}) {
+    const result = setup({
+      tabsMode: true,
+      ...options,
+    });
+    result.transport.projectClose = vi.fn(async () => ({ closed: true }));
+    result.sidebar.projects = [{ ...project({ registryId: "w-alpha" }), pinned: false }];
+    return result;
+  }
+
+  test("cancelling the confirm writes nothing and leaves the row", async () => {
+    const onProjectClosed = vi.fn();
+    const { sidebar, transport } = closeSetup({ onProjectClosed });
+    const closing = sidebar.closeProject(sidebar.projects[0]);
+    document.querySelector(".sidebar-confirm-no").click();
+    await closing;
+    expect(transport.projectClose).not.toHaveBeenCalled();
+    expect(onProjectClosed).not.toHaveBeenCalled();
+  });
+
+  test("confirming closes the project and hands the window back to the shell", async () => {
+    const onProjectClosed = vi.fn();
+    const { sidebar, transport } = closeSetup({ onProjectClosed });
+    const closing = sidebar.closeProject(sidebar.projects[0]);
+    document.querySelector(".sidebar-confirm-yes").click();
+    await closing;
+    expect(transport.projectClose).toHaveBeenCalledWith("w-alpha");
+    expect(onProjectClosed).toHaveBeenCalledWith(
+      expect.objectContaining({ registryId: "w-alpha" }),
+    );
+  });
+
+  test("a refused close reports the reason and never claims the project went away", async () => {
+    const onProjectClosed = vi.fn();
+    const onSessionNotice = vi.fn();
+    const { sidebar, transport } = closeSetup({ onProjectClosed, onSessionNotice });
+    transport.projectClose.mockRejectedValueOnce(
+      new Error("project_close_incomplete: agent-1: teardown incomplete"),
+    );
+    const closing = sidebar.closeProject(sidebar.projects[0]);
+    document.querySelector(".sidebar-confirm-yes").click();
+    await closing;
+    expect(onProjectClosed).not.toHaveBeenCalled();
+    const notice = onSessionNotice.mock.calls.at(-1)?.[0] ?? "";
+    expect(notice).toContain("teardown incomplete");
   });
 });

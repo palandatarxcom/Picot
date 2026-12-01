@@ -207,7 +207,11 @@ export function buildSidebarWorkspaceGroup({
   nameEl.className = "project-name workspace-name";
   nameEl.textContent = folderName;
   if (workspacePath) {
-    nameEl.title = displayNativePath(workspacePath);
+    // Tabbed rows name the project AND its full directory on hover: the row
+    // itself only has space for the name and a shortened path.
+    nameEl.title = entryOnly
+      ? `${folderName}\n${displayNativePath(workspacePath)}`
+      : displayNativePath(workspacePath);
   }
   // Tabbed rows carry the project's real directory and Git status under the
   // name; the classic row keeps its single-line header untouched.
@@ -311,6 +315,10 @@ export function buildSidebarWorkspaceGroup({
     header.setAttribute("role", "button");
     header.tabIndex = 0;
     if (current) header.setAttribute("aria-current", "page");
+    // The folder icon reads the project's open tab set: a project with no open
+    // tab shows the closed folder, one with tabs the open one. The row still
+    // never folds (collapsed is used for the icon only).
+    header.classList.toggle("collapsed", sessionCount === 0);
     const enter = () => onToggle?.(true);
     header.addEventListener("click", (event) => {
       if (event.target.closest("button")) return;

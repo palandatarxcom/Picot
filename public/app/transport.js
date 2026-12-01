@@ -264,6 +264,13 @@ export class WsTransport {
   stopWorkspace(workspaceId) {
     return this._control("workspace_close", { workspaceId });
   }
+  // Tabbed interface: close a project as a whole — stop everything it holds
+  // open (agent sessions and Side Chats), clear its tab record and drop its
+  // registry row. Session files are kept. `workspace.remove` stays
+  // list-removal-only and `workspace_close` stays runtime-stop-only.
+  projectClose(workspaceId) {
+    return this._control("project_close", { workspaceId });
+  }
 
   setWorkspacePinned(workspaceId, pinned) {
     return this._control("workspace.pin", { workspaceId, pinned });

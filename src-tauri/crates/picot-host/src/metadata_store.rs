@@ -669,6 +669,59 @@ impl MetadataStore {
         Ok(deleted > 0)
     }
 
+    /// Close a project: drop its open-tab record, the "last workspace" pointer
+    /// while it still names this project, and the registry row — all in ONE
+    /// SQLite transaction, so a half-closed project can never be observed (the
+    /// list row gone while its tab record revives on the next write, or the
+    /// reverse). Returns whether the registry row existed. Session files,
+    /// directories and other projects' records are untouched.
+    pub fn close_project_records(&mut self, workspace_id: &str) -> Result<bool, String> {
+        let tab_key = format!("ui.sessionTabs.project.{workspace_id}");
+        let last_key = "ui.sessionTabs.lastWorkspace";
+        let transaction = self
+            .connection
+            .transaction()
+            .map_err(|error| format!("Cannot open Picot project close transaction: {error}"))?;
+        transaction
+            .execute("DELETE FROM preferences WHERE key = ?1", [&tab_key])
+            .map_err(|error| format!("Cannot clear Picot tab record: {error}"))?;
+        // Only the pointer that still names THIS project goes: another
+        // project's recovery position is not this close's to drop.
+        let last_json: Option<String> = transaction
+            .query_row(
+                "SELECT value_json FROM preferences WHERE key = ?1",
+                [last_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| format!("Cannot read Picot preference: {error}"))?;
+        let last_names_this_project = last_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+            .and_then(|value| {
+                value
+                    .get("workspaceId")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|id| id == workspace_id)
+            })
+            .unwrap_or(false);
+        if last_names_this_project {
+            transaction
+                .execute("DELETE FROM preferences WHERE key = ?1", [last_key])
+                .map_err(|error| format!("Cannot clear Picot last-workspace pointer: {error}"))?;
+        }
+        let deleted = transaction
+            .execute(
+                "DELETE FROM workspaces WHERE workspace_id = ?1",
+                [workspace_id],
+            )
+            .map_err(|error| format!("Cannot remove Picot workspace row: {error}"))?;
+        transaction
+            .commit()
+            .map_err(|error| format!("Cannot commit Picot project close: {error}"))?;
+        Ok(deleted > 0)
+    }
+
     /// Update the pinned flag. Unknown ids yield `Ok(None)`; callers surface
     /// a stable not-found error rather than creating phantom rows.
     pub fn set_workspace_pinned(
@@ -2415,5 +2468,91 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(foreign, 1, "reset must not touch unknown tables");
+    }
+
+    #[test]
+    fn close_project_records_clears_tabs_and_row_and_spares_other_projects() {
+        let (_guard, mut store) = fresh_store("close-project.sqlite3");
+        let alpha_dir = temp_dir().join("alpha");
+        fs::create_dir_all(&alpha_dir).unwrap();
+        let beta_dir = temp_dir().join("beta");
+        fs::create_dir_all(&beta_dir).unwrap();
+        let (alpha, _) = store.add_workspace(&alpha_dir).unwrap();
+        let (beta, _) = store.add_workspace(&beta_dir).unwrap();
+        let alpha_id = alpha.workspace_id;
+        let beta_id = beta.workspace_id;
+        store
+            .pref_set(
+                &format!("ui.sessionTabs.project.{alpha_id}"),
+                &serde_json::json!({
+                    "revision": 2,
+                    "tabs": [{"sessionId": "a-1", "sessionFile": "/sessions/a.jsonl"}],
+                    "activeSessionId": "a-1",
+                }),
+            )
+            .unwrap();
+        let beta_tabs = serde_json::json!({
+            "revision": 3,
+            "tabs": [{"sessionId": "b-1"}],
+            "activeSessionId": "b-1",
+        });
+        store
+            .pref_set(&format!("ui.sessionTabs.project.{beta_id}"), &beta_tabs)
+            .unwrap();
+        // The pointer names ANOTHER project: closing alpha must leave it alone.
+        store
+            .pref_set(
+                "ui.sessionTabs.lastWorkspace",
+                &serde_json::json!({"workspaceId": beta_id}),
+            )
+            .unwrap();
+
+        assert!(store.close_project_records(&alpha_id).unwrap());
+
+        assert!(store.get_workspace(&alpha_id).unwrap().is_none());
+        assert!(store.get_workspace(&beta_id).unwrap().is_some());
+        assert!(store
+            .pref_get(&format!("ui.sessionTabs.project.{alpha_id}"))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store
+                .pref_get(&format!("ui.sessionTabs.project.{beta_id}"))
+                .unwrap()
+                .unwrap(),
+            beta_tabs
+        );
+        assert_eq!(
+            store
+                .pref_get("ui.sessionTabs.lastWorkspace")
+                .unwrap()
+                .unwrap(),
+            serde_json::json!({"workspaceId": beta_id})
+        );
+    }
+
+    #[test]
+    fn close_project_records_drops_the_pointer_that_names_the_closed_project() {
+        let (_guard, mut store) = fresh_store("close-project-pointer.sqlite3");
+        let dir = temp_dir().join("only");
+        fs::create_dir_all(&dir).unwrap();
+        let (row, _) = store.add_workspace(&dir).unwrap();
+        let workspace_id = row.workspace_id;
+        store
+            .pref_set(
+                "ui.sessionTabs.lastWorkspace",
+                &serde_json::json!({"workspaceId": workspace_id}),
+            )
+            .unwrap();
+
+        assert!(store.close_project_records(&workspace_id).unwrap());
+
+        assert!(store
+            .pref_get("ui.sessionTabs.lastWorkspace")
+            .unwrap()
+            .is_none());
+        // A second close finds nothing: the end state is the same either way,
+        // which is why the host reports it as closed rather than as a failure.
+        assert!(!store.close_project_records(&workspace_id).unwrap());
     }
 }

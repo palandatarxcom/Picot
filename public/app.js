@@ -871,6 +871,11 @@ const sidebar = new SessionSidebar(
     // omitting onWorkspaceFocus — _workspaceFocusEnabled() then yields false.
     // Focus machinery (enterFocus/WorkspaceFocusSidebar/URL param) stays.
     // To re-enable, restore: onWorkspaceFocus: (project) => enterFocus(project),
+    // A project closed from this or another window: this window leaves it for
+    // landing instead of keeping a project the host no longer lists.
+    onProjectClosed: () => {
+      void leaveClosedTabsProject();
+    },
     isCurrentWorkspace: (project) => project?.path === getCurrentWorkspacePath(),
     onSessionNotice: (message) => {
       if (typeof messageRenderer?.renderSystemMessage === "function") {
@@ -886,6 +891,7 @@ const sidebar = new SessionSidebar(
     // Tabbed interface: entering a project restores its tab set in place.
     onTabProjectEnter: (workspace) => {
       if (!sessionTabsUi) return;
+      tabsProjectRegistryId = canonicalWorkspaceId(workspace) || tabsProjectRegistryId;
       // Entering a project is async; Open (and anything else reading the current
       // project) must wait for it, or a click during the switch queries the
       // project we are leaving.
@@ -5775,6 +5781,11 @@ refreshSessionsBtn.addEventListener("click", () => {
     .refresh()
     .then(() => {
       if (isMirrorMode) updateMirrorLiveIndicator();
+      // Tabbed sidebar: the current project's row carries its real Git line, so
+      // a data refresh must ask the host again. Re-rendering whatever snapshot
+      // was left in memory made the line vanish after a refresh without ever
+      // reading the repository (Dr. Lin field report 2026-11-30).
+      if (sidebar.tabsMode) void gitPanel.refresh();
     })
     .catch((error) => {
       console.error("[Sessions] refresh failed:", error);
@@ -8086,7 +8097,7 @@ wsClient.addEventListener("registryChanged", () => {
   // the launch is still in flight — swallowing it there hides a re-added
   // workspace's history rows until some later refresh. The extra refresh is
   // idempotent; the sidebar's own state preserves expansion and scroll.
-  void sidebar.refresh();
+  void sidebar.refresh().then(() => leaveClosedTabsProject());
 });
 
 wsClient.addEventListener("hostCapabilities", () => {
@@ -8205,6 +8216,53 @@ async function surfaceRestoreNotice(target, sessionFile) {
  * The empty-project entry needs a Registered owner context so New/Open target
  * that project; it must not fabricate a placeholder session or spawn a child.
  */
+/**
+ * The project this tabbed window has open. A project can be closed from any
+ * window, so the id is kept here and re-checked against the host's registry
+ * whenever the registry changes: a window whose project is gone returns to
+ * landing instead of showing a project that cannot be reached again.
+ */
+let tabsProjectRegistryId = null;
+
+/** Leave the current project for landing (same host origin: already allowed). */
+function navigateToLanding() {
+  try {
+    const url = new URL("/", window.location.origin);
+    const hostParam = new URLSearchParams(window.location.search).get(HOST_PARAM);
+    if (hostParam) url.searchParams.set(HOST_PARAM, hostParam);
+    if (mobileClientMode) url.searchParams.set("mobile", "1");
+    window.location.assign(url.toString());
+  } catch (error) {
+    console.warn("[tabs] landing navigation failed:", error);
+  }
+}
+
+/**
+ * After a registry change, leave the project when the host no longer lists it.
+ * The host answer is the authority: a failed list read leaves the window where
+ * it is (an unreadable registry is not proof that the project was closed).
+ */
+async function leaveClosedTabsProject() {
+  if (!tabsProjectRegistryId || !sidebar.tabsMode) return;
+  let rows;
+  try {
+    rows = (await transport.listWorkspaces())?.workspaces;
+  } catch (error) {
+    console.warn("[tabs] registry read failed; staying in the project:", error);
+    return;
+  }
+  if (!Array.isArray(rows)) return;
+  const stillListed = rows.some((row) => String(row?.workspaceId) === tabsProjectRegistryId);
+  if (stillListed) return;
+  tabsProjectRegistryId = null;
+  sessionTabs?.forget?.(null);
+  tabsEmptyState = true;
+  sessionTabsUi?.render();
+  clearConversationRenderers();
+  updateUI();
+  navigateToLanding();
+}
+
 async function bindWorkspaceWithoutRuntime(workspace) {
   if (!workspace?.path || typeof transport?.prepareWorkspaceTarget !== "function") return false;
   try {
@@ -8422,6 +8480,7 @@ async function initSessionTabs() {
   const routeProject = await resolveTabsProject(null);
   const project = routeProject || (await resolveTabsProject(await store.loadLastWorkspaceId()));
   if (!project) return;
+  tabsProjectRegistryId = canonicalWorkspaceId(project) || null;
 
   document.body.classList.add("chat-interface-tabs");
   sidebar.setTabsMode(true);

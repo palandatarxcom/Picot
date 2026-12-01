@@ -1750,12 +1750,16 @@ html.macos-overlay .sidebar-header {
   background: var(--success);
 }
 
+/* Dr. Lin 2026-11-30 (revised): the dot tracks the AGENT, not the reading state
+   — green while the agent runs (same green as a live mirror), blue once it has
+   finished and the result is waiting to be read. A row can be both, so the
+   running rule comes last and wins. */
 .session-item.unread .session-title::before {
-  background: var(--success, #34d399);
+  background: #3b82f6;
 }
 
 .session-item.streaming .session-title::before {
-  background: #3b82f6;
+  background: var(--success, #34d399);
 }
 
 .session-item.failed .session-title::before {
@@ -12295,6 +12299,11 @@ button.skills-group-status:disabled {
 body.chat-interface-tabs .sidebar-search-wrap {
   display: none;
 }
+/* With the search box gone the toolbar has nothing to its left, so the three
+   buttons sit against the right edge instead of drifting to the middle. */
+body.chat-interface-tabs .sidebar-actions {
+  margin-left: auto;
+}
 
 /* P2/A3: a tabbed project row shows its directory (and, for the current
    project only, the real Git line) under the name, and marks the project the
@@ -12392,17 +12401,17 @@ body.chat-interface-tabs .sidebar-search-wrap {
   border-radius: var(--radius-pill);
   background: transparent;
 }
-/* Same semantics as the classic session rows (Dr. Lin 2026-11-30): a running
-   session is blue, a finished-but-unseen one is green, a final failure is red,
-   a request waiting for the user is yellow. Starting, idle and unknown run
-   times paint nothing at all, and selection never colours a light — only the
-   tab background. */
+/* Same semantics as the classic session rows (Dr. Lin 2026-11-30, revised): a
+   running session is green, a finished-but-unseen one is blue, a final failure
+   is red, a request waiting for the user is yellow. Starting, idle and unknown
+   run times paint nothing but the active tab's still ring, and selection never
+   colours a light — only the tab background. */
 .chat-tab-status[data-state="working"] {
-  background: #3b82f6;
+  background: var(--success, #34d399);
   animation: pulse 2s infinite;
 }
 .chat-tab-status[data-state="unread"] {
-  background: var(--success, #34d399);
+  background: #3b82f6;
   animation: pulse 2s infinite;
 }
 .chat-tab-status[data-state="failed"] {
@@ -12412,6 +12421,13 @@ body.chat-interface-tabs .sidebar-search-wrap {
 .chat-tab-status[data-state="waiting"] {
   background: var(--warning, #fbbf24);
   animation: pulse 2s infinite;
+}
+/* The active tab is the session the user is looking at: while its runtime is
+   idle it carries the same ring the turn status uses for a running agent, held
+   still. Inactive idle tabs stay unlit, so the mark means "you are here". */
+.chat-tab-item.active .chat-tab-status[data-state="idle"] {
+  border: 2px solid var(--border);
+  border-top-color: var(--accent);
 }
 .chat-tab-close {
   position: absolute;
@@ -12455,7 +12471,6 @@ body.chat-interface-tabs .sidebar-search-wrap {
   margin-left: auto;
 }
 .chat-tab-action,
-.tabs-open-more,
 .tabs-open-retry {
   padding: var(--space-1) var(--space-2);
   border: 1px solid var(--border);
@@ -12467,10 +12482,31 @@ body.chat-interface-tabs .sidebar-search-wrap {
   white-space: nowrap;
 }
 .chat-tab-action:hover,
-.tabs-open-more:hover,
 .tabs-open-retry:hover {
   color: var(--text-primary);
   border-color: var(--border-hover);
+}
+/* "Load more" is a quiet text link under the list, centred, with no border
+   box and no underline. It stays a real <button>, so Enter/Space and the
+   focus ring keep working. */
+.tabs-open-more {
+  align-self: center;
+  padding: var(--space-1) var(--space-2);
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  text-decoration: none;
+  cursor: pointer;
+}
+.tabs-open-more:hover {
+  color: var(--text-primary);
+  text-decoration: none;
+}
+.tabs-open-more:focus-visible {
+  outline: none;
+  border-radius: var(--radius-xs);
+  box-shadow: 0 0 0 3px var(--accent-glow);
 }
 .chat-tabs-empty {
   display: flex;

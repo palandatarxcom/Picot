@@ -1,5 +1,7 @@
 // ABOUTME: Pins the Open-session dialog: current project minus open tabs, title search,
 // ABOUTME: load more past the old 30-result cap, and its modal rename / permanent delete.
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { manageModalDialog } from "../settings/skills-modal.js";
 import { formatSessionTime } from "../sidebar/build-session-item.js";
@@ -196,6 +198,29 @@ describe("open session dialog", () => {
     await Promise.resolve();
     expect(rows()).toHaveLength(45);
     expect(document.querySelector(".tabs-open-more")).toBeNull();
+  });
+
+  test("load more stays a real button, styled as a centred text link", async () => {
+    const sessions = Array.from({ length: 25 }, (_, index) =>
+      session(index, { name: `S${index}` }),
+    );
+    await openDialog({ sessions });
+    const more = document.querySelector(".tabs-open-more");
+    // A button keeps Enter/Space and the focus ring; a link-styled span would
+    // lose the keyboard path Dr. Lin asked to preserve.
+    expect(more.tagName).toBe("BUTTON");
+    expect(more.type).toBe("button");
+    // Keyboard activation is the native click, so it pages exactly like a click.
+    expect(rows()).toHaveLength(OPEN_PAGE_SIZE);
+    more.click();
+    await Promise.resolve();
+    expect(rows()).toHaveLength(25);
+    expect(document.querySelector(".tabs-open-more")).toBeNull();
+    const css = readFileSync(join(process.cwd(), "public/style.css"), "utf8");
+    const rule = css.match(/\.tabs-open-more\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(rule).toContain("align-self: center");
+    expect(rule).toContain("text-decoration: none");
+    expect(rule).toContain("border: none");
   });
 
   test("choosing a row opens it", async () => {

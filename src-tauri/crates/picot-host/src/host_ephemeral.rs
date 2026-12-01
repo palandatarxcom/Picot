@@ -923,6 +923,27 @@ impl EphemeralHub {
         self.publish_bootstrap(owner, workspace_generation);
     }
 
+    /// Every runtime of one workspace is already dead (its project was closed
+    /// and the caller proved the teardown): release the hub and registry
+    /// resources of each. Left behind, a dead Side Chat stays addressable on the
+    /// wire and keeps the owner's quota slot, so the next Side Chat is refused.
+    pub fn forget_workspace(&self, workspace_id: &str) {
+        let dead = self
+            .targets
+            .lock()
+            .map(|targets| {
+                targets
+                    .values()
+                    .filter(|entry| entry.target.workspace_id == workspace_id)
+                    .map(|entry| entry.target.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for target in dead {
+            self.crash_cleanup(&target);
+        }
+    }
+
     fn target_of(&self, instance_id: &str) -> Option<RuntimeTargetEntry> {
         self.targets
             .lock()
@@ -1349,6 +1370,29 @@ mod admission_tests {
             .unwrap()
             .insert(instance_id.to_string(), EphemeralRenderState::new());
         hub
+    }
+
+    #[test]
+    fn forget_workspace_releases_only_the_closed_projects_records() {
+        let hub = hub_with_target("owner-a", "inst-closed", 2);
+        // A Side Chat of ANOTHER project must stay addressable: closing one
+        // project is not a global close-all of ephemeral chats.
+        hub.install_test_target(RuntimeTarget::with_owner(
+            "workspace-b",
+            "ephemeral-other",
+            "inst-other",
+            "owner-a",
+            2,
+        ));
+
+        hub.forget_workspace("workspace-a");
+
+        assert!(hub.target_of("inst-closed").is_none());
+        assert!(
+            hub.states.lock().unwrap().get("inst-closed").is_none(),
+            "render state of the closed project's instance must go too"
+        );
+        assert!(hub.target_of("inst-other").is_some());
     }
 
     #[tokio::test]

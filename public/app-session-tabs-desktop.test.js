@@ -27,7 +27,11 @@ const harness = {
   // Registry rows the sidebar lists, and the per-project tab documents the
   // daemon would return for `preference.list`.
   workspaces: [{ workspaceId: W1_ID, canonicalPath: W1, displayName: "w1", pinned: false }],
+  targetCwd: W1,
   projectDocs: {},
+  // The Git status answer the host pushes for the probed workspace (null = not
+  // a repository / never probed).
+  gitStatus: null,
 };
 
 /** Desktop IPC: only the two daemon ops the tab shell calls are real here. */
@@ -214,12 +218,40 @@ class FakeWebSocket extends EventTarget {
             targetWorkspaceId: W1_ID,
             targetSessionId: sessionId,
             targetInstanceId: `inst-${sessionId}`,
-            targetCwd: W1,
+            targetCwd: harness.targetCwd,
           });
           return;
         }
         case "workspace_transition_commit":
           respond({ workspaceGeneration: 9 });
+          return;
+        case "git_status":
+          if (!harness.gitStatus) {
+            this.reply({
+              type: "git_command_failed",
+              requestId: envelope.requestId,
+              workspaceGeneration: envelope.workspaceGeneration,
+              error: "not a git repository",
+            });
+            return;
+          }
+          // The host pushes the status as its own frame; it is not correlated
+          // with a host_response.
+          this.reply({
+            type: "git_status",
+            workspaceGeneration: envelope.workspaceGeneration,
+            snapshot: {
+              snapshotId: "snap-1",
+              branch: harness.gitStatus.branch,
+              counts: {
+                staged: 0,
+                changes: harness.gitStatus.changes,
+                untracked: 0,
+                conflicted: 0,
+              },
+              entries: [],
+            },
+          });
           return;
         default:
           respond({});
@@ -323,7 +355,14 @@ beforeEach(async () => {
     if (url === "/locales/en.json") return new Response(JSON.stringify(enMessages));
     if (url.startsWith("/v2/bootstrap")) {
       return new Response(
-        JSON.stringify({ workspaceId: W1_ID, sessionId: "s1", instanceId: "inst-current" }),
+        JSON.stringify({
+          workspaceId: W1_ID,
+          sessionId: "s1",
+          instanceId: "inst-current",
+          // The real bootstrap answers with the owner's workspace generation;
+          // without it the Git command gate stays closed and no status is sent.
+          workspaceGeneration: 9,
+        }),
       );
     }
     return new Response(JSON.stringify({}), { status: 404 });
@@ -650,4 +689,66 @@ test("a background request for the user is yellow until the tab is opened", asyn
   // Opening the tab is the same act as reading it: the light clears.
   document.querySelector('.chat-tab-item[data-session-id="s2"] .chat-tab').click();
   await vi.waitFor(() => expect(dotState("s2")).not.toBe("waiting"), { timeout: 3000 });
+});
+
+// Field defect (Dr. Lin 2026-11-30): clicking the sidebar refresh button made
+// the CURRENT project's Git line disappear. The refresh is a sidebar data
+// reload, not a workspace switch: it must neither drop the live Git snapshot
+// nor stop matching the row against the foreground project.
+test("refreshing the sidebar keeps the current project's Git line", async () => {
+  harness.gitStatus = { branch: "main", changes: 1 };
+  await import("./app.js?tabs-desktop-refresh-git");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+
+  const gitLine = () => document.querySelector(".workspace-git")?.textContent ?? null;
+  const gitRequests = () => socket.sent.filter((frame) => frame.operation === "git_status").length;
+  await vi.waitFor(() => expect(gitLine()).toBe("main · 1 changed"), { timeout: 3000 });
+  const probedAtBoot = gitRequests();
+
+  document.getElementById("refresh-sessions-btn").click();
+  const button = document.getElementById("refresh-sessions-btn");
+  await vi.waitFor(() => expect(button.disabled).toBe(false), { timeout: 3000 });
+
+  // The row's Git line is authoritative data: the refresh asks the host again
+  // instead of re-rendering whatever snapshot happened to be left in memory.
+  await vi.waitFor(() => expect(gitRequests()).toBeGreaterThan(probedAtBoot), { timeout: 3000 });
+  expect(gitLine()).toBe("main · 1 changed");
+});
+
+// A project can be closed from another window (Dr. Lin 2026-11-30: the close
+// covers every window's sessions of that project). A window whose project is
+// gone must leave it — the tab projection is dropped and the chat surface
+// cleared before the page returns to landing. The host's own registry answer
+// decides, never a guess. (The landing navigation itself is a page navigation
+// that jsdom refuses, so it is only observable in a real WebView.)
+test("a project closed elsewhere makes this window leave the project", async () => {
+  await import("./app.js?tabs-desktop-project-closed");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  // The other window's close already cleared the row on the host.
+  harness.workspaces = [];
+  socket.reply({ type: "registry_changed", reason: "removed" });
+  await vi.waitFor(
+    () => {
+      expect(document.querySelectorAll(".chat-tab-item")).toHaveLength(0);
+      expect(document.body.classList.contains("tabs-empty-project")).toBe(true);
+    },
+    { timeout: 3000 },
+  );
+});
+
+test("a registry change that still lists the project keeps the window in place", async () => {
+  await import("./app.js?tabs-desktop-project-still-listed");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  socket.reply({ type: "registry_changed", reason: "added" });
+  await vi.waitFor(() =>
+    expect(
+      socket.sent.filter((frame) => frame.operation === "workspace.list").length,
+    ).toBeGreaterThan(1),
+  );
+  // Same project, still listed: the window keeps its tabs and its surface.
+  expect(document.querySelectorAll(".chat-tab-item").length).toBeGreaterThan(0);
+  expect(document.body.classList.contains("tabs-empty-project")).toBe(false);
 });

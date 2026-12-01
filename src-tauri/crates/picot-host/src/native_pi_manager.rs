@@ -271,6 +271,15 @@ struct NativePiManagerInner {
     /// `coordinator` — no path acquires it while holding one of those, and
     /// `with_live_terminal_target` never holds two of them at once.
     admission: Mutex<()>,
+    /// Instances whose process tree teardown was NOT proven (kill or wait
+    /// failed). The runtime left `runtimes` before that, so a rescan can no
+    /// longer see it: retaining it here is what lets a retried stop re-attempt
+    /// the real teardown instead of reporting a project it never proved closed.
+    unproven_teardowns: Mutex<HashMap<String, ManagedRuntime>>,
+    /// Test seam: force the teardown of one instance to fail, so its retry
+    /// contract can be driven through the real `stop` path.
+    #[cfg(test)]
+    fail_teardown: Mutex<Option<String>>,
     /// Test barrier that runs after the stop tombstone and before process
     /// cleanup: the only window in which a runtime is closing *and* still
     /// registered, which is exactly the shape admission must reject.
@@ -619,6 +628,9 @@ impl NativePiManager {
                 pending_ui: Mutex::new(HashMap::new()),
                 closing: Mutex::new(HashMap::new()),
                 admission: Mutex::new(()),
+                unproven_teardowns: Mutex::new(HashMap::new()),
+                #[cfg(test)]
+                fail_teardown: Mutex::new(None),
                 #[cfg(test)]
                 stop_barrier: Mutex::new(None),
                 #[cfg(test)]
@@ -1733,6 +1745,21 @@ impl NativePiManager {
     }
 
     fn stop_under(&self, target: &RuntimeTarget, require_idle: bool) -> Result<(), String> {
+        // A previous stop could not prove this instance's process tree dead and
+        // retained it. Retry the REAL teardown: answering "already stopped"
+        // from the tombstone would turn an unproven kill into a clean close.
+        if let Some(mut retained) = self.take_unproven_teardown(target)? {
+            return match self.reap_process_tree(target, &mut retained) {
+                None => {
+                    self.release_session_file_claims(&target.instance_id);
+                    Ok(())
+                }
+                Some(error) => {
+                    self.retain_unproven_teardown(target, retained);
+                    Err(error)
+                }
+            };
+        }
         let was_working = self
             .state_of(target)
             .map(|state| state == RuntimeState::Working)
@@ -1818,43 +1845,7 @@ impl NativePiManager {
             .remove(&target.instance_id)
             .ok_or_else(|| "Native runtime instance is not running".to_string())?;
 
-        let mut cleanup_error = None;
-        if let Some(process) = &mut runtime.process {
-            let pid = process.pid();
-            let signalled = match process.kill() {
-                Ok(signalled) => signalled,
-                Err(error) => {
-                    cleanup_error = Some(error);
-                    false
-                }
-            };
-            if let Err(error) = process.wait() {
-                cleanup_error = Some(error);
-            }
-            // Keep the record unless the process group was signalled and
-            // reaping completed. A direct child may already be gone while a
-            // descendant remains alive; the next startup sweep needs this pid.
-            if signalled && cleanup_error.is_none() {
-                if let Some(pid) = pid {
-                    crate::child_supervision::forget_runtime(pid);
-                }
-            } else if let Some(pid) = pid {
-                log::warn!(
-                    "[picot-native] runtime process group {pid} cleanup incomplete; retaining registry entry"
-                );
-            }
-        }
-        self.record_cleanup(target, NativeCleanupStage::ProcessTreeTerminated);
-        self.record_cleanup(target, NativeCleanupStage::ProcessReaped);
-        if let Some((path, token)) = runtime.cleanup.temporary_directory.take() {
-            let root = canonical_temp_root();
-            if let Err(error) = cleanup_quick_chat_dir(&root, &path, &token) {
-                cleanup_error.get_or_insert(error);
-            }
-        }
-        // OAuth is unsupported by native runtime. The false capability is a
-        // fail-closed state; no token or generation cleanup is attempted.
-        self.record_cleanup(target, NativeCleanupStage::TemporaryResourcesCleaned);
+        let cleanup_error = self.reap_process_tree(target, &mut runtime);
         // Pending UI belongs to exact instance and is no longer addressable.
         self.inner
             .pending_ui
@@ -1918,9 +1909,123 @@ impl NativePiManager {
                     "[picot-native] teardown incomplete for {}: retaining session file claim",
                     target.instance_id
                 );
+                // Retain the runtime itself: the next stop must retry the real
+                // teardown, not read an empty registry as "nothing to stop".
+                self.retain_unproven_teardown(target, runtime);
                 Err(error)
             }
         }
+    }
+
+    /// Signal and reap one runtime's process tree, then release its temporary
+    /// directory. `Some(error)` means the tree is NOT proven dead.
+    fn reap_process_tree(
+        &self,
+        target: &RuntimeTarget,
+        runtime: &mut ManagedRuntime,
+    ) -> Option<String> {
+        #[cfg(test)]
+        if self
+            .inner
+            .fail_teardown
+            .lock()
+            .map(|failure| failure.as_deref() == Some(target.instance_id.as_str()))
+            .unwrap_or(false)
+        {
+            return Some("injected teardown failure".to_string());
+        }
+        let mut cleanup_error = None;
+        if let Some(process) = &mut runtime.process {
+            let pid = process.pid();
+            let signalled = match process.kill() {
+                Ok(signalled) => signalled,
+                Err(error) => {
+                    cleanup_error = Some(error);
+                    false
+                }
+            };
+            if let Err(error) = process.wait() {
+                cleanup_error = Some(error);
+            }
+            // Keep the record unless the process group was signalled and
+            // reaping completed. A direct child may already be gone while a
+            // descendant remains alive; the next startup sweep needs this pid.
+            if signalled && cleanup_error.is_none() {
+                if let Some(pid) = pid {
+                    crate::child_supervision::forget_runtime(pid);
+                }
+            } else if let Some(pid) = pid {
+                log::warn!(
+                    "[picot-native] runtime process group {pid} cleanup incomplete; retaining registry entry"
+                );
+            }
+        }
+        self.record_cleanup(target, NativeCleanupStage::ProcessTreeTerminated);
+        self.record_cleanup(target, NativeCleanupStage::ProcessReaped);
+        if let Some((path, token)) = runtime.cleanup.temporary_directory.take() {
+            let root = canonical_temp_root();
+            if let Err(error) = cleanup_quick_chat_dir(&root, &path, &token) {
+                cleanup_error.get_or_insert(error);
+            }
+        }
+        // OAuth is unsupported by native runtime. The false capability is a
+        // fail-closed state; no token or generation cleanup is attempted.
+        self.record_cleanup(target, NativeCleanupStage::TemporaryResourcesCleaned);
+        cleanup_error
+    }
+
+    /// Take back the retained runtime of exactly this identity, if a previous
+    /// stop left one unproven.
+    fn take_unproven_teardown(
+        &self,
+        target: &RuntimeTarget,
+    ) -> Result<Option<ManagedRuntime>, String> {
+        let mut unproven = self
+            .inner
+            .unproven_teardowns
+            .lock()
+            .map_err(|_| "Runtime teardown registry lock poisoned".to_string())?;
+        let matches = unproven
+            .get(&target.instance_id)
+            .and_then(|runtime| runtime.target.lock().ok().map(|stored| *stored == *target))
+            .unwrap_or(false);
+        Ok(if matches {
+            unproven.remove(&target.instance_id)
+        } else {
+            None
+        })
+    }
+
+    fn retain_unproven_teardown(&self, target: &RuntimeTarget, runtime: ManagedRuntime) {
+        match self.inner.unproven_teardowns.lock() {
+            Ok(mut unproven) => {
+                unproven.insert(target.instance_id.clone(), runtime);
+            }
+            Err(_) => log::warn!(
+                "[picot-native] teardown registry poisoned; cannot retain {} for retry",
+                target.instance_id
+            ),
+        }
+    }
+
+    /// Instances of one workspace whose teardown is still unproven.
+    fn unproven_targets(&self, workspace_id: &str) -> Result<Vec<RuntimeTarget>, String> {
+        let unproven = self
+            .inner
+            .unproven_teardowns
+            .lock()
+            .map_err(|_| "Runtime teardown registry lock poisoned".to_string())?;
+        let mut targets = Vec::new();
+        for runtime in unproven.values() {
+            let target = runtime
+                .target
+                .lock()
+                .map_err(|_| "Native runtime identity lock poisoned".to_string())?;
+            if target.workspace_id == workspace_id {
+                targets.push(target.clone());
+            }
+        }
+        Ok(targets)
     }
 
     /// Non-busy admission, evaluated with the admission already held. Only an
@@ -2050,6 +2155,12 @@ impl NativePiManager {
     fn set_stop_barrier(&self, barrier: Option<StopBarrier>) {
         if let Ok(mut slot) = self.inner.stop_barrier.lock() {
             *slot = barrier;
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn set_teardown_failure(&self, instance_id: Option<&str>) {
+        if let Ok(mut failure) = self.inner.fail_teardown.lock() {
+            *failure = instance_id.map(str::to_string);
         }
     }
     #[cfg(test)]
@@ -2501,21 +2612,90 @@ impl NativePiManager {
     }
 
     pub fn stop_workspace(&self, workspace_id: &str) {
-        let targets = self
-            .inner
-            .runtimes
-            .lock()
-            .map(|runtimes| {
-                runtimes
-                    .values()
-                    .filter_map(|runtime| runtime.target.lock().ok().map(|target| target.clone()))
-                    .filter(|target| target.workspace_id == workspace_id)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        // Best-effort lifecycle path (window destroy, navigation): an
+        // unreadable registry is reported, never mistaken for an empty one.
+        let targets = match self.workspace_targets(workspace_id) {
+            Ok(targets) => targets,
+            Err(error) => {
+                log::warn!("[picot-native] cannot list runtimes of {workspace_id}: {error}");
+                return;
+            }
+        };
         for target in targets {
             let _ = self.stop(&target);
         }
+    }
+
+    /// Stop every runtime of one project and prove it (Dr. Lin 2026-11-30):
+    /// each stop must report a complete teardown and the project must own no
+    /// runtime afterwards. `Err` lists every failure and carries no count — a
+    /// partially stopped project must never be reported as closed.
+    ///
+    /// Not a cross-window admission: a window that opens the project while this
+    /// runs is not serialized against it (Dr. Lin 2026-12-01 accepted that
+    /// limit), so this only guarantees what it inspected and stopped.
+    pub fn stop_workspace_verified(&self, workspace_id: &str) -> Result<usize, Vec<String>> {
+        let targets = self.workspace_targets(workspace_id).map_err(|e| vec![e])?;
+        let mut failures = Vec::new();
+        let mut stopped = 0;
+        for target in &targets {
+            match self.stop(target) {
+                Ok(()) => stopped += 1,
+                Err(error) => failures.push(format!("{}: {error}", target.instance_id)),
+            }
+        }
+        match self.workspace_targets(workspace_id) {
+            Ok(left) => failures.extend(
+                left.into_iter()
+                    .map(|target| format!("{}: still running", target.instance_id)),
+            ),
+            Err(error) => failures.push(error),
+        }
+        // Instances whose earlier teardown was never proven left the registry,
+        // so the scans above cannot see them: retry the real teardown here and
+        // report whatever is still unproven instead of a clean close.
+        let unproven = self.unproven_targets(workspace_id).map_err(|e| vec![e])?;
+        for target in &unproven {
+            match self.stop(target) {
+                Ok(()) => stopped += 1,
+                Err(error) => failures.push(format!("{}: {error}", target.instance_id)),
+            }
+        }
+        match self.unproven_targets(workspace_id) {
+            Ok(left) => failures.extend(
+                left.into_iter()
+                    .map(|target| format!("{}: teardown unproven", target.instance_id)),
+            ),
+            Err(error) => failures.push(error),
+        }
+        if failures.is_empty() {
+            Ok(stopped)
+        } else {
+            Err(failures)
+        }
+    }
+
+    /// Every live runtime of one workspace. An unreadable registry is an error:
+    /// `Ok(vec![])` would let a teardown claim a project it never inspected.
+    fn workspace_targets(&self, workspace_id: &str) -> Result<Vec<RuntimeTarget>, String> {
+        let runtimes = self
+            .inner
+            .runtimes
+            .lock()
+            .map_err(|_| "Native runtime registry lock poisoned".to_string())?;
+        let mut targets = Vec::new();
+        for runtime in runtimes.values() {
+            // A poisoned identity lock hides that runtime's workspace: treating
+            // it as "not this project's" would under-report the teardown.
+            let target = runtime
+                .target
+                .lock()
+                .map_err(|_| "Native runtime identity lock poisoned".to_string())?;
+            if target.workspace_id == workspace_id {
+                targets.push(target.clone());
+            }
+        }
+        Ok(targets)
     }
 
     pub fn stop_all(&self) {
@@ -5437,5 +5617,106 @@ mod tests {
             "the replacement entry must not inherit the previous session's file"
         );
         let _ = std::fs::remove_file(&old_file);
+    }
+
+    #[tokio::test]
+    async fn stop_workspace_verified_proves_every_runtime_of_the_project_is_gone() {
+        let manager = NativePiManager::in_memory(8);
+        // Two windows hold sessions in one project, one of them a Side Chat
+        // (same workspace id, ephemeral kind); another project must survive.
+        let sessions = [
+            RuntimeTarget::with_owner("workspace-a", "session-a", "instance-a", "owner-1", 0),
+            RuntimeTarget::with_owner("workspace-a", "session-b", "instance-b", "owner-2", 0),
+            RuntimeTarget::with_owner("workspace-a", "side-1", "instance-side", "owner-2", 0),
+            RuntimeTarget::with_owner("workspace-b", "session-c", "instance-c", "owner-1", 0),
+        ];
+        for target in &sessions {
+            manager.register_in_memory(target.clone()).unwrap();
+        }
+
+        let stopped = manager.stop_workspace_verified("workspace-a").unwrap();
+        assert_eq!(stopped, 3);
+        let running = manager
+            .running_targets()
+            .into_iter()
+            .map(|target| target.instance_id)
+            .collect::<Vec<_>>();
+        assert_eq!(running, vec!["instance-c".to_string()], "{running:?}");
+        // A retry after the records are gone finds nothing left to stop.
+        assert_eq!(manager.stop_workspace_verified("workspace-a").unwrap(), 0);
+        assert_eq!(manager.running_targets().len(), 1);
+    }
+
+    #[test]
+    fn stop_workspace_verified_is_a_clean_no_op_for_a_project_that_never_ran() {
+        let manager = NativePiManager::in_memory(4);
+        assert_eq!(
+            manager.stop_workspace_verified("workspace-idle").unwrap(),
+            0
+        );
+    }
+
+    /// A poisoned registry is UNKNOWN, not empty: a project close that cannot
+    /// read which runtimes it owns must fail, or the host deletes the project
+    /// record and reports success while an agent keeps running.
+    #[test]
+    fn a_poisoned_runtime_registry_makes_a_project_close_fail_closed() {
+        let manager = NativePiManager::in_memory(8);
+        let inner = manager.inner.clone();
+        let panicked = std::thread::spawn(move || {
+            let _guard = inner.runtimes.lock().unwrap();
+            panic!("teardown panicked while holding the runtime registry");
+        })
+        .join();
+        assert!(panicked.is_err(), "the registry lock is now poisoned");
+
+        let error = match manager.stop_workspace_verified("ws") {
+            Ok(stopped) => panic!(
+                "an unreadable registry must never look like an empty project: {stopped} stopped"
+            ),
+            Err(error) => error,
+        };
+        assert!(error.join("; ").contains("poison"), "{error:?}");
+    }
+
+    /// `stop` removes the runtime from the registry before it reaps the process
+    /// tree. When that reap fails, rescanning the registry finds nothing, so
+    /// the retried close used to report a clean teardown of a project whose
+    /// process may still be writing.
+    #[tokio::test]
+    async fn an_unproven_teardown_keeps_refusing_the_close_until_it_is_proven() {
+        let manager = NativePiManager::in_memory(4);
+        let target = RuntimeTarget::new("ws-unproven", "session-a", "instance-a");
+        let _fake = manager.register_in_memory(target.clone()).unwrap();
+        manager.set_teardown_failure(Some("instance-a"));
+
+        let first = match manager.stop_workspace_verified("ws-unproven") {
+            Ok(stopped) => {
+                panic!("a failed teardown must not report the project closed: {stopped} stopped")
+            }
+            Err(failures) => failures,
+        };
+        assert!(
+            first.join("; ").contains("injected teardown failure"),
+            "{first:?}"
+        );
+        // The instance left the registry, so only the retained runtime can
+        // answer for it: the retried close must retry and fail again.
+        let second = match manager.stop_workspace_verified("ws-unproven") {
+            Ok(stopped) => panic!(
+                "a retried close must not claim a teardown it never proved: {stopped} stopped"
+            ),
+            Err(failures) => failures,
+        };
+        assert!(
+            second.join("; ").contains("injected teardown failure"),
+            "{second:?}"
+        );
+
+        // Once the real teardown can complete, the retry proves it.
+        manager.set_teardown_failure(None);
+        assert_eq!(manager.stop_workspace_verified("ws-unproven").unwrap(), 1);
+        assert!(manager.inner.unproven_teardowns.lock().unwrap().is_empty());
+        assert!(manager.running_targets().is_empty());
     }
 }
