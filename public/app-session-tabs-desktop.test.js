@@ -403,7 +403,6 @@ test("closing an idle tab stops its exact runtime and drops the tab", async () =
     workspaceId: W1_ID,
     sessionId: "s2",
     instanceId: "inst-two",
-    requireIdle: true,
   });
   await vi.waitFor(() => {
     expect(document.querySelector('.chat-tab-item[data-session-id="s2"]')).toBeNull();

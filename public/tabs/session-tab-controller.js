@@ -1,5 +1,5 @@
 // ABOUTME: Coordinates one workspace's session tabs: persistence, activation, close.
-// ABOUTME: Close reuses the existing exact-runtime stop; idle and unknown states differ.
+// ABOUTME: Close stops the exact runtime and confirms interruption of active work.
 
 import { sessionTitle } from "./open-session-dialog.js";
 import { normalizeTabDoc } from "./session-tab-store.js";
@@ -23,6 +23,7 @@ export function createSessionTabController({
   runtimeTargetFor,
   occupancyFor = null,
   stopRuntime,
+  confirmStopWorking,
   listSessions,
   filesStatus = null,
   notify,
@@ -320,7 +321,7 @@ export function createSessionTabController({
      * Close one tab. Re-reads the authoritative runtime state first:
      * - no live runtime: only the record is removed;
      * - idle: the exact runtime is stopped, then the record is removed;
-     * - working: refused outright — a running task is not closable;
+     * - working: confirm before stopping the exact runtime;
      * - unknown (unreadable list, unprovable instance): refused.
      *
      * A shell without the exact-stop capability has no close path at all: this
@@ -363,10 +364,7 @@ export function createSessionTabController({
         }
         if (occupancy.present === true && occupancy.instanceId) {
           const approvedByOccupancy = runtimeStateFor(sessionId);
-          if (approvedByOccupancy === "working") {
-            notify("tabs.notice.busyNotClosable", { tone: "error" });
-            return view();
-          }
+          if (approvedByOccupancy === "working" && !(await confirmStopWorking())) return view();
           try {
             await stopRuntime({
               workspaceId: occupancy.workspaceId ?? current.workspaceId,
@@ -398,11 +396,8 @@ export function createSessionTabController({
         notify("tabs.notice.stateUnknown", { tone: "error" });
         return view();
       }
-      if (state === "working") {
-        notify("tabs.notice.busyNotClosable", { tone: "error" });
-        return view();
-      }
-      if (state === "idle") {
+      if (state === "working" && !(await confirmStopWorking())) return view();
+      if (state === "idle" || state === "working") {
         const target = runtimeTargetFor(sessionId);
         if (!target?.instanceId) {
           notify("tabs.notice.stateUnknown", { tone: "error" });

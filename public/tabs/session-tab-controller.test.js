@@ -24,6 +24,7 @@ function setup({ doc = null, runtime = {}, listResult = [], sessions } = {}) {
       runtime[sessionId] ? { instanceId: `i-${sessionId}` } : null,
     ),
     stopRuntime: vi.fn(async () => {}),
+    confirmStopWorking: vi.fn(async () => true),
     notify: vi.fn(),
     listSessions: vi.fn(async () => listResult),
     sessions: sessions ?? null,
@@ -176,16 +177,32 @@ describe("close", () => {
     expect(controller.view().activeSessionId).toBe("b");
   });
 
-  test("a working tab is not closable at all: no stop, tab stays, user told", async () => {
+  test("a confirmed working tab stops its runtime and closes", async () => {
     const { controller, deps } = setup({
       doc: { revision: 0, tabs: [{ sessionId: "a" }], activeSessionId: "a" },
       runtime: { a: "working" },
     });
     await controller.enterWorkspace({ workspaceId: "ws-1", cwd: "/w" });
     await controller.close("a");
+    expect(deps.confirmStopWorking).toHaveBeenCalled();
+    expect(deps.stopRuntime).toHaveBeenCalledWith({
+      workspaceId: "ws-1",
+      sessionId: "a",
+      instanceId: "i-a",
+    });
+    expect(activeIds(controller)).toEqual([]);
+  });
+
+  test("cancelling a working stop keeps the tab and runtime", async () => {
+    const { controller, deps } = setup({
+      doc: { revision: 0, tabs: [{ sessionId: "a" }], activeSessionId: "a" },
+      runtime: { a: "working" },
+    });
+    deps.confirmStopWorking.mockResolvedValueOnce(false);
+    await controller.enterWorkspace({ workspaceId: "ws-1", cwd: "/w" });
+    await controller.close("a");
     expect(deps.stopRuntime).not.toHaveBeenCalled();
     expect(activeIds(controller)).toEqual(["a"]);
-    expect(deps.notify).toHaveBeenCalledWith("tabs.notice.busyNotClosable", { tone: "error" });
   });
 
   test("an unreadable runtime list is unknown, so closing refuses instead of guessing", async () => {
@@ -544,6 +561,7 @@ describe("close reads authoritative occupancy (B7)", () => {
       runtimeStateFor: (sessionId) => runtime[sessionId] ?? null,
       runtimeTargetFor: () => null,
       stopRuntime: vi.fn(async () => {}),
+      confirmStopWorking: vi.fn(async () => true),
       listSessions: vi.fn(async () => []),
       notify: vi.fn(),
       occupancyFor: vi.fn(async () => occupancy),
@@ -594,15 +612,15 @@ describe("close reads authoritative occupancy (B7)", () => {
     expect(deps.notify).toHaveBeenCalledWith("tabs.notice.stateUnknown", { tone: "error" });
   });
 
-  test("a working runtime is refused by the occupancy path too", async () => {
+  test("a confirmed working runtime closes through the occupancy path", async () => {
     const { controller, deps } = withOccupancy(
       { present: true, workspaceId: "w1", sessionId: "a", instanceId: "i-1" },
       { a: "working" },
     );
     await controller.enterWorkspace({ workspaceId: "ws-1", cwd: "/w" });
     await controller.close("a");
-    expect(deps.stopRuntime).not.toHaveBeenCalled();
-    expect(controller.view().tabs).toHaveLength(1);
-    expect(deps.notify).toHaveBeenCalledWith("tabs.notice.busyNotClosable", { tone: "error" });
+    expect(deps.confirmStopWorking).toHaveBeenCalled();
+    expect(deps.stopRuntime).toHaveBeenCalled();
+    expect(controller.view().tabs).toHaveLength(0);
   });
 });

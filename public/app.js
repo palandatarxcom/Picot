@@ -8481,10 +8481,12 @@ async function initSessionTabs() {
       return instance.streaming ? "working" : "idle";
     },
     runtimeTargetFor: (sessionId) => tabsRuntimeInstance(sessionId, tabSessionFile(sessionId)),
-    // `requireIdle` makes the daemon itself refuse a `Working` runtime: the tab
-    // close contract is "never stop a running task", and a UI-only check left a
-    // window between reading `idle` and the stop landing.
-    stopRuntime: (args) => tauriDaemonTransport().stopAgent({ ...args, requireIdle: true }),
+    stopRuntime: (args) => tauriDaemonTransport().stopAgent(args),
+    confirmStopWorking: () =>
+      dialogHandler.showLocalConfirm({
+        title: t("settings.daemon.stopWorkingConfirmTitle"),
+        message: t("settings.daemon.stopWorkingConfirmBody"),
+      }),
     // A shell without the exact-stop capability gets no close path at all
     // (Dr. Lin 2026-11-29): the controller refuses, the bar renders no ×, so a
     // remote tab can never look closed while its runtime keeps running.

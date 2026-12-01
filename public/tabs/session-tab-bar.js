@@ -1,5 +1,5 @@
 // ABOUTME: Renders the session tab bar: name + runtime status per tab, x only when closable.
-// ABOUTME: A working tab has no close affordance at all, so no path closes it silently.
+// ABOUTME: The controller confirms before stopping a working runtime.
 
 const STATUS_STATE = {
   working: "working",
@@ -89,12 +89,8 @@ export function createSessionTabBar({ root, t, onActivate, onClose, onOpen, onNe
     });
     item.appendChild(main);
 
-    // The x replaces the status dot on hover, and exists only while the exact
-    // runtime is not executing AND this shell has a real close path. A working
-    // tab offers no close control, and a shell without exact-stop (a paired
-    // device) renders none at all — the controller refuses either way, so no
-    // stale control can look like a close.
-    if (status !== "working" && canClose) {
+    // A shell without exact-stop capability cannot offer a real close path.
+    if (canClose) {
       const close = document.createElement("button");
       close.type = "button";
       close.className = "chat-tab-close";

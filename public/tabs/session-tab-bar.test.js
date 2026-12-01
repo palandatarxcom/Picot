@@ -38,7 +38,7 @@ describe("session tab bar", () => {
     expect(tabs[1].getAttribute("aria-selected")).toBe("true");
   });
 
-  test("a working tab shows the running status and offers no close control", () => {
+  test("a working tab shows the running status and offers a close control", () => {
     const { bar } = mount();
     bar.render({
       tabs: [{ sessionId: "s1", title: "Busy" }],
@@ -46,7 +46,7 @@ describe("session tab bar", () => {
       statusBySessionId: { s1: "working" },
     });
     expect(document.querySelector(".chat-tab-status").dataset.state).toBe("working");
-    expect(document.querySelector(".chat-tab-close")).toBeNull();
+    expect(document.querySelector(".chat-tab-close")).not.toBeNull();
   });
 
   test("an idle live tab exposes the close control in place of the status dot", () => {
@@ -76,7 +76,7 @@ describe("session tab bar", () => {
     expect(onClose).toHaveBeenCalledWith("s1");
   });
 
-  test("a non-active working tab also refuses close", () => {
+  test("a non-active working tab also offers close", () => {
     const { bar } = mount();
     bar.render({
       tabs: [
@@ -87,7 +87,7 @@ describe("session tab bar", () => {
       statusBySessionId: { s2: "working" },
     });
     const items = [...document.querySelectorAll(".chat-tab-item")];
-    expect(items[1].querySelector(".chat-tab-close")).toBeNull();
+    expect(items[1].querySelector(".chat-tab-close")).not.toBeNull();
   });
 
   test("an unread background tab keeps its own light and offers close", () => {
