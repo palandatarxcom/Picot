@@ -371,7 +371,16 @@ test("normalizeMarkdownThemeMode keeps the catalog ids and falls back to picot",
   for (const id of MARKDOWN_THEME_IDS) {
     expect(normalizeMarkdownThemeMode(id)).toBe(id);
   }
-  expect(MARKDOWN_THEME_IDS).toEqual(["picot", "github", "obsidian", "serif", "notion"]);
+  expect(MARKDOWN_THEME_IDS).toEqual([
+    "picot",
+    "github",
+    "obsidian",
+    "serif",
+    "notion",
+    "han",
+    "whitey",
+    "turing",
+  ]);
   expect(DEFAULT_MARKDOWN_THEME_MODE).toBe("picot");
   expect(normalizeMarkdownThemeMode("typora-github")).toBe("picot");
   expect(normalizeMarkdownThemeMode(undefined)).toBe("picot");

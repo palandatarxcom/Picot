@@ -26,7 +26,9 @@
 - 本地改动：选择器改成本应用的 `data-markdown-theme` 作用域 + `--md-*` 变量，颜色映射到 Picot token，不使用原主题引用的字体文件，未搬运 `#write` 规则文本
 - 没有上游 CSS 文件被复制到本目录：只有上面的声明、许可副本 `notion-style-theme.LICENSE`，以及 `style.css` 中同款注释
 
-其余参考过的 Typora 主题（github / night / newsprint / whitey 等）没有许可声明，只取数值观感，不复制其 CSS 文本。
+其余参考过的 Typora 主题（github / night / newsprint / whitey / han / turing 等）没有许可声明，只取数值观感，不复制其 CSS 文本。
+
+`style.css` 的 `html[data-markdown-theme="han"]` / `"whitey"` / `"turing"` 三块照此办理：观感参考自同名的无许可上游主题（宋体制标题 + 双线下边 / 衬线居中标题 + h2 短横线 / 打字机等宽 + 编号标题），落地是我们自己的选择器与 `--md-*` 变量，颜色全部走 Picot token，没有复制上游任何 CSS 文本、选择器或注释，也没有打包字体。因此本目录不为它们增加许可副本。
 
 `mermaid/mermaid.min.js` 是**单文件**构建（5.76 MB，gzip 后约 1.5 MB）：无外部 chunk、无动态 `import()`、无 `eval`/`new Function`/WebAssembly，所以 CSP `script-src 'self'` 不需要 `unsafe-eval`。同包的 `dist/mermaid.esm.min.mjs` + `dist/chunks/` 是分片版（290 个 chunk，67 MB），`dist/mermaid.core.mjs` 只是外壳、按图类型动态 import 同一批 chunk，两者都不取。
 

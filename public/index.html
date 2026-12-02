@@ -90,7 +90,16 @@
           );
         }
         // Same reason: mirrors MARKDOWN_THEME_IDS in preview-themes.js.
-        const MD_THEMES = ["picot", "github", "obsidian", "serif", "notion"];
+        const MD_THEMES = [
+          "picot",
+          "github",
+          "obsidian",
+          "serif",
+          "notion",
+          "han",
+          "whitey",
+          "turing",
+        ];
         const mdTheme = MD_THEMES.includes(saved?.markdownTheme) ? saved.markdownTheme : "picot";
         if (mdTheme === "picot") root.removeAttribute("data-markdown-theme");
         else root.setAttribute("data-markdown-theme", mdTheme);

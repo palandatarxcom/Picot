@@ -812,6 +812,9 @@ test("landing appearance: the Markdown preview group writes theme and font size"
     "obsidian",
     "serif",
     "notion",
+    "han",
+    "whitey",
+    "turing",
   ]);
   expect(select.value).toBe("picot");
 

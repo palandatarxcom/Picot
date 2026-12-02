@@ -1422,6 +1422,11 @@
       "theme": "Markdown 预览主题",
       "themeDescription": "Markdown 文件预览的排版风格；明暗仍跟随 Picot。",
       "themeDefault": "Picot（默认）",
+      "themeNames": {
+        "han": "汉风",
+        "whitey": "纸白",
+        "turing": "打字机"
+      },
       "fontSize": "字体大小",
       "fontSizeDescription": "Markdown 文件预览的文字大小。"
     },

@@ -5398,6 +5398,13 @@ html.macos-overlay .settings-drag-region {
 .message.assistant .message-content em {
   font-style: italic;
 }
+/* Theme hooks: the fallbacks are today's Picot values. */
+.file-markdown-preview em {
+  text-decoration: var(--md-em-decoration, none);
+}
+.file-markdown-preview strong {
+  color: var(--md-strong-color, inherit);
+}
 .file-markdown-preview a,
 .message.assistant .message-content a {
   color: var(--accent-text);
@@ -5425,6 +5432,14 @@ html.macos-overlay .settings-drag-region {
 .file-markdown-preview ul,
 .file-markdown-preview ol {
   margin: var(--md-list-margin, 6px 0);
+}
+/* Bullet hook for the whitey square list. The default must not set
+   list-style-type at all: a forced `disc` flattens the UA's nested
+   disc/circle/square markers. Only whitey declares the variable, so the
+   declaration is scoped to that theme; `revert` cannot be a var() fallback
+   (a CSS-wide keyword from a substitution is invalid at computed-value time). */
+html[data-markdown-theme="whitey"] .file-markdown-preview ul {
+  list-style-type: var(--md-list-style-type);
 }
 .file-markdown-preview li,
 .message.assistant .message-content li {
@@ -5499,6 +5514,7 @@ html.macos-overlay .settings-drag-region {
   border-left: var(--md-quote-rule, 2px solid var(--accent));
   background: var(--md-quote-bg, transparent);
   padding-left: var(--md-quote-pad, var(--space-3));
+  margin: var(--md-quote-margin, 8px 0);
   font-style: var(--md-quote-style, italic);
 }
 
@@ -5543,7 +5559,9 @@ html.macos-overlay .settings-drag-region {
   font-size: 0.857em;
   text-transform: var(--md-table-head-transform, uppercase);
   letter-spacing: var(--md-table-head-tracking, 0.03em);
+  border: var(--md-cell-frame, none);
   border-bottom: var(--md-table-head-rule, 1px solid var(--border-hover));
+  text-decoration: var(--md-table-head-decoration, none);
 }
 
 .file-markdown-preview td,
@@ -5553,6 +5571,10 @@ html.macos-overlay .settings-drag-region {
   color: var(--text-primary);
 }
 .file-markdown-preview td {
+  padding: var(--md-cell-pad, var(--space-1-5) var(--space-3));
+  /* A whole-grid frame (han) needs `border` declared before the row rule
+     below, which still owns the bottom edge. */
+  border: var(--md-cell-frame, none);
   border-bottom: var(--md-table-row-rule, 1px solid var(--border));
 }
 
@@ -5694,6 +5716,10 @@ html.macos-overlay .settings-drag-region {
    rendered before themes existed. Colours ride the Picot tokens, so light/dark
    still follow the active Picot theme; no font is bundled — every stack ends
    in a system face plus the Picot CJK fallback.
+   han / whitey / turing were read off the same-named themes in the upstream
+   editor theme gallery, which ship no licence: no upstream text is reproduced
+   here — only layout, sizes and decoration ideas, re-expressed against Picot
+   tokens and the `--md-*` hooks.
    ═══════════════════════════════════════════════════════ */
 
 /* GitHub-style: compact rhythm, rules under h1/h2, hairline tables. */
@@ -5705,7 +5731,7 @@ html[data-markdown-theme="github"] .file-markdown-preview {
   --md-h1: 2em;
   --md-h2: 1.5em;
   --md-h3: 1.25em;
-  --md-heading-weight: 600;
+  --md-heading-weight: 700;
   --md-h1-rule: 1px solid var(--border);
   --md-h1-pad: var(--space-1);
   --md-h2-rule: 1px solid var(--border);
@@ -5717,27 +5743,34 @@ html[data-markdown-theme="github"] .file-markdown-preview {
   --md-table-head-bg: var(--bg-glass);
   --md-table-head-transform: none;
   --md-table-head-tracking: 0;
+  /* Borderless grey chip: the Picot accent inline code and its 1px border
+     both go away, so inline code reads as a verbatim mark, not a link. */
+  --md-inline-code-bg: var(--bg-glass);
+  --md-inline-code-color: var(--text-primary);
   --md-inline-code-rule: none;
   --md-inline-code-radius: var(--radius-xs);
   --md-inline-code-size: 0.9em;
   --md-code-bg: var(--bg-glass);
+  --md-code-rule: 1px solid var(--border);
   --md-code-radius: var(--radius-sm);
 }
 
-/* Obsidian-style: wide leading, larger h1, roomier lists, tinted quotes. */
+/* Obsidian-style: wide leading, much larger h1, roomier lists, a quote that
+   reads as a block of its own. */
 html[data-markdown-theme="obsidian"] .file-markdown-preview {
-  --md-line-height: 1.7;
-  --md-para-gap: var(--space-3);
+  --md-line-height: 1.75;
+  --md-para-gap: var(--space-4);
   --md-list-margin: var(--space-2) 0;
   --md-li-gap: var(--space-1-5);
-  --md-h1: 1.9em;
+  --md-h1: 2.2em;
   --md-h2: 1.45em;
   --md-h3: 1.2em;
   --md-heading-weight: 700;
   --md-h1-rule: 1px solid var(--border);
   --md-h1-pad: var(--space-1);
-  --md-quote-rule: 3px solid var(--border-bright);
-  --md-quote-bg: var(--bg-glass);
+  --md-quote-rule: 4px solid var(--accent);
+  --md-quote-bg: var(--bg-glass-strong);
+  --md-quote-pad: var(--space-4);
   --md-quote-style: normal;
   --md-table-radius: var(--radius-sm);
   --md-table-head-bg: transparent;
@@ -5748,12 +5781,13 @@ html[data-markdown-theme="obsidian"] .file-markdown-preview {
   --md-code-bg: var(--bg-glass);
 }
 
-/* Serif (newsprint feel): serif body, calm rules, borderless code panels. */
+/* Serif (newsprint feel): serif body, calm rules, airy paragraphs, tinted
+   quotes, borderless code panels. */
 html[data-markdown-theme="serif"] .file-markdown-preview {
   --md-font-family: Charter, Georgia, "Noto Serif CJK SC", "Songti SC", "Picot CJK", serif;
   --md-line-height: 1.65;
-  --md-para-gap: var(--space-3);
-  --md-h1: 1.875em;
+  --md-para-gap: 1em;
+  --md-h1: 2em;
   --md-h2: 1.35em;
   --md-h3: 1.125em;
   --md-heading-weight: 600;
@@ -5762,6 +5796,7 @@ html[data-markdown-theme="serif"] .file-markdown-preview {
   --md-h2-rule: 1px solid var(--border);
   --md-h2-pad: var(--space-0-5);
   --md-quote-rule: 2px solid var(--border-bright);
+  --md-quote-bg: var(--bg-glass);
   --md-quote-style: normal;
   --md-table-radius: 0;
   --md-table-head-bg: transparent;
@@ -5809,30 +5844,184 @@ html[data-markdown-theme="notion"] .file-markdown-preview {
   --md-code-radius: var(--radius-xs);
 }
 
+/* han (Chinese book): Songti headings over a PingFang body, a double rule
+   under the h1, a tight heading rhythm, fully ruled tables. */
+html[data-markdown-theme="han"] .file-markdown-preview {
+  --md-font-family: "PingFang SC", "Microsoft YaHei", "Picot CJK", sans-serif;
+  --md-heading-font-family: "Songti SC", "Noto Serif CJK SC", "SimSun", serif;
+  --md-line-height: 1.7;
+  --md-para-gap: var(--space-3);
+  --md-h1: 2.4em;
+  --md-h2: 1.8em;
+  --md-h3: 1.6em;
+  --md-heading-weight: 600;
+  --md-heading-line-height: 1.35;
+  --md-heading-margin-top: 1.2em;
+  --md-heading-margin-bottom: 0.4em;
+  --md-h1-rule: 3px double var(--border);
+  --md-h1-pad: var(--space-2);
+  --md-quote-rule: 3px solid var(--border-bright);
+  --md-quote-bg: var(--bg-glass);
+  --md-quote-style: normal;
+  --md-table-radius: 0;
+  --md-table-frame: 1px solid var(--border);
+  --md-table-head-bg: var(--bg-glass);
+  --md-table-head-transform: none;
+  --md-table-head-tracking: 0;
+  --md-cell-frame: 1px solid var(--border);
+  --md-cell-pad: 0.5em 1em;
+  --md-inline-code-bg: var(--bg-glass);
+  --md-inline-code-rule: none;
+  --md-code-bg: var(--bg-glass);
+}
+
+/* whitey (western paper book): Palatino body, centred normal-weight headings,
+   a short centred rule under the h2, square bullets. */
+html[data-markdown-theme="whitey"] .file-markdown-preview {
+  --md-font-family:
+    Palatino, "Palatino Linotype", Charter, Georgia, "Songti SC", "Picot CJK", serif;
+  --md-line-height: 1.53;
+  --md-para-gap: var(--space-3);
+  --md-h1: 3em;
+  --md-h2: 2em;
+  --md-h3: 1.5em;
+  --md-heading-weight: 400;
+  --md-heading-line-height: 1.2;
+  --md-heading-margin-top: 1.6em;
+  --md-heading-margin-bottom: 0.6em;
+  --md-h1-align: center;
+  --md-h2-align: center;
+  --md-h3-align: center;
+  --md-h3-style: italic;
+  /* The empty string is what makes the ::after box exist at all. */
+  --md-h2-after-content: "";
+  --md-h2-after-rule: 1px solid var(--border);
+  --md-quote-rule: 1px solid var(--border);
+  --md-quote-style: normal;
+  --md-table-radius: 0;
+  --md-table-head-bg: transparent;
+  --md-table-head-transform: none;
+  --md-table-head-tracking: 0;
+  --md-list-style-type: square;
+  /* A paper-white code panel would glare on a dark Picot theme, so the panel
+     rides the glass tint instead of a literal white. */
+  --md-code-bg: var(--bg-glass);
+  --md-code-rule: 1px solid var(--border);
+  --md-code-radius: 0;
+}
+
+/* turing (typewriter terminal): monospace body, body-sized headings, numbered
+   h2/h3, underlined lower levels, a ruled code block. */
+html[data-markdown-theme="turing"] .file-markdown-preview {
+  --md-font-family: "SF Mono", Menlo, Consolas, "Picot Mono Nerd", "Picot CJK", monospace;
+  --md-line-height: 1.6;
+  --md-para-gap: var(--space-3);
+  --md-h1: 1em;
+  --md-h2: 1em;
+  --md-h3: 1em;
+  --md-heading-weight: 700;
+  --md-heading-margin-top: 1.6em;
+  --md-heading-margin-bottom: 0.6em;
+  --md-h1-align: center;
+  --md-h1-transform: uppercase;
+  --md-h2-decoration: underline;
+  --md-h3-decoration: underline;
+  --md-h2-counter: counter(h2) ". ";
+  --md-h3-counter: counter(h2) "." counter(h3) ". ";
+  --md-em-decoration: underline;
+  /* The upstream emphasis colour is a near-black blue that disappears on a
+     dark Picot theme; the accent token carries the same emphasis and follows
+     light/dark. em keeps its italic and strong its bold — the upstream
+     font-style reset drops the only cue for emphasis in plain text. */
+  --md-strong-color: var(--accent-text);
+  --md-quote-rule: 2px solid var(--accent-text);
+  --md-quote-margin: var(--space-4) var(--space-5);
+  --md-quote-style: normal;
+  --md-table-radius: 0;
+  --md-table-head-bg: transparent;
+  --md-table-head-transform: none;
+  --md-table-head-tracking: 0;
+  --md-table-head-decoration: underline;
+  --md-inline-code-bg: transparent;
+  --md-inline-code-rule: 1px solid var(--border);
+  --md-code-bg: transparent;
+  --md-code-rule: none;
+  --md-code-radius: 0;
+  --md-code-shadow: inset 2px 0 0 var(--text-primary);
+}
+
+/* turing's heading numbers: the counter scopes live here, the printed text
+   comes from the --md-h2-counter / --md-h3-counter variables above. */
+html[data-markdown-theme="turing"] .file-markdown-preview {
+  counter-reset: h2;
+}
+
+html[data-markdown-theme="turing"] .file-markdown-preview h2 {
+  counter-reset: h3;
+  counter-increment: h2;
+}
+
+html[data-markdown-theme="turing"] .file-markdown-preview h3 {
+  counter-increment: h3;
+}
+
 /* Outer font family and heading weight only apply off the default theme, so
    the Picot preview keeps the shared chat/preview face untouched. */
 html[data-markdown-theme] .file-markdown-preview {
   font-family: var(--md-font-family);
 }
 
+/* Heading typography beyond size. Every hook falls back to the value the
+   preview rules above already produce, so a theme names only what it changes. */
 html[data-markdown-theme] .file-markdown-preview h1,
 html[data-markdown-theme] .file-markdown-preview h2,
 html[data-markdown-theme] .file-markdown-preview h3 {
   font-weight: var(--md-heading-weight, bold);
+  font-family: var(--md-heading-font-family, inherit);
+  line-height: var(--md-heading-line-height, inherit);
+  margin-top: var(--md-heading-margin-top, 14px);
+  margin-bottom: var(--md-heading-margin-bottom, 6px);
 }
 
 /* Heading sizes stay em multiples of the preview body so the Appearance
    Markdown font size keeps scaling them (see markdown-heading-scale.test.js). */
 html[data-markdown-theme] .file-markdown-preview h1 {
   font-size: var(--md-h1, 1.6em);
+  text-align: var(--md-h1-align, inherit);
+  text-transform: var(--md-h1-transform, inherit);
 }
 
 html[data-markdown-theme] .file-markdown-preview h2 {
   font-size: var(--md-h2, 1.3em);
+  text-align: var(--md-h2-align, inherit);
+  text-decoration: var(--md-h2-decoration, none);
 }
 
 html[data-markdown-theme] .file-markdown-preview h3 {
   font-size: var(--md-h3, 1.1em);
+  text-align: var(--md-h3-align, inherit);
+  text-decoration: var(--md-h3-decoration, none);
+  font-style: var(--md-h3-style, inherit);
+}
+
+/* A short rule centred under the h2 (whitey). `content` defaults to none, so
+   the box never renders for a theme that leaves these unset; the width and
+   margins default to whitey's own because no other theme uses the hook. */
+html[data-markdown-theme] .file-markdown-preview h2::after {
+  content: var(--md-h2-after-content, none);
+  display: block;
+  width: var(--md-h2-after-width, 100px);
+  margin: var(--md-h2-after-margin, 0.3em auto 0);
+  border-bottom: var(--md-h2-after-rule, none);
+}
+
+/* Heading numbers (turing); the counters themselves are scoped in its block. */
+html[data-markdown-theme] .file-markdown-preview h2::before {
+  content: var(--md-h2-counter, none);
+}
+
+html[data-markdown-theme] .file-markdown-preview h3::before {
+  content: var(--md-h3-counter, none);
 }
 
 /* ═══════════════════════════════════════════════════════
@@ -5856,6 +6045,9 @@ html[data-markdown-theme] .file-markdown-preview h3 {
   border-radius: var(--md-code-radius, var(--radius));
   border: var(--md-code-rule, 1px solid var(--border));
   background: var(--md-code-bg, rgba(0, 0, 0, 0.25));
+  /* turing draws its left rule with an inset shadow: a single border
+     shorthand cannot express one-side-only. */
+  box-shadow: var(--md-code-shadow, none);
 }
 
 :root[data-theme="clean"] .code-block-wrapper,

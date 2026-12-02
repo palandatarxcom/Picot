@@ -1422,6 +1422,11 @@
       "theme": "Markdown preview theme",
       "themeDescription": "Typography for Markdown file previews; light and dark still follow Picot.",
       "themeDefault": "Picot (default)",
+      "themeNames": {
+        "han": "Han",
+        "whitey": "Paper White",
+        "turing": "Typewriter"
+      },
       "fontSize": "Font size",
       "fontSizeDescription": "Text size for Markdown file previews."
     },

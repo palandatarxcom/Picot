@@ -30,12 +30,22 @@ export const PREVIEW_THEME_IDS = [
  * `data-markdown-theme` attribute values style.css keys its `--md-*` variable
  * blocks off, so a new id needs a matching CSS block.
  */
-export const MARKDOWN_THEME_IDS = ["picot", "github", "obsidian", "serif", "notion"];
+export const MARKDOWN_THEME_IDS = [
+  "picot",
+  "github",
+  "obsidian",
+  "serif",
+  "notion",
+  "han",
+  "whitey",
+  "turing",
+];
 export const DEFAULT_MARKDOWN_THEME = "picot";
 
 /**
  * Display names are proper nouns and stay untranslated, like the editor theme
- * labels below.
+ * labels below. han / whitey / turing are descriptive rather than brand names,
+ * so their labels come from `settings.markdownPreview.themeNames.<id>`.
  */
 export const MARKDOWN_THEME_LABELS = {
   picot: "Picot",
@@ -44,6 +54,8 @@ export const MARKDOWN_THEME_LABELS = {
   serif: "Serif",
   notion: "Notion",
 };
+
+const LOCALE_LABELLED_MARKDOWN_THEME_IDS = ["han", "whitey", "turing"];
 
 export function normalizeMarkdownThemeId(value) {
   if (typeof value === "string" && MARKDOWN_THEME_IDS.includes(value)) return value;
@@ -352,10 +364,13 @@ export function renderMarkdownThemeOptions({
   for (const id of MARKDOWN_THEME_IDS) {
     const option = doc.createElement("option");
     option.value = id;
-    option.textContent =
-      id === DEFAULT_MARKDOWN_THEME
-        ? t("settings.markdownPreview.themeDefault")
-        : MARKDOWN_THEME_LABELS[id];
+    if (id === DEFAULT_MARKDOWN_THEME) {
+      option.textContent = t("settings.markdownPreview.themeDefault");
+    } else if (LOCALE_LABELLED_MARKDOWN_THEME_IDS.includes(id)) {
+      option.textContent = t(`settings.markdownPreview.themeNames.${id}`);
+    } else {
+      option.textContent = MARKDOWN_THEME_LABELS[id];
+    }
     option.selected = id === normalized;
     select.append(option);
   }

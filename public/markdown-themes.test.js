@@ -37,18 +37,19 @@ describe("Markdown preview theme stylesheet", () => {
 
   test("picot is the attribute-free default: every consumed variable has a fallback", () => {
     // The default theme clears data-markdown-theme, so each `--md-*` use in the
-    // preview rules must fall back to today's value. `--md-font-family` is the
-    // exception: only attribute-scoped rules read it and every theme sets it.
+    // preview rules must fall back to today's value. Two exceptions read only
+    // attribute-scoped rules where every theme defines the variable:
+    // `--md-font-family` (outer face) and `--md-list-style-type` (whitey ul).
     const consumers = [...codeOnly.matchAll(/var\((--md-[a-z0-9-]+)([,)])/g)];
     expect(consumers.length).toBeGreaterThan(15);
     for (const [, name, next] of consumers) {
-      if (name === "--md-font-family") continue;
+      if (name === "--md-font-family" || name === "--md-list-style-type") continue;
       expect(next, `${name} needs a fallback value`).toBe(",");
     }
   });
 
   test("heading scales are em multiples so the Markdown font size keeps scaling", () => {
-    for (const id of ["github", "obsidian", "serif", "notion"]) {
+    for (const id of ["github", "obsidian", "serif", "notion", "han", "whitey", "turing"]) {
       const block = themeBlock(id);
       for (const level of ["h1", "h2", "h3"]) {
         const value = block?.match(new RegExp(`--md-${level}:\\s*([^;]+);`))?.[1] ?? "";
@@ -57,6 +58,34 @@ describe("Markdown preview theme stylesheet", () => {
     }
   });
 
+  test("the han / whitey / turing blocks keep their signature decorations", () => {
+    // han: a double rule under the h1 is the whole point of the block.
+    expect(themeBlock("han")).toContain("--md-h1-rule: 3px double var(--border);");
+    // whitey: the centred stub exists only when the content hook is set; the
+    // consumer must keep `none` so no other theme grows a phantom box.
+    expect(themeBlock("whitey")).toContain('--md-h2-after-content: "";');
+    expect(themeBlock("whitey")).toContain("--md-h2-after-rule: 1px solid var(--border);");
+    expect(codeOnly).toContain("content: var(--md-h2-after-content, none);");
+    expect(codeOnly).toContain("content: var(--md-h2-counter, none);");
+    // turing: the printed numbers and the counters that feed them live apart.
+    expect(themeBlock("turing")).toContain('--md-h2-counter: counter(h2) ". ";');
+    expect(themeBlock("turing")).toContain('--md-h3-counter: counter(h2) "." counter(h3) ". ";');
+    expect(themeSection).toContain("counter-increment: h2;");
+    expect(themeSection).toContain("counter-increment: h3;");
+  });
+
+  test("nested ul markers keep the UA progression outside whitey", async () => {
+    const css = await readFile(join(process.cwd(), "public/style.css"), "utf8");
+    // A forced list-style-type on every ul flattens the UA's
+    // disc/circle/square nesting: the only rule allowed to set it is the
+    // whitey-scoped one. The default must keep the UA disc/circle/square
+    // progression and ol's decimal.
+    const listRules = [
+      ...css.matchAll(/([^{}]+)\{[^}]*list-style-type:\s*var\(--md-list-style-type\)/g),
+    ].map((m) => m[1]);
+    expect(listRules).toHaveLength(1);
+    expect(listRules[0]).toContain('data-markdown-theme="whitey"');
+  });
   test("contains no known Typora theme fingerprints", () => {
     expect(themeSection.length).toBeGreaterThan(500);
     // Absence of these needles is all this proves: it cannot show that no
