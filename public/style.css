@@ -5439,6 +5439,18 @@ html.macos-overlay .settings-drag-region {
 .message.assistant .message-content h3 {
   font-size: var(--font-size-md);
 }
+/* The preview body follows the Appearance preview font size while the chat
+   body is fixed, so preview headings must scale in em or a large preview
+   setting makes h1 smaller than the paragraph text. */
+.file-markdown-preview h1 {
+  font-size: 1.6em;
+}
+.file-markdown-preview h2 {
+  font-size: 1.3em;
+}
+.file-markdown-preview h3 {
+  font-size: 1.1em;
+}
 
 .file-markdown-preview hr,
 .message.assistant .message-content hr {
