@@ -47,6 +47,27 @@ public/fonts/cjk/
 # that tracked file fail the husky restage step.
 public/vendor/*
 !public/vendor/remend.js
+# Hand-vendored Markdown preview parser and math renderer: only the files the
+# preview actually loads, plus licenses. See public/vendor/MARKDOWN-VENDOR.md.
+!public/vendor/markdown-it.js
+!public/vendor/markdown-it-footnote.js
+!public/vendor/markdown-it-texmath.js
+!public/vendor/markdown-it.LICENSE
+!public/vendor/markdown-it-footnote.LICENSE
+!public/vendor/markdown-it-texmath.LICENSE
+!public/vendor/MARKDOWN-VENDOR.md
+!public/vendor/katex/
+public/vendor/katex/*
+!public/vendor/katex/katex.js
+!public/vendor/katex/katex.min.css
+!public/vendor/katex/LICENSE
+!public/vendor/katex/fonts/
+public/vendor/katex/fonts/*
+!public/vendor/katex/fonts/*.woff2
+!public/vendor/mermaid/
+public/vendor/mermaid/*
+!public/vendor/mermaid/mermaid.min.js
+!public/vendor/mermaid/LICENSE
 
 # Agent memory (personal session-derived notes; not for version control)
 .memory/

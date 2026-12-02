@@ -1439,6 +1439,8 @@ export class FilePreviewPanel {
         classifyFilePath(tab.filePath).contentType === "pdf"
           ? await this._ensureRawDataUrl(tab)
           : this.transport?.fileRawUrl?.(relativeLocalPath(tab.filePath, this.workspaceRoot)),
+      workspaceRoot: this.workspaceRoot,
+      readImageRaw: (relativePath) => this._readRawBase64(relativePath),
       onOpenInBrowser: null,
       onError: (error) => {
         this.state.updateTab(tab.id, {
@@ -1459,14 +1461,21 @@ export class FilePreviewPanel {
     if (cached) return cached;
     const relativePath = relativeLocalPath(tab.filePath, this.workspaceRoot);
     if (relativePath === null) throw new Error("File is outside workspace");
+    const base64 = await this._readRawBase64(relativePath);
+    const url = `data:${tab.mimeType || "application/octet-stream"};base64,${base64}`;
+    this.rawDataUrls.set(tab.id, url);
+    return url;
+  }
+
+  /** Workspace-relative bytes as base64. Markdown previews inline their
+   * images this way: subresource loads cannot carry the capability header. */
+  async _readRawBase64(relativePath) {
     if (!this.transport?.fileRaw) throw new Error("Raw file preview unavailable");
     const data = await this.transport.fileRaw(relativePath);
     if (typeof data?.contentBase64 !== "string" || !data.contentBase64) {
       throw new Error("Raw file preview returned no bytes");
     }
-    const url = `data:${tab.mimeType || "application/octet-stream"};base64,${standardBase64(data.contentBase64)}`;
-    this.rawDataUrls.set(tab.id, url);
-    return url;
+    return standardBase64(data.contentBase64);
   }
 
   _isEditable(tab) {

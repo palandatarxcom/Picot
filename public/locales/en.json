@@ -264,7 +264,8 @@
       },
       "closeAll": "Close all tabs",
       "hide": "Hide panel",
-      "closeTab": "Close tab"
+      "closeTab": "Close tab",
+      "mermaidError": "Diagram failed to render:"
     },
     "unsaved": {
       "title": "Unsaved changes",

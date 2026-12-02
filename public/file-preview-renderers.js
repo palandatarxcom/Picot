@@ -8,6 +8,8 @@
 
 import { createCodeEditor } from "./code-editor.js";
 import { classifyFilePath } from "./file-language.js";
+import { localizeMarkdownImages } from "./file-markdown-images.js";
+import { renderMermaidBlocks } from "./file-markdown-mermaid.js";
 import { createPdfRenderer } from "./file-pdf-preview.js";
 import { createHtmlRenderer } from "./file-preview-html.js";
 import { attachCopyButtonDelegation, renderFileMarkdown } from "./file-preview-markdown.js";
@@ -25,6 +27,8 @@ export function createFileRenderer({
   onError,
   renderAs,
   rawUrl,
+  workspaceRoot,
+  readImageRaw,
   onOpenInBrowser,
 } = {}) {
   const classification = classifyFilePath(filePath || "");
@@ -53,6 +57,8 @@ export function createFileRenderer({
         onChange,
         onModeChange,
         onError,
+        workspaceRoot,
+        readImageRaw,
       });
 
     case "html":
@@ -106,6 +112,8 @@ function createMarkdownRenderer({
   onModeChange,
   onError,
   convertedDocument = false,
+  workspaceRoot,
+  readImageRaw,
   onOpenInBrowser = null,
 }) {
   let editor = null;
@@ -222,7 +230,15 @@ function createMarkdownRenderer({
       const mdDiv = document.createElement("div");
       mdDiv.className = "file-markdown-preview";
       mdDiv.appendChild(frag);
+      // Relative sources resolve against the previewed file, not the app root.
+      void localizeMarkdownImages(mdDiv, {
+        markdownPath: filePath,
+        workspaceRoot,
+        readRaw: readImageRaw,
+      });
       container.appendChild(mdDiv);
+      // Diagrams are lazy; images and mermaid settle independently.
+      void renderMermaidBlocks(mdDiv);
       cleanupCopy = attachCopyButtonDelegation(mdDiv);
     } else {
       // Edit mode: use CodeMirror.

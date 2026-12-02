@@ -264,7 +264,8 @@
       },
       "closeAll": "Cerrar todas las pestañas",
       "hide": "Ocultar panel",
-      "closeTab": "Cerrar pestaña"
+      "closeTab": "Cerrar pestaña",
+      "mermaidError": "No se pudo renderizar el diagrama:"
     },
     "unsaved": {
       "title": "Cambios sin guardar",

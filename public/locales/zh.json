@@ -264,7 +264,8 @@
       },
       "closeAll": "关闭全部标签页",
       "hide": "隐藏面板",
-      "closeTab": "关闭标签页"
+      "closeTab": "关闭标签页",
+      "mermaidError": "图表渲染失败："
     },
     "unsaved": {
       "title": "未保存的更改",

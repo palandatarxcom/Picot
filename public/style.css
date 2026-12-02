@@ -5379,32 +5379,46 @@ html.macos-overlay .settings-drag-region {
 }
 
 /* Markdown */
+.file-markdown-preview p,
 .message.assistant .message-content p {
   margin-bottom: 8px;
 }
+.file-markdown-preview p:last-child,
 .message.assistant .message-content p:last-child {
   margin-bottom: 0;
 }
+.file-markdown-preview em,
 .message.assistant .message-content em {
   font-style: italic;
 }
+.file-markdown-preview a,
 .message.assistant .message-content a {
   color: var(--accent-text);
   text-decoration: none;
   border-bottom: 1px solid var(--accent-subtle);
 }
+.file-markdown-preview a:hover,
 .message.assistant .message-content a:hover {
   border-color: var(--accent-text);
 }
+/* The universal reset strips UA list padding; without the restore, outside
+   list markers overflow the ol box and get clipped by the preview's left
+   edge (the 28px gutter strip), cutting numbers in half. */
+.file-markdown-preview ul,
+.file-markdown-preview ol,
 .message.assistant .message-content ul,
 .message.assistant .message-content ol {
   margin: 6px 0;
   padding-left: var(--space-5);
 }
+.file-markdown-preview li,
 .message.assistant .message-content li {
   margin-bottom: 3px;
 }
 
+.file-markdown-preview h1,
+.file-markdown-preview h2,
+.file-markdown-preview h3,
 .message.assistant .message-content h1,
 .message.assistant .message-content h2,
 .message.assistant .message-content h3 {
@@ -5413,22 +5427,28 @@ html.macos-overlay .settings-drag-region {
   letter-spacing: -0.02em;
 }
 
+.file-markdown-preview h1,
 .message.assistant .message-content h1 {
   font-size: var(--font-size-lg);
 }
+.file-markdown-preview h2,
 .message.assistant .message-content h2 {
   font-size: var(--font-size-lg);
 }
+.file-markdown-preview h3,
 .message.assistant .message-content h3 {
   font-size: var(--font-size-md);
 }
 
+.file-markdown-preview hr,
 .message.assistant .message-content hr {
   border: none;
   border-top: 1px solid var(--border);
   margin: 12px 0;
 }
 
+/* biome-ignore lint/style/noDescendingSpecificity: chat and preview blockquotes live in disjoint DOM scopes; the user-bubble rule above never competes for the same element. */
+.file-markdown-preview blockquote,
 .message.assistant .message-content blockquote {
   border-left: 2px solid var(--accent);
   padding-left: var(--space-3);
@@ -5437,6 +5457,7 @@ html.macos-overlay .settings-drag-region {
 }
 
 /* Tables */
+.file-markdown-preview .table-wrapper,
 .message.assistant .message-content .table-wrapper {
   overflow-x: auto;
   margin: 8px 0;
@@ -5444,12 +5465,14 @@ html.macos-overlay .settings-drag-region {
   border: 1px solid var(--border);
 }
 
+.file-markdown-preview table,
 .message.assistant .message-content table {
   width: 100%;
   border-collapse: collapse;
   font-size: var(--font-size-md);
 }
 
+.file-markdown-preview th,
 .message.assistant .message-content th {
   background: var(--bg-glass-strong);
   font-size: var(--font-size-sm);
@@ -5460,32 +5483,38 @@ html.macos-overlay .settings-drag-region {
   white-space: nowrap;
 }
 
+.file-markdown-preview td,
 .message.assistant .message-content td {
   padding: var(--space-1-5) var(--space-3);
   border-bottom: 1px solid var(--border);
   color: var(--text-primary);
 }
 
+.file-markdown-preview tr:last-child td,
 .message.assistant .message-content tr:last-child td {
   border-bottom: none;
 }
 
+.file-markdown-preview tr:hover td,
 .message.assistant .message-content tr:hover td {
   background: var(--bg-glass);
 }
 
 /* Task lists */
+.file-markdown-preview .task-list,
 .message.assistant .message-content .task-list {
   list-style: none;
   padding-left: 0;
 }
 
+.file-markdown-preview .task-list-item,
 .message.assistant .message-content .task-list-item {
   display: flex;
   align-items: baseline;
   gap: var(--space-1-5);
 }
 
+.file-markdown-preview .task-list-item input[type="checkbox"],
 .message.assistant .message-content .task-list-item input[type="checkbox"] {
   appearance: none;
   -webkit-appearance: none;
@@ -5499,11 +5528,13 @@ html.macos-overlay .settings-drag-region {
   top: 2px;
 }
 
+.file-markdown-preview .task-list-item input[type="checkbox"]:checked,
 .message.assistant .message-content .task-list-item input[type="checkbox"]:checked {
   background: var(--accent);
   border-color: var(--accent);
 }
 
+.file-markdown-preview .task-list-item input[type="checkbox"]:checked::after,
 .message.assistant .message-content .task-list-item input[type="checkbox"]:checked::after {
   content: "✓";
   color: white;
@@ -5515,11 +5546,78 @@ html.macos-overlay .settings-drag-region {
 }
 
 /* Inline images */
+.file-markdown-preview .inline-image,
 .message.assistant .message-content .inline-image {
   max-width: 100%;
   border-radius: var(--radius-md);
   margin: 6px 0;
   border: 1px solid var(--border);
+}
+
+/* Struck-through text — the chat renderer emits no <del>/<s>. */
+.file-markdown-preview del,
+.file-markdown-preview s {
+  opacity: 0.7;
+}
+
+/* Footnotes, math, and unresolved images — file preview only; the chat
+   renderer produces none of these. */
+.file-markdown-preview .footnotes-sep {
+  margin: var(--space-5) 0 var(--space-3);
+}
+
+.file-markdown-preview .footnotes-list {
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+}
+
+.file-markdown-preview .footnote-backref {
+  border-bottom: none;
+  text-decoration: none;
+}
+
+.file-markdown-preview .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  margin: var(--space-3) 0;
+  padding: var(--space-1) 0;
+}
+
+.file-markdown-preview .file-markdown-image-missing {
+  display: inline-block;
+  padding: var(--space-1-5) var(--space-3);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+/* Mermaid fences: `pre.mermaid` holds escaped source until the lazy bundle
+   replaces it with an <svg>; `.mermaid-error` is the per-block failure text. */
+.file-markdown-preview pre.mermaid {
+  display: flex;
+  justify-content: center;
+  margin: var(--space-3) 0;
+  padding: 0;
+  border: none;
+  background: none;
+  font-family: inherit;
+  white-space: normal;
+}
+
+.file-markdown-preview pre.mermaid svg {
+  max-width: 100%;
+  height: auto;
+}
+
+.file-markdown-preview pre.mermaid-error {
+  margin: var(--space-3) 0;
+  padding: var(--space-3);
+  border: 1px dashed var(--error, #f87171);
+  border-radius: var(--radius-sm);
+  color: var(--error, #f87171);
+  font-size: var(--font-size-sm);
+  white-space: pre-wrap;
 }
 
 /* ═══════════════════════════════════════════════════════
@@ -10219,17 +10317,6 @@ html.macos-overlay .file-preview-tabs-bar {
     1px
   ); /* design-token-ignore: historical literal from private fork */
   line-height: 1.6;
-}
-
-/* The universal reset strips UA list padding; without this the outside
-   list markers overflow the ol box and get clipped by the preview's left
-   edge (the 28px gutter strip), cutting numbers in half. Mirrors the
-   .message-content ol restoration rule. */
-/* biome-ignore lint/style/noDescendingSpecificity: chat-message lists and file-preview lists live in disjoint DOM scopes; the lower specificity here never loses to the message rule. */
-.file-markdown-preview ul,
-/* biome-ignore lint/style/noDescendingSpecificity: same disjoint-scope rationale as the ul selector above. */
-.file-markdown-preview ol {
-  padding-left: var(--space-5);
 }
 
 .message.assistant .message-content img,

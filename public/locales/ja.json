@@ -264,7 +264,8 @@
       },
       "closeAll": "すべてのタブを閉じる",
       "hide": "パネルを非表示",
-      "closeTab": "タブを閉じる"
+      "closeTab": "タブを閉じる",
+      "mermaidError": "図のレンダリングに失敗しました:"
     },
     "unsaved": {
       "title": "未保存の変更",
