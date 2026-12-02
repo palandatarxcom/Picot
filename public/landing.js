@@ -50,7 +50,11 @@ import {
   PREFERENCE_KEYS,
   saveUserRenderPreference,
 } from "./preferences-client.js";
-import { renderPreviewThemeOptions } from "./preview-themes.js";
+import {
+  normalizeMarkdownThemeId,
+  renderMarkdownThemeOptions,
+  renderPreviewThemeOptions,
+} from "./preview-themes.js";
 import { QuickChatDialog } from "./quick-chat-dialog.js";
 import { setupDaemonSection } from "./settings/daemon-section.js";
 import { setupEnvironmentPage } from "./settings/environment-page.js";
@@ -638,7 +642,9 @@ function applyLandingAppearance() {
   applyAppearanceToDom({
     chatFontSize: appearance.chatFontSize,
     previewFontSize: appearance.previewFontSize,
+    markdownFontSize: appearance.markdownFontSize,
     previewTheme: appearance.previewTheme,
+    markdownTheme: appearance.markdownTheme,
     picotThemeIsDark: currentPicotThemeIsDark(),
   });
 }
@@ -668,6 +674,15 @@ const landingFontControls = [
     write: (level) => {
       appearance.previewFontSize = normalizeFontLevel(level);
       saveAppearanceCookie({ previewFontSize: appearance.previewFontSize });
+    },
+  },
+  {
+    prefix: "settings-markdown-font-size",
+    pref: PREFERENCE_KEYS.markdownFontSize,
+    read: () => appearance.markdownFontSize,
+    write: (level) => {
+      appearance.markdownFontSize = normalizeFontLevel(level);
+      saveAppearanceCookie({ markdownFontSize: appearance.markdownFontSize });
     },
   },
   {
@@ -716,6 +731,14 @@ function buildLandingAppearanceSelectors() {
       t,
     });
   }
+  const markdownSelect = document.getElementById("settings-markdown-theme-select");
+  if (markdownSelect) {
+    renderMarkdownThemeOptions({
+      select: markdownSelect,
+      selected: appearance.markdownTheme,
+      t,
+    });
+  }
   const terminalSelect = document.getElementById("settings-terminal-theme-select");
   if (terminalSelect) {
     terminalSelect.replaceChildren();
@@ -759,6 +782,17 @@ document.getElementById("settings-preview-theme-select")?.addEventListener("chan
     client: preferencesClient,
     key: PREFERENCE_KEYS.previewTheme,
     value: appearance.previewTheme,
+    apply: () => applyLandingAppearance(),
+  });
+});
+
+document.getElementById("settings-markdown-theme-select")?.addEventListener("change", (event) => {
+  appearance.markdownTheme = normalizeMarkdownThemeId(event.currentTarget.value);
+  saveAppearanceCookie({ markdownTheme: appearance.markdownTheme });
+  void saveUserRenderPreference({
+    client: preferencesClient,
+    key: PREFERENCE_KEYS.markdownTheme,
+    value: appearance.markdownTheme,
     apply: () => applyLandingAppearance(),
   });
 });

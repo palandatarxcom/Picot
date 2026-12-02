@@ -1417,6 +1417,14 @@
         "dark": "Dark"
       }
     },
+    "markdownPreview": {
+      "title": "Markdown preview",
+      "theme": "Markdown preview theme",
+      "themeDescription": "Typography for Markdown file previews; light and dark still follow Picot.",
+      "themeDefault": "Picot (default)",
+      "fontSize": "Font size",
+      "fontSizeDescription": "Text size for Markdown file previews."
+    },
     "chat": {
       "title": "Chat",
       "fontSize": "Font size",

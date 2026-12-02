@@ -1417,6 +1417,14 @@
         "dark": "ダーク"
       }
     },
+    "markdownPreview": {
+      "title": "Markdown プレビュー",
+      "theme": "Markdown プレビューテーマ",
+      "themeDescription": "Markdown ファイルプレビューの組版。ライト / ダークは Picot に従います。",
+      "themeDefault": "Picot（既定）",
+      "fontSize": "フォントサイズ",
+      "fontSizeDescription": "Markdown ファイルプレビューの文字サイズ。"
+    },
     "chat": {
       "title": "チャット",
       "fontSize": "フォントサイズ",

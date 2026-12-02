@@ -17,4 +17,22 @@ describe("Markdown preview heading scale", () => {
       /\.message\.assistant \.message-content h[123][^{]*\{[^}]*font-size:\s*[\d.]+em/,
     );
   });
+  test("table and code text scale with the preview body instead of pinning px", async () => {
+    const css = await readFile(stylePath, "utf8");
+
+    // 14px table body, 12px head, 12px code at the normal 14px preview size:
+    // the em forms render identically there but follow the font size setting.
+    expect(css).toMatch(/\.file-markdown-preview \{[^}]*--md-pre-size: 0\.857em;/);
+    expect(css).toMatch(/\.file-markdown-preview table \{[^}]*font-size: 1em;/);
+    expect(css).toMatch(/\.file-markdown-preview th \{[^}]*font-size: 0\.857em;/);
+    expect(css).toMatch(
+      /\.file-markdown-preview pre \{[^}]*font-size: var\(--md-pre-size, 0\.857em\);/,
+    );
+
+    // Chat keeps the absolute sizes it had; only the preview scales.
+    const chatTable = css.match(/\.message\.assistant \.message-content table \{([^}]*)\}/)?.[1];
+    const chatHead = css.match(/\.message\.assistant \.message-content th \{([^}]*)\}/)?.[1];
+    expect(chatTable).toContain("font-size: var(--font-size-md);");
+    expect(chatHead).toContain("font-size: var(--font-size-sm);");
+  });
 });

@@ -68,6 +68,7 @@ public/vendor/katex/fonts/*
 public/vendor/mermaid/*
 !public/vendor/mermaid/mermaid.min.js
 !public/vendor/mermaid/LICENSE
+!public/vendor/notion-style-theme.LICENSE
 
 # Agent memory (personal session-derived notes; not for version control)
 .memory/

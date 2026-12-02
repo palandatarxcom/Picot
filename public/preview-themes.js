@@ -1,5 +1,6 @@
-// ABOUTME: Catalog of the file-preview editor themes: ids, groups, legacy
-// ABOUTME: normalization, light/dark resolution, and their CodeMirror syntax palettes.
+// ABOUTME: Catalogs of the file-preview themes: editor theme ids, groups, legacy
+// ABOUTME: normalization, light/dark resolution and CodeMirror syntax palettes, plus
+// ABOUTME: the Markdown preview typography theme ids.
 
 import { HighlightStyle } from "@codemirror/language";
 import { oneDarkHighlightStyle } from "@codemirror/theme-one-dark";
@@ -23,6 +24,31 @@ export const PREVIEW_THEME_IDS = [
   "catppuccin-mocha",
   "gruvbox-dark",
 ];
+
+/**
+ * Markdown file-preview typography themes. The ids are also the
+ * `data-markdown-theme` attribute values style.css keys its `--md-*` variable
+ * blocks off, so a new id needs a matching CSS block.
+ */
+export const MARKDOWN_THEME_IDS = ["picot", "github", "obsidian", "serif", "notion"];
+export const DEFAULT_MARKDOWN_THEME = "picot";
+
+/**
+ * Display names are proper nouns and stay untranslated, like the editor theme
+ * labels below.
+ */
+export const MARKDOWN_THEME_LABELS = {
+  picot: "Picot",
+  github: "GitHub",
+  obsidian: "Obsidian",
+  serif: "Serif",
+  notion: "Notion",
+};
+
+export function normalizeMarkdownThemeId(value) {
+  if (typeof value === "string" && MARKDOWN_THEME_IDS.includes(value)) return value;
+  return DEFAULT_MARKDOWN_THEME;
+}
 
 /** Settings menu grouping (i18n keys live with the caller). */
 export const PREVIEW_THEME_GROUPS = [
@@ -307,6 +333,31 @@ export function renderPreviewThemeOptions({
       optgroup.append(option);
     }
     select.append(optgroup);
+  }
+}
+
+/**
+ * Fill a settings <select> with the Markdown preview theme catalog. Shared by
+ * the Appearance settings page and the landing page.
+ */
+export function renderMarkdownThemeOptions({
+  select,
+  selected,
+  t,
+  document: doc = globalThis.document,
+}) {
+  if (!select || !doc) return;
+  select.replaceChildren();
+  const normalized = normalizeMarkdownThemeId(selected);
+  for (const id of MARKDOWN_THEME_IDS) {
+    const option = doc.createElement("option");
+    option.value = id;
+    option.textContent =
+      id === DEFAULT_MARKDOWN_THEME
+        ? t("settings.markdownPreview.themeDefault")
+        : MARKDOWN_THEME_LABELS[id];
+    option.selected = id === normalized;
+    select.append(option);
   }
 }
 

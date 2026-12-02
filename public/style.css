@@ -4275,7 +4275,8 @@ html.macos-overlay .settings-drag-region {
 
 .settings-language-select,
 .settings-terminal-theme-select,
-.settings-preview-theme-select {
+.settings-preview-theme-select,
+.settings-markdown-theme-select {
   width: min(220px, 48%);
 }
 
@@ -5379,9 +5380,15 @@ html.macos-overlay .settings-drag-region {
 }
 
 /* Markdown */
+/* Theme variables are consumed only under `.file-markdown-preview`: the
+   `--md-*` declarations live on that element, so the chat rules below keep
+   plain Picot literals and cannot pick a theme up by accident. */
 .file-markdown-preview p,
 .message.assistant .message-content p {
   margin-bottom: 8px;
+}
+.file-markdown-preview p {
+  margin-bottom: var(--md-para-gap, 8px);
 }
 .file-markdown-preview p:last-child,
 .message.assistant .message-content p:last-child {
@@ -5397,6 +5404,10 @@ html.macos-overlay .settings-drag-region {
   text-decoration: none;
   border-bottom: 1px solid var(--accent-subtle);
 }
+.file-markdown-preview a {
+  color: var(--md-link-color, var(--accent-text));
+  border-bottom: var(--md-link-underline, 1px solid var(--accent-subtle));
+}
 .file-markdown-preview a:hover,
 .message.assistant .message-content a:hover {
   border-color: var(--accent-text);
@@ -5411,9 +5422,16 @@ html.macos-overlay .settings-drag-region {
   margin: 6px 0;
   padding-left: var(--space-5);
 }
+.file-markdown-preview ul,
+.file-markdown-preview ol {
+  margin: var(--md-list-margin, 6px 0);
+}
 .file-markdown-preview li,
 .message.assistant .message-content li {
   margin-bottom: 3px;
+}
+.file-markdown-preview li {
+  margin-bottom: var(--md-li-gap, 3px);
 }
 
 .file-markdown-preview h1,
@@ -5444,9 +5462,14 @@ html.macos-overlay .settings-drag-region {
    setting makes h1 smaller than the paragraph text. */
 .file-markdown-preview h1 {
   font-size: 1.6em;
+  /* Theme hooks: fallbacks (none / 0) keep the Picot look identical. */
+  border-bottom: var(--md-h1-rule, none);
+  padding-bottom: var(--md-h1-pad, 0);
 }
 .file-markdown-preview h2 {
   font-size: 1.3em;
+  border-bottom: var(--md-h2-rule, none);
+  padding-bottom: var(--md-h2-pad, 0);
 }
 .file-markdown-preview h3 {
   font-size: 1.1em;
@@ -5458,14 +5481,25 @@ html.macos-overlay .settings-drag-region {
   border-top: 1px solid var(--border);
   margin: 12px 0;
 }
+.file-markdown-preview hr {
+  border-top: var(--md-hr-rule, 1px solid var(--border));
+}
 
 /* biome-ignore lint/style/noDescendingSpecificity: chat and preview blockquotes live in disjoint DOM scopes; the user-bubble rule above never competes for the same element. */
 .file-markdown-preview blockquote,
 .message.assistant .message-content blockquote {
   border-left: 2px solid var(--accent);
+  background: transparent;
   padding-left: var(--space-3);
   margin: 8px 0;
   font-style: italic;
+}
+/* biome-ignore lint/style/noDescendingSpecificity: chat and preview blockquotes live in disjoint DOM scopes; the rule above never applies to a preview blockquote. */
+.file-markdown-preview blockquote {
+  border-left: var(--md-quote-rule, 2px solid var(--accent));
+  background: var(--md-quote-bg, transparent);
+  padding-left: var(--md-quote-pad, var(--space-3));
+  font-style: var(--md-quote-style, italic);
 }
 
 /* Tables */
@@ -5476,12 +5510,21 @@ html.macos-overlay .settings-drag-region {
   border-radius: var(--radius-md);
   border: 1px solid var(--border);
 }
+.file-markdown-preview .table-wrapper {
+  border-radius: var(--md-table-radius, var(--radius-md));
+  border: var(--md-table-frame, 1px solid var(--border));
+}
 
 .file-markdown-preview table,
 .message.assistant .message-content table {
   width: 100%;
   border-collapse: collapse;
   font-size: var(--font-size-md);
+}
+.file-markdown-preview table {
+  /* Was a fixed 14px; em keeps it equal at the normal size and lets the
+     Appearance Markdown font size scale the table body. */
+  font-size: 1em;
 }
 
 .file-markdown-preview th,
@@ -5494,12 +5537,23 @@ html.macos-overlay .settings-drag-region {
   border-bottom: 1px solid var(--border-hover);
   white-space: nowrap;
 }
+.file-markdown-preview th {
+  background: var(--md-table-head-bg, var(--bg-glass-strong));
+  /* 12px at the normal 14px preview size, and scales with it. */
+  font-size: 0.857em;
+  text-transform: var(--md-table-head-transform, uppercase);
+  letter-spacing: var(--md-table-head-tracking, 0.03em);
+  border-bottom: var(--md-table-head-rule, 1px solid var(--border-hover));
+}
 
 .file-markdown-preview td,
 .message.assistant .message-content td {
   padding: var(--space-1-5) var(--space-3);
   border-bottom: 1px solid var(--border);
   color: var(--text-primary);
+}
+.file-markdown-preview td {
+  border-bottom: var(--md-table-row-rule, 1px solid var(--border));
 }
 
 .file-markdown-preview tr:last-child td,
@@ -5633,6 +5687,155 @@ html.macos-overlay .settings-drag-region {
 }
 
 /* ═══════════════════════════════════════════════════════
+   Markdown preview themes — `data-markdown-theme`
+   One block per id in public/preview-themes.js. Each block only declares
+   `--md-*` variables; the preview rules above consume them with today's Picot
+   values as fallbacks, so an absent attribute renders exactly what the preview
+   rendered before themes existed. Colours ride the Picot tokens, so light/dark
+   still follow the active Picot theme; no font is bundled — every stack ends
+   in a system face plus the Picot CJK fallback.
+   ═══════════════════════════════════════════════════════ */
+
+/* GitHub-style: compact rhythm, rules under h1/h2, hairline tables. */
+html[data-markdown-theme="github"] .file-markdown-preview {
+  --md-font-family:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", "Picot CJK", sans-serif;
+  --md-line-height: 1.5;
+  --md-para-gap: var(--space-2);
+  --md-h1: 2em;
+  --md-h2: 1.5em;
+  --md-h3: 1.25em;
+  --md-heading-weight: 600;
+  --md-h1-rule: 1px solid var(--border);
+  --md-h1-pad: var(--space-1);
+  --md-h2-rule: 1px solid var(--border);
+  --md-h2-pad: var(--space-0-5);
+  --md-li-gap: var(--space-0-5);
+  --md-quote-rule: 3px solid var(--border-bright);
+  --md-quote-style: normal;
+  --md-table-radius: 0;
+  --md-table-head-bg: var(--bg-glass);
+  --md-table-head-transform: none;
+  --md-table-head-tracking: 0;
+  --md-inline-code-rule: none;
+  --md-inline-code-radius: var(--radius-xs);
+  --md-inline-code-size: 0.9em;
+  --md-code-bg: var(--bg-glass);
+  --md-code-radius: var(--radius-sm);
+}
+
+/* Obsidian-style: wide leading, larger h1, roomier lists, tinted quotes. */
+html[data-markdown-theme="obsidian"] .file-markdown-preview {
+  --md-line-height: 1.7;
+  --md-para-gap: var(--space-3);
+  --md-list-margin: var(--space-2) 0;
+  --md-li-gap: var(--space-1-5);
+  --md-h1: 1.9em;
+  --md-h2: 1.45em;
+  --md-h3: 1.2em;
+  --md-heading-weight: 700;
+  --md-h1-rule: 1px solid var(--border);
+  --md-h1-pad: var(--space-1);
+  --md-quote-rule: 3px solid var(--border-bright);
+  --md-quote-bg: var(--bg-glass);
+  --md-quote-style: normal;
+  --md-table-radius: var(--radius-sm);
+  --md-table-head-bg: transparent;
+  --md-table-head-transform: none;
+  --md-table-head-tracking: 0;
+  --md-inline-code-bg: var(--accent-subtle);
+  --md-inline-code-rule: none;
+  --md-code-bg: var(--bg-glass);
+}
+
+/* Serif (newsprint feel): serif body, calm rules, borderless code panels. */
+html[data-markdown-theme="serif"] .file-markdown-preview {
+  --md-font-family: Charter, Georgia, "Noto Serif CJK SC", "Songti SC", "Picot CJK", serif;
+  --md-line-height: 1.65;
+  --md-para-gap: var(--space-3);
+  --md-h1: 1.875em;
+  --md-h2: 1.35em;
+  --md-h3: 1.125em;
+  --md-heading-weight: 600;
+  --md-h1-rule: 1px solid var(--border);
+  --md-h1-pad: var(--space-1);
+  --md-h2-rule: 1px solid var(--border);
+  --md-h2-pad: var(--space-0-5);
+  --md-quote-rule: 2px solid var(--border-bright);
+  --md-quote-style: normal;
+  --md-table-radius: 0;
+  --md-table-head-bg: transparent;
+  --md-table-head-transform: none;
+  --md-table-head-tracking: 0;
+  --md-inline-code-bg: var(--bg-glass);
+  --md-inline-code-rule: none;
+  --md-code-bg: var(--bg-glass);
+  --md-code-rule: 1px solid transparent;
+  --md-code-radius: var(--radius-xs);
+}
+
+/* Notion-style. Design values derived from "notion-style" for Typora
+   (notion-style-light.css / notion-style-dark.css):
+     Copyright (C) 2024-2025 cayxc, modified by s1m4ne in 2025.
+     Licensed under the Apache License, Version 2.0 —
+     http://www.apache.org/licenses/LICENSE-2.0
+   The full license text ships as public/vendor/notion-style-theme.LICENSE
+   (index: MARKDOWN-VENDOR.md). Changes here: the Typora `#write` selectors are
+   replaced by the `data-markdown-theme` scope and `--md-*` variables, colours
+   are mapped onto Picot tokens (no hex copies), and no font file from the
+   original theme is used. */
+html[data-markdown-theme="notion"] .file-markdown-preview {
+  --md-line-height: 1.5;
+  --md-para-gap: var(--space-4);
+  --md-list-margin: var(--space-2) 0;
+  --md-li-gap: var(--space-1);
+  --md-h1: 1.875em;
+  --md-h2: 1.5em;
+  --md-h3: 1.25em;
+  --md-heading-weight: 700;
+  --md-hr-rule: 1px solid var(--border);
+  --md-quote-rule: 3px solid var(--text-dim);
+  --md-quote-style: normal;
+  --md-table-radius: 0;
+  --md-table-head-bg: transparent;
+  --md-table-head-transform: none;
+  --md-table-head-tracking: 0;
+  /* Notion's red inline code, expressed with the Picot error token. */
+  --md-inline-code-color: var(--error);
+  --md-inline-code-rule: none;
+  --md-inline-code-radius: var(--radius-xs);
+  --md-code-bg: var(--bg-glass-strong);
+  --md-code-rule: 1px solid transparent;
+  --md-code-radius: var(--radius-xs);
+}
+
+/* Outer font family and heading weight only apply off the default theme, so
+   the Picot preview keeps the shared chat/preview face untouched. */
+html[data-markdown-theme] .file-markdown-preview {
+  font-family: var(--md-font-family);
+}
+
+html[data-markdown-theme] .file-markdown-preview h1,
+html[data-markdown-theme] .file-markdown-preview h2,
+html[data-markdown-theme] .file-markdown-preview h3 {
+  font-weight: var(--md-heading-weight, bold);
+}
+
+/* Heading sizes stay em multiples of the preview body so the Appearance
+   Markdown font size keeps scaling them (see markdown-heading-scale.test.js). */
+html[data-markdown-theme] .file-markdown-preview h1 {
+  font-size: var(--md-h1, 1.6em);
+}
+
+html[data-markdown-theme] .file-markdown-preview h2 {
+  font-size: var(--md-h2, 1.3em);
+}
+
+html[data-markdown-theme] .file-markdown-preview h3 {
+  font-size: var(--md-h3, 1.1em);
+}
+
+/* ═══════════════════════════════════════════════════════
    Code Blocks — glass panel with frosted header
    ═══════════════════════════════════════════════════════ */
 
@@ -5648,6 +5851,11 @@ html.macos-overlay .settings-drag-region {
   border: 1px solid var(--border);
   background: rgba(0, 0, 0, 0.25);
   backdrop-filter: blur(12px);
+}
+.file-markdown-preview .code-block-wrapper {
+  border-radius: var(--md-code-radius, var(--radius));
+  border: var(--md-code-rule, 1px solid var(--border));
+  background: var(--md-code-bg, rgba(0, 0, 0, 0.25));
 }
 
 :root[data-theme="clean"] .code-block-wrapper,
@@ -5697,6 +5905,10 @@ pre {
   border: none;
   border-radius: 0;
 }
+.file-markdown-preview pre {
+  /* 12px at the normal 14px preview size, and scales with it. */
+  font-size: var(--md-pre-size, 0.857em);
+}
 
 .code-block-wrapper pre {
   max-width: 100%;
@@ -5722,6 +5934,14 @@ code {
   border-radius: var(--radius-sm);
   font-size: 0.88em;
   color: var(--accent-text);
+}
+/* biome-ignore lint/style/noDescendingSpecificity: preview half of the bare `code` rule above; :where() keeps the specificity identical so the `pre code` resets still win inside a fenced block. */
+:where(.file-markdown-preview) code {
+  background: var(--md-inline-code-bg, var(--bg-glass-strong));
+  border: var(--md-inline-code-rule, 1px solid var(--border));
+  border-radius: var(--md-inline-code-radius, var(--radius-sm));
+  font-size: var(--md-inline-code-size, 0.88em);
+  color: var(--md-inline-code-color, var(--accent-text));
 }
 
 /* Code role (spec P4): code blocks and inline code stop inheriting the chat
@@ -10318,17 +10538,18 @@ html.macos-overlay .file-preview-tabs-bar {
   margin-left: var(--file-preview-line-number-gutter);
   overflow: auto;
   padding: var(--space-4);
+  /* Code blocks read one step down from the preview body (12px at the normal
+     14px) and must keep scaling with it. Declared here, on the preview root,
+     so the attribute-free Picot look gets it too; a theme can override. */
+  --md-pre-size: 0.857em;
   /* Inherit reaches past the panel's forced-theme variable scope, so the
      text color must be pinned here: otherwise a forced dark preview keeps
      the light page theme's black text on the dark panel background. */
   color: var(--text-primary);
-  /* One step larger than the code editor, preserving the historical 14px vs
-     13px relationship; both follow the Appearance preview font size. */
-  font-size: calc(
-    var(--preview-font-size, 13px) +
-    1px
-  ); /* design-token-ignore: historical literal from private fork */
-  line-height: 1.6;
+  /* Markdown previews carry their own Appearance font size; the source-file
+     editor size no longer bleeds in. Fallback keeps the historical 14px. */
+  font-size: var(--markdown-font-size, var(--font-size-md));
+  line-height: var(--md-line-height, 1.6);
 }
 
 .message.assistant .message-content img,

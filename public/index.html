@@ -55,6 +55,7 @@
       (() => {
         const CHAT_PX = { small: 14, normal: 16, medium: 18, large: 20, xlarge: 22 };
         const PREVIEW_PX = { small: 11, normal: 13, medium: 15, large: 17, xlarge: 19 };
+        const MARKDOWN_PX = { small: 12, normal: 14, medium: 16, large: 18, xlarge: 20 };
         const LEVELS = Object.keys(CHAT_PX);
         let saved = null;
         try {
@@ -68,6 +69,10 @@
         const root = document.documentElement;
         root.style.setProperty("--chat-font-size", `${CHAT_PX[level(saved?.chatFontSize)]}px`);
         root.style.setProperty("--preview-font-size", `${PREVIEW_PX[level(saved?.previewFontSize)]}px`);
+        root.style.setProperty(
+          "--markdown-font-size",
+          `${MARKDOWN_PX[level(saved?.markdownFontSize)]}px`,
+        );
         // Mirrors preview-themes.js: this bootstrap cannot import modules, so
         // the legacy light/dark/system map and the dark-theme id list are
         // duplicated here to keep the first paint free of a theme flash.
@@ -84,6 +89,11 @@
             DARK_EDITOR_THEMES.includes(themeId) ? "dark" : "light",
           );
         }
+        // Same reason: mirrors MARKDOWN_THEME_IDS in preview-themes.js.
+        const MD_THEMES = ["picot", "github", "obsidian", "serif", "notion"];
+        const mdTheme = MD_THEMES.includes(saved?.markdownTheme) ? saved.markdownTheme : "picot";
+        if (mdTheme === "picot") root.removeAttribute("data-markdown-theme");
+        else root.setAttribute("data-markdown-theme", mdTheme);
       })();
     </script>
     <link rel="stylesheet" href="style-theme.css" />
@@ -1825,6 +1835,116 @@
                     <span
                       class="thinking-effort-thumb"
                       id="settings-preview-font-size-marker"
+                      aria-hidden="true"
+                    ></span>
+                    <!-- biome-ignore lint/a11y/useSemanticElements: ARIA radiogroup dot; native radio cannot anchor the sliding thumb marker -->
+                    <button
+                      type="button"
+                      class="thinking-effort-dot"
+                      data-level="small"
+                      role="radio"
+                      aria-checked="false"
+                      aria-label="small"
+                      title="small"
+                    ></button>
+                    <!-- biome-ignore lint/a11y/useSemanticElements: ARIA radiogroup dot; native radio cannot anchor the sliding thumb marker -->
+                    <button
+                      type="button"
+                      class="thinking-effort-dot"
+                      data-level="normal"
+                      role="radio"
+                      aria-checked="false"
+                      aria-label="normal"
+                      title="normal"
+                    ></button>
+                    <!-- biome-ignore lint/a11y/useSemanticElements: ARIA radiogroup dot; native radio cannot anchor the sliding thumb marker -->
+                    <button
+                      type="button"
+                      class="thinking-effort-dot"
+                      data-level="medium"
+                      role="radio"
+                      aria-checked="false"
+                      aria-label="medium"
+                      title="medium"
+                    ></button>
+                    <!-- biome-ignore lint/a11y/useSemanticElements: ARIA radiogroup dot; native radio cannot anchor the sliding thumb marker -->
+                    <button
+                      type="button"
+                      class="thinking-effort-dot"
+                      data-level="large"
+                      role="radio"
+                      aria-checked="false"
+                      aria-label="large"
+                      title="large"
+                    ></button>
+                    <!-- biome-ignore lint/a11y/useSemanticElements: ARIA radiogroup dot; native radio cannot anchor the sliding thumb marker -->
+                    <button
+                      type="button"
+                      class="thinking-effort-dot"
+                      data-level="xlarge"
+                      role="radio"
+                      aria-checked="false"
+                      aria-label="xlarge"
+                      title="xlarge"
+                    ></button>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="settings-section">
+              <div class="settings-section-title" data-i18n="settings.markdownPreview.title">
+                Markdown preview
+              </div>
+              <div class="settings-row" id="setting-markdown-theme">
+                <span class="settings-label settings-label-stack">
+                  <span
+                    class="settings-label-main"
+                    data-i18n="settings.markdownPreview.theme"
+                    >Markdown preview theme</span
+                  >
+                  <span
+                    class="settings-label-sub"
+                    data-i18n="settings.markdownPreview.themeDescription"
+                    >Typography for Markdown file previews; light and dark still
+                    follow Picot.</span
+                  >
+                </span>
+                <select
+                  class="ui-select settings-markdown-theme-select"
+                  id="settings-markdown-theme-select"
+                  aria-label="Markdown preview theme"
+                  data-i18n-aria-label="settings.markdownPreview.theme"
+                ></select>
+              </div>
+              <div class="settings-row" id="setting-markdown-font-size">
+                <span class="settings-label settings-label-stack">
+                  <span
+                    class="settings-label-main"
+                    data-i18n="settings.markdownPreview.fontSize"
+                    >Font size</span
+                  >
+                  <span
+                    class="settings-label-sub"
+                    data-i18n="settings.markdownPreview.fontSizeDescription"
+                    >Text size for Markdown file previews.</span
+                  >
+                </span>
+                <div
+                  class="thinking-effort"
+                  id="settings-markdown-font-size"
+                  role="radiogroup"
+                  aria-label="Font size"
+                  data-i18n-aria-label="settings.markdownPreview.fontSize"
+                >
+                  <div class="thinking-effort-ends">
+                    <span data-i18n="settings.fontLevel.small">Small</span>
+                    <span class="thinking-effort-name" id="settings-markdown-font-size-name">Normal</span>
+                    <span data-i18n="settings.fontLevel.xlarge">Extra large</span>
+                  </div>
+                  <div class="thinking-effort-track" id="settings-markdown-font-size-steps">
+                    <span
+                      class="thinking-effort-thumb"
+                      id="settings-markdown-font-size-marker"
                       aria-hidden="true"
                     ></span>
                     <!-- biome-ignore lint/a11y/useSemanticElements: ARIA radiogroup dot; native radio cannot anchor the sliding thumb marker -->

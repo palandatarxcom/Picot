@@ -743,3 +743,98 @@ test("landing wires the host picker so a pick leaves the landing on that host", 
     localStorage.removeItem("picot-last-host");
   }
 });
+
+function appearanceCookie() {
+  const prefix = "picot-appearance=";
+  const entry = document.cookie.split("; ").find((cookie) => cookie.startsWith(prefix));
+  return entry ? JSON.parse(decodeURIComponent(entry.slice(prefix.length))) : {};
+}
+
+test("landing appearance: the Markdown preview group writes theme and font size", async () => {
+  document.cookie = "picot-appearance=; Max-Age=0; path=/";
+  installDom();
+  document.body.insertAdjacentHTML(
+    "beforeend",
+    `
+<div class="settings-panel" id="settings-panel">
+<div class="settings-nav">
+<button class="settings-nav-back" id="settings-close" type="button"><span class="settings-nav-back-icon" aria-hidden="true"></span></button>
+<div class="settings-nav-item active" data-settings-tab="general">General</div>
+<div class="settings-nav-item" data-settings-tab="appearance">Appearance</div>
+</div>
+<div class="settings-tab active" data-settings-panel="general"></div>
+<div class="settings-tab" data-settings-panel="appearance">
+<div class="theme-grid" id="theme-grid"></div>
+<select class="ui-select settings-preview-theme-select" id="settings-markdown-theme-select"></select>
+<span class="thinking-effort-name" id="settings-markdown-font-size-name"></span>
+<div class="thinking-effort-track" id="settings-markdown-font-size-steps">
+<span class="thinking-effort-thumb" id="settings-markdown-font-size-marker" aria-hidden="true"></span>
+<button type="button" class="thinking-effort-dot" data-level="large" role="radio" aria-checked="false"></button>
+</div>
+</div>
+</div>`,
+  );
+  harness.origin = window.location.origin;
+  harness.transport = makeTransportStub();
+  harness.prepares = [];
+  harness.generations = [];
+  harness.commits = [];
+  harness.refreshCalls = [];
+  harness.pickerCalls = [];
+  document.cookie = "picot-language=en; Max-Age=600; path=/";
+  const realFetch = globalThis.fetch.bind(globalThis);
+  vi.stubGlobal("fetch", async (input) => {
+    const match = String(input).match(/locales\/([a-z]{2})\.json/);
+    if (match) {
+      const body = readFileSync(`public/locales/${match[1]}.json`, "utf8");
+      return { ok: true, json: async () => JSON.parse(body) };
+    }
+    return realFetch(input);
+  });
+  await import("./landing.js");
+
+  // The stub has no setPreference until now, so startup reconcile reports the
+  // preference broker as unavailable and only the user actions below reach
+  // the DB mirror.
+  const preferenceWrites = [];
+  // Enabling the broker only now keeps startup reconcile out of the picture;
+  // from here on it records what the two controls actually persist.
+  harness.transport.available = true;
+  harness.transport.setPreference = async (key, value) => {
+    preferenceWrites.push({ key, value });
+  };
+
+  document.getElementById("settings-btn").click();
+  const select = document.getElementById("settings-markdown-theme-select");
+  expect([...select.options].map((option) => option.value)).toEqual([
+    "picot",
+    "github",
+    "obsidian",
+    "serif",
+    "notion",
+  ]);
+  expect(select.value).toBe("picot");
+
+  select.value = "notion";
+  select.dispatchEvent(new Event("change"));
+  expect(appearanceCookie().markdownTheme).toBe("notion");
+  // The render attribute rides the same write, without a reload.
+  expect(document.documentElement.getAttribute("data-markdown-theme")).toBe("notion");
+  // The cookie is the render cache; the DB key is the truth.
+  await vi.waitFor(() => {
+    expect(preferenceWrites).toContainEqual({ key: "ui.markdownTheme", value: "notion" });
+  });
+
+  document
+    .querySelector('#settings-markdown-font-size-steps .thinking-effort-dot[data-level="large"]')
+    .click();
+  expect(appearanceCookie().markdownFontSize).toBe("large");
+  expect(document.documentElement.style.getPropertyValue("--markdown-font-size")).toBe("18px");
+  await vi.waitFor(() => {
+    expect(preferenceWrites).toContainEqual({ key: "ui.markdownFontSize", value: "large" });
+  });
+
+  document.cookie = "picot-appearance=; Max-Age=0; path=/";
+  document.documentElement.removeAttribute("data-markdown-theme");
+  document.documentElement.style.removeProperty("--markdown-font-size");
+});

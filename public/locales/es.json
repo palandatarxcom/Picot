@@ -1417,6 +1417,14 @@
         "dark": "Oscuro"
       }
     },
+    "markdownPreview": {
+      "title": "Vista previa de Markdown",
+      "theme": "Tema de vista previa de Markdown",
+      "themeDescription": "Tipografía de las vistas previas de archivos Markdown; claro y oscuro siguen a Picot.",
+      "themeDefault": "Picot (predeterminado)",
+      "fontSize": "Tamaño de fuente",
+      "fontSizeDescription": "Tamaño del texto en las vistas previas de archivos Markdown."
+    },
     "chat": {
       "title": "Chat",
       "fontSize": "Tamaño de fuente",

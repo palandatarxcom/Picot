@@ -11,6 +11,8 @@ export const PREFERENCE_KEYS = Object.freeze({
   chatFontSize: "ui.chatFontSize",
   previewFontSize: "ui.previewFontSize",
   previewTheme: "ui.previewTheme",
+  markdownTheme: "ui.markdownTheme",
+  markdownFontSize: "ui.markdownFontSize",
   terminalFontSize: "ui.terminalFontSize",
   terminalThemeMode: "ui.terminalThemeMode",
   terminalScrollbackLimit: "ui.terminalScrollbackLimit",

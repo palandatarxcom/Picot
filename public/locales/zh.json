@@ -1417,6 +1417,14 @@
         "dark": "深色"
       }
     },
+    "markdownPreview": {
+      "title": "Markdown 预览",
+      "theme": "Markdown 预览主题",
+      "themeDescription": "Markdown 文件预览的排版风格；明暗仍跟随 Picot。",
+      "themeDefault": "Picot（默认）",
+      "fontSize": "字体大小",
+      "fontSizeDescription": "Markdown 文件预览的文字大小。"
+    },
     "chat": {
       "title": "聊天",
       "fontSize": "字体大小",

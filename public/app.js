@@ -86,7 +86,11 @@ import {
   reconcileRenderPreferences,
   saveUserRenderPreference,
 } from "./preferences-client.js";
-import { renderPreviewThemeOptions } from "./preview-themes.js";
+import {
+  normalizeMarkdownThemeId,
+  renderMarkdownThemeOptions,
+  renderPreviewThemeOptions,
+} from "./preview-themes.js";
 import { QuickChatDialog } from "./quick-chat-dialog.js";
 import { RemoteTerminalAttachment } from "./remote-terminal-attachment.js";
 import { resolvePreparedRuntimeTarget } from "./session/in-place-runtime-target.js";
@@ -1554,6 +1558,8 @@ const savedAppearance = loadAppearanceCookie();
 let chatFontSizeLevel = savedAppearance.chatFontSize;
 let previewFontSizeLevel = savedAppearance.previewFontSize;
 let previewThemeMode = savedAppearance.previewTheme;
+let markdownThemeMode = normalizeMarkdownThemeId(savedAppearance.markdownTheme);
+let markdownFontSizeLevel = savedAppearance.markdownFontSize;
 let terminalFontSizeLevel = savedAppearance.terminalFontSize;
 // The inline bootstrap already set the CSS variables pre-paint; re-apply here
 // so the CodeMirror highlight palette matches before any editor is created.
@@ -7728,15 +7734,22 @@ const settingsTabs = Array.from(document.querySelectorAll(".settings-tab"));
 const themeGrid = document.getElementById("theme-grid");
 const languageSelect = document.getElementById("settings-language-select");
 const previewThemeSelect = document.getElementById("settings-preview-theme-select");
+const markdownThemeSelect = document.getElementById("settings-markdown-theme-select");
 const terminalThemeSelect = document.getElementById("settings-terminal-theme-select");
-// Three font-size sliders (chat / preview / terminal) share the thinking-effort
-// segmented-control markup; each is a radiogroup with a sliding thumb.
+// Four font-size sliders (chat / source preview / Markdown preview / terminal)
+// share the thinking-effort segmented-control markup; each is a radiogroup with
+// a sliding thumb.
 const fontSizeControls = [
   { prefix: "settings-chat-font-size", get: () => chatFontSizeLevel, set: setChatFontSizeLevel },
   {
     prefix: "settings-preview-font-size",
     get: () => previewFontSizeLevel,
     set: setPreviewFontSizeLevel,
+  },
+  {
+    prefix: "settings-markdown-font-size",
+    get: () => markdownFontSizeLevel,
+    set: setMarkdownFontSizeLevel,
   },
   {
     prefix: "settings-terminal-font-size",
@@ -7999,6 +8012,16 @@ async function reconcilePreferencesOnce() {
         apply: (value) => setPreviewThemeMode(value),
       },
       {
+        key: PREFERENCE_KEYS.markdownFontSize,
+        readCache: () => markdownFontSizeLevel,
+        apply: (value) => setMarkdownFontSizeLevel(value),
+      },
+      {
+        key: PREFERENCE_KEYS.markdownTheme,
+        readCache: () => markdownThemeMode,
+        apply: (value) => setMarkdownThemeMode(value),
+      },
+      {
         key: PREFERENCE_KEYS.terminalFontSize,
         readCache: () => terminalFontSizeLevel,
         apply: (value) => setTerminalFontSizeLevel(value),
@@ -8171,7 +8194,9 @@ function applyAppearanceDom() {
   applyAppearanceToDom({
     chatFontSize: chatFontSizeLevel,
     previewFontSize: previewFontSizeLevel,
+    markdownFontSize: markdownFontSizeLevel,
     previewTheme: previewThemeMode,
+    markdownTheme: markdownThemeMode,
     picotThemeIsDark,
   });
   // The editor takes the theme id itself: named themes pin their own chrome,
@@ -8213,6 +8238,20 @@ function setPreviewThemeMode(mode) {
   applyAppearanceDom();
 }
 
+function setMarkdownFontSizeLevel(level) {
+  markdownFontSizeLevel = normalizeFontLevel(level);
+  saveAppearanceCookie({ markdownFontSize: markdownFontSizeLevel });
+  persistAppearancePreference(PREFERENCE_KEYS.markdownFontSize, markdownFontSizeLevel);
+  applyAppearanceDom();
+}
+
+function setMarkdownThemeMode(mode) {
+  markdownThemeMode = normalizeMarkdownThemeId(mode);
+  saveAppearanceCookie({ markdownTheme: markdownThemeMode });
+  persistAppearancePreference(PREFERENCE_KEYS.markdownTheme, markdownThemeMode);
+  applyAppearanceDom();
+}
+
 function setTerminalFontSizeLevel(level) {
   terminalFontSizeLevel = normalizeFontLevel(level);
   terminalFontSize = TERMINAL_FONT_SIZE_PX[terminalFontSizeLevel];
@@ -8246,6 +8285,7 @@ function buildAppearanceSelectors() {
     selected: previewThemeMode,
     t,
   });
+  renderMarkdownThemeOptions({ select: markdownThemeSelect, selected: markdownThemeMode, t });
 }
 
 function buildTerminalThemeSelector() {
@@ -8340,6 +8380,10 @@ function handleTerminalWebglToggle() {
 
 terminalThemeSelect?.addEventListener("change", handleTerminalThemeChange);
 previewThemeSelect?.addEventListener("change", handlePreviewThemeChange);
+
+markdownThemeSelect?.addEventListener("change", (event) => {
+  setMarkdownThemeMode(event.currentTarget.value);
+});
 // Font-size sliders: click a dot to pick that level; the setter persists and
 // applies, then the control re-renders thumb + label.
 for (const control of fontSizeControls) {
