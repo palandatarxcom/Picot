@@ -1975,7 +1975,6 @@
   "tabs": {
     "empty": "No hay ninguna sesión abierta",
     "openAction": "Abrir sesión",
-    "projectGitChanges": "{branch} · {count} cambios",
     "newAction": "Nueva sesión",
     "untitled": "Sesión sin título",
     "closeAction": "Cerrar {name}",

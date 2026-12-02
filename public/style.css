@@ -12317,8 +12317,7 @@ body.chat-interface-tabs .sidebar-actions {
 .workspace-copy .workspace-name {
   flex: 0 1 auto;
 }
-.workspace-path,
-.workspace-git {
+.workspace-path {
   overflow: hidden;
   color: var(--text-dim);
   font-size: var(--font-size-sm);
@@ -12490,7 +12489,12 @@ body.chat-interface-tabs .sidebar-actions {
    box and no underline. It stays a real <button>, so Enter/Space and the
    focus ring keep working. */
 .tabs-open-more {
-  align-self: center;
+  /* The parent is a plain block, so a flex item property never applied and the
+     link sat against the left edge. A block-level, shrink-to-fit box with
+     automatic inline margins is centred by block layout. */
+  display: block;
+  width: fit-content;
+  margin-inline: auto;
   padding: var(--space-1) var(--space-2);
   border: none;
   background: transparent;

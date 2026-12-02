@@ -218,7 +218,13 @@ describe("open session dialog", () => {
     expect(document.querySelector(".tabs-open-more")).toBeNull();
     const css = readFileSync(join(process.cwd(), "public/style.css"), "utf8");
     const rule = css.match(/\.tabs-open-more\s*\{[^}]*\}/)?.[0] ?? "";
-    expect(rule).toContain("align-self: center");
+    // Centred for real: the button's parent is a plain block, so `align-self`
+    // did nothing and the link sat stuck to the left edge (Dr. Lin field
+    // report). A block-level, shrink-to-fit box with automatic inline margins
+    // is centred by the block layout itself.
+    expect(rule).toContain("display: block");
+    expect(rule).toContain("margin-inline: auto");
+    expect(rule).not.toContain("align-self");
     expect(rule).toContain("text-decoration: none");
     expect(rule).toContain("border: none");
   });

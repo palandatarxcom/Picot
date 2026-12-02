@@ -21,6 +21,21 @@ export function provisionalWorkspaceId(path) {
   const normalized = workspacePathKey(path);
   return normalized ? `path:${normalized}` : "";
 }
+
+const stripIdPrefix = (value) => String(value || "").replace(/^(ws|workspace|history|path):/, "");
+
+/**
+ * Does this sidebar row denote that workspace id? Rows carry a DISPLAY id
+ * (`ws:<registry uuid>`) while the registry, the tab sets and the host's
+ * broadcasts use the bare uuid, so both spellings have to match.
+ */
+export function workspaceIdsMatch(project, workspaceId) {
+  if (!project || !workspaceId) return false;
+  const wanted = stripIdPrefix(workspaceId);
+  return [project.workspaceId, project.registryId]
+    .filter(Boolean)
+    .some((candidate) => stripIdPrefix(candidate) === wanted);
+}
 const time = (value) => {
   const parsed = Date.parse(value || "");
   return Number.isFinite(parsed) ? parsed : 0;

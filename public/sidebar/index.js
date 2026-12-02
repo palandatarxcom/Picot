@@ -128,10 +128,9 @@ export class SessionSidebar {
     // rows, no search box, no per-project history preload — session history
     // belongs to the Open dialog and the tab set.
     this.tabsMode = options.tabsMode === true;
-    // Tabbed sidebar facts: per-project unclosed tab counts and a resolver for
-    // the current project's Git line. They are pushed by the shell, which is
-    // the only layer that knows the tab sets and the live Git snapshot.
-    this.tabsProjectMeta = { counts: new Map(), gitLabel: () => "" };
+    // Tabbed sidebar facts: per-project unclosed tab counts, pushed by the
+    // shell — the only layer that knows the tab sets.
+    this.tabsProjectMeta = { counts: new Map() };
     // Tabbed interface: a project header click enters that project, so its own
     // tab set (and active tab) is restored without spawning a runtime.
     this.onTabProjectEnter = options.onTabProjectEnter || null;
@@ -917,12 +916,19 @@ export class SessionSidebar {
     void retries;
     void retryDelayMs;
     const seq = ++this.loadSeq;
-    try {
-      if (this.isRegistryAvailable()) {
+    if (this.isRegistryAvailable()) {
+      try {
         return await this.loadRegistryProjects(seq);
+      } catch (error) {
+        // A FAILED registry read is not a host without a registry. Downgrading
+        // here replaced every real row with a live-only one, which lost the
+        // project's id and its tab count (Dr. Lin field report 2026-11-30: the
+        // current project's count read 0 after a refresh). Keep
+        // the rows this page already has; the failure is logged and the next
+        // refresh retries.
+        console.error("[Sidebar] registry load failed:", error);
+        return this.projects;
       }
-    } catch (error) {
-      console.error("[Sidebar] registry load failed:", error);
     }
     // Browser/LAN surface: no broker-native access. Live windows stay visible;
     // history browsing requires the desktop registry by design.
@@ -1234,8 +1240,11 @@ export class SessionSidebar {
       // instead of stopping, so without this entry a background workspace's
       // runtime could not be stopped at all. Absent when nothing runs there
       // (nothing to stop) and on live-only rows (no registered id the host
-      // would act on), never a permanently dead item.
-      ...(this.canStopWorkspace(workspace)
+      // would act on), never a permanently dead item. Tabs mode hides it: the
+      // project entry there is "Close project", which already ends the
+      // project's runtimes and its tabs together, so a stop-only entry would
+      // leave the user with tabs whose runtime is gone (Dr. Lin 2026-12-01).
+      ...(this.canStopWorkspace(workspace) && !this.tabsMode
         ? [
             {
               iconKind: "square",
@@ -1248,7 +1257,10 @@ export class SessionSidebar {
       // its session files — unlike the destructive batch delete below. The
       // current workspace itself is never removable: its window cannot be
       // closed, so un-registering it would strand a live row permanently.
-      ...(registryRow && this.canManageRegistry()
+      // Tabs mode omits it entirely: un-registering there would leave the
+      // project's open tabs and runtime behind, so it closes the project
+      // instead (Dr. Lin field report 2026-11-30).
+      ...(registryRow && this.canManageRegistry() && !this.tabsMode
         ? [
             {
               iconKind: "x",
@@ -1463,13 +1475,45 @@ export class SessionSidebar {
       );
       return;
     }
-    this.invalidateWorkspaceSessions(workspace.path);
-    this.expandedWorkspaces.delete(workspace.workspaceId);
-    this._projectRowCache.delete(workspace.workspaceId);
     // The shell takes the window out of the closed project (the tab set and
     // the chat surface cannot outlive the row).
     await this.onProjectClosed?.(workspace);
-    await this.refresh().catch(() => null);
+    // No list reload: re-reading every project's tab count published 0 for the
+    // projects this window is not in (Dr. Lin field report 2026-11-30). The
+    // closed row — and only that row — leaves this window's list.
+    this.removeProjectRow(workspace);
+  }
+
+  /**
+   * Drop one project's row without reloading the list. A close, from this
+   * window or broadcast by another one, removes exactly that row: its cached
+   * history, fold state and tab count. Every other row keeps its DOM node,
+   * scroll position and count.
+   */
+  removeProjectRow(workspace) {
+    const workspaceId = workspace?.workspaceId;
+    if (!workspaceId) return false;
+    // A refresh already on the wire answers with a list built before this
+    // row left; committing it put the closed project straight back. Drop those
+    // answers instead of reloading: every other row keeps its node.
+    this.invalidateSessionLoads();
+    this.invalidateWorkspaceSessions(workspace.path);
+    this.expandedWorkspaces.delete(this.getWorkspaceExpansionKey(workspace));
+    this._projectRowCache.delete(workspaceId);
+    this.tabsProjectMeta.counts.delete(workspaceId);
+    // Match by id: a list refresh landing while the close confirm is open
+    // replaces the project objects, so the closed row may no longer be the
+    // same reference.
+    const remaining = this.projects.filter((item) => item?.workspaceId !== workspaceId);
+    if (remaining.length === this.projects.length) return false;
+    this.projects = remaining;
+    // The pin outlived the row and rendered the closed project as an
+    // unavailable pinned group; the cookie snapshot painted it again on the
+    // next navigation.
+    this._registryPins = (this._registryPins ?? []).filter((pin) => pin?.id !== workspaceId);
+    this.render();
+    cacheSidebarProjects(this.projects);
+    return true;
   }
   /**
    * Confirm dialog for the stop entry: names the workspace and what is running
@@ -2126,14 +2170,22 @@ export class SessionSidebar {
     this.render();
   }
 
-  /** Per-project unclosed tab counts and the current project's Git line. */
-  setTabsProjectMeta({ counts = null, gitLabel = null } = {}) {
-    const next = { ...this.tabsProjectMeta };
-    if (counts) next.counts = counts instanceof Map ? counts : new Map(Object.entries(counts));
-    if (gitLabel) next.gitLabel = gitLabel;
-    this.tabsProjectMeta = next;
-    this._projectRowCache.clear();
+  /**
+   * Per-project unclosed tab counts. Only a changed map redraws: the row cache
+   * is signature-gated (the count is part of it), so an unchanged publish
+   * leaves every row's DOM node, fold state and scroll alone.
+   */
+  setTabsProjectMeta({ counts = null } = {}) {
+    if (!counts) return false;
+    const next = counts instanceof Map ? counts : new Map(Object.entries(counts));
+    const previous = this.tabsProjectMeta.counts;
+    const unchanged =
+      previous.size === next.size &&
+      [...next].every(([workspaceId, count]) => previous.get(workspaceId) === count);
+    if (unchanged) return false;
+    this.tabsProjectMeta = { ...this.tabsProjectMeta, counts: next };
     this.render();
+    return true;
   }
 
   /** Tabs mode: treat opening a project row as entering that project. */
@@ -2289,7 +2341,6 @@ export class SessionSidebar {
             entryOnly: this.tabsMode,
             current: this.tabsMode && Boolean(pinnedCurrent),
             metaPath: this.tabsMode ? workspacePath : "",
-            gitLabel: this.tabsMode ? (this.tabsProjectMeta.gitLabel(workspace) ?? "") : "",
             onToggle: (expanded) => {
               this.setWorkspaceExpanded(expansionWorkspace, expanded);
               // Pinned rows are project entries too; leaving them fold-only hid
@@ -2385,7 +2436,6 @@ export class SessionSidebar {
       ? (this.tabsProjectMeta.counts.get(project.workspaceId) ?? 0)
       : null;
     const tabsCurrent = this.tabsMode && Boolean(this.isCurrentWorkspace?.(project));
-    const tabsGitLabel = this.tabsMode ? (this.tabsProjectMeta.gitLabel(project) ?? "") : "";
     const rowSignature = JSON.stringify([
       project.workspaceId,
       project.folderName || "",
@@ -2396,7 +2446,6 @@ export class SessionSidebar {
       searchMode,
       tabsCount,
       tabsCurrent,
-      tabsGitLabel,
       project.workspaceId === "" ? String(Math.random()) : "stable", // live rows always rebuild
     ]);
     const sessionsSignature = JSON.stringify([
@@ -2457,7 +2506,6 @@ export class SessionSidebar {
       entryOnly: this.tabsMode,
       current: tabsCurrent,
       metaPath: this.tabsMode ? project.path || "" : "",
-      gitLabel: tabsGitLabel,
       onToggle: (expanded) => {
         if (this.tabsMode) {
           // Tabs mode: the project row IS the entry action. Collapsing it would

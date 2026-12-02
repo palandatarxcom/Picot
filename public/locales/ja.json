@@ -1975,7 +1975,6 @@
   "tabs": {
     "empty": "開いているセッションはありません",
     "openAction": "セッションを開く",
-    "projectGitChanges": "{branch} · {count} 件の変更",
     "newAction": "新しいセッション",
     "untitled": "無題のセッション",
     "closeAction": "{name} を閉じる",

@@ -230,9 +230,14 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                     )?;
                     // Other windows must learn the project left the list; their
                     // own registry reload is what sends them back to landing.
+                    // The close NAMES the project: a window may then drop that
+                    // one row instead of reloading every project's counts
+                    // (closing A used to zero B's tab count).
+                    let closed_id = result.get("workspaceId").cloned().unwrap_or(Value::Null);
                     host_events.broadcast_native_event(serde_json::json!({
                         "type": "registry_changed",
                         "reason": "removed",
+                        "workspaceId": closed_id,
                     }));
                     return Ok(result);
                 }

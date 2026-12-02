@@ -72,11 +72,17 @@ function makeTransport({ rows = REGISTRY_ROWS, instances = [] } = {}) {
   return { transport, state };
 }
 
-async function makeSidebar({ rows = REGISTRY_ROWS, instances = [], isCurrentWorkspace } = {}) {
+async function makeSidebar({
+  rows = REGISTRY_ROWS,
+  instances = [],
+  isCurrentWorkspace,
+  tabsMode = false,
+} = {}) {
   const { transport, state } = makeTransport({ rows, instances });
   const notices = [];
   const sidebar = new SessionSidebar(document.getElementById("sessions"), vi.fn(), vi.fn(), {
     transport,
+    tabsMode,
     onSessionNotice: (message) => notices.push(message),
     isCurrentWorkspace: isCurrentWorkspace ?? (() => false),
   });
@@ -142,6 +148,21 @@ describe("sidebar workspace stop entry", () => {
     sidebar.closeContextMenu();
   });
 
+  // Dr. Lin 2026-12-01: in tabs mode the project entry is "Close project",
+  // which ends the project's runtimes AND its tabs together. A stop-only entry
+  // next to it would leave the user with tabs whose runtime is gone, so the
+  // classic entry is not offered there.
+  test("tabs mode offers Close project instead of the stop-only entry", async () => {
+    const { sidebar } = await makeSidebar({ instances: [RUNNING_ON_BETA], tabsMode: true });
+    await sidebar.loadSessions();
+    const beta = sidebar.projects.find((project) => project.workspaceId === "ws:uuid-2");
+    expect(beta.runningInstances).toHaveLength(1);
+
+    const labels = menuFor(sidebar, beta).map((button) => button.textContent.trim());
+    expect(labels.some((label) => label.includes(EN_SIDEBAR_STOP.stopWorkspace))).toBe(false);
+    expect(labels.some((label) => label.includes("Close project"))).toBe(true);
+    sidebar.closeContextMenu();
+  });
   test("the confirm dialog names the workspace and its running state, and cancel stops nothing", async () => {
     const { sidebar, transport } = await makeSidebar({ instances: [RUNNING_ON_BETA] });
     await sidebar.loadSessions();

@@ -6,6 +6,7 @@ import { JSDOM } from "jsdom";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { initI18n } from "./i18n.js";
 import { SessionSidebar } from "./sidebar/index.js";
+import { readCachedSidebarProjects } from "./workspace/nav-state-cache.js";
 
 const enMessages = JSON.parse(readFileSync(join(process.cwd(), "public/locales/en.json"), "utf8"));
 
@@ -208,20 +209,47 @@ describe("tabs mode project rows carry real project facts (A3)", () => {
     expect(counts).toEqual(["3", "0"]);
   });
 
-  test("the current project is highlighted and shows real Git information", () => {
+  // Dr. Lin field report 2026-11-30: publishing counts replaced every row's DOM
+  // node, which lost hover, fold and scroll. A count that did not change must
+  // not redraw anything.
+  test("an unchanged count publish keeps every row's node", () => {
+    const { container, sidebar } = twoProjects();
+    sidebar.setTabsProjectMeta({ counts: { "ws-alpha": 3, "ws-beta": 0 } });
+    const before = [...container.querySelectorAll(".workspace-group")];
+
+    expect(sidebar.setTabsProjectMeta({ counts: { "ws-alpha": 3, "ws-beta": 0 } })).toBe(false);
+
+    expect([...container.querySelectorAll(".workspace-group")]).toEqual(before);
+  });
+
+  test("only the row whose count changed is rebuilt", () => {
+    const { container, sidebar } = twoProjects();
+    sidebar.setTabsProjectMeta({ counts: { "ws-alpha": 3, "ws-beta": 0 } });
+    const alphaBefore = container.querySelectorAll(".workspace-group")[0];
+    const betaBefore = container.querySelectorAll(".workspace-group")[1];
+
+    sidebar.setTabsProjectMeta({ counts: { "ws-alpha": 3, "ws-beta": 2 } });
+
+    expect(container.querySelectorAll(".workspace-group")[0]).toBe(alphaBefore);
+    expect(container.querySelectorAll(".workspace-group")[1]).not.toBe(betaBefore);
+    const counts = [...container.querySelectorAll(".workspace-count")].map(
+      (node) => node.textContent,
+    );
+    expect(counts).toEqual(["3", "2"]);
+  });
+
+  test("the current project is highlighted and carries no Git information", () => {
     const { container, sidebar } = twoProjects({
       isCurrentWorkspace: (item) => item.workspaceId === "ws-alpha",
     });
-    sidebar.setTabsProjectMeta({
-      counts: { "ws-alpha": 1, "ws-beta": 0 },
-      gitLabel: (item) => (item.workspaceId === "ws-alpha" ? "main · 2 changes" : ""),
-    });
+    sidebar.setTabsProjectMeta({ counts: { "ws-alpha": 1, "ws-beta": 0 } });
     const groups = [...container.querySelectorAll(".workspace-group")];
     expect(groups[0].classList.contains("tabs-current")).toBe(true);
     expect(groups[1].classList.contains("tabs-current")).toBe(false);
-    expect(groups[0].querySelector(".workspace-git").textContent).toBe("main · 2 changes");
-    // No invented Git state for a project whose status was never read.
-    expect(groups[1].querySelector(".workspace-git")).toBeNull();
+    // Dr. Lin 2026-12-01: the row names the project and its directory only. A
+    // Git line would have to be refreshed on every project switch, and that
+    // refresh costs more than the line is worth.
+    expect(container.querySelector(".workspace-git")).toBeNull();
   });
 
   test("clicking a project enters it without flipping the folder disclosure", () => {
@@ -300,8 +328,13 @@ describe("tabbed project row affordances (Dr. Lin 2026-11-30)", () => {
   test("hovering a project names it and shows its full directory", () => {
     const { container, sidebar } = twoProjects();
     sidebar.render();
-    const name = container.querySelector(".workspace-name");
-    expect(name.title).toBe("alpha\n/work/alpha");
+    // The whole NON-CONTROL area of the row carries the tooltip: name, path,
+    // folder icon and the blank space between them (Dr. Lin field report: only
+    // the name reacted). Controls keep their own tooltip.
+    const header = container.querySelector(".workspace-header");
+    expect(header.title).toBe("alpha\n/work/alpha");
+    expect(container.querySelector(".workspace-path").title).toBe("");
+    expect(container.querySelector(".workspace-more-actions-btn").title).toBe("Workspace actions");
   });
 
   test("classic rows keep the path-only tooltip", () => {
@@ -325,13 +358,19 @@ describe("tabbed project row affordances (Dr. Lin 2026-11-30)", () => {
     );
     expect(labels).toContain("Close project");
     expect(labels).not.toContain("Delete all main sessions");
+    // Tabs mode closes the project as a whole; the classic list-removal entry
+    // (which leaves the runtime and the tab set behind) is not offered.
+    expect(labels).not.toContain("Remove from list");
     sidebar.closeContextMenu();
   });
 
-  test("each menu entry appears exactly once (no duplicated remove-from-list)", () => {
+  test("remove-from-list belongs to classic mode only, and never appears twice", () => {
     // A second, identical registry block used to be appended after the project
     // close entry, so the user saw "Remove from list" twice in both modes.
-    for (const tabsMode of [true, false]) {
+    for (const [tabsMode, expected] of [
+      [true, 0],
+      [false, 1],
+    ]) {
       const { sidebar, container } = setup({ tabsMode });
       sidebar.projects = [{ ...project({ path: "/work/alpha", workspaceId: "ws-alpha" }) }];
       sidebar.projects[0].registryId = "w-alpha";
@@ -344,7 +383,7 @@ describe("tabbed project row affordances (Dr. Lin 2026-11-30)", () => {
       const labels = [...container.ownerDocument.querySelectorAll(".context-menu-item")].map(
         (node) => node.textContent.trim(),
       );
-      expect(labels.filter((label) => label === "Remove from list")).toHaveLength(1);
+      expect(labels.filter((label) => label === "Remove from list")).toHaveLength(expected);
       expect(new Set(labels).size).toBe(labels.length);
       sidebar.closeContextMenu();
     }
@@ -413,5 +452,153 @@ describe("closing a project (Dr. Lin 2026-11-30)", () => {
     expect(onProjectClosed).not.toHaveBeenCalled();
     const notice = onSessionNotice.mock.calls.at(-1)?.[0] ?? "";
     expect(notice).toContain("teardown incomplete");
+  });
+});
+
+// Dr. Lin field report 2026-11-30: closing project A emptied B's tab count. The
+// close used to reload the whole list, which re-read every project's counts and
+// re-published them from a source this window does not own. A close now removes
+// exactly one row.
+describe("closing one project leaves the other rows untouched", () => {
+  function rowsSetup() {
+    const result = setup({ tabsMode: true });
+    result.transport.projectClose = vi.fn(async () => ({ closed: true }));
+    result.sidebar.projects = [
+      { ...project({ path: "/work/alpha", workspaceId: "ws-alpha", registryId: "w-alpha" }) },
+      {
+        ...project({
+          path: "/work/beta",
+          workspaceId: "ws-beta",
+          registryId: "w-beta",
+          dirName: "--work-beta--",
+          sessions: [],
+        }),
+      },
+    ];
+    result.sidebar.setTabsProjectMeta({ counts: { "ws-alpha": 4, "ws-beta": 3 } });
+    return result;
+  }
+
+  const counts = (container) =>
+    [...container.querySelectorAll(".workspace-count")].map((node) => node.textContent);
+
+  test("the closed row goes away and the other row keeps its node and its count", async () => {
+    const { sidebar, container, transport } = rowsSetup();
+    const betaRow = container.querySelectorAll(".workspace-group")[1];
+    const listCalls = transport.listWorkspaces.mock.calls.length;
+
+    const closing = sidebar.closeProject(sidebar.projects[0]);
+    document.querySelector(".sidebar-confirm-yes").click();
+    await closing;
+
+    expect(container.querySelectorAll(".workspace-group")).toHaveLength(1);
+    // Same DOM node: no full re-render means no lost scroll, hover or fold state.
+    expect(container.querySelectorAll(".workspace-group")[0]).toBe(betaRow);
+    expect(counts(container)).toEqual(["3"]);
+    // The close must not reload the whole list.
+    expect(transport.listWorkspaces.mock.calls.length).toBe(listCalls);
+  });
+
+  test("a project closed in another window is removed by id, not by reloading", () => {
+    const { sidebar, container, transport } = rowsSetup();
+    const betaRow = container.querySelectorAll(".workspace-group")[1];
+    const listCalls = transport.listWorkspaces.mock.calls.length;
+
+    expect(sidebar.removeProjectRow(sidebar.projects[0])).toBe(true);
+
+    expect(container.querySelectorAll(".workspace-group")).toHaveLength(1);
+    expect(container.querySelectorAll(".workspace-group")[0]).toBe(betaRow);
+    expect(counts(container)).toEqual(["3"]);
+    expect(transport.listWorkspaces.mock.calls.length).toBe(listCalls);
+  });
+
+  // Architect repro: a refresh is still on the wire when the row leaves. Its
+  // response was built before the close, so it still carries the closed
+  // project and used to put the row back.
+  test("a list refresh still on the wire cannot bring the closed row back", async () => {
+    const { sidebar, container, transport } = rowsSetup();
+    const betaRow = container.querySelectorAll(".workspace-group")[1];
+    let resolveList;
+    transport.listWorkspaces.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveList = resolve;
+      }),
+    );
+    const refresh = sidebar.loadSessions();
+
+    expect(sidebar.removeProjectRow(sidebar.projects[0])).toBe(true);
+
+    resolveList({
+      workspaces: [
+        {
+          workspaceId: "w-alpha",
+          canonicalPath: "/work/alpha",
+          displayName: "alpha",
+          pinned: false,
+          lastOpenedAt: null,
+        },
+        {
+          workspaceId: "w-beta",
+          canonicalPath: "/work/beta",
+          displayName: "beta",
+          pinned: false,
+          lastOpenedAt: null,
+        },
+      ],
+      removed: [],
+    });
+    await refresh;
+
+    expect(sidebar.projects.map((item) => item.path)).toEqual(["/work/beta"]);
+    expect(container.querySelectorAll(".workspace-group")).toHaveLength(1);
+    // The stale response is dropped whole: the surviving row keeps its node, so
+    // nothing else in the column was rebuilt either.
+    expect(container.querySelectorAll(".workspace-group")[0]).toBe(betaRow);
+  });
+
+  test("removing an unknown row changes nothing", () => {
+    const { sidebar, container } = rowsSetup();
+    expect(sidebar.removeProjectRow(null)).toBe(false);
+    expect(container.querySelectorAll(".workspace-group")).toHaveLength(2);
+  });
+
+  // Architect review: a pinned row kept its registry pin after the close, so
+  // the pinned section rendered the closed project as an unavailable group.
+  test("a closed pinned project leaves no pinned row behind", () => {
+    const { sidebar, container } = rowsSetup();
+    sidebar.projects[0].pinned = true;
+    sidebar._registryPins = [{ id: "ws-alpha", path: "/work/alpha" }];
+    sidebar.render();
+
+    expect(sidebar.removeProjectRow(sidebar.projects[0])).toBe(true);
+
+    expect(sidebar.getRenderablePinState().workspaces).toEqual([]);
+    expect(container.querySelectorAll(".workspace-group")).toHaveLength(1);
+    expect(container.textContent).not.toContain("alpha");
+  });
+
+  // Architect review: the cookie snapshot still carried the closed project, so
+  // the next navigation painted the row again before the registry answered.
+  test("the sidebar cookie cache keeps only the projects still listed", () => {
+    const { sidebar } = rowsSetup();
+    sidebar.render();
+
+    expect(sidebar.removeProjectRow(sidebar.projects[0])).toBe(true);
+
+    const cached = readCachedSidebarProjects() ?? [];
+    expect(cached.map((project) => project.path)).toEqual(["/work/beta"]);
+  });
+
+  // Architect review: a refresh landing while the confirm dialog is open
+  // replaces the list objects, so the removal cannot match by reference.
+  test("a list refresh during the confirm does not keep the closed row", async () => {
+    const { sidebar, container } = rowsSetup();
+    const closing = sidebar.closeProject(sidebar.projects[0]);
+    sidebar.projects = sidebar.projects.map((project) => ({ ...project }));
+    document.querySelector(".sidebar-confirm-yes").click();
+    await closing;
+
+    expect(sidebar.projects.map((project) => project.workspaceId)).toEqual(["ws-beta"]);
+    expect(container.querySelectorAll(".workspace-group")).toHaveLength(1);
   });
 });

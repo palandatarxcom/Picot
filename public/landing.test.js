@@ -141,6 +141,9 @@ vi.mock("./sidebar/index.js", () => ({
         setTabsMode: (enabled) => {
           this.tabsMode = enabled === true;
         },
+        // Landing publishes the per-project tab counts itself; the real
+        // sidebar redraws here.
+        setTabsProjectMeta: () => true,
         onTabProjectEnter: options.onTabProjectEnter,
         onRegisterWorkspace: options.onRegisterWorkspace,
         onOpenProject: options.onOpenProject,

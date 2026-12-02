@@ -656,6 +656,9 @@ mod project_close_tests {
         assert_eq!(result["closed"], serde_json::json!(true));
         assert_eq!(result["stopped"], serde_json::json!(0));
         assert_eq!(result["removed"], serde_json::json!(true));
+        // The dispatch's `registry_changed` broadcast names this project, so the
+        // reply must carry the id it closed (other windows drop that one row).
+        assert_eq!(result["workspaceId"], serde_json::json!(workspace_id));
         let mut guard = store.lock().unwrap();
         assert!(guard.get_workspace(&workspace_id).unwrap().is_none());
         assert!(guard

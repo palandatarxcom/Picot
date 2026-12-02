@@ -150,6 +150,7 @@ import { WorkspaceFocusSidebar } from "./sidebar/workspace-focus-sidebar.js";
 import { createMainSidebarResizer, createSidebarResizer } from "./sidebar-resizer.js";
 import { createChatEmptyState } from "./tabs/chat-empty-state.js";
 import { createOpenSessionDialog, sessionTitle } from "./tabs/open-session-dialog.js";
+import { createProjectTabCountsPublisher } from "./tabs/project-tab-counts.js";
 import { RESTORE_NOTICE, restoreNotice } from "./tabs/session-run-restore.js";
 import { createSessionTabBar } from "./tabs/session-tab-bar.js";
 import { createSessionTabController } from "./tabs/session-tab-controller.js";
@@ -227,7 +228,11 @@ import {
   createWorkspaceActionsController,
   populateAppLogo as sharedPopulateAppLogo,
 } from "./workspace-actions.js";
-import { registryPinsFromProjects, workspacePathKey } from "./workspace-projects.js";
+import {
+  registryPinsFromProjects,
+  workspaceIdsMatch,
+  workspacePathKey,
+} from "./workspace-projects.js";
 
 // Initialize locale messages before constructing components that call t().
 const savedTheme = getCurrentTheme();
@@ -1265,20 +1270,6 @@ function updateGitBranchIndicator(branch = "") {
 
 function refreshGitBranch() {
   updateGitBranchIndicator(gitPanel.snapshot?.branch || "");
-  // The tabbed sidebar shows the CURRENT project's Git line; a project whose
-  // status was never read must not claim to be clean (P2/A3).
-  if (sidebar.tabsMode) sidebar.setTabsProjectMeta({ gitLabel: tabsProjectGitLabel });
-}
-
-/** Real Git state of the current project, or "" when nothing is known. */
-function tabsProjectGitLabel(item) {
-  if (!item?.path || item.path !== getCurrentWorkspacePath()) return "";
-  const branch = gitPanel.snapshot?.branch || "";
-  if (!branch) return "";
-  const counts = gitPanel.snapshot?.counts || {};
-  const changed =
-    Number(counts.staged || 0) + Number(counts.changes || 0) + Number(counts.untracked || 0);
-  return changed > 0 ? t("tabs.projectGitChanges", { branch, count: changed }) : branch;
 }
 
 function updateWorkspaceIndicator(path = "") {
@@ -5779,13 +5770,11 @@ refreshSessionsBtn.addEventListener("click", () => {
   refreshSessionsBtn.setAttribute("aria-busy", "true");
   sidebar
     .refresh()
+    // No Git probe here: the sidebar draws no Git state, so a sidebar data
+    // refresh must not cost a repository read. The Git panel asks for itself
+    // (workspace entry, its own refresh button, and after writes).
     .then(() => {
       if (isMirrorMode) updateMirrorLiveIndicator();
-      // Tabbed sidebar: the current project's row carries its real Git line, so
-      // a data refresh must ask the host again. Re-rendering whatever snapshot
-      // was left in memory made the line vanish after a refresh without ever
-      // reading the repository (Dr. Lin field report 2026-11-30).
-      if (sidebar.tabsMode) void gitPanel.refresh();
     })
     .catch((error) => {
       console.error("[Sessions] refresh failed:", error);
@@ -8091,7 +8080,26 @@ void updater.initUpdaterUI();
 // Re-evaluate native-gated UI once authenticated.
 // App-global registry changed on the host (any window or prune). Refresh the
 // sidebar everywhere so all native windows stay in sync.
-wsClient.addEventListener("registryChanged", () => {
+wsClient.addEventListener("registryChanged", (event) => {
+  const detail = event.detail || {};
+  // A close NAMES the project that left the list: drop exactly that row. A full
+  // reload re-read every project's tab count and published 0 for the ones this
+  // window is not in (Dr. Lin field report 2026-11-30: closing A zeroed B's
+  // count). Rows, counts and fold state of every other project stay untouched.
+  const closedId = detail.reason === "removed" ? String(detail.workspaceId || "") : "";
+  if (closedId) {
+    const row = sidebar.projects.find((item) => workspaceIdsMatch(item, closedId));
+    if (row) sidebar.removeProjectRow(row);
+    // This window's own project is gone: leaving is still the host registry's
+    // call (an unreadable registry is not proof), same as before.
+    if (
+      tabsProjectRegistryId &&
+      canonicalWorkspaceId({ registryId: closedId }) === tabsProjectRegistryId
+    ) {
+      void leaveClosedTabsProject();
+    }
+    return;
+  }
   // No launch guard: workspace switches adopt in place (this page IS the
   // destination), and the session-bucket record's broadcast can land while
   // the launch is still in flight — swallowing it there hides a re-added
@@ -8372,14 +8380,6 @@ function canonicalWorkspaceId(project) {
   return raw.replace(/^(ws|workspace|history|path):/, "");
 }
 
-function workspaceIdsMatch(project, workspaceId) {
-  if (!project || !workspaceId) return false;
-  const wanted = String(workspaceId);
-  const strip = (value) => String(value || "").replace(/^(ws|workspace|history|path):/, "");
-  const candidates = [project.workspaceId, project.registryId].filter(Boolean);
-  return candidates.some((candidate) => candidate === wanted || strip(candidate) === strip(wanted));
-}
-
 /** `/workspaces/<id>` (no session segment) names an empty-project binding. */
 function workspaceIdFromWorkspaceOnlyRoute() {
   const match = String(window.location.pathname || "").match(/^\/workspaces\/([^/]+)\/?$/);
@@ -8598,42 +8598,25 @@ async function initSessionTabs() {
     getCwd: () => project.path || getCurrentWorkspacePath(),
   });
 
-  // P2/A3: every project row counts that project's unclosed tabs, restored but
-  // never started included. Desktop enumerates the recorded sets in one read;
-  // a shell without a preference listing still reports its own project.
-  const projectTabCounts = async () => {
-    // The tab store and the controller speak the canonical registry id (the
-    // `ui.sessionTabs.project.<id>` key); a sidebar row is keyed by its display
-    // id (`ws:<registry id>`). Publishing the raw ids made every row read a
-    // miss and show 0 (Dr. Lin field report 2026-11-30), so translate once.
-    const stored = new Map();
-    try {
-      if (typeof preferencesClient.list === "function") {
-        const listed = await preferencesClient.list("ui.sessionTabs.project.");
-        for (const [key, doc] of Object.entries(listed || {})) {
-          stored.set(String(key).slice("ui.sessionTabs.project.".length), doc?.tabs?.length ?? 0);
-        }
-      }
-    } catch (error) {
-      console.warn("[tabs] project tab counts read failed:", error);
-    }
-    const rowIdFor = (workspaceId) =>
-      sidebar.projects.find((item) => workspaceIdsMatch(item, workspaceId))?.workspaceId ??
-      workspaceId;
-    const counts = new Map();
-    for (const [workspaceId, count] of stored) counts.set(rowIdFor(workspaceId), count);
-    const currentId = controller.currentWorkspaceId();
-    if (currentId) counts.set(rowIdFor(currentId), controller.view().tabs.length);
-    return counts;
-  };
+  // Every project row counts that project's unclosed tabs, restored but never
+  // started included (P2/A3). The shared publisher translates the stored
+  // registry ids into this sidebar's row ids, keeps the newest read, and never
+  // turns a failed read into "no project has tabs".
+  const publishProjectTabCounts = createProjectTabCountsPublisher({
+    list: (prefix) => preferencesClient.list(prefix),
+    sidebar,
+    // This window owns one project's set: its stored document can lag the tabs
+    // actually open here.
+    liveTabCount: () => {
+      const workspaceId = controller.currentWorkspaceId();
+      return workspaceId ? { workspaceId, count: controller.view().tabs.length } : null;
+    },
+  });
   const refreshProjectMeta = async () => {
     // A sidebar refresh is cosmetic: losing it must not break the tab action
     // that triggered it.
     try {
-      sidebar.setTabsProjectMeta({
-        counts: await projectTabCounts(),
-        gitLabel: tabsProjectGitLabel,
-      });
+      await publishProjectTabCounts();
     } catch (error) {
       console.warn("[tabs] project row refresh failed:", error);
     }
@@ -8667,8 +8650,11 @@ async function initSessionTabs() {
 
   const activate = async (sessionId) => {
     tabsEmptyState = false;
-    await refreshLiveInstances();
     await controller.activate(sessionId);
+    // After, not before: selecting a tab that was never started is what spawns
+    // its runtime, so a read placed before it cannot see the instance the tab
+    // is about to have.
+    await refreshLiveInstances();
     render();
   };
 
@@ -8708,6 +8694,8 @@ async function initSessionTabs() {
       sessionFile: mirrorActiveSessionFile || "",
     });
     await controller.activate(target.sessionId, { start: false });
+    // The brand-new runtime is idle, and only the live list can say so.
+    await refreshLiveInstances();
     render();
   };
 
@@ -8735,12 +8723,20 @@ async function initSessionTabs() {
     deleteSession: (filePaths) => transport.sessionDeletePermanent(filePaths),
     onOpen: (session) => {
       openSessionDialog.close();
-      void controller.openSession({
-        sessionId: session.id,
-        sessionFile: session.filePath,
-        title: sessionTitle(session),
-      });
-      render();
+      void (async () => {
+        await controller.openSession({
+          sessionId: session.id,
+          sessionFile: session.filePath,
+          title: sessionTitle(session),
+        });
+        // Reading the live runtime list is what turns the activated tab's state
+        // from "unknown" into "idle" (Dr. Lin field report 2026-11-30) — and it
+        // must happen AFTER the open: a session nobody has opened has no runtime
+        // row yet, so a read placed before the open finds nothing and the tab
+        // the user just opened keeps no ring.
+        await refreshLiveInstances();
+        render();
+      })();
     },
   });
 
@@ -8790,6 +8786,9 @@ async function initSessionTabs() {
     startActive: true,
     verifySessions: true,
   });
+  // Same reason as the history-open path: the restored active tab is idle only
+  // once this launch has read the live runtime list.
+  await refreshLiveInstances();
   render();
   // Cold start through landing lands in a NEW document: the adoption-time hook
   // never runs there, so the restored active session must ask for its run facts

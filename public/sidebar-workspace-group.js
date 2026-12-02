@@ -179,7 +179,6 @@ export function buildSidebarWorkspaceGroup({
   entryOnly = false,
   current = false,
   metaPath = "",
-  gitLabel = "",
   onToggle = null,
   onNewChat = null,
   onContextMenu = null,
@@ -207,15 +206,21 @@ export function buildSidebarWorkspaceGroup({
   nameEl.className = "project-name workspace-name";
   nameEl.textContent = folderName;
   if (workspacePath) {
-    // Tabbed rows name the project AND its full directory on hover: the row
-    // itself only has space for the name and a shortened path.
-    nameEl.title = entryOnly
-      ? `${folderName}\n${displayNativePath(workspacePath)}`
-      : displayNativePath(workspacePath);
+    const fullPath = displayNativePath(workspacePath);
+    if (entryOnly) {
+      // Tabbed rows name the project AND its full directory on hover, over the
+      // whole non-control area of the row: name, path, folder icon and the
+      // blank space between them (Dr. Lin field report: only the name
+      // answered). The row's buttons keep their own tooltip and aria-label.
+      header.title = `${folderName}\n${fullPath}`;
+    } else {
+      // The classic row keeps its single-line, path-only tooltip.
+      nameEl.title = fullPath;
+    }
   }
-  // Tabbed rows carry the project's real directory and Git status under the
-  // name; the classic row keeps its single-line header untouched.
-  if (metaPath || gitLabel) {
+  // Tabbed rows carry the project's real directory under the name; the classic
+  // row keeps its single-line header untouched.
+  if (metaPath) {
     const copy = document.createElement("span");
     copy.className = "workspace-copy";
     copy.appendChild(nameEl);
@@ -224,12 +229,6 @@ export function buildSidebarWorkspaceGroup({
       pathEl.className = "workspace-path";
       pathEl.textContent = displayNativePath(metaPath);
       copy.appendChild(pathEl);
-    }
-    if (gitLabel) {
-      const gitEl = document.createElement("span");
-      gitEl.className = "workspace-git";
-      gitEl.textContent = gitLabel;
-      copy.appendChild(gitEl);
     }
     header.appendChild(copy);
   } else {

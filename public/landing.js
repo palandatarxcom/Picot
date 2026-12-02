@@ -79,6 +79,7 @@ import { FOCUS_WORKSPACE_PARAM } from "./sidebar/focus-state.js";
 import { SessionSidebar } from "./sidebar/index.js";
 import { createMainSidebarResizer } from "./sidebar-resizer.js";
 import { createOpenSessionDialog } from "./tabs/open-session-dialog.js";
+import { createProjectTabCountsPublisher } from "./tabs/project-tab-counts.js";
 import { createSessionTabBar } from "./tabs/session-tab-bar.js";
 import { createSessionTabStore, preferenceTabBackend } from "./tabs/session-tab-store.js";
 import { applyTheme, getCurrentTheme, themes } from "./themes.js";
@@ -88,7 +89,7 @@ import {
   readCachedSidebarProjects,
   snapshotNavState,
 } from "./workspace/nav-state-cache.js";
-import { registryPinsFromProjects } from "./workspace-projects.js";
+import { registryPinsFromProjects, workspaceIdsMatch } from "./workspace-projects.js";
 
 // Theme + locale must exist before any component renders its chrome.
 applyTheme(getCurrentTheme());
@@ -342,6 +343,9 @@ async function startTabbedLanding() {
 
   document.body.classList.add("chat-interface-tabs");
   sidebar.setTabsMode?.(true);
+  // The rows are drawn from the stored sets, not from a live tab controller:
+  // publish their counts before anything else on this page renders.
+  await publishProjectTabCounts();
 
   // No open tab in ANY project: cold start shows the landing page. Forcing the
   // workspace shell here would expand a chat nobody asked for. With a saved tab
@@ -550,6 +554,16 @@ const sidebar = new SessionSidebar(
   },
 );
 
+// Tabbed rows count a project's unclosed tabs, which live in the stored sets —
+// this page draws those rows before any workspace shell exists, so it has to
+// publish the counts itself. Without it every row read 0 (Dr. Lin field report
+// 2026-11-30: closing the current project sent the window here and the other
+// projects' counts were gone).
+const publishProjectTabCounts = createProjectTabCountsPublisher({
+  list: (prefix) => preferencesClient.list(prefix),
+  sidebar,
+});
+
 // Same resize contract as the main app: the landing sidebar shares the
 // persisted width key, so a sidebar widened to read full session names stays
 // that width after entering a workspace.
@@ -582,7 +596,7 @@ setupLandingAddHost({ document, t });
 // landing-scoped and dies with the page), so a switch saves nothing.
 setupHostSwitcher({ flush: () => {} });
 document.getElementById("refresh-sessions-btn")?.addEventListener("click", () => {
-  void sidebar.refresh();
+  void sidebar.refresh().then(() => publishProjectTabCounts());
 });
 document.getElementById("quick-chat-btn")?.addEventListener("click", () => {
   if (transport.capabilities.native) void quickChatDialog.open();
@@ -608,8 +622,19 @@ wsClient.addEventListener("hostCapabilities", () => {
 });
 // App-global registry changed in another window — stay in sync. The
 // initiating window is already navigating when it launched the change.
-wsClient.addEventListener("registryChanged", () => {
+wsClient.addEventListener("registryChanged", (event) => {
   if (launchInProgress) return;
+  const detail = event.detail || {};
+  // A named close removes exactly that row: the reload that used to run here
+  // re-read every project's count and published 0 for the projects whose sets
+  // it could not see (Dr. Lin field report 2026-11-30).
+  const closedId =
+    sidebar.tabsMode && detail.reason === "removed" ? String(detail.workspaceId || "") : "";
+  if (closedId) {
+    const row = sidebar.projects.find((item) => workspaceIdsMatch(item, closedId));
+    if (row) sidebar.removeProjectRow(row);
+    return;
+  }
   void sidebar.refresh();
 });
 

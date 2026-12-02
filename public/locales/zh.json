@@ -1975,7 +1975,6 @@
   "tabs": {
     "empty": "没有打开的会话",
     "openAction": "打开会话",
-    "projectGitChanges": "{branch} · {count} 项变更",
     "newAction": "新建会话",
     "untitled": "未命名会话",
     "closeAction": "关闭 {name}",
