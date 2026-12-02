@@ -149,5 +149,10 @@ Follow the `using-git-worktrees` skill, with these repository-specific rules:
 - Location: `.worktrees/<name>` in the repository root, with the branch named `<name>`. This declaration overrides the skill's `worktrees/` alternative.
 - Verify `git check-ignore -q .worktrees` before creating. If it is not ignored, add it to `.gitignore` and commit first.
 - Create: `git worktree add -b <branch> .worktrees/<name> <base>`.
-- Setup: `bun install --frozen-lockfile`. Never run bare `bun install` or `npm install`.
+- Setup: run `scripts/setup-worktree.sh` (links `.cache` to the main worktree's download
+  cache, installs, fetches pi/fonts, builds extensions/frontend), or run
+  `bun install --frozen-lockfile` alone. Never run bare `bun install` or `npm install`.
+- Parallel dev: `bun run dev` appends a per-worktree bundle identifier
+  (`com.palandata.picot.dev.<branch>`), so each worktree gets its own daemon data dir
+  under `~/Library/Application Support` and two worktrees can run `tauri dev` at once.
 - Baseline: run the relevant suite (`bun run test:focused <file>` or `bun run test`) and report failures before editing.
