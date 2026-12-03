@@ -835,6 +835,31 @@ describe("Exited tabs", () => {
     ).toBeNull();
   });
 
+  test("a parse completing after markExited cannot re-dirty or ACK", async () => {
+    const send = vi.fn();
+    const tab = fakeTab({ deferOutput: true });
+    tab.geometryReady = true;
+    const client = new TerminalClient({ send, createTab: () => tab });
+    client.setWorkspaceGeneration(0);
+    const restore = client.applySnapshot(snapshot({ watermark: 0, journal: [] }));
+    await restore;
+    // Accepted before the exit; the parse is still in flight.
+    client.applyOutput(outputBatch(1, "one"));
+    await flush();
+    expect(client.tabs.get("t1").lastDeliveredSequence).toBe(1);
+    expect(client.tabs.get("t1").dirty).toBe(false);
+
+    client.markExited("t1", 1, 0);
+    tab.pending.shift().resolve();
+    await flush();
+
+    const entry = client.tabs.get("t1");
+    // The completion bailed on the bumped revision: no counters, no ACK, no dirty.
+    expect(entry.lastParsedSequence).toBe(0);
+    expect(entry.dirty).toBe(false);
+    expect(acks(send)).toEqual([]);
+  });
+
   test("a stale generation exit event is ignored", () => {
     const { client } = exitedHarness();
     client.tabs.set("t1", client.tabs.get("t1"));

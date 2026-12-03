@@ -539,8 +539,13 @@ export class TerminalClient {
       this._sendAck(entry, last);
       this._refreshRecoveryState(entry);
       // Parsed live output is what a checkpoint would reclaim from the journal.
-      entry.dirty = true;
-      this._schedulePeriodicCheckpoint();
+      // Never on an exited tab: a post-exit parse must not resurrect the dirty
+      // flag, or the periodic checkpoint retries a command the host will always
+      // reject.
+      if (!entry.exited) {
+        entry.dirty = true;
+        this._schedulePeriodicCheckpoint();
+      }
     }).catch((error) => {
       if (this.tabs.get(terminalId) !== entry || revision !== entry.restoreRevision) return;
       this._failEntry(entry, error);
@@ -627,6 +632,10 @@ export class TerminalClient {
     entry.inputReady = false;
     entry.tab.setInputEnabled?.(false);
     entry.dirty = false;
+    // Writes accepted before the exit but parsed after it must not advance
+    // counters, ACK, or re-dirty: their completion observes the new revision
+    // and bails.
+    entry.restoreRevision += 1;
     this._refreshRecoveryState(entry);
     return true;
   }
