@@ -964,3 +964,47 @@ above is the intent; this section is the as-built record.
 
 8. **`terminal-preferences`.** Implemented as an independent display-only
    module with its own tests; not yet wired into the panel's runtime options.
+
+## Implementation deviations (2026-12-03)
+
+A recovery-correctness pass changed three contracts above. The design text is
+the intent; this section is the as-built record. See `ARCHITECTURE.md`
+§终端恢复契约 for the normative statement.
+
+9. **Checkpoint watermark → parsed, not delivered.** The design's
+   `lastAppliedSequence` advanced as soon as bytes were handed to xterm, and
+   `terminal_ack` was emitted on the same turn. xterm parses asynchronously,
+   so a checkpoint could claim bytes the snapshot did not yet contain while
+   Rust discarded the journal up to that watermark — losing that output across
+   a workspace return. The frontend now keeps two watermarks:
+   `lastDeliveredSequence` (accepted into the render FIFO) and
+   `lastParsedSequence` (the xterm write callback fired). Only the parsed one
+   may be acknowledged or used as a checkpoint watermark. A parsed ACK releases
+   transport credit only; an accepted checkpoint remains the sole lossless
+   journal GC.
+
+10. **Checkpoint carries its source geometry.** `terminal_checkpoint` now
+    carries `cols` and `rows` beside the snapshot bytes, and the host stores
+    them with the checkpoint as one validated tuple. SerializeAddon requires
+    the snapshot be written back into a terminal of the same size, so the
+    restore path resizes to the stored geometry, resets, writes the snapshot,
+    and only then applies the measured target size. The temporary size is
+    never sent to the PTY. Invalid dimensions reject the whole tuple and leave
+    the previous checkpoint, watermark and journal untouched.
+
+11. **Bounded delivery with a delivery epoch.** Output delivery is credited,
+    not unbounded: each `terminal_list` opens a new delivery epoch and returns
+    at most a 32 KiB window; `terminal_ack` carries the epoch and a batch
+    boundary, and its release immediately pumps the next window. Saturation
+    coalesces pending delivery and raises one `terminal_journal_resync`; an
+    owner broadcast that drops a frame raises one owner-local wildcard resync
+    carrying no terminal identity. The browser's `WebSocket.bufferedAmount`
+    measures upstream data and is not a downstream-pressure signal.
+
+12. **`terminal_ack` requires `deliveryEpoch` (accepted boundary).** The host
+    rejects an acknowledgement without an epoch. A stale page served by a newer
+    daemon therefore stops receiving terminal updates for that tab until it
+    reloads or re-lists; the PTY keeps running and the host keeps its journal.
+    Dr. Lin accepted this on 2026-12-03. No capability bit was added and no
+    epoch defaulting is provided, because defaulting would let a projection
+    that does not own the current delivery release its credit.
