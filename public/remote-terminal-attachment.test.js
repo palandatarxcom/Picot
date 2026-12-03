@@ -510,3 +510,60 @@ describe("RemoteTerminalAttachment transitions", () => {
     expect(h.sent.map((f) => f.payload.type)).toEqual(["terminal_list"]);
   });
 });
+
+describe("RemoteTerminalAttachment replay completion", () => {
+  test("a late list replay cannot complete a superseded attachment", async () => {
+    const h = harness();
+    await h.attachment.attach();
+    const requestId = h.sent.at(-1).requestId;
+    const msg = { ...listed(requestId), tabs: [{ terminalId: "t1", generation: 1 }] };
+    const applied = vi.fn(async () => {});
+    const pending = h.attachment.applyAuthoritativeList(msg, applied);
+
+    // A new attachment attempt starts before the replay finishes.
+    await h.attachment.attach();
+    expect(await pending).toBe(false);
+    expect(applied).toHaveBeenCalledTimes(1);
+    expect(h.attachment.state).toBe("attaching");
+  });
+
+  test("an invalidated binding cannot be completed by a late replay", async () => {
+    const h = harness();
+    await h.attachment.attach();
+    const requestId = h.sent.at(-1).requestId;
+    const msg = { ...listed(requestId), tabs: [] };
+    const applied = vi.fn(async () => {});
+    const pending = h.attachment.applyAuthoritativeList(msg, applied);
+    h.attachment.notifyDisconnect();
+    expect(await pending).toBe(false);
+    expect(h.attachment.state).toBe("disconnected");
+  });
+
+  test("a replay failure leaves the attachment attaching and propagates", async () => {
+    const h = harness();
+    await h.attachment.attach();
+    const requestId = h.sent.at(-1).requestId;
+    const msg = { ...listed(requestId), tabs: [] };
+    const pending = h.attachment.applyAuthoritativeList(msg, async () => {
+      throw new Error("checkpoint geometry is missing");
+    });
+    await expect(pending).rejects.toThrow("checkpoint geometry is missing");
+    expect(h.attachment.state).toBe("attaching");
+  });
+
+  test("the current attempt completes only after the replay resolves", async () => {
+    const h = harness();
+    await h.attachment.attach();
+    const requestId = h.sent.at(-1).requestId;
+    const msg = { ...listed(requestId), tabs: [] };
+    let released;
+    const replay = new Promise((resolve) => {
+      released = resolve;
+    });
+    const pending = h.attachment.applyAuthoritativeList(msg, () => replay);
+    expect(h.attachment.state).toBe("attaching");
+    released();
+    expect(await pending).toBe(true);
+    expect(h.attachment.state).toBe("ready");
+  });
+});

@@ -576,6 +576,8 @@
     "statusExited": "Exited",
     "statusFailed": "Failed to start",
     "statusRestarted": "Restarted after app relaunch",
+    "recovering": "Restoring terminal…",
+    "recoveryFailed": "Terminal recovery failed: {{message}}",
     "remoteAttaching": "Connecting terminal…",
     "remoteUnavailableProtocol": "This host cannot bind terminals to this page's workspace. Update the host and reload.",
     "remoteUnavailableRuntime": "This session has no live runtime, so terminals are unavailable.",

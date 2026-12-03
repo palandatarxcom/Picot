@@ -22,9 +22,11 @@ export class TerminalClient {
    * @param {(envelope: object) => (string|null)} opts.send -底层发送；接收完整 terminal_command envelope。
    * @param {(terminalId: string, generation: number) => object} opts.createTab - 为一个 terminal 创建渲染适配器。
    */
-  constructor({ send, createTab }) {
+  constructor({ send, createTab, onRecoveryState = null }) {
     this.send = send;
     this.createTab = createTab;
+    /** Per-tab recovery presentation callback: (terminalId, state, message). */
+    this.onRecoveryState = onRecoveryState;
     /**
      * terminalId -> { tab, generation, lastDeliveredSequence, lastParsedSequence,
      * renderTail, restoreRevision, paused, failed, historyGap }
@@ -178,6 +180,33 @@ export class TerminalClient {
       if (payload?.type !== "terminal_list" || this.initialListSent) return null;
       this.initialListSent = true;
     }
+    // Programmatic input obeys the same per-tab gate as keystrokes.
+    if (payload?.type === "terminal_input") {
+      const entry = this.tabs.get(payload.terminalId);
+      if (entry && !entry.inputReady) return null;
+    }
+    return this.sendEnvelope(payload);
+  }
+
+  /**
+   * Self-initiated recovery traffic (ACK and list resync). Unlike `command`,
+   * this stays available while the page is frozen or attaching: credit must keep
+   * flowing so the host journal can be released, but it can never carry user
+   * input. Restricted to the two read/credit frames.
+   */
+  sendRecoveryCommand(payload) {
+    const type = payload?.type;
+    if (type !== "terminal_ack" && type !== "terminal_list") return null;
+    if (this.workspaceGeneration === null) return null;
+    if (type === "terminal_ack") {
+      const entry = this.tabs.get(payload.terminalId);
+      if (!entry || entry.generation !== Number(payload.generation)) return null;
+    }
+    return this.sendEnvelope(payload);
+  }
+
+  /** Build and send one envelope; the caller has already applied its gates. */
+  sendEnvelope(payload) {
     const requestId = `tm-${++this.requestCounter}`;
     const envelope = {
       type: "terminal_command",
@@ -331,6 +360,10 @@ export class TerminalClient {
         paused: false,
         failed: false,
         historyGap: false,
+        replayTarget: 0,
+        inputReady: false,
+        recoveryState: undefined,
+        recoveryMessage: "",
       };
       this.tabs.set(terminalId, entry);
     }
@@ -356,6 +389,11 @@ export class TerminalClient {
     entry.failed = false;
     entry.error = null;
     entry.historyGap = Boolean(historyGap);
+    // Readiness is per tab and per restore: a fresh snapshot re-closes the gate
+    // until this replay target has parsed.
+    entry.inputReady = false;
+    entry.recoveryState = undefined;
+    entry.tab.setInputEnabled?.(false);
     // Delivery acceptance is synchronous so live output that arrives while the
     // snapshot is still parsing is queued behind it instead of being dropped.
     entry.lastDeliveredSequence = base;
@@ -365,6 +403,10 @@ export class TerminalClient {
         entry.lastDeliveredSequence = last;
       }
     }
+    // Loading ends when this fixed replay target has parsed, not when a
+    // continuously growing terminal falls idle.
+    entry.replayTarget = entry.lastDeliveredSequence;
+    this._setRecoveryState(entry, "loading");
     if (!emptyCheckpoint && !geometry) {
       const failure = new Error("checkpoint geometry is missing");
       this._failEntry(entry, failure);
@@ -391,6 +433,8 @@ export class TerminalClient {
         entry.lastParsedSequence = last;
         this._sendAck(entry, last);
       }
+      if (revision !== entry.restoreRevision) return;
+      this._refreshRecoveryState(entry);
     });
   }
 
@@ -422,6 +466,7 @@ export class TerminalClient {
       if (revision !== entry.restoreRevision) return;
       entry.lastParsedSequence = last;
       this._sendAck(entry, last);
+      this._refreshRecoveryState(entry);
     }).catch((error) => {
       if (this.tabs.get(terminalId) !== entry || revision !== entry.restoreRevision) return;
       this._failEntry(entry, error);
@@ -488,7 +533,7 @@ export class TerminalClient {
   }
 
   _sendAck(entry, sequence) {
-    this.command({
+    this.sendRecoveryCommand({
       type: "terminal_ack",
       terminalId: entry.terminalId,
       generation: entry.generation,
@@ -501,5 +546,49 @@ export class TerminalClient {
     entry.failed = true;
     entry.paused = true;
     entry.error = error instanceof Error ? error : new Error(String(error));
+    entry.inputReady = false;
+    entry.tab.setInputEnabled?.(false);
+    this._setRecoveryState(entry, "error", entry.error.message);
+  }
+
+  /**
+   * Refit a tab's renderer (activation, panel resize) behind its render FIFO and
+   * reopen input once the container really measured.
+   */
+  refitTab(terminalId) {
+    const entry = this.tabs.get(terminalId);
+    if (!entry) return Promise.resolve(false);
+    return this.enqueueRender(entry, () => entry.tab.refit?.()).then((measured) => {
+      this._refreshRecoveryState(entry);
+      return measured === true;
+    });
+  }
+
+  /**
+   * A tab is ready only when its replay target parsed and its renderer measured;
+   * errors are a separate visible state, never hidden behind loading.
+   */
+  _refreshRecoveryState(entry) {
+    if (entry.failed) {
+      this._setRecoveryState(entry, "error", entry.error?.message || "");
+      return;
+    }
+    const caughtUp = entry.lastParsedSequence >= entry.replayTarget;
+    if (!caughtUp || entry.paused || entry.tab.geometryReady !== true) {
+      entry.inputReady = false;
+      entry.tab.setInputEnabled?.(false);
+      this._setRecoveryState(entry, "loading");
+      return;
+    }
+    entry.inputReady = true;
+    entry.tab.setInputEnabled?.(true);
+    this._setRecoveryState(entry, "ready");
+  }
+
+  _setRecoveryState(entry, state, message = "") {
+    if (entry.recoveryState === state && entry.recoveryMessage === message) return;
+    entry.recoveryState = state;
+    entry.recoveryMessage = message;
+    this.onRecoveryState?.(entry.terminalId, state, message);
   }
 }

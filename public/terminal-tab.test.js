@@ -111,11 +111,28 @@ test("waits for the terminal font before the first fit", async () => {
   tab.destroy();
 });
 
+test("keystrokes stay closed until the input gate opens", () => {
+  const sent = [];
+  const { tab, term } = makeTab({
+    sendInput: (id, gen, b64) => sent.push([id, gen, b64]),
+  });
+  term.state.dataCbs[0]("ls\n");
+  expect(sent).toEqual([]);
+  tab.setInputEnabled(true);
+  term.state.dataCbs[0]("ls\n");
+  expect(sent).toHaveLength(1);
+  tab.setInputEnabled(false);
+  term.state.dataCbs[0]("ls\n");
+  expect(sent).toHaveLength(1);
+  tab.destroy();
+});
+
 test("onData encodes input and sends with terminal id + generation", () => {
   const sent = [];
   const { tab, term } = makeTab({
     sendInput: (id, gen, b64) => sent.push([id, gen, b64]),
   });
+  tab.setInputEnabled(true);
   term.state.dataCbs[0]("ls\n");
   expect(sent).toEqual([["t1", 1, encodeBase64(new TextEncoder().encode("ls\n"))]]);
   tab.destroy();

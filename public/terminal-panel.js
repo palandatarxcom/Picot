@@ -49,6 +49,8 @@ export class TerminalPanel {
     this.availabilityMessage = "";
     this.availabilityRetryLabel = "";
     this.activityByTab = new Set();
+    /** terminalId -> { state: "loading" | "error", message } for the active tab. */
+    this.recoveryByTab = new Map();
     this.tabContainers = new Map();
     this.tabButtons = new Map();
     this._restartNoticeShown = false;
@@ -370,6 +372,11 @@ export class TerminalPanel {
     }
     this._renderTabBar();
     this._updateToggleAffordance();
+    // Recovery state belongs to the tabs the host currently reports.
+    const liveIds = new Set(this.tabs.map((tab) => tab.terminalId));
+    for (const id of [...this.recoveryByTab.keys()]) {
+      if (!liveIds.has(id)) this.recoveryByTab.delete(id);
+    }
     const failed = this.tabs.find((tab) => tab.status === "failed" && tab.failReason);
     if (failed) {
       this.showStartError(formatTerminalStartError(failed.failReason));
@@ -391,9 +398,61 @@ export class TerminalPanel {
     this.tabs = [];
     this.activeTerminalId = null;
     this.activityByTab.clear();
+    this.recoveryByTab.clear();
     this._renderTabBar();
     this._updateToggleAffordance();
+    this._renderRecovery();
     this.clearStartError();
+  }
+
+  /**
+   * Per-tab recovery presentation (loading / error). A tab that is ready carries
+   * no entry; errors are orthogonal to the loading overlay so a failure is never
+   * hidden behind it.
+   */
+  setRecoveryState(terminalId, state, message = "") {
+    if (!terminalId) {
+      // No active tab to attribute the state to: panel-level alert only.
+      if (state === "error") this.showStartError(message || t("terminal.recoveryFailed"));
+      return;
+    }
+    if (state === "ready") this.recoveryByTab.delete(terminalId);
+    else this.recoveryByTab.set(terminalId, { state, message });
+    this._renderRecovery();
+  }
+
+  /** Render the active tab's recovery state (status = loading, alert = error). */
+  _renderRecovery() {
+    this.bodyEl?.querySelector("[data-terminal-recovery]")?.remove();
+    if (!this.bodyEl) return;
+    const active = this.activeTerminalId;
+    const entry = active ? this.recoveryByTab.get(active) : null;
+    if (!entry) return;
+    const el = document.createElement("div");
+    el.dataset.terminalRecovery = entry.state;
+    if (entry.state === "error") {
+      el.className = "terminal-start-error";
+      el.setAttribute("role", "alert");
+      const text = document.createElement("span");
+      text.dataset.terminalRecoveryMessage = "";
+      // Plain text with the host/renderer message; no HTML assembly.
+      text.textContent = entry.message
+        ? t("terminal.recoveryFailed", { message: entry.message })
+        : t("terminal.recoveryFailed");
+      el.appendChild(text);
+      const tab = this.tabs.find((candidate) => candidate.terminalId === active);
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.dataset.terminalRecoveryRetry = "";
+      retry.textContent = t("terminal.retry");
+      retry.addEventListener("click", () => this.client?.restart?.(active, tab?.generation));
+      el.appendChild(retry);
+    } else {
+      el.className = "terminal-recovery-status";
+      el.setAttribute("role", "status");
+      el.textContent = t("terminal.recovering");
+    }
+    this.bodyEl.prepend(el);
   }
 
   /** Surface a host-side start failure inside the open panel. */
@@ -511,6 +570,7 @@ export class TerminalPanel {
       btn.parentElement?.classList.toggle("active", active);
     }
     this._applyActiveContainer();
+    this._renderRecovery();
     // The newly-shown xterm must refit to its container and take focus so the
     // user's keystrokes reach it.
     this.client?.refitTab?.(terminalId);

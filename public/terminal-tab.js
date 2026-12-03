@@ -43,6 +43,11 @@ export class TerminalTab {
     this.geometryReady = false;
     /** A snapshot restore suppresses the temporary restore-size resize message. */
     this.restoringGeometry = false;
+    /**
+     * Keystrokes stay closed until the client's recovery gate opens: replaying
+     * output into a half-restored screen must not reach the PTY.
+     */
+    this.inputEnabled = false;
     /** Settle functions for writes awaiting their parser callback. */
     this.pendingWrites = new Set();
     this._fontReady = Promise.resolve()
@@ -87,7 +92,7 @@ export class TerminalTab {
     }
 
     this._dataDisposable = this.terminal.onData((data) => {
-      if (this.destroyed) {
+      if (this.destroyed || !this.inputEnabled) {
         return;
       }
       this.sendInput?.(this.terminalId, this.generation, encodeBase64(toBytes(data)));
@@ -97,11 +102,24 @@ export class TerminalTab {
     });
     // Never measure xterm cells against the fallback font. Callers can await
     // `ready` when they need to know the first fit has completed.
-    this.ready = this._fontReady.then(() => this._fit());
+    this.ready = this.refit();
   }
 
+  /** Open or close the keystroke gate for this tab. */
+  setInputEnabled(enabled) {
+    this.inputEnabled = Boolean(enabled);
+  }
+
+  /**
+   * Refit the renderer after measuring its container. Resolves whether usable
+   * geometry exists: a hidden or collapsed container deliberately resolves
+   * `false` instead of pretending the tab is ready.
+   */
   refit() {
-    return this._fontReady.then(() => this._fit());
+    return this._fontReady.then(() => {
+      this._fit();
+      return this.geometryReady;
+    });
   }
 
   _fit() {

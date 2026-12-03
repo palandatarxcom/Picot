@@ -1576,6 +1576,9 @@ let terminalSmoothScrollDuration = normalizeSmoothScrollDuration(
   savedAppearance.terminalSmoothScrollDuration,
 );
 const terminalClient = new TerminalClient({
+  // Per-tab recovery presentation lives in the panel; the client owns the gates.
+  onRecoveryState: (terminalId, state, message) =>
+    terminalPanel.setRecoveryState(terminalId, state, message),
   send: (envelope) => {
     if (wsClient.ws && wsClient.ws.readyState === WebSocket.OPEN) {
       try {
@@ -1647,9 +1650,9 @@ const terminalPanel = new TerminalPanel({
         profileId,
       }),
     focusTab: (id) => terminalClient.tabs.get(id)?.tab?.focus?.(),
-    refitTab: (id) => terminalClient.tabs.get(id)?.tab?.refit?.(),
+    refitTab: (id) => terminalClient.refitTab(id),
     refitAll: () => {
-      for (const entry of terminalClient.tabs.values()) entry.tab?.refit?.();
+      for (const id of terminalClient.tabs.keys()) void terminalClient.refitTab(id);
     },
     setPanelHeight: (height) =>
       terminalClient.command({ type: "terminal_set_panel_height", heightPx: height }),
@@ -1796,23 +1799,40 @@ wsClient.addEventListener("terminalEvent", (event) => {
     // A list that does not belong to the current attachment attempt (or that
     // arrives after invalidation) must not rebuild tabs or enable input.
     if (remoteTerminal && !remoteTerminal.acceptListed(msg)) return;
-    terminalClient.applyListed(msg);
-    terminalPanel.setTabs(
-      (msg.tabs || []).map((tab) => ({
-        terminalId: tab.terminalId,
-        generation: tab.generation,
-        label: tab.label,
-        profileId: tab.profileId,
-        status: tab.status,
-        historyGap: tab.historyGap,
-        failReason: tab.failReason,
-      })),
-    );
-    if (Number.isFinite(msg.panelHeightPx)) {
-      terminalPanel.setHeight(msg.panelHeightPx);
-    }
-    // Ready only after the authoritative list is the local projection (R2).
-    remoteTerminal?.listedApplied(msg);
+    // Replay is asynchronous: the attachment completes only after every listed
+    // tab parsed its fixed replay target, and only if the attempt is still the
+    // current one. A stale completion is inert by epoch.
+    const epoch = terminalClient.epoch;
+    const apply = async (listed) => {
+      await terminalClient.applyListed(listed);
+      if (epoch !== terminalClient.epoch) return;
+      terminalPanel.setTabs(
+        (listed.tabs || []).map((tab) => ({
+          terminalId: tab.terminalId,
+          generation: tab.generation,
+          label: tab.label,
+          profileId: tab.profileId,
+          status: tab.status,
+          historyGap: tab.historyGap,
+          failReason: tab.failReason,
+        })),
+      );
+      if (Number.isFinite(listed.panelHeightPx)) {
+        terminalPanel.setHeight(listed.panelHeightPx);
+      }
+    };
+    const recovery = remoteTerminal
+      ? remoteTerminal.applyAuthoritativeList(msg, apply)
+      : apply(msg);
+    void recovery.catch((error) => {
+      if (epoch !== terminalClient.epoch) return;
+      // Read the active tab at failure time; no active tab is a panel-level alert.
+      terminalPanel.setRecoveryState(
+        terminalPanel.activeTerminalId,
+        "error",
+        String(error?.message || error),
+      );
+    });
   } else if (
     msg.type === "terminal_created" ||
     msg.type === "terminal_restarted" ||

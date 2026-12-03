@@ -678,6 +678,112 @@ describe("TerminalClient replay", () => {
   });
 });
 
+describe("Recovery readiness", () => {
+  function recoveryClient({ geometryReady = true } = {}) {
+    const states = [];
+    const send = vi.fn();
+    const tab = fakeTab({ deferOutput: true });
+    tab.geometryReady = geometryReady;
+    tab.inputEnabled = false;
+    tab.setInputEnabled = vi.fn((enabled) => {
+      tab.inputEnabled = enabled;
+    });
+    tab.refit = vi.fn(() => Promise.resolve(tab.geometryReady));
+    const client = new TerminalClient({
+      send,
+      createTab: () => tab,
+      onRecoveryState: (terminalId, state, message) => states.push({ terminalId, state, message }),
+    });
+    client.setWorkspaceGeneration(0);
+    return { client, tab, send, states };
+  }
+
+  const userInput = (client) =>
+    client.command({ type: "terminal_input", terminalId: "t1", generation: 1, dataBase64: "" });
+
+  test("input stays closed until the replay target has parsed", async () => {
+    const { client, tab, states } = recoveryClient();
+    const restore = client.applySnapshot(snapshot({ watermark: 0, journal: [batch(1, "one")] }));
+    expect(states.at(-1)).toEqual({ terminalId: "t1", state: "loading", message: "" });
+    expect(userInput(client)).toBeNull();
+    expect(tab.setInputEnabled).not.toHaveBeenCalledWith(true);
+
+    await flush();
+    tab.pending.shift().resolve();
+    await restore;
+    expect(states.at(-1).state).toBe("ready");
+    expect(tab.setInputEnabled).toHaveBeenLastCalledWith(true);
+    expect(userInput(client)).not.toBeNull();
+  });
+
+  test("a hidden tab stays loading and closed until it is measurable", async () => {
+    const { client, tab, states } = recoveryClient({ geometryReady: false });
+    await client.applySnapshot(snapshot({ watermark: 0, journal: [] }));
+    expect(states.at(-1).state).toBe("loading");
+    expect(userInput(client)).toBeNull();
+
+    tab.geometryReady = true;
+    await client.refitTab("t1");
+    expect(tab.refit).toHaveBeenCalledTimes(1);
+    expect(states.at(-1).state).toBe("ready");
+    expect(userInput(client)).not.toBeNull();
+  });
+
+  test("a parser failure replaces loading with a visible error", async () => {
+    const { client, tab, states } = recoveryClient();
+    await client.applySnapshot(snapshot({ watermark: 0, journal: [], checkpoint: "" }));
+    tab.writeOutput = () => Promise.reject(new Error("parser exploded"));
+    client.applyOutput({
+      terminalId: "t1",
+      generation: 1,
+      firstSequence: 1,
+      lastSequence: 1,
+      dataBase64: "one",
+    });
+    await flush();
+    expect(states.at(-1)).toEqual({
+      terminalId: "t1",
+      state: "error",
+      message: "parser exploded",
+    });
+    expect(userInput(client)).toBeNull();
+  });
+
+  test("a superseded restore never reports ready", async () => {
+    const { client, tab, states } = recoveryClient();
+    const restore = client.applySnapshot(snapshot({ watermark: 0, journal: [batch(1, "one")] }));
+    await flush();
+    client.reset();
+    states.length = 0;
+    tab.pending.shift()?.resolve();
+    await restore.catch(() => undefined);
+    await flush();
+    expect(states).toEqual([]);
+  });
+
+  test("recovery state is reported for the tab that changed", async () => {
+    const states = [];
+    const tabs = { a: fakeTab(), b: fakeTab({ deferOutput: true }) };
+    for (const tab of Object.values(tabs)) {
+      tab.geometryReady = true;
+      tab.setInputEnabled = () => {};
+    }
+    const client = new TerminalClient({
+      send: vi.fn(),
+      createTab: (id) => tabs[id],
+      onRecoveryState: (terminalId, state) => states.push({ terminalId, state }),
+    });
+    client.setWorkspaceGeneration(0);
+    await client.applySnapshot({ ...snapshot(), terminalId: "a" });
+    client.applySnapshot({ ...snapshot({ journal: [batch(1, "x")] }), terminalId: "b" });
+    expect(states).toEqual([
+      { terminalId: "a", state: "loading" },
+      { terminalId: "a", state: "ready" },
+      { terminalId: "b", state: "loading" },
+    ]);
+  });
+});
+
 describe("Remote binding", () => {
   function bound() {
     const send = vi.fn();

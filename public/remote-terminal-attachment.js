@@ -224,6 +224,24 @@ export class RemoteTerminalAttachment {
     return (msg?.requestId ?? null) === this.pendingList.requestId;
   }
 
+  /**
+   * Apply the authoritative list and complete the attempt only if it is still
+   * the current one. Replay is asynchronous, so the check happens again after it
+   * settles: a completion that arrives after invalidation or a newer attempt must
+   * neither open input nor re-add tabs.
+   */
+  async applyAuthoritativeList(msg, apply) {
+    if (!this.acceptListed(msg)) return false;
+    const attempt = this.attempt;
+    const epoch = this.connectionEpoch();
+    const pendingList = this.pendingList;
+    await apply(msg);
+    if (!this._current(attempt, epoch) || this.pendingList !== pendingList) return false;
+    if (!this.acceptListed(msg)) return false;
+    this.listedApplied(msg);
+    return true;
+  }
+
   /** The authoritative list has been applied: this attachment may run commands. */
   listedApplied(msg) {
     if (this.state !== "attaching" || !this.pendingList) return;

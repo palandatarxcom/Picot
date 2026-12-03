@@ -576,6 +576,8 @@
     "statusExited": "Terminado",
     "statusFailed": "Error al iniciar",
     "statusRestarted": "Reiniciado tras relanzar la app",
+    "recovering": "Restaurando terminal…",
+    "recoveryFailed": "Error al restaurar el terminal: {{message}}",
     "remoteAttaching": "Conectando la terminal…",
     "remoteUnavailableProtocol": "Este host no puede vincular la terminal al espacio de trabajo de esta página. Actualiza el host y recarga.",
     "remoteUnavailableRuntime": "Esta sesión no tiene un runtime activo, así que la terminal no está disponible.",

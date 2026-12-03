@@ -576,6 +576,8 @@
     "statusExited": "已退出",
     "statusFailed": "启动失败",
     "statusRestarted": "应用重启后已重启",
+    "recovering": "正在恢复终端…",
+    "recoveryFailed": "终端恢复失败：{{message}}",
     "remoteAttaching": "正在连接终端…",
     "remoteUnavailableProtocol": "该主机无法把终端绑定到本页工作区，请升级主机后重新加载。",
     "remoteUnavailableRuntime": "该会话没有运行中的运行时，终端不可用。",
