@@ -22,9 +22,10 @@ extensions/dist/
 # Embedded pi binary tree (produced by scripts/fetch-pi-binary.js)
 src-tauri/resources/pi/
 src-tauri/resources/pi.official/
-.cache/pi-binaries/
-.cache/terminal-fonts/
-.cache/cjk-fonts/
+# Shared download cache: each worktree symlinks .cache to the main worktree's
+# directory (see scripts/setup-worktree.sh), so archives are fetched once.
+# No trailing slash: .cache is a symlink in linked worktrees, a dir in main.
+.cache
 
 # This repo's public/ is tracked source (vanilla JS WebView), not a static
 # build output — un-ignore it against over-broad global ignores (e.g. a
