@@ -24,8 +24,12 @@ src-tauri/resources/pi/
 src-tauri/resources/pi.official/
 # Shared download cache: each worktree symlinks .cache to the main worktree's
 # directory (see scripts/setup-worktree.sh), so archives are fetched once.
-# No trailing slash: .cache is a symlink in linked worktrees, a dir in main.
-.cache
+# Keep the per-subdir rules: fetch-cjk-font.test.js pins the cjk entry. A
+# trailing slash only matches real directories, not the worktree symlinks.
+.cache/
+.cache/pi-binaries/
+.cache/terminal-fonts/
+.cache/cjk-fonts/
 
 # This repo's public/ is tracked source (vanilla JS WebView), not a static
 # build output — un-ignore it against over-broad global ignores (e.g. a
