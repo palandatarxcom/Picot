@@ -30,25 +30,7 @@
 }
 
 .models-config-layout {
-  display: grid;
-  grid-template-columns: minmax(180px, 28%) minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr);
-  min-height: 420px;
-  max-height: min(560px, 65vh);
-  overflow: hidden;
-  background: var(--bg-glass);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-}
-
-.models-config-sidebar {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  padding: var(--space-2) var(--space-1-5);
-  background: var(--bg-glass-strong, var(--bg-glass));
-  border-right: 1px solid var(--border);
+  height: min(32rem, 48vh);
 }
 
 .models-provider-list {
@@ -67,16 +49,15 @@
   color: var(--text-primary);
   text-align: left;
   background: transparent;
-  border: 0;
-  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
   cursor: pointer;
 }
 
 .models-provider-item {
   gap: var(--space-2);
   padding: var(--space-2);
-  font-size: var(--font-size-md);
-  font-weight: 600;
+  font-size: var(--font-size-sm);
 }
 
 .models-provider-item span,
@@ -110,11 +91,16 @@
 
 .models-provider-item:hover,
 .models-model-item:hover,
-.models-model-add:hover,
+.models-model-add:hover {
+  color: var(--text-primary);
+  background: var(--bg-glass);
+}
+
 .models-provider-item.selected,
 .models-model-item.selected {
   color: var(--text-primary);
-  background: var(--bg-glass);
+  border-color: var(--border-hover);
+  background: var(--bg-glass-hover);
 }
 
 .models-provider-item:focus-visible,
@@ -146,14 +132,6 @@
   border-top: 1px solid var(--border);
 }
 
-.models-config-main {
-  min-width: 0;
-  min-height: 0;
-  padding: var(--space-4);
-  color: var(--text-primary);
-  overflow-y: auto;
-}
-
 .models-config-main h3 {
   margin: 0 0 var(--space-2);
   font-size: var(--font-size-xl);
@@ -163,13 +141,8 @@
   color: var(--text-dim);
 }
 
-.provider-manager-card {
-  border: 0;
-  background: transparent;
-}
-
-.provider-manager-card-header {
-  padding: 0 0 var(--space-4);
+.models-config-main .provider-manager-card {
+  border-radius: var(--radius-md);
 }
 
 .provider-manager-model-list {
@@ -217,18 +190,6 @@
 
 .models-config-layout + .models-config-source {
   margin-top: var(--space-3);
-}
-
-@media (max-width: 650px) {
-  .models-config-layout {
-    grid-template-columns: 1fr;
-  }
-
-  .models-config-sidebar {
-    max-height: 240px;
-    border-right: 0;
-    border-bottom: 1px solid var(--border);
-  }
 }
 
 .settings-config-actions {
@@ -1415,4 +1376,11 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
+}
+
+@media (max-width: 760px) {
+  .models-config-layout {
+    height: auto;
+    min-height: 0;
+  }
 }

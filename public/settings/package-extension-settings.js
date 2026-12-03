@@ -248,6 +248,7 @@ async function renderTodoSettings(detailEl, _pkg, transport) {
 
   const lineInput = document.createElement("input");
   lineInput.type = "number";
+  lineInput.className = "settings-number";
   lineInput.min = "3";
   lineInput.placeholder = "12";
   const keyInput = document.createElement("input");
@@ -971,6 +972,7 @@ async function renderGoalSettings(detailEl, _pkg, transport) {
     const stored = settings.continuationLimits?.[field];
     const input = document.createElement("input");
     input.type = "number";
+    input.className = "settings-number";
     input.min = "1";
     input.value = typeof stored === "number" ? String(stored) : "";
     input.disabled = stored === null;
@@ -1356,6 +1358,7 @@ async function renderLensSettings(detailEl, _pkg, transport) {
   section.append(advancedTitle);
   const filesInput = document.createElement("input");
   filesInput.type = "number";
+  filesInput.className = "settings-number";
   filesInput.min = "1";
   filesInput.value = String(result.effective?.maxProjectFiles ?? 8000);
   filesInput.addEventListener("change", async () => {
@@ -1417,6 +1420,7 @@ async function buildSearchEnvSettingsSection(
 
   const countInput = document.createElement("input");
   countInput.type = "number";
+  countInput.className = "settings-number";
   countInput.min = "1";
   countInput.max = "20";
   countInput.placeholder = "5";
@@ -1910,6 +1914,7 @@ async function renderSafetyGuardSettings(detailEl, _pkg, configGateway) {
   const stepperRow = (labelText, key, current) => {
     const input = document.createElement("input");
     input.type = "number";
+    input.className = "settings-number";
     input.min = "0";
     input.max = "20";
     input.value = String(current ?? 3);

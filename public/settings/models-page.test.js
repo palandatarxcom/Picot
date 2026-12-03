@@ -598,20 +598,26 @@ test("does not draw a curved inset border on the selected provider or model", ()
 
 test("bounds the master-detail grid so its panels scroll internally", () => {
   const css = readFileSync("public/settings/settings-config.css", "utf8");
-  const layoutRule = css.match(/\.models-config-layout\s*\{(?<declarations>[^}]*)\}/)?.groups
-    ?.declarations;
-  const sidebarRule = css.match(/\.models-config-sidebar\s*\{(?<declarations>[^}]*)\}/)?.groups
-    ?.declarations;
-  const mainRule = css.match(/\.models-config-main\s*\{(?<declarations>[^}]*)\}/)?.groups
-    ?.declarations;
   const listRule = css.match(/\.models-provider-list\s*\{(?<declarations>[^}]*)\}/)?.groups
     ?.declarations;
 
-  // The grid row must be height-constrained, otherwise max-height only clips
-  // and the overflow-y auto panels have no bounded height to scroll within.
-  expect(layoutRule).toMatch(/grid-template-rows:\s*minmax\(0,\s*1fr\)/);
-  expect(layoutRule).toMatch(/max-height:/);
-  expect(sidebarRule).toMatch(/min-height:\s*0/);
-  expect(mainRule).toMatch(/overflow-y:\s*auto/);
+  // Models master/detail reuses the pkg-manager cards; the Models override
+  // caps the shared fixed height a third shorter (daemon precedent), and the
+  // 760px single-column breakpoint must win that height back.
+  expect(css).toMatch(/\.models-config-layout\s*\{[^}]*height:\s*min\(32rem,\s*48vh\)/s);
+  expect(css).toMatch(
+    /@media \(max-width: 760px\) \{\s*\.models-config-layout \{[^}]*height:\s*auto/s,
+  );
   expect(listRule).toMatch(/overflow-y:\s*auto/);
+});
+
+test("renders both Models master/detail shells with pkg-manager cards", () => {
+  const modelsPageJs = readFileSync("public/settings/models-page.js", "utf8");
+
+  // Auth panel and providers panel share the family layout: same card classes
+  // as Extensions/MCP/Subagents, with the Models-specific classes kept as
+  // modifiers so DOM queries and row styles stay put.
+  expect(modelsPageJs).toContain('layout.className = "models-config-layout pkg-manager-layout"');
+  expect(modelsPageJs).toContain('sidebar.className = "models-config-sidebar pkg-manager-groups"');
+  expect(modelsPageJs).toContain('main.className = "models-config-main pkg-manager-detail"');
 });

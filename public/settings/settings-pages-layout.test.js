@@ -1,4 +1,5 @@
 // ABOUTME: Asserts the Settings page split between Configuration and Models.
+
 // ABOUTME: Locks navigation, panel placement, activation routing, and locale titles.
 
 import { readFileSync } from "node:fs";
@@ -79,6 +80,16 @@ describe("settings page split", () => {
       'const settingsDragRegion = document.getElementById("settings-drag-region")',
     );
     expect(appJs).toContain('settingsDragRegion?.addEventListener("mousedown"');
+  });
+
+  test("caps Settings tab width and centers it in wide windows", () => {
+    const css = readFileSync(join(process.cwd(), "public/style.css"), "utf8");
+
+    // Every Settings tab fills its container by default; a max-width plus auto
+    // margins keeps wide/maximized windows readable and degrades to 100% below
+    // the cap (main window minWidth is 800px, content column ≈ 480px there).
+    expect(css).toMatch(/\.settings-tab\.active\s*\{[^}]*max-width:/s);
+    expect(css).toMatch(/\.settings-tab\.active\s*\{[^}]*margin:\s*0 auto/s);
   });
 
   test("splits Configuration and Models panels by ownership", () => {

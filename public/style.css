@@ -2675,6 +2675,9 @@ html.macos-overlay .settings-drag-region {
 }
 .settings-tab.active {
   display: block;
+  /* Caps at the 800px min window width (main.rs min_inner_size) plus headroom. */
+  max-width: 840px;
+  margin: 0 auto;
 }
 
 /* Settings > Subagents: the page reuses the Extensions package-manager shell
@@ -2831,6 +2834,15 @@ html.macos-overlay .settings-drag-region {
 .subagents-view .subagents-override-input:disabled {
   opacity: var(--disabled-opacity);
   cursor: not-allowed;
+}
+
+/* Detail-card dropdowns share the extension/MCP select skin; the input rules
+   above stay untouched because the class also styles text inputs. */
+.subagents-view select.subagents-override-input {
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-md);
+  background: var(--bg-primary, transparent);
+  font-size: var(--font-size-md);
 }
 
 /* Host bytes, unparsed: monospace, wrapping anywhere, capped and scrollable. */
@@ -4280,7 +4292,7 @@ html.macos-overlay .settings-drag-region {
   width: min(220px, 48%);
 }
 
-.settings-terminal-number {
+.settings-number {
   width: 96px;
   padding: var(--space-1) var(--space-2);
   background: var(--bg-glass-strong);
@@ -4291,7 +4303,7 @@ html.macos-overlay .settings-drag-region {
   text-align: right;
 }
 
-.settings-terminal-number:focus {
+.settings-number:focus {
   outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-glow);
@@ -11640,6 +11652,12 @@ html.macos-overlay .file-preview-tabs-bar {
   margin-top: 0.2rem;
   color: var(--text-dim);
   font-size: var(--font-size-xs);
+}
+
+/* The daemon Running-agents block reuses pkg-manager-layout but lives in a
+   scrolling settings tab; keep it a third shorter than the extensions pages. */
+#daemon-runtime-layout {
+  height: min(32rem, 48vh);
 }
 
 .daemon-runtime-row {
