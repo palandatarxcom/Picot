@@ -452,6 +452,23 @@ describe("TerminalClient replay", () => {
     await expect(done).resolves.toBeUndefined();
   });
 
+  test("a serializer failure sends no checkpoint and keeps the journal", async () => {
+    const send = vi.fn();
+    const tab = fakeTab();
+    tab.serializeForCheckpoint = () => {
+      throw new Error("unsupported terminal serializer internals");
+    };
+    const client = new TerminalClient({ send, createTab: () => tab });
+    client.setWorkspaceGeneration(0);
+    await client.applySnapshot(snapshot({ watermark: 1, journal: [], checkpoint: "" }));
+    send.mockClear();
+    await expect(client.checkpointAll()).rejects.toThrow(
+      "unsupported terminal serializer internals",
+    );
+    expect(send).not.toHaveBeenCalled();
+    expect(client.tabs.get("t1").lastParsedSequence).toBe(1);
+  });
+
   test("tracks start-class command types so failures can be classified", () => {
     const client = new TerminalClient({ send: vi.fn(), createTab: fakeTab });
     client.setWorkspaceGeneration(0);

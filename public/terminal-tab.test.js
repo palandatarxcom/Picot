@@ -352,14 +352,26 @@ test("serializes checkpoints and refreshes after a theme change", () => {
   term.options = {};
   term.rows = 24;
   term.refresh = vi.fn();
+  // The serializer adapter requires xterm's private cursor/mode services.
+  term._core = {
+    coreService: { isCursorHidden: false, decPrivateModes: {} },
+    coreMouseService: { activeEncoding: "DEFAULT" },
+  };
+  term.buffer = { active: { cursorX: 0, cursorY: 0 } };
 
-  expect(tab.serializeForCheckpoint(123)).toBe("checkpoint");
+  expect(tab.serializeForCheckpoint(123)).toContain("checkpoint");
   expect(serialize).toHaveBeenCalledWith({ scrollback: 123 });
 
   const theme = { background: "#123456" };
   tab.setTheme(theme);
   expect(term.options.theme).toBe(theme);
   expect(term.refresh).toHaveBeenCalledWith(0, 23);
+  tab.destroy();
+});
+
+test("serializeForCheckpoint refuses an unrecognized xterm layout", () => {
+  const { tab } = makeTab({ serializeAddonFactory: () => ({ serialize: () => "screen" }) });
+  expect(() => tab.serializeForCheckpoint()).toThrow("unsupported terminal serializer internals");
   tab.destroy();
 });
 

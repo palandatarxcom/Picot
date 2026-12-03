@@ -10,6 +10,7 @@
  * back to the DOM renderer.
  */
 import { loadTerminalFont } from "./terminal-font.js";
+import { serializeTerminalCheckpoint } from "./terminal-serializer.js";
 
 export class TerminalTab {
   constructor({
@@ -285,9 +286,13 @@ export class TerminalTab {
     return changed;
   }
 
-  /** Serialize the screen plus up to `scrollback` lines for a checkpoint. */
+  /**
+   * Serialize the screen plus up to `scrollback` lines for a checkpoint. The
+   * adapter restores the cursor/mode state the raw addon drops and throws when
+   * xterm's private layout is unrecognized.
+   */
   serializeForCheckpoint(scrollback = 2000) {
-    return this.serializeAddon.serialize({ scrollback });
+    return serializeTerminalCheckpoint(this.terminal, this.serializeAddon, scrollback);
   }
 
   setGeneration(generation) {
