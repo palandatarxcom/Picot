@@ -157,11 +157,7 @@ import { TerminalClient } from "./terminal-client.js";
 import { loadTerminalFont, TERMINAL_FONT_FAMILY, TERMINAL_FONT_STACK } from "./terminal-font.js";
 import { formatTerminalStartError, TerminalPanel } from "./terminal-panel.js";
 import { TerminalSearch } from "./terminal-search.js";
-import {
-  encodeBase64 as encodeTerminalBase64,
-  resolveTerminalTheme,
-  TerminalTab,
-} from "./terminal-tab.js";
+import { resolveTerminalTheme, TerminalTab } from "./terminal-tab.js";
 import { applyTheme, getCurrentTheme, themes } from "./themes.js";
 import { createHostFileMentionSearch, setupAtFileMention } from "./ui/at-file-mention.js";
 import { BackgroundQuestionnaireStore } from "./ui/background-questionnaire-store.js";
@@ -1579,6 +1575,9 @@ let terminalSmoothScrollDuration = normalizeSmoothScrollDuration(
   savedAppearance.terminalSmoothScrollDuration,
 );
 const terminalClient = new TerminalClient({
+  // Per-tab recovery presentation lives in the panel; the client owns the gates.
+  onRecoveryState: (terminalId, state, message) =>
+    terminalPanel.setRecoveryState(terminalId, state, message),
   send: (envelope) => {
     if (wsClient.ws && wsClient.ws.readyState === WebSocket.OPEN) {
       try {
@@ -1650,35 +1649,13 @@ const terminalPanel = new TerminalPanel({
         profileId,
       }),
     focusTab: (id) => terminalClient.tabs.get(id)?.tab?.focus?.(),
-    refitTab: (id) => terminalClient.tabs.get(id)?.tab?.refit?.(),
+    refitTab: (id) => terminalClient.refitTab(id),
     refitAll: () => {
-      for (const entry of terminalClient.tabs.values()) entry.tab?.refit?.();
+      for (const id of terminalClient.tabs.keys()) void terminalClient.refitTab(id);
     },
     setPanelHeight: (height) =>
       terminalClient.command({ type: "terminal_set_panel_height", heightPx: height }),
-    checkpointAll: async () => {
-      const pending = [];
-      for (const [id, entry] of terminalClient.tabs) {
-        const serialized = entry.tab.serializeForCheckpoint?.(2000);
-        if (!serialized) continue;
-        pending.push(
-          terminalClient.sendAndAwait(
-            {
-              type: "terminal_checkpoint",
-              terminalId: id,
-              generation: entry.generation,
-              watermark: entry.lastAppliedSequence,
-              snapshotBase64: encodeTerminalBase64(new TextEncoder().encode(serialized)),
-            },
-            (msg) => msg.type === "terminal_checkpoint_acked" && msg.terminalId === id,
-          ),
-        );
-      }
-      const results = await Promise.all(pending);
-      if (results.some((result) => result === null)) {
-        throw new Error("terminal checkpoint timed out");
-      }
-    },
+    checkpointAll: () => terminalClient.checkpointAll(),
     closeAll: async () => {
       const ids = [...terminalClient.tabs.keys()];
       // Await each host-acknowledged close (terminal_closed) instead of polling
@@ -1805,9 +1782,17 @@ wsClient.addEventListener("terminalEvent", (event) => {
     if (payload.type === "terminal_output") {
       terminalClient.applyOutput(payload);
       terminalPanel.markActivity(payload.terminalId);
+    } else if (payload.type === "terminal_journal_resync") {
+      // The host dropped a frame for this owner (transport lag) or the viewer
+      // fell behind the delivery window: re-list once per burst. The notice
+      // carries no terminal identity, so the list is this workspace's own.
+      terminalClient.handleResync(payload);
     } else if (payload.type === "terminal_exited" || payload.type === "terminal_failed") {
-      terminalClient.removeTab(payload.terminalId, payload.generation);
-      terminalClient.command({ type: "terminal_list" });
+      // Spec: preserve output and the exit code, offer Restart and Close. Keep
+      // the tab; only the input gate closes. Restart replaces the generation.
+      const code = Number(payload.exitCode);
+      terminalClient.markExited(payload.terminalId, payload.generation, code);
+      terminalPanel.markExited(payload.terminalId, code);
     }
     return;
   }
@@ -1821,23 +1806,41 @@ wsClient.addEventListener("terminalEvent", (event) => {
     // A list that does not belong to the current attachment attempt (or that
     // arrives after invalidation) must not rebuild tabs or enable input.
     if (remoteTerminal && !remoteTerminal.acceptListed(msg)) return;
-    terminalClient.applyListed(msg);
-    terminalPanel.setTabs(
-      (msg.tabs || []).map((tab) => ({
-        terminalId: tab.terminalId,
-        generation: tab.generation,
-        label: tab.label,
-        profileId: tab.profileId,
-        status: tab.status,
-        historyGap: tab.historyGap,
-        failReason: tab.failReason,
-      })),
-    );
-    if (Number.isFinite(msg.panelHeightPx)) {
-      terminalPanel.setHeight(msg.panelHeightPx);
-    }
-    // Ready only after the authoritative list is the local projection (R2).
-    remoteTerminal?.listedApplied(msg);
+    // Replay is asynchronous: the attachment completes only after every listed
+    // tab parsed its fixed replay target, and only if the attempt is still the
+    // current one. A stale completion is inert by epoch.
+    const epoch = terminalClient.epoch;
+    const apply = async (listed) => {
+      await terminalClient.applyListed(listed);
+      if (epoch !== terminalClient.epoch) return;
+      terminalPanel.setTabs(
+        (listed.tabs || []).map((tab) => ({
+          terminalId: tab.terminalId,
+          generation: tab.generation,
+          label: tab.label,
+          profileId: tab.profileId,
+          status: tab.status,
+          historyGap: tab.historyGap,
+          failReason: tab.failReason,
+          exitCode: tab.exitCode ?? null,
+        })),
+      );
+      if (Number.isFinite(listed.panelHeightPx)) {
+        terminalPanel.setHeight(listed.panelHeightPx);
+      }
+    };
+    const recovery = remoteTerminal
+      ? remoteTerminal.applyAuthoritativeList(msg, apply)
+      : apply(msg);
+    void recovery.catch((error) => {
+      if (epoch !== terminalClient.epoch) return;
+      // Read the active tab at failure time; no active tab is a panel-level alert.
+      terminalPanel.setRecoveryState(
+        terminalPanel.activeTerminalId,
+        "error",
+        String(error?.message || error),
+      );
+    });
   } else if (
     msg.type === "terminal_created" ||
     msg.type === "terminal_restarted" ||
@@ -1877,7 +1880,10 @@ wsClient.addEventListener("terminalCommandFailed", (event) => {
   ) {
     terminalPanel.showStartError?.(formatTerminalStartError(message));
   }
-  terminalClient.requestList();
+  // A rejected checkpoint must not re-list: the client owns the retry (halved
+  // scrollback), and a list resets and replays every tab — a visible flash —
+  // which used to loop once per second on a persistently rejected checkpoint.
+  if (commandType !== "terminal_checkpoint") terminalClient.requestList();
 });
 mountTerminalPanelIfNative();
 

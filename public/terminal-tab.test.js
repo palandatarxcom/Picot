@@ -31,9 +31,24 @@ test("terminal vendor bundle exposes only same-origin xterm constructors", async
 });
 
 function fakeTerm() {
-  const state = { written: [], disposed: false, dataCbs: [], resizeCbs: [], addons: [] };
-  return {
+  const state = {
+    written: [],
+    disposed: false,
+    dataCbs: [],
+    resizeCbs: [],
+    addons: [],
+    writeCallbacks: [],
+  };
+  const term = {
     state,
+    cols: 80,
+    rows: 24,
+    resize: (cols, rows) => {
+      state.resized = [...(state.resized || []), [cols, rows]];
+      term.cols = cols;
+      term.rows = rows;
+      for (const cb of state.resizeCbs) cb({ cols, rows });
+    },
     unicode: { activeVersion: "6" },
     onData: (cb) => {
       state.dataCbs.push(cb);
@@ -50,14 +65,16 @@ function fakeTerm() {
     reset: () => {
       state.written.length = 0;
     },
-    write: (b) => {
+    write: (b, cb) => {
       state.written.push(b);
+      if (cb) state.writeCallbacks.push(cb);
     },
     dispose: () => {
       state.disposed = true;
     },
     focus: () => {},
   };
+  return term;
 }
 
 function makeTab(overrides = {}, termOverrides = {}) {
@@ -94,22 +111,193 @@ test("waits for the terminal font before the first fit", async () => {
   tab.destroy();
 });
 
-test("onData encodes input and sends with terminal id + generation", () => {
+test("keystrokes stay closed until the input gate opens", () => {
   const sent = [];
   const { tab, term } = makeTab({
     sendInput: (id, gen, b64) => sent.push([id, gen, b64]),
   });
   term.state.dataCbs[0]("ls\n");
+  expect(sent).toEqual([]);
+  tab.setInputEnabled(true);
+  term.state.dataCbs[0]("ls\n");
+  expect(sent).toHaveLength(1);
+  tab.setInputEnabled(false);
+  term.state.dataCbs[0]("ls\n");
+  expect(sent).toHaveLength(1);
+  tab.destroy();
+});
+
+test("onData encodes input and sends with terminal id + generation", () => {
+  const sent = [];
+  const { tab, term } = makeTab({
+    sendInput: (id, gen, b64) => sent.push([id, gen, b64]),
+  });
+  tab.setInputEnabled(true);
+  term.state.dataCbs[0]("ls\n");
   expect(sent).toEqual([["t1", 1, encodeBase64(new TextEncoder().encode("ls\n"))]]);
   tab.destroy();
 });
 
-test("writeSnapshot resets then writes; writeOutput appends", () => {
+/** Release the parser callbacks queued by the fake terminal, then await `promise`. */
+async function parsed(term, promise) {
+  while (term.state.writeCallbacks.length) {
+    term.state.writeCallbacks.shift()();
+    await Promise.resolve();
+  }
+  return promise;
+}
+
+test("writeSnapshot resets then writes; writeOutput appends", async () => {
   const { tab, term } = makeTab();
-  tab.writeSnapshot(btoa("snapshot-ansi"));
-  tab.writeOutput(btoa("output-bytes"));
+  const snapshot = tab.writeSnapshot(btoa("snapshot-ansi"));
+  const output = tab.writeOutput(btoa("output-bytes"));
   expect(term.state.written.length).toBe(2);
+  await Promise.all([parsed(term, snapshot), parsed(term, output)]);
   tab.destroy();
+});
+
+test("getGeometry reports the renderer's measured size", () => {
+  const { tab, term } = makeTab({}, { cols: 132, rows: 43 });
+  expect(tab.getGeometry()).toEqual({ cols: 132, rows: 43 });
+  expect(term.cols).toBe(132);
+  tab.destroy();
+});
+
+test("geometryReady needs a positive measured size, not just a resolved fit", async () => {
+  const { tab, term } = makeTab({
+    fitAddonFactory: () => ({
+      fit: () => {
+        term.cols = 0;
+        term.rows = 0;
+      },
+    }),
+  });
+  expect(tab.geometryReady).toBe(false);
+  await tab.ready;
+  expect(tab.geometryReady).toBe(false);
+  tab.destroy();
+});
+
+test("a successful fit with positive dimensions marks geometry ready", async () => {
+  const { tab, term } = makeTab({
+    fitAddonFactory: () => ({
+      fit: () => {
+        term.cols = 90;
+        term.rows = 30;
+      },
+    }),
+  });
+  await tab.ready;
+  expect(tab.geometryReady).toBe(true);
+  expect(tab.getGeometry()).toEqual({ cols: 90, rows: 30 });
+  tab.destroy();
+});
+
+test("writeSnapshot restores at the saved geometry, then at the measured target", async () => {
+  vi.useFakeTimers();
+  const resizes = [];
+  const { tab, term } = makeTab({
+    sendResize: (...args) => resizes.push(args),
+    fitAddonFactory: () => ({
+      fit: () => {
+        term.cols = 100;
+        term.rows = 30;
+      },
+    }),
+  });
+  await tab.ready;
+  expect(tab.geometryReady).toBe(true);
+
+  const pending = tab.writeSnapshot(btoa("snap"), { cols: 8, rows: 3 });
+  expect(term.state.resized).toEqual([[8, 3]]);
+  await parsed(term, pending);
+  // The temporary restore size never reaches the PTY: only the final measured
+  // target is scheduled once replay finishes.
+  expect(term.state.resized).toEqual([
+    [8, 3],
+    [100, 30],
+  ]);
+  expect(resizes).toEqual([]);
+  vi.advanceTimersByTime(100);
+  expect(resizes).toEqual([["t1", 1, 100, 30]]);
+  vi.useRealTimers();
+  tab.destroy();
+});
+
+test("writeSnapshot without geometry does not resize the renderer", async () => {
+  const { tab, term } = makeTab();
+  await parsed(term, tab.writeSnapshot(btoa("snap")));
+  expect(term.state.resized).toBeUndefined();
+  tab.destroy();
+});
+
+test("a hidden tab keeps the saved geometry until it is measurable", async () => {
+  vi.useFakeTimers();
+  const resizes = [];
+  const { tab, term } = makeTab({
+    sendResize: (...args) => resizes.push(args),
+    fitAddonFactory: () => ({
+      fit: () => {
+        term.cols = 0;
+        term.rows = 0;
+      },
+    }),
+  });
+  await tab.ready;
+  expect(tab.geometryReady).toBe(false);
+  await parsed(term, tab.writeSnapshot(btoa("snap"), { cols: 8, rows: 3 }));
+  expect(term.state.resized).toEqual([[8, 3]]);
+  vi.advanceTimersByTime(100);
+  expect(resizes).toEqual([]);
+  vi.useRealTimers();
+  tab.destroy();
+});
+
+test("writeOutput resolves only after xterm parses", async () => {
+  const callbacks = [];
+  const { tab } = makeTab({}, { write: (_data, cb) => callbacks.push(cb) });
+  let done = false;
+  const pending = tab.writeOutput(btoa("X")).then(() => {
+    done = true;
+  });
+  await Promise.resolve();
+  expect(done).toBe(false);
+  callbacks.shift()();
+  await pending;
+  expect(done).toBe(true);
+  tab.destroy();
+});
+
+test("writeOutput rejects a write that xterm throws synchronously", async () => {
+  const { tab } = makeTab(
+    {},
+    {
+      write: () => {
+        throw new Error("parser exploded");
+      },
+    },
+  );
+  await expect(tab.writeOutput(btoa("X"))).rejects.toThrow("parser exploded");
+  tab.destroy();
+});
+
+test("writeOutput rejects after the 5s parse bound", async () => {
+  vi.useFakeTimers();
+  const { tab } = makeTab({}, { write: () => {} });
+  const assertion = expect(tab.writeOutput(btoa("X"))).rejects.toThrow("terminal parse timed out");
+  vi.advanceTimersByTime(5000);
+  await assertion;
+  vi.useRealTimers();
+  tab.destroy();
+});
+
+test("destroy cancels a pending parse instead of resolving it", async () => {
+  const callbacks = [];
+  const { tab } = makeTab({}, { write: (_data, cb) => callbacks.push(cb) });
+  const assertion = expect(tab.writeOutput(btoa("X"))).rejects.toThrow("terminal destroyed");
+  tab.destroy();
+  callbacks.shift()();
+  await assertion;
 });
 
 test("resize is debounced by 100ms and sends only the latest size", () => {
@@ -132,13 +320,6 @@ test("destroy is idempotent and disposes the terminal once", () => {
   tab.destroy();
   tab.destroy();
   expect(term.state.disposed).toBe(true);
-});
-
-test("ack tracks the last applied sequence", () => {
-  const { tab } = makeTab();
-  tab.ack(42);
-  expect(tab.lastAppliedSequence).toBe(42);
-  tab.destroy();
 });
 
 test("applies display preferences to the live terminal and refits font changes", () => {
@@ -188,14 +369,26 @@ test("serializes checkpoints and refreshes after a theme change", () => {
   term.options = {};
   term.rows = 24;
   term.refresh = vi.fn();
+  // The serializer adapter requires xterm's private cursor/mode services.
+  term._core = {
+    coreService: { isCursorHidden: false, decPrivateModes: {} },
+    coreMouseService: { activeEncoding: "DEFAULT" },
+  };
+  term.buffer = { active: { cursorX: 0, cursorY: 0 } };
 
-  expect(tab.serializeForCheckpoint(123)).toBe("checkpoint");
+  expect(tab.serializeForCheckpoint(123)).toContain("checkpoint");
   expect(serialize).toHaveBeenCalledWith({ scrollback: 123 });
 
   const theme = { background: "#123456" };
   tab.setTheme(theme);
   expect(term.options.theme).toBe(theme);
   expect(term.refresh).toHaveBeenCalledWith(0, 23);
+  tab.destroy();
+});
+
+test("serializeForCheckpoint refuses an unrecognized xterm layout", () => {
+  const { tab } = makeTab({ serializeAddonFactory: () => ({ serialize: () => "screen" }) });
+  expect(() => tab.serializeForCheckpoint()).toThrow("unsupported terminal serializer internals");
   tab.destroy();
 });
 
@@ -288,7 +481,7 @@ test("webgl addon loads after open and disposes with the tab", () => {
   expect(tab.webglAddon).toBeNull();
 });
 
-test("webgl context loss falls back to the DOM renderer", () => {
+test("webgl context loss falls back to the DOM renderer", async () => {
   let onContextLoss;
   const webgl = {
     dispose: vi.fn(),
@@ -304,12 +497,12 @@ test("webgl context loss falls back to the DOM renderer", () => {
   expect(webgl.dispose).toHaveBeenCalledTimes(1);
   expect(tab.webglAddon).toBeNull();
   // The tab keeps working on the DOM renderer after the fallback.
-  tab.writeOutput(btoa("still-alive"));
+  await parsed(term, tab.writeOutput(btoa("still-alive")));
   expect(term.state.written.length).toBe(1);
   tab.destroy();
 });
 
-test("a failing webgl factory leaves the tab on the DOM renderer", () => {
+test("a failing webgl factory leaves the tab on the DOM renderer", async () => {
   const { tab, term } = makeTab({
     container: {},
     webglAddonFactory: () => {
@@ -317,7 +510,7 @@ test("a failing webgl factory leaves the tab on the DOM renderer", () => {
     },
   });
   expect(tab.webglAddon).toBeNull();
-  tab.writeOutput(btoa("ok"));
+  await parsed(term, tab.writeOutput(btoa("ok")));
   expect(term.state.written.length).toBe(1);
   tab.destroy();
 });
@@ -339,7 +532,7 @@ test("enableWebgl upgrades a DOM-rendered tab and disableWebgl drops it", () => 
   tab.destroy();
 });
 
-test("enableWebgl keeps the DOM renderer when the factory fails", () => {
+test("enableWebgl keeps the DOM renderer when the factory fails", async () => {
   const { tab, term } = makeTab({ container: {} });
   expect(
     tab.enableWebgl(() => {
@@ -347,7 +540,7 @@ test("enableWebgl keeps the DOM renderer when the factory fails", () => {
     }),
   ).toBe(false);
   expect(tab.webglAddon).toBeNull();
-  tab.writeOutput(btoa("dom"));
+  await parsed(term, tab.writeOutput(btoa("dom")));
   expect(term.state.written.length).toBe(1);
   tab.destroy();
 });

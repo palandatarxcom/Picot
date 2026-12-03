@@ -237,6 +237,7 @@ relay 数据面绕开 axum 入口的物理帧上限，各上限统一进契约�
   桥与窗口的参考计数不变；proxy 结束时**只有当其 relay 会话尚未 hello 过（或已换成新一代会话）**才保留该会话供重拨复用，否则连会话一起停——daemon 会话只应答一次 hello，保留已 hello 的会话会让 WebView 重连收到 `invalid_frame` 并陷入重连循环。
 - **hello_ack 净化（契约 3）**：配对模式下远端 `hello_ack` 携带新铸 deviceToken——桥解析该帧、接管持久化，向 WebView 只转发**剔除 `deviceToken` 后**的 ack；持久化失败则关连接并把配对状态置 `PairingFailed`（重开新 offer 才能再配对，不静默丢 token，也不假装成功）。普通模式 ack 不含凭据，原样转发；其余业务帧不解析、双向透传。本机 desktopCapability 绝不出本机，deviceToken 只在 Rust 侧出现（日志走既有 token redaction）。
 - **wire 白名单（§12 已点头；2026-11-03 增补 terminal binding）**：既有帧一律不改；新增仅限三项——（3）`hello_ack.capabilities.terminalBindingVersion: 1`（整数修订号，additive；只在服务端对每一条 Remote 终端命令执行完整 §3 契约时宣告，桥净化后仍保留；缺失/字符串/布尔/未知值一律不可用，老客户端忽略）——另两项是`workspace.bootstrap` 受限 op（由 HTTP 盘点定名单方法、固定 schema，长度/超时沿 `transport_limits`，**禁止任意 URL 代理**）、`hello_ack.capabilities` 对象（additive，前端据此放行管理面；老客户端忽略）。其余扩展须先改 spec。
+  **一处已批准的例外（2026-12-03，Dr. Lin 拍板）**：`terminal_ack` 的 payload 增加了必填 `deliveryEpoch` 字段。它不是新增帧型，是既有帧的字段扩展，且**不新增能力位**——旧客户端不会收到任何告知，只会在自己的 ACK 被拒后看到该终端停更（详见「终端恢复契约」的已知边界）。之所以不加缺省兼容：缺省 epoch 会让一个无权释放信用的旧投影释放当前 delivery 的信用。
 - **HTTP 面处置（契约 2）**：relay 通道只隧道 WS 会话帧，没有 HTTP 承接协议，本地加代理路由也不会让远端 handler 可达——因此**不做通用 HTTP 代理**，前端每个相对 HTTP 调用逐项三选一：映射到既有/新增受限 WS op、远程模式显式禁用、显式保持本机（静态资源）。清盘与逐项处置见 `docs/superpowers/specs/not-started/2026-10-19-relay-phase2-5-http-inventory.md`（文档留存，不再有守卫测试）。
 - **切换 = 页面级重载（契约 4）**：host 参数在**窗口 URL** 上，切换即导航 + 整页重载，模块闭包、投影、pending、在途请求随旧页面消亡；草稿与 keyed cache 按 host 命名空间存 localStorage 跨重载保留；切前 flush 复用既有 quit 前 flush 机制。桥**按 host 共享、按窗口引用计数**：同一 host 多窗口共享一个桥，桥上每条 proxy 连接 = 一条独立 relay 会话；最后一个窗口离开才停桥。同 host 双窗口共享同一个 device view。
 - **host_store 威胁边界**：`app_config_dir/picot-hosts.json`（0600，tmp+rename 原子替换，写失败保旧文件）存 HostProfile 与 deviceToken。服务端只存 token hash，这里存的是**明文 bearer token**——泄露后果**重于**服务端库，本机同用户任意进程可读；本期接受，macOS Keychain 留作后续加固。此文件同时是 TOFU 信任基线，**损坏不回退默认值**：保留原文件、阻塞覆盖性保存、UI 要求重新配对或手动恢复。本机删 host 只删本地 profile+token，远端设备记录仍在（撤销是远端 owner 的动作）。
@@ -395,6 +396,24 @@ Remote 终端命令的「精确 runtime 仍然存活」不是一次查询，而�
 
 前端对已失效 epoch 的迟到响应一律丢弃：`TerminalClient` 以「最近一次失效时的 requestId 上限」（单调 id 边界，非无界 map）作为统一 epoch 门，普通成功、失败与 list 响应都在进入 `app.js` 处理前校验，input/ack 同样落在这个边界内。`Attaching` 只放行受控初始 list，用户命令（xterm 键盘、面板控件）要等权威 list 应用后才开放。
 
+
+### 终端恢复契约（terminal recovery，2026-12-03 Dr. Lin 拍板）
+
+终端面板的恢复语义在本节定义。它改的是「什么算已消费」与「checkpoint 携带什么」，不改变 PTY 所有权、owner 分区或授权边界。
+
+**已消费 = 已被 xterm 解析，不等于已被投递。** 前端每 tab 维护两个水位：`lastDeliveredSequence`（字节已接受进渲染 FIFO，同步推进）与 `lastParsedSequence`（xterm `write` 的完成回调已触发）。只有后者才允许发 `terminal_ack`，也只有后者能作为 checkpoint 的 watermark。若两者混同，宿主会按「已消费」裁掉 journal，而快照里还没有那些字节——跨工作区返回后这段输出永久丢失。
+
+**checkpoint 是四元组，原子校验。** `terminal_checkpoint` 携带 `{terminalId, generation, watermark, snapshotBase64, cols, rows}`；宿主只接受一次全部成员都合法的元组（尺寸为 `1..=65535` 整数），任何一项非法都整条拒绝，既有 checkpoint、journal 与水位原样不动。快照、watermark 与 cols/rows 必须在同一个同步回合内读取，不允许「等一个写 Promise 结束后在别处再序列化」。
+
+**几何决定回放保真。** SerializeAddon 明确要求「写回与序列化时相同尺寸的终端」。因此恢复顺序是：先 resize 到存档尺寸 → reset → 写快照 → 解析回调完成 → 再 resize 到实测尺寸。存档尺寸期间的 resize **不得**发给 PTY（否则 shell 按错误尺寸重排）；实测尺寸在容器不可测量时延后到激活时再应用。宿主从不由当前 PTY 尺寸反推存档尺寸。
+
+**解析后的 ACK 只释放传输信用，不删恢复历史。** 宿主按 delivery epoch 记账：每次 `terminal_list` 开一个新 epoch 并只返回首个 ≤32 KiB 窗口；`terminal_ack` 校验 epoch 与批次边界后释放信用并立即 pump 下一窗。journal 的唯一无损回收路径是**被接受的 checkpoint**。ACK 的响应体指标读作「释放并 pump 之后」的运输状态（`unackedBytes` 含刚 pump 出去的在途字节，`pendingBytes` 为已回收的挂起量，`ackLagSequences` 为序列差而非字节差）。
+
+**回压有两个可测信号，不用浏览器上行缓冲。** `WebSocket.bufferedAmount` 量的是浏览器上行待发数据，不能判断下行终端输出是否堵塞。可用的是：宿主侧待发送字节数（超过 256 KiB 阈值）与前端 ACK 落后量（已解析 vs 已投递的序列差）。窗口饱和时宿主合并待发批次并下发一次 `terminal_journal_resync`；owner 广播积压被丢弃时，宿主下发一次 owner 局部的通配 resync 帧——它不带任何 terminal 身份（terminalId/generation/deliveryEpoch 均缺席），页面据此重列自己授权的工作区，因此一个工作区丢帧不会泄漏到另一个。
+
+**checkpoint 序列化经过一个受控适配器。** `@xterm/addon-serialize` 0.14 会丢满行后的光标列，也不导出光标可见性、光标样式与鼠标编码模式；这些状态只存在于 xterm 私有 core 服务里。适配器 `public/terminal-serializer.js` 是读取这些私有字段的**唯一**位置，私有布局不认识时抛 `unsupported terminal serializer internals` 而不是产出损坏快照。依赖 pin 在 `@xterm/xterm` 6.0.0 与 `@xterm/addon-serialize` 0.14.0；升级必须先重跑该适配器的 round-trip 夹具矩阵。注意本仓库的私有字段名是 `coreMouseService`，与 Paseo 的 `mouseStateService` 不同——不可照抄他处实现。
+
+**已知边界（Dr. Lin 2026-12-03 接受，非缺陷）。** `terminal_ack` 现在必填 `deliveryEpoch`，这是对既有帧的字段扩展。daemon 是独立进程且可以比 app 活得久，因此「新 daemon + 旧页面 JS」是可达状态：旧页面发的 ACK 没有 epoch 字段 → 宿主拒绝 → 该页面的这个终端**停止更新**（PTY 仍在运行，宿主仍保留 journal）。恢复方式是页面重载或重新 list。这条边界被明确接受，不做缺省 epoch 兼容——缺省 epoch 会让旧页面释放它无权释放的信用。据此，`hello_ack.capabilities.terminalBindingVersion` 之外没有新增能力位；旧客户端不被告知，它只会看到该终端停更。
 ### 子进程注册表与孤儿清扫
 
 pi runtime 的存活不依赖 Picot 的 teardown：`pi` 在 stdin EOF 时退出，但卡死的 runtime 读不到 EOF，而 Picot 被 SIGKILL/崩溃时根本不会执行清理。因此每次 spawn 成功后，host 把 `{pid, 启动时间}` 写入 `~/.pi/picot-runtimes/<supervisor-pid>.json`（`child_supervision.rs`），正常 stop 时删除对应条目、全部清空时删除文件。启动时 `sweep_orphans()` 扫描该目录：supervisor 进程已不存在且条目 pid 仍存活、且 OS 报告的启动时间与登记值一致的条目，才按进程组 `SIGKILL`，随后删除该注册表文件——启动时间是必需的身份校验，避免 pid 复用后误杀无关进程。SIGTERM/SIGINT/SIGHUP 另有信号兜底（`RunEvent::Ready` 时安装），走与正常退出相同的 `stop_for_app_exit()` + 清注册表路径；SIGKILL 无法捕获，正是清扫要覆盖的场景。进程组/Job Object 的终止语义仍由 `process_tree.rs` 负责，本注册表不重复实现。

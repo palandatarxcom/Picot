@@ -1264,6 +1264,9 @@ struct OutputAcks<'a> {
     pending: Option<String>,
     /// Newest watermark seen while an ack was in flight.
     latest: Option<(String, u64, u64)>,
+    /// Delivery epoch the current batches belong to. An ack releases transport
+    /// credit for one epoch only, so it must carry the epoch the host sent.
+    epoch: Option<u64>,
 }
 
 impl<'a> OutputAcks<'a> {
@@ -1280,6 +1283,7 @@ impl<'a> OutputAcks<'a> {
             acknowledged: 0,
             pending: None,
             latest: None,
+            epoch: None,
         }
     }
 
@@ -1334,6 +1338,9 @@ impl<'a> OutputAcks<'a> {
         if let Some(value) = payload["dataBase64"].as_str() {
             output.extend_from_slice(&pty_unb64(value));
         }
+        if let Some(epoch) = payload["deliveryEpoch"].as_u64() {
+            self.epoch = Some(epoch);
+        }
         if !self.ack {
             return false;
         }
@@ -1372,6 +1379,9 @@ impl<'a> OutputAcks<'a> {
             "terminalId": terminal_id,
             "generation": generation,
             "sequence": sequence,
+            "deliveryEpoch": self
+                .epoch
+                .expect("an output batch carries the delivery epoch its ack releases"),
         });
         e2ee_client::send_sealed(client, shared, &ack.to_string()).await;
         self.pending = Some(request_id);
@@ -1637,6 +1647,21 @@ async fn remote_terminal_runs_real_pty_in_the_device_workspace() {
     assert_eq!(created["type"], "terminal_created", "{created}");
     let terminal_id = created["terminalId"].as_str().unwrap().to_string();
     let generation = created["generation"].as_u64().unwrap();
+
+    // The page re-lists after a create: that listed response opens the delivery
+    // epoch which bounds how much output the viewer may hold unparsed.
+    let relisted = pty_command(
+        &mut client,
+        &shared,
+        e2e.frame("pty-list-2", json!({ "type": "terminal_list" })),
+        &mut output,
+    )
+    .await;
+    assert_eq!(relisted["type"], "terminal_listed", "{relisted}");
+    assert!(
+        relisted["tabs"][0]["deliveryEpoch"].as_u64().is_some(),
+        "the listed response starts a delivery epoch: {relisted}"
+    );
 
     // Every batch is acknowledged inline and each ack reply is checked, so the
     // retained journal advances instead of replaying (no skippable branch).
@@ -1946,6 +1971,13 @@ async fn remote_terminal_runs_real_pty_in_the_device_workspace() {
     assert_ne!(reopened_id, terminal_id, "a reopen is a new terminal");
     let reopened_generation = reopened["generation"].as_u64().unwrap();
     output.clear();
+    // Same re-list-after-create the app performs, so the reopened PTY has a
+    // delivery epoch to push through.
+    let mut reopen_list = replacement_frame.clone();
+    reopen_list["requestId"] = json!("pty-reopen-list");
+    reopen_list["payload"] = json!({ "type": "terminal_list" });
+    let reopen_listed = pty_command(&mut second, &shared, reopen_list, &mut output).await;
+    assert_eq!(reopen_listed["type"], "terminal_listed", "{reopen_listed}");
     let mut reopen_input = replacement_frame.clone();
     reopen_input["requestId"] = json!("pty-reopen-input");
     reopen_input["payload"] = json!({

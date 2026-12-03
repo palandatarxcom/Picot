@@ -11494,6 +11494,14 @@ html.macos-overlay .file-preview-tabs-bar {
   color: var(--danger, #e54);
 }
 
+/* Restoring a tab's screen: status text only, never a mask over the terminal. */
+.terminal-recovery-status {
+  padding: var(--space-1) var(--space-2);
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  border-bottom: 1px solid var(--border);
+}
+
 /* Terminal find bar — floats below the tab bar over the active terminal. */
 .terminal-search {
   position: absolute;

@@ -386,6 +386,14 @@ beforeEach(async () => {
         this.cols = 80;
         this.unicode = { activeVersion: "6" };
         this._data = [];
+        // The checkpoint serializer reads the parser's cursor/mode services: a
+        // stub without them makes every capture refuse, exactly as a real xterm
+        // with an unrecognized private layout would.
+        this._core = {
+          coreService: { isCursorHidden: false, decPrivateModes: {} },
+          coreMouseService: { activeEncoding: "DEFAULT" },
+        };
+        this.buffer = { active: { cursorX: 0, cursorY: 0 } };
       }
       onData(cb) {
         this._data.push(cb);
@@ -399,7 +407,12 @@ beforeEach(async () => {
       }
       loadAddon() {}
       open() {}
-      write() {}
+      // xterm calls the write callback once the parser has consumed the data;
+      // the recovery gate keys parsed acknowledgement off it, so the stub must
+      // honour the contract instead of dropping it.
+      write(_data, callback) {
+        if (typeof callback === "function") callback();
+      }
       reset() {}
       focus() {}
       refresh() {}

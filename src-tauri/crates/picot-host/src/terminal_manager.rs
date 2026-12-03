@@ -15,7 +15,10 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use serde_json::{json, Value};
 
-use crate::terminal_output::{TerminalLimits, TerminalOutputStore};
+use crate::terminal_output::{
+    CheckpointGeometry, DeliveryMetrics, JournalBatch, TerminalLimits, TerminalOutputStore,
+    DELIVERY_WINDOW_BYTES,
+};
 use crate::terminal_profiles::{
     resolve_macos_default, resolve_windows_profile, ProfileError, ResolvedShell, ShellProbe,
     ShellProfileId, SystemShellProbe,
@@ -240,12 +243,20 @@ impl TerminalManager {
             .collect()
     }
 
+    /// Descriptors plus a fresh delivery epoch per tab: the listed response
+    /// carries the first bounded batch and the fixed replay target, so a viewer
+    /// never receives a full retained tail through the shared transport.
     fn live_tab_descriptors(&self, descriptors: &[TerminalDescriptor]) -> Vec<Value> {
-        let outputs = self.inner.outputs.lock().expect("outputs lock");
+        let mut outputs = self.inner.outputs.lock().expect("outputs lock");
         descriptors
             .iter()
             .map(|d| {
-                let output = outputs.get(&d.terminal_id);
+                let output = outputs
+                    .entry(d.terminal_id.clone())
+                    .or_insert_with(|| TerminalOutputStore::new(TerminalLimits::default()));
+                let epoch = output.begin_delivery();
+                let batch = output.take_delivery(epoch, DELIVERY_WINDOW_BYTES);
+                let metrics = output.delivery_metrics();
                 json!({
                     "terminalId": d.terminal_id,
                     "generation": d.generation,
@@ -254,17 +265,19 @@ impl TerminalManager {
                     "label": d.label,
                     "exitCode": d.exit_code,
                     "failReason": d.fail_reason,
-                    "checkpoint": output.and_then(|o| o.checkpoint()).map(|b| BASE64.encode(b)),
-                    "checkpointWatermark": output.map(|o| o.checkpoint_watermark()).unwrap_or(0),
-                    "historyGap": output.map(|o| o.history_gap()).unwrap_or(false),
-                    "journal": output.and_then(|o| {
-                        let wm = o.checkpoint_watermark();
-                        o.journal_from(wm).map(|batch| json!({
-                            "firstSequence": batch.first_sequence,
-                            "lastSequence": batch.last_sequence,
-                            "dataBase64": BASE64.encode(&batch.bytes),
-                        }))
-                    }),
+                    "checkpoint": output.checkpoint().map(|b| BASE64.encode(b)),
+                    "checkpointWatermark": output.checkpoint_watermark(),
+                    "checkpointCols": output.checkpoint_geometry().map(|g| g.cols),
+                    "checkpointRows": output.checkpoint_geometry().map(|g| g.rows),
+                    "historyGap": output.history_gap(),
+                    "journal": batch.map(|batch| json!({
+                        "firstSequence": batch.first_sequence,
+                        "lastSequence": batch.last_sequence,
+                        "dataBase64": BASE64.encode(&batch.bytes),
+                    })),
+                    "deliveryEpoch": epoch,
+                    "replayThroughSequence": output.produced_top(),
+                    "delivery": delivery_json(metrics),
                 })
             })
             .collect()
@@ -353,7 +366,8 @@ impl TerminalManager {
         workspace_root: &Path,
         payload: &Value,
     ) -> Result<Value, String> {
-        let (terminal_id, generation, bytes) = decode_target_bytes(payload, INPUT_MAX_BYTES)?;
+        let (terminal_id, generation, bytes) =
+            decode_target_bytes(payload, "dataBase64", INPUT_MAX_BYTES)?;
         let key = self.key(owner, workspace_root);
         self.inner
             .registry
@@ -438,12 +452,31 @@ impl TerminalManager {
         workspace_root: &Path,
         payload: &Value,
     ) -> Result<Value, String> {
+        // The checkpoint snapshot travels as `snapshotBase64`, matching the
+        // wire command both the frontend and this handler define.
         let (terminal_id, generation, snapshot) =
-            decode_target_bytes(payload, CHECKPOINT_MAX_BYTES)?;
+            decode_target_bytes(payload, "snapshotBase64", CHECKPOINT_MAX_BYTES)?;
         let watermark = payload
             .get("watermark")
             .and_then(Value::as_u64)
             .ok_or_else(|| "watermark is required".to_string())?;
+        // Checkpoint dimensions are part of the checkpoint tuple: a snapshot
+        // without usable geometry cannot be replayed faithfully.
+        let cols = payload
+            .get("cols")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "cols is required".to_string())?;
+        let rows = payload
+            .get("rows")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "rows is required".to_string())?;
+        if cols == 0 || rows == 0 || cols > u16::MAX as u64 || rows > u16::MAX as u64 {
+            return Err("terminal dimensions out of range".to_string());
+        }
+        let geometry = CheckpointGeometry {
+            cols: cols as u16,
+            rows: rows as u16,
+        };
         let key = self.key(owner, workspace_root);
         self.inner
             .registry
@@ -454,9 +487,14 @@ impl TerminalManager {
             .entry(terminal_id.clone())
             .or_insert_with(|| TerminalOutputStore::new(TerminalLimits::default()));
         output
-            .accept_checkpoint(watermark, snapshot)
+            .accept_checkpoint(watermark, snapshot, geometry)
             .map_err(|e| format!("checkpoint rejected: {e:?}"))?;
-        Ok(json!({ "type": "terminal_checkpoint_acked", "terminalId": terminal_id }))
+        let metrics = output.delivery_metrics();
+        Ok(json!({
+            "type": "terminal_checkpoint_acked",
+            "terminalId": terminal_id,
+            "delivery": delivery_json(metrics),
+        }))
     }
 
     fn ack(
@@ -478,16 +516,45 @@ impl TerminalManager {
             .get("sequence")
             .and_then(Value::as_u64)
             .ok_or_else(|| "sequence is required".to_string())?;
+        let delivery_epoch = payload
+            .get("deliveryEpoch")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "deliveryEpoch is required".to_string())?;
         let key = self.key(owner, workspace_root);
         self.inner
             .registry
             .require_running(&key, &terminal_id, generation)
             .map_err(err_str_owned)?;
-        let mut outputs = self.inner.outputs.lock().expect("outputs lock");
-        if let Some(output) = outputs.get_mut(&terminal_id) {
+        let (batch, metrics) = {
+            let mut outputs = self.inner.outputs.lock().expect("outputs lock");
+            let output = outputs
+                .get_mut(&terminal_id)
+                .ok_or_else(|| "terminal has no output journal".to_string())?;
+            // A parsed ACK releases transport credit only: recovery history is
+            // reclaimed by an accepted checkpoint, never by an acknowledgement.
+            output
+                .ack_delivery(delivery_epoch, sequence)
+                .map_err(|error| format!("ack rejected: {error:?}"))?;
             output.ack(sequence);
+            let epoch = output.delivery_epoch();
+            let batch = output.take_delivery(epoch, DELIVERY_WINDOW_BYTES);
+            (batch, output.delivery_metrics())
+        };
+        if let Some(batch) = batch {
+            self.emit_output(
+                owner,
+                &terminal_id,
+                generation,
+                &batch,
+                delivery_epoch,
+                metrics,
+            );
         }
-        Ok(json!({ "type": "terminal_ack_acked", "terminalId": terminal_id }))
+        Ok(json!({
+            "type": "terminal_ack_acked",
+            "terminalId": terminal_id,
+            "delivery": delivery_json(metrics),
+        }))
     }
 
     fn close(
@@ -803,24 +870,54 @@ impl TerminalManager {
     /// append it to that generation's journal. Restart/close use the same
     /// live-then-output lock order, preventing an old reader from appending
     /// between validation and journal replacement.
-    fn append_output_if_current(
+    ///
+    /// Returns false when the generation is stale (the reader must not publish).
+    fn deliver_output(
         &self,
+        owner: &OwnerId,
         terminal_id: &str,
         generation: u64,
         chunk: &[u8],
-    ) -> Option<u64> {
-        let live = self.inner.live.lock().expect("live lock");
-        if live
-            .get(terminal_id)
-            .is_none_or(|terminal| terminal.generation != generation)
-        {
-            return None;
+    ) -> bool {
+        let (epoch, batch, metrics, resync) = {
+            let live = self.inner.live.lock().expect("live lock");
+            if live
+                .get(terminal_id)
+                .is_none_or(|terminal| terminal.generation != generation)
+            {
+                return false;
+            }
+            let mut outputs = self.inner.outputs.lock().expect("outputs lock");
+            let output = outputs
+                .entry(terminal_id.to_string())
+                .or_insert_with(|| TerminalOutputStore::new(TerminalLimits::default()));
+            output.append(chunk);
+            let epoch = output.delivery_epoch();
+            let batch = output.take_delivery(epoch, DELIVERY_WINDOW_BYTES);
+            let resync = output.take_resync_notification();
+            (epoch, batch, output.delivery_metrics(), resync)
+        };
+        // No sink callback runs while a live/output lock is held.
+        if resync {
+            // One explicit, owner-scoped resync instead of silently dropping the
+            // last frame a slow viewer could not receive.
+            self.emit(
+                owner,
+                json!({
+                    "type": "terminal_event",
+                    "payload": {
+                        "type": "terminal_journal_resync",
+                        "terminalId": terminal_id,
+                        "generation": generation,
+                        "deliveryEpoch": epoch,
+                    }
+                }),
+            );
         }
-        let mut outputs = self.inner.outputs.lock().expect("outputs lock");
-        let output = outputs
-            .entry(terminal_id.to_string())
-            .or_insert_with(|| TerminalOutputStore::new(TerminalLimits::default()));
-        Some(output.append(chunk))
+        if let Some(batch) = batch {
+            self.emit_output(owner, terminal_id, generation, &batch, epoch, metrics);
+        }
+        true
     }
 
     fn emit_output(
@@ -828,8 +925,9 @@ impl TerminalManager {
         owner: &OwnerId,
         terminal_id: &str,
         generation: u64,
-        sequence: u64,
-        bytes: &[u8],
+        batch: &JournalBatch,
+        delivery_epoch: u64,
+        metrics: DeliveryMetrics,
     ) {
         self.emit(
             owner,
@@ -839,9 +937,11 @@ impl TerminalManager {
                     "type": "terminal_output",
                     "terminalId": terminal_id,
                     "generation": generation,
-                    "firstSequence": sequence,
-                    "lastSequence": sequence,
-                    "dataBase64": BASE64.encode(bytes),
+                    "firstSequence": batch.first_sequence,
+                    "lastSequence": batch.last_sequence,
+                    "dataBase64": BASE64.encode(&batch.bytes),
+                    "deliveryEpoch": delivery_epoch,
+                    "delivery": delivery_json(metrics),
                 }
             }),
         );
@@ -1035,12 +1135,9 @@ fn run_reader(
             Ok(0) => break,
             Ok(n) => {
                 let chunk = buf[..n].to_vec();
-                let Some(sequence) =
-                    manager.append_output_if_current(&terminal_id, generation, &chunk)
-                else {
-                    continue;
-                };
-                manager.emit_output(&owner, &terminal_id, generation, sequence, &chunk);
+                // Admission is bounded by the viewer's parsed-ACK credit; the
+                // retained journal keeps the bytes either way.
+                manager.deliver_output(&owner, &terminal_id, generation, &chunk);
             }
             Err(_) => break,
         }
@@ -1217,6 +1314,16 @@ fn kill_live_terminal(lt: LiveTerminal) {
     }
 }
 
+/// Wire shape for one viewer's delivery pressure.
+fn delivery_json(metrics: DeliveryMetrics) -> Value {
+    json!({
+        "pendingBytes": metrics.pending_bytes,
+        "unackedBytes": metrics.unacked_bytes,
+        "ackLagSequences": metrics.ack_lag_sequences,
+        "resyncRequired": metrics.resync_required,
+    })
+}
+
 fn err_str_owned(err: TerminalError) -> String {
     err_str(err).to_string()
 }
@@ -1368,6 +1475,7 @@ fn default_preferred_shell() -> String {
 
 fn decode_target_bytes(
     payload: &Value,
+    field: &str,
     max_bytes: usize,
 ) -> Result<(String, u64, Vec<u8>), String> {
     let terminal_id = payload
@@ -1380,9 +1488,9 @@ fn decode_target_bytes(
         .and_then(Value::as_u64)
         .ok_or_else(|| "generation is required".to_string())?;
     let data_b64 = payload
-        .get("dataBase64")
+        .get(field)
         .and_then(Value::as_str)
-        .ok_or_else(|| "dataBase64 is required".to_string())?;
+        .ok_or_else(|| format!("{field} is required"))?;
     let bytes = BASE64
         .decode(data_b64)
         .map_err(|e| format!("invalid base64: {e}"))?;
@@ -1552,14 +1660,12 @@ mod tests {
             TerminalOutputStore::new(TerminalLimits::default()),
         );
 
-        assert_eq!(
-            mgr.append_output_if_current(
-                &replacement.terminal_id,
-                reservation.generation,
-                b"old reader output",
-            ),
-            None
-        );
+        assert!(!mgr.deliver_output(
+            &owner,
+            &replacement.terminal_id,
+            reservation.generation,
+            b"old reader output",
+        ));
         mgr.terminate_and_finish(
             &key,
             &CloseLease {
@@ -1706,6 +1812,15 @@ mod tests {
         let terminal_id = created["terminalId"].as_str().unwrap().to_string();
         let generation = created["generation"].as_u64().unwrap();
 
+        // A viewer must exist for output to be pushed: the listed response starts
+        // the delivery epoch that bounds admission.
+        mgr.dispatch(
+            &owner,
+            Path::new("/ws"),
+            &json!({ "type": "terminal_list" }),
+        )
+        .expect("list accepted");
+
         // Drive deterministic output that includes CJK text.
         let input = "printf 'hello-终端-ok\\n'\\n";
         mgr.dispatch(
@@ -1804,6 +1919,297 @@ mod tests {
             &json!({ "type": "terminal_resize", "terminalId": "x", "generation": 1, "cols": 0, "rows": 24 }),
         );
         assert!(zero.is_err());
+    }
+
+    fn recording_sink(mgr: &TerminalManager) -> Arc<Mutex<Vec<Value>>> {
+        let events: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = events.clone();
+        mgr.set_event_sink(Arc::new(move |_owner, event| {
+            sink_events.lock().unwrap().push(event);
+        }));
+        events
+    }
+
+    /// The `payload` objects of one event kind, in emission order.
+    fn event_payloads(events: &Arc<Mutex<Vec<Value>>>, kind: &str) -> Vec<Value> {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| {
+                let payload = event.get("payload")?;
+                (payload.get("type").and_then(Value::as_str) == Some(kind)).then(|| payload.clone())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn no_viewer_keeps_output_in_the_journal_only() {
+        let (mgr, owner, root, terminal_id, generation) = wedged_fixture(WedgedWriter::Silent);
+        let events = recording_sink(&mgr);
+        for _ in 0..5 {
+            assert!(mgr.deliver_output(&owner, &terminal_id, generation, &vec![b'x'; 8192]));
+        }
+        // Without a viewer the bytes stay in the retained journal: no flood.
+        assert!(event_payloads(&events, "terminal_output").is_empty());
+
+        let listed = mgr
+            .dispatch(&owner, &root, &json!({ "type": "terminal_list" }))
+            .unwrap();
+        let tab = &listed["tabs"][0];
+        assert_eq!(tab["deliveryEpoch"].as_u64(), Some(1));
+        assert_eq!(tab["replayThroughSequence"].as_u64(), Some(5));
+        let journal = &tab["journal"];
+        assert_eq!(journal["firstSequence"].as_u64(), Some(1));
+        // Exactly one 32 KiB window, not the whole retained tail.
+        assert_eq!(journal["lastSequence"].as_u64(), Some(4));
+        let bytes = BASE64
+            .decode(journal["dataBase64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(bytes.len(), DELIVERY_WINDOW_BYTES);
+        assert_eq!(tab["delivery"]["pendingBytes"].as_u64(), Some(8192));
+    }
+
+    #[test]
+    fn parsed_ack_pumps_the_next_window_and_rejects_stale_epochs() {
+        let (mgr, owner, root, terminal_id, generation) = wedged_fixture(WedgedWriter::Silent);
+        let events = recording_sink(&mgr);
+        for _ in 0..5 {
+            mgr.deliver_output(&owner, &terminal_id, generation, &vec![b'x'; 8192]);
+        }
+        let listed = mgr
+            .dispatch(&owner, &root, &json!({ "type": "terminal_list" }))
+            .unwrap();
+        let epoch = listed["tabs"][0]["deliveryEpoch"].as_u64().unwrap();
+
+        let acked = mgr
+            .dispatch(
+                &owner,
+                &root,
+                &json!({
+                    "type": "terminal_ack",
+                    "terminalId": terminal_id,
+                    "generation": generation,
+                    "deliveryEpoch": epoch,
+                    "sequence": 4,
+                }),
+            )
+            .expect("parsed ack accepted");
+        // ACK frees the parsed window and pumps the next one in the same call, so
+        // the response reports the transport *after* that pump: the fifth chunk is
+        // now in flight and nothing is still pending behind it.
+        assert_eq!(acked["delivery"]["unackedBytes"].as_u64(), Some(8192));
+        assert_eq!(acked["delivery"]["ackLagSequences"].as_u64(), Some(1));
+        assert_eq!(acked["delivery"]["pendingBytes"].as_u64(), Some(0));
+
+        // The freed credit immediately carries the pending fifth chunk.
+        let pushed = event_payloads(&events, "terminal_output");
+        let last = pushed.last().expect("a pumped batch");
+        assert_eq!(last["deliveryEpoch"].as_u64(), Some(epoch));
+        assert_eq!(last["firstSequence"].as_u64(), Some(5));
+        assert_eq!(
+            BASE64
+                .decode(last["dataBase64"].as_str().unwrap())
+                .unwrap()
+                .len(),
+            8192
+        );
+
+        // Credit from an older epoch cannot release anything.
+        let stale = mgr.dispatch(
+            &owner,
+            &root,
+            &json!({
+                "type": "terminal_ack",
+                "terminalId": terminal_id,
+                "generation": generation,
+                "deliveryEpoch": epoch + 7,
+                "sequence": 5,
+            }),
+        );
+        assert!(stale.is_err());
+        // A stale generation cannot deliver either.
+        assert!(!mgr.deliver_output(&owner, &terminal_id, generation + 1, b"nope"));
+    }
+
+    #[test]
+    fn two_terminals_have_independent_delivery_windows() {
+        let (mgr, owner, root, _terminal_id, _generation) = wedged_fixture(WedgedWriter::Silent);
+        let events = recording_sink(&mgr);
+        // A second terminal in the same owner/workspace partition.
+        mgr.dispatch(
+            &owner,
+            &root,
+            &json!({ "type": "terminal_create", "profileId": "default" }),
+        )
+        .expect("second terminal created");
+        let listed = mgr
+            .dispatch(&owner, &root, &json!({ "type": "terminal_list" }))
+            .unwrap();
+        let tabs = listed["tabs"].as_array().expect("tabs array");
+        assert_eq!(tabs.len(), 2, "two live tabs listed");
+        let id_a = tabs[0]["terminalId"].as_str().unwrap().to_string();
+        let gen_a = tabs[0]["generation"].as_u64().unwrap();
+        let id_b = tabs[1]["terminalId"].as_str().unwrap().to_string();
+        let gen_b = tabs[1]["generation"].as_u64().unwrap();
+        let epoch_a = tabs[0]["deliveryEpoch"].as_u64().unwrap();
+
+        // Same 40 KiB burst on each after the list opens each delivery: every
+        // tab may push only one 32 KiB window of live output.
+        for _ in 0..5 {
+            mgr.deliver_output(&owner, &id_a, gen_a, &vec![b'a'; 8192]);
+            mgr.deliver_output(&owner, &id_b, gen_b, &vec![b'b'; 8192]);
+        }
+
+        let pushed = |events: &Arc<Mutex<Vec<Value>>>, id: &str| -> usize {
+            event_payloads(events, "terminal_output")
+                .iter()
+                .filter(|payload| payload["terminalId"].as_str() == Some(id))
+                .map(|payload| {
+                    BASE64
+                        .decode(payload["dataBase64"].as_str().unwrap())
+                        .unwrap()
+                        .len()
+                })
+                .sum()
+        };
+        // Epochs are per-terminal counters; equal values across tabs are normal.
+        assert_eq!(
+            pushed(&events, &id_a),
+            DELIVERY_WINDOW_BYTES,
+            "tab A bounded by its window"
+        );
+        assert_eq!(
+            pushed(&events, &id_b),
+            DELIVERY_WINDOW_BYTES,
+            "tab B bounded by its window"
+        );
+
+        // An ACK on one terminal neither releases nor pumps the other.
+        mgr.dispatch(
+            &owner,
+            &root,
+            &json!({
+                "type": "terminal_ack",
+                "terminalId": id_a,
+                "generation": gen_a,
+                "deliveryEpoch": epoch_a,
+                "sequence": 4,
+            }),
+        )
+        .expect("ack for tab A accepted");
+        let after_a = pushed(&events, &id_a);
+        let after_b = pushed(&events, &id_b);
+        assert!(
+            after_a > DELIVERY_WINDOW_BYTES,
+            "tab A pumped by its own ack"
+        );
+        assert_eq!(
+            after_b, DELIVERY_WINDOW_BYTES,
+            "tab B is untouched by tab A's ack"
+        );
+    }
+
+    #[test]
+    fn unacknowledged_viewer_overflow_announces_one_resync() {
+        let (mgr, owner, root, terminal_id, generation) = wedged_fixture(WedgedWriter::Silent);
+        let events = recording_sink(&mgr);
+        mgr.dispatch(&owner, &root, &json!({ "type": "terminal_list" }))
+            .unwrap();
+        // A viewer that never parses: 800 KiB of new live output.
+        for _ in 0..100 {
+            mgr.deliver_output(&owner, &terminal_id, generation, &vec![b'y'; 8192]);
+        }
+        let resyncs = event_payloads(&events, "terminal_journal_resync");
+        assert_eq!(resyncs.len(), 1, "exactly one explicit resync");
+        assert_eq!(
+            resyncs[0]["terminalId"].as_str(),
+            Some(terminal_id.as_str())
+        );
+        // Pushed output stays inside the parsed-credit window.
+        let pushed = event_payloads(&events, "terminal_output");
+        let bytes: usize = pushed
+            .iter()
+            .map(|event| {
+                BASE64
+                    .decode(event["dataBase64"].as_str().unwrap())
+                    .unwrap()
+                    .len()
+            })
+            .sum();
+        assert_eq!(bytes, DELIVERY_WINDOW_BYTES);
+    }
+
+    #[test]
+    fn checkpoint_and_list_carry_the_source_geometry() {
+        let (mgr, owner, root, terminal_id, generation) = wedged_fixture(WedgedWriter::Silent);
+        let acked = mgr
+            .dispatch(
+                &owner,
+                &root,
+                &json!({
+                    "type": "terminal_checkpoint",
+                    "terminalId": terminal_id,
+                    "generation": generation,
+                    "watermark": 0,
+                    "snapshotBase64": BASE64.encode(b"snap"),
+                    "cols": 80,
+                    "rows": 24,
+                }),
+            )
+            .expect("checkpoint accepted");
+        assert_eq!(acked["type"], "terminal_checkpoint_acked");
+
+        let listed = mgr
+            .dispatch(&owner, &root, &json!({ "type": "terminal_list" }))
+            .unwrap();
+        let tab = &listed["tabs"][0];
+        assert_eq!(tab["checkpointCols"], 80);
+        assert_eq!(tab["checkpointRows"], 24);
+        assert_eq!(tab["checkpointWatermark"], 0);
+    }
+
+    #[test]
+    fn invalid_checkpoint_geometry_preserves_the_previous_tuple() {
+        let (mgr, owner, root, terminal_id, generation) = wedged_fixture(WedgedWriter::Silent);
+        let checkpoint = |cols: Value, rows: Value, snapshot: &str| {
+            json!({
+                "type": "terminal_checkpoint",
+                "terminalId": terminal_id,
+                "generation": generation,
+                "watermark": 0,
+                "snapshotBase64": snapshot,
+                "cols": cols,
+                "rows": rows,
+            })
+        };
+        let valid = BASE64.encode(b"snap");
+        mgr.dispatch(&owner, &root, &checkpoint(json!(80), json!(24), &valid))
+            .expect("valid checkpoint accepted");
+
+        for (cols, rows) in [
+            (json!(0), json!(24)),
+            (json!(80), json!(0)),
+            (json!(-1), json!(24)),
+            (json!(80.5), json!(24)),
+            (json!(65536), json!(24)),
+            (Value::Null, json!(24)),
+        ] {
+            let rejected = mgr.dispatch(
+                &owner,
+                &root,
+                &checkpoint(cols.clone(), rows.clone(), &BASE64.encode(b"other")),
+            );
+            assert!(rejected.is_err(), "geometry {cols}x{rows} must be rejected");
+        }
+
+        let listed = mgr
+            .dispatch(&owner, &root, &json!({ "type": "terminal_list" }))
+            .unwrap();
+        let tab = &listed["tabs"][0];
+        assert_eq!(tab["checkpointCols"], 80);
+        assert_eq!(tab["checkpointRows"], 24);
+        assert_eq!(tab["checkpoint"].as_str().unwrap(), valid);
     }
 
     #[test]
