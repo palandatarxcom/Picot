@@ -33,9 +33,10 @@ export class TerminalTab {
     this.generation = generation;
     this.sendInput = sendInput;
     this.sendResize = sendResize;
-    this.lastAppliedSequence = 0;
     this.destroyed = false;
     this.resizeTimer = null;
+    /** Settle functions for writes awaiting their parser callback. */
+    this.pendingWrites = new Set();
     this._fontReady = Promise.resolve()
       .then(() => loadFont())
       .catch(() => undefined);
@@ -167,27 +168,50 @@ export class TerminalTab {
     }
   }
 
+  /**
+   * Replace the screen with a serialized checkpoint. Resolves only when xterm
+   * has parsed it, so callers can order a snapshot before later journal bytes.
+   */
   writeSnapshot(snapshotBase64) {
-    const text = decodeBase64(snapshotBase64);
+    if (this.destroyed) return Promise.reject(new Error("terminal destroyed"));
     try {
       this.terminal.reset();
-      this.terminal.write(text);
-    } catch {
-      // Ignore write errors during teardown.
+    } catch (error) {
+      return Promise.reject(error);
     }
+    return this._write(decodeBase64(snapshotBase64));
   }
 
+  /** Append opaque output bytes; resolves after the parser callback, never on enqueue. */
   writeOutput(dataBase64) {
-    const bytes = decodeBase64(dataBase64);
-    try {
-      this.terminal.write(bytes);
-    } catch {
-      // Ignore write errors during teardown.
-    }
+    return this._write(decodeBase64(dataBase64));
   }
 
-  ack(sequence) {
-    this.lastAppliedSequence = sequence;
+  /**
+   * xterm's write callback is the only proof that output reached the parser, so
+   * delivery credit and checkpoint watermarks hang off it. A destroyed tab, a
+   * synchronous parser throw, or the 5 s bound rejects instead of resolving.
+   */
+  _write(bytes) {
+    return new Promise((resolve, reject) => {
+      if (this.destroyed) {
+        reject(new Error("terminal destroyed"));
+        return;
+      }
+      const finish = (error) => {
+        clearTimeout(timer);
+        this.pendingWrites.delete(finish);
+        if (error) reject(error);
+        else resolve();
+      };
+      const timer = setTimeout(() => finish(new Error("terminal parse timed out")), 5000);
+      this.pendingWrites.add(finish);
+      try {
+        this.terminal.write(bytes, () => finish());
+      } catch (error) {
+        finish(error);
+      }
+    });
   }
 
   /**
@@ -294,6 +318,11 @@ export class TerminalTab {
     if (this.resizeTimer) {
       clearTimeout(this.resizeTimer);
       this.resizeTimer = null;
+    }
+    // Cancel pending parses before disposing: a write that finishes after
+    // teardown must never look like accepted output to its caller.
+    for (const finish of [...this.pendingWrites]) {
+      finish(new Error("terminal destroyed"));
     }
     this._dataDisposable?.dispose?.();
     this._resizeDisposable?.dispose?.();

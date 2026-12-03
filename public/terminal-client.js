@@ -1,6 +1,7 @@
 // ABOUTME: Owner-scoped terminal broker client: request correlation, snapshot
 // ABOUTME: replay (checkpoint before strictly sequential journal), and reconnect.
 // ABOUTME: Owns no DOM; visual rendering belongs to terminal-tab.js.
+import { encodeBase64 } from "./terminal-tab.js";
 
 /**
  * Command types whose failures the app classifies via consumeCommandType.
@@ -24,7 +25,10 @@ export class TerminalClient {
   constructor({ send, createTab }) {
     this.send = send;
     this.createTab = createTab;
-    /** terminalId -> { tab, generation, lastAppliedSequence, paused } */
+    /**
+     * terminalId -> { tab, generation, lastDeliveredSequence, lastParsedSequence,
+     * renderTail, restoreRevision, paused, failed, historyGap }
+     */
     this.tabs = new Map();
     this.workspaceGeneration = null;
     this.requestCounter = 0;
@@ -153,6 +157,9 @@ export class TerminalClient {
   /** Drop every tab and destroy its adapter (e.g. before a full rebuild). */
   reset() {
     for (const entry of this.tabs.values()) {
+      // Supersede any in-flight restore/write so a late parser callback cannot
+      // advance counters or send an ACK for a projection that no longer exists.
+      entry.restoreRevision += 1;
       entry.tab.destroy?.();
     }
     this.tabs.clear();
@@ -241,64 +248,206 @@ export class TerminalClient {
     return this.command({ type: "terminal_list" });
   }
 
-  /** Apply a terminal_listed response: rebuild tabs from descriptors. */
-  applyListed({ tabs }) {
+  /**
+   * Serialize renderer mutations and checkpoint capture for one tab through a
+   * single FIFO tail. A job from a superseded restore is refused before and
+   * after it runs, so a late parser callback can never mutate live state.
+   */
+  enqueueRender(entry, operation) {
+    const revision = entry.restoreRevision;
+    const superseded = () => revision !== entry.restoreRevision || entry.tab.destroyed === true;
+    const result = entry.renderTail
+      .then(() => {
+        if (superseded()) throw new Error("terminal restore superseded");
+        return operation();
+      })
+      .then((value) => {
+        if (superseded()) throw new Error("terminal restore superseded");
+        return value;
+      });
+    entry.renderTail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  /**
+   * Apply a terminal_listed response: rebuild tabs from descriptors. Resolves
+   * only after every listed tab has parsed its fixed replay target.
+   */
+  applyListed({ tabs } = {}) {
     const liveTabs = (tabs || []).filter((tab) => tab.status !== "restoredMetadata");
     const live = new Set(liveTabs.map((t) => t.terminalId));
     // Drop tabs the host no longer reports (closed/exited elsewhere).
     for (const id of [...this.tabs.keys()]) {
       if (!live.has(id)) this.removeTab(id);
     }
-    for (const desc of liveTabs) {
-      this.applySnapshot({
-        terminalId: desc.terminalId,
-        generation: desc.generation,
-        checkpoint: desc.checkpoint,
-        checkpointWatermark: desc.checkpointWatermark,
-        historyGap: desc.historyGap,
-        journal: desc.journal ? [desc.journal] : [],
-      });
-    }
+    return Promise.all(
+      liveTabs.map((desc) =>
+        this.applySnapshot({
+          terminalId: desc.terminalId,
+          generation: desc.generation,
+          checkpoint: desc.checkpoint ?? null,
+          checkpointWatermark: desc.checkpointWatermark,
+          historyGap: desc.historyGap,
+          journal: desc.journal ? [desc.journal] : [],
+        }),
+      ),
+    ).then(() => undefined);
   }
 
   /**
-   * Restore one tab: write the serialized checkpoint first, then apply journal
-   * batches only when the next sequence is exactly lastApplied + 1. A forward
-   * gap pauses the tab and requests a fresh list rather than appending blindly.
+   * Restore one tab: write the serialized checkpoint, then the retained journal.
+   * A fresh authoritative snapshot always replaces the projection — even when
+   * the checkpoint bytes are empty — because only the host knows the current
+   * state. Resolves after the replay target is parsed.
    */
-  applySnapshot({ terminalId, generation, checkpoint, checkpointWatermark, historyGap, journal }) {
+  applySnapshot({
+    terminalId,
+    generation,
+    checkpoint = null,
+    checkpointWatermark = 0,
+    historyGap = false,
+    journal = [],
+  }) {
+    const generationNumber = Number(generation);
     let entry = this.tabs.get(terminalId);
-    if (!entry || entry.generation !== generation) {
-      const tab = this.createTab(terminalId, generation);
+    if (!entry || entry.generation !== generationNumber) {
+      // A replacement generation owns the id: the old projection is gone.
+      entry?.tab.destroy?.();
       entry = {
-        tab,
-        generation,
-        lastAppliedSequence: 0,
+        terminalId,
+        tab: this.createTab(terminalId, generationNumber),
+        generation: generationNumber,
+        lastDeliveredSequence: 0,
+        lastParsedSequence: 0,
+        renderTail: Promise.resolve(),
+        restoreRevision: 0,
         paused: false,
-        historyGap: Boolean(historyGap),
+        failed: false,
+        historyGap: false,
       };
       this.tabs.set(terminalId, entry);
     }
-    // A fresh snapshot/list is authoritative: clear a pause left by a prior
-    // forward-gap recovery before replaying checkpoint + journal.
+    const hasCheckpoint = checkpoint !== null && checkpoint !== undefined;
+    // Without a checkpoint nothing may be claimed as parsed: the retained tail
+    // starts wherever the host says it starts.
+    const base = hasCheckpoint ? Number(checkpointWatermark) || 0 : 0;
+    const batches = (journal || []).filter(Boolean);
+    entry.restoreRevision += 1;
+    const revision = entry.restoreRevision;
     entry.paused = false;
+    entry.failed = false;
+    entry.error = null;
     entry.historyGap = Boolean(historyGap);
-    if (checkpoint) {
-      entry.tab.writeSnapshot(checkpoint);
-      entry.lastAppliedSequence = Number(checkpointWatermark) || 0;
+    // Delivery acceptance is synchronous so live output that arrives while the
+    // snapshot is still parsing is queued behind it instead of being dropped.
+    entry.lastDeliveredSequence = base;
+    for (const batch of batches) {
+      const last = Number(batch.lastSequence);
+      if (Number.isFinite(last) && last > entry.lastDeliveredSequence) {
+        entry.lastDeliveredSequence = last;
+      }
     }
-    for (const batch of journal || []) {
-      this.applyBatch(entry, batch);
-    }
+    return this.enqueueRender(entry, async () => {
+      if (hasCheckpoint) {
+        await entry.tab.writeSnapshot(String(checkpoint));
+      }
+      entry.lastParsedSequence = base;
+      for (const batch of batches) {
+        const first = Number(batch.firstSequence);
+        const last = Number(batch.lastSequence);
+        if (!Number.isFinite(first) || !Number.isFinite(last) || last < first) continue;
+        // A retention gap is explicit host state: replay the retained tail
+        // instead of requesting the same unrecoverable list forever.
+        if (!entry.historyGap && first !== entry.lastParsedSequence + 1) {
+          entry.paused = true;
+          this.requestList();
+          return;
+        }
+        await entry.tab.writeOutput(batch.dataBase64);
+        if (revision !== entry.restoreRevision) return;
+        entry.lastParsedSequence = last;
+        this._sendAck(entry, last);
+      }
+    });
   }
 
-  /** Apply a live terminal_output event with strict sequence validation. */
-  applyOutput({ terminalId, generation, firstSequence, lastSequence, dataBase64 }) {
+  /**
+   * Accept a live terminal_output event. Sequence acceptance is synchronous;
+   * the write itself only advances the parsed counter and the ACK after the
+   * parser confirms it. Asynchronous failures are observed here.
+   */
+  applyOutput({ terminalId, generation, firstSequence, lastSequence, dataBase64 } = {}) {
     const entry = this.tabs.get(terminalId);
-    if (!entry || entry.generation !== generation || entry.paused) {
+    if (!entry || entry.generation !== Number(generation)) return;
+    if (entry.paused || entry.failed) return;
+    const first = Number(firstSequence);
+    const last = Number(lastSequence);
+    if (!Number.isFinite(first) || !Number.isFinite(last) || last < first) return;
+    // Duplicate or already-accepted sequences are ignored without pausing.
+    if (last <= entry.lastDeliveredSequence) return;
+    if (!entry.historyGap && first !== entry.lastDeliveredSequence + 1) {
+      // Forward gap: continuity cannot be proven. Pause and re-snapshot once.
+      entry.paused = true;
+      this.requestList();
       return;
     }
-    this.applyBatch(entry, { firstSequence, lastSequence, dataBase64 });
+    entry.lastDeliveredSequence = last;
+    const revision = entry.restoreRevision;
+    this.enqueueRender(entry, async () => {
+      await entry.tab.writeOutput(dataBase64);
+      // A write that only completes after invalidation must not certify bytes.
+      if (revision !== entry.restoreRevision) return;
+      entry.lastParsedSequence = last;
+      this._sendAck(entry, last);
+    }).catch((error) => {
+      if (this.tabs.get(terminalId) !== entry || revision !== entry.restoreRevision) return;
+      this._failEntry(entry, error);
+    });
+  }
+
+  /**
+   * Capture a checkpoint as one FIFO job: the snapshot, the watermark and the
+   * geometry are read in the same synchronous turn, so no write, reset or fit
+   * can interleave with the capture.
+   */
+  captureCheckpoint(terminalId, scrollback = 2000) {
+    const entry = this.tabs.get(terminalId);
+    if (!entry) return Promise.reject(new Error(`unknown terminal: ${terminalId}`));
+    return this.enqueueRender(entry, () => {
+      const snapshot = entry.tab.serializeForCheckpoint?.(scrollback) ?? "";
+      return {
+        watermark: entry.lastParsedSequence,
+        snapshotBase64: encodeBase64(new TextEncoder().encode(snapshot)),
+      };
+    });
+  }
+
+  /**
+   * Capture and submit a checkpoint for every tab. Any null/rejection fails the
+   * transition: the PTYs and the recovery journal stay intact.
+   */
+  async checkpointAll(scrollback = 2000) {
+    const results = await Promise.all(
+      [...this.tabs.entries()].map(async ([terminalId, entry]) => {
+        const tuple = await this.captureCheckpoint(terminalId, scrollback);
+        return this.sendAndAwait(
+          {
+            type: "terminal_checkpoint",
+            terminalId,
+            generation: entry.generation,
+            watermark: tuple.watermark,
+            snapshotBase64: tuple.snapshotBase64,
+          },
+          (msg) => msg.type === "terminal_checkpoint_acked" && msg.terminalId === terminalId,
+        );
+      }),
+    );
+    if (results.some((result) => result === null)) {
+      throw new Error("terminal checkpoint timed out");
+    }
   }
 
   /** Remove a tab from local state (closed/exited). */
@@ -307,47 +456,25 @@ export class TerminalClient {
     if (!entry || (generation !== null && entry.generation !== generation)) {
       return false;
     }
+    entry.restoreRevision += 1;
     entry.tab.destroy?.();
     this.tabs.delete(terminalId);
     return true;
   }
 
-  applyBatch(entry, batch) {
-    const first = Number(batch.firstSequence);
-    const last = Number(batch.lastSequence);
-    // Duplicate or already-applied sequences are ignored without pausing.
-    if (first <= entry.lastAppliedSequence) {
-      return;
-    }
-    // A retention gap is an explicit server state: display the retained tail
-    // and continue from it instead of requesting the same unrecoverable list
-    // forever.
-    if (entry.historyGap) {
-      entry.tab.writeOutput(batch.dataBase64);
-      entry.lastAppliedSequence = last;
-      entry.tab.ack(last);
-      this.command({
-        type: "terminal_ack",
-        terminalId: entry.tab.terminalId,
-        generation: entry.tab.generation,
-        sequence: last,
-      });
-      return;
-    }
-    if (first !== entry.lastAppliedSequence + 1) {
-      // Forward gap: continuity cannot be proven. Pause and re-snapshot.
-      entry.paused = true;
-      this.requestList();
-      return;
-    }
-    entry.tab.writeOutput(batch.dataBase64);
-    entry.lastAppliedSequence = last;
-    entry.tab.ack(last);
+  _sendAck(entry, sequence) {
     this.command({
       type: "terminal_ack",
-      terminalId: entry.tab.terminalId,
-      generation: entry.tab.generation,
-      sequence: last,
+      terminalId: entry.terminalId,
+      generation: entry.generation,
+      sequence,
     });
+  }
+
+  /** Stop a tab after a renderer failure instead of certifying partial bytes. */
+  _failEntry(entry, error) {
+    entry.failed = true;
+    entry.paused = true;
+    entry.error = error instanceof Error ? error : new Error(String(error));
   }
 }

@@ -31,7 +31,14 @@ test("terminal vendor bundle exposes only same-origin xterm constructors", async
 });
 
 function fakeTerm() {
-  const state = { written: [], disposed: false, dataCbs: [], resizeCbs: [], addons: [] };
+  const state = {
+    written: [],
+    disposed: false,
+    dataCbs: [],
+    resizeCbs: [],
+    addons: [],
+    writeCallbacks: [],
+  };
   return {
     state,
     unicode: { activeVersion: "6" },
@@ -50,8 +57,9 @@ function fakeTerm() {
     reset: () => {
       state.written.length = 0;
     },
-    write: (b) => {
+    write: (b, cb) => {
       state.written.push(b);
+      if (cb) state.writeCallbacks.push(cb);
     },
     dispose: () => {
       state.disposed = true;
@@ -104,12 +112,69 @@ test("onData encodes input and sends with terminal id + generation", () => {
   tab.destroy();
 });
 
-test("writeSnapshot resets then writes; writeOutput appends", () => {
+/** Release the parser callbacks queued by the fake terminal, then await `promise`. */
+async function parsed(term, promise) {
+  while (term.state.writeCallbacks.length) {
+    term.state.writeCallbacks.shift()();
+    await Promise.resolve();
+  }
+  return promise;
+}
+
+test("writeSnapshot resets then writes; writeOutput appends", async () => {
   const { tab, term } = makeTab();
-  tab.writeSnapshot(btoa("snapshot-ansi"));
-  tab.writeOutput(btoa("output-bytes"));
+  const snapshot = tab.writeSnapshot(btoa("snapshot-ansi"));
+  const output = tab.writeOutput(btoa("output-bytes"));
   expect(term.state.written.length).toBe(2);
+  await Promise.all([parsed(term, snapshot), parsed(term, output)]);
   tab.destroy();
+});
+
+test("writeOutput resolves only after xterm parses", async () => {
+  const callbacks = [];
+  const { tab } = makeTab({}, { write: (_data, cb) => callbacks.push(cb) });
+  let done = false;
+  const pending = tab.writeOutput(btoa("X")).then(() => {
+    done = true;
+  });
+  await Promise.resolve();
+  expect(done).toBe(false);
+  callbacks.shift()();
+  await pending;
+  expect(done).toBe(true);
+  tab.destroy();
+});
+
+test("writeOutput rejects a write that xterm throws synchronously", async () => {
+  const { tab } = makeTab(
+    {},
+    {
+      write: () => {
+        throw new Error("parser exploded");
+      },
+    },
+  );
+  await expect(tab.writeOutput(btoa("X"))).rejects.toThrow("parser exploded");
+  tab.destroy();
+});
+
+test("writeOutput rejects after the 5s parse bound", async () => {
+  vi.useFakeTimers();
+  const { tab } = makeTab({}, { write: () => {} });
+  const assertion = expect(tab.writeOutput(btoa("X"))).rejects.toThrow("terminal parse timed out");
+  vi.advanceTimersByTime(5000);
+  await assertion;
+  vi.useRealTimers();
+  tab.destroy();
+});
+
+test("destroy cancels a pending parse instead of resolving it", async () => {
+  const callbacks = [];
+  const { tab } = makeTab({}, { write: (_data, cb) => callbacks.push(cb) });
+  const assertion = expect(tab.writeOutput(btoa("X"))).rejects.toThrow("terminal destroyed");
+  tab.destroy();
+  callbacks.shift()();
+  await assertion;
 });
 
 test("resize is debounced by 100ms and sends only the latest size", () => {
@@ -132,13 +197,6 @@ test("destroy is idempotent and disposes the terminal once", () => {
   tab.destroy();
   tab.destroy();
   expect(term.state.disposed).toBe(true);
-});
-
-test("ack tracks the last applied sequence", () => {
-  const { tab } = makeTab();
-  tab.ack(42);
-  expect(tab.lastAppliedSequence).toBe(42);
-  tab.destroy();
 });
 
 test("applies display preferences to the live terminal and refits font changes", () => {
@@ -288,7 +346,7 @@ test("webgl addon loads after open and disposes with the tab", () => {
   expect(tab.webglAddon).toBeNull();
 });
 
-test("webgl context loss falls back to the DOM renderer", () => {
+test("webgl context loss falls back to the DOM renderer", async () => {
   let onContextLoss;
   const webgl = {
     dispose: vi.fn(),
@@ -304,12 +362,12 @@ test("webgl context loss falls back to the DOM renderer", () => {
   expect(webgl.dispose).toHaveBeenCalledTimes(1);
   expect(tab.webglAddon).toBeNull();
   // The tab keeps working on the DOM renderer after the fallback.
-  tab.writeOutput(btoa("still-alive"));
+  await parsed(term, tab.writeOutput(btoa("still-alive")));
   expect(term.state.written.length).toBe(1);
   tab.destroy();
 });
 
-test("a failing webgl factory leaves the tab on the DOM renderer", () => {
+test("a failing webgl factory leaves the tab on the DOM renderer", async () => {
   const { tab, term } = makeTab({
     container: {},
     webglAddonFactory: () => {
@@ -317,7 +375,7 @@ test("a failing webgl factory leaves the tab on the DOM renderer", () => {
     },
   });
   expect(tab.webglAddon).toBeNull();
-  tab.writeOutput(btoa("ok"));
+  await parsed(term, tab.writeOutput(btoa("ok")));
   expect(term.state.written.length).toBe(1);
   tab.destroy();
 });
@@ -339,7 +397,7 @@ test("enableWebgl upgrades a DOM-rendered tab and disableWebgl drops it", () => 
   tab.destroy();
 });
 
-test("enableWebgl keeps the DOM renderer when the factory fails", () => {
+test("enableWebgl keeps the DOM renderer when the factory fails", async () => {
   const { tab, term } = makeTab({ container: {} });
   expect(
     tab.enableWebgl(() => {
@@ -347,7 +405,7 @@ test("enableWebgl keeps the DOM renderer when the factory fails", () => {
     }),
   ).toBe(false);
   expect(tab.webglAddon).toBeNull();
-  tab.writeOutput(btoa("dom"));
+  await parsed(term, tab.writeOutput(btoa("dom")));
   expect(term.state.written.length).toBe(1);
   tab.destroy();
 });

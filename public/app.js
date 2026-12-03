@@ -158,11 +158,7 @@ import { TerminalClient } from "./terminal-client.js";
 import { loadTerminalFont, TERMINAL_FONT_FAMILY, TERMINAL_FONT_STACK } from "./terminal-font.js";
 import { formatTerminalStartError, TerminalPanel } from "./terminal-panel.js";
 import { TerminalSearch } from "./terminal-search.js";
-import {
-  encodeBase64 as encodeTerminalBase64,
-  resolveTerminalTheme,
-  TerminalTab,
-} from "./terminal-tab.js";
+import { resolveTerminalTheme, TerminalTab } from "./terminal-tab.js";
 import { applyTheme, getCurrentTheme, themes } from "./themes.js";
 import { createHostFileMentionSearch, setupAtFileMention } from "./ui/at-file-mention.js";
 import { BackgroundQuestionnaireStore } from "./ui/background-questionnaire-store.js";
@@ -1657,29 +1653,7 @@ const terminalPanel = new TerminalPanel({
     },
     setPanelHeight: (height) =>
       terminalClient.command({ type: "terminal_set_panel_height", heightPx: height }),
-    checkpointAll: async () => {
-      const pending = [];
-      for (const [id, entry] of terminalClient.tabs) {
-        const serialized = entry.tab.serializeForCheckpoint?.(2000);
-        if (!serialized) continue;
-        pending.push(
-          terminalClient.sendAndAwait(
-            {
-              type: "terminal_checkpoint",
-              terminalId: id,
-              generation: entry.generation,
-              watermark: entry.lastAppliedSequence,
-              snapshotBase64: encodeTerminalBase64(new TextEncoder().encode(serialized)),
-            },
-            (msg) => msg.type === "terminal_checkpoint_acked" && msg.terminalId === id,
-          ),
-        );
-      }
-      const results = await Promise.all(pending);
-      if (results.some((result) => result === null)) {
-        throw new Error("terminal checkpoint timed out");
-      }
-    },
+    checkpointAll: () => terminalClient.checkpointAll(),
     closeAll: async () => {
       const ids = [...terminalClient.tabs.keys()];
       // Await each host-acknowledged close (terminal_closed) instead of polling

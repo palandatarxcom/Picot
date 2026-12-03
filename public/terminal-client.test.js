@@ -3,21 +3,57 @@
 import { describe, expect, test, vi } from "vitest";
 import { TerminalClient } from "./terminal-client.js";
 
-function fakeTab() {
+/**
+ * Fake renderer adapter. `writeSnapshot`/`writeOutput` resolve only when the
+ * test releases them, so a test can hold a parse open and prove that delivery
+ * credit (ACK) and checkpoint watermarks follow the parser, not the enqueue.
+ */
+function fakeTab({ deferOutput = false } = {}) {
   const calls = [];
-  return {
+  const pending = [];
+  const parsedText = [];
+  const tab = {
     calls,
-    writeSnapshot: () => calls.push("write:snapshot"),
-    writeOutput: (data) => calls.push(`write:${data}`),
-    ack: (seq) => calls.push(`ack:${seq}`),
+    pending,
+    parsedText,
+    writeSnapshot: (data) => {
+      calls.push("write:snapshot");
+      return Promise.resolve().then(() => {
+        parsedText.length = 0;
+        parsedText.push(data);
+      });
+    },
+    writeOutput: (data) => {
+      calls.push(`write:${data}`);
+      if (!deferOutput) {
+        parsedText.push(data);
+        return Promise.resolve();
+      }
+      return new Promise((resolve) => {
+        pending.push({
+          resolve: () => {
+            parsedText.push(data);
+            resolve();
+          },
+        });
+      });
+    },
+    serializeForCheckpoint: () => parsedText.join(""),
     destroy: () => calls.push("destroy"),
   };
+  return tab;
 }
 
-function snapshot({ watermark = 0, journal = [], checkpoint = "snap" } = {}) {
+function snapshot({
+  terminalId = "t1",
+  generation = 1,
+  watermark = 0,
+  journal = [],
+  checkpoint = "snap",
+} = {}) {
   return {
-    terminalId: "t1",
-    generation: 1,
+    terminalId,
+    generation,
     checkpoint,
     checkpointWatermark: watermark,
     journal,
@@ -28,55 +64,302 @@ function batch(seq, data) {
   return { firstSequence: seq, lastSequence: seq, dataBase64: data };
 }
 
-function outputBatch(seq, data) {
+function outputBatch(seq, data, { terminalId = "t1", generation = 1 } = {}) {
   return {
-    terminalId: "t1",
-    generation: 1,
+    terminalId,
+    generation,
     firstSequence: seq,
     lastSequence: seq,
     dataBase64: data,
   };
 }
 
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+function acks(send) {
+  return send.mock.calls
+    .map((call) => call[0]?.payload)
+    .filter((payload) => payload?.type === "terminal_ack")
+    .map((payload) => payload.sequence);
+}
+
+function listRequests(send) {
+  return send.mock.calls.filter((call) => call[0]?.payload?.type === "terminal_list");
+}
+
 describe("TerminalClient replay", () => {
-  test("replays checkpoint before strictly sequential journal output", () => {
+  test("replays checkpoint before strictly sequential journal output", async () => {
     const tab = fakeTab();
     const client = new TerminalClient({ send: vi.fn(), createTab: () => tab });
-    client.applySnapshot(snapshot({ watermark: 2, journal: [batch(3, "three")] }));
-    expect(tab.calls).toEqual(["write:snapshot", "write:three", "ack:3"]);
+    await client.applySnapshot(snapshot({ watermark: 2, journal: [batch(3, "three")] }));
+    expect(tab.calls).toEqual(["write:snapshot", "write:three"]);
+    expect(client.tabs.get("t1").lastParsedSequence).toBe(3);
   });
 
-  test("forward sequence gap pauses output and requests a fresh list", () => {
+  test("forward sequence gap pauses output and requests a fresh list", async () => {
     const send = vi.fn();
     const tab = fakeTab();
     const client = new TerminalClient({ send, createTab: () => tab });
     client.setWorkspaceGeneration(0);
-    client.applySnapshot(snapshot({ watermark: 2, journal: [] }));
+    await client.applySnapshot(snapshot({ watermark: 2, journal: [] }));
     tab.calls.length = 0;
     send.mockClear();
 
     client.applyOutput(outputBatch(4, "late"));
-    expect(send).toHaveBeenCalledTimes(1);
-    expect(send).toHaveBeenCalledWith(
-      expect.objectContaining({ payload: { type: "terminal_list" } }),
-    );
+    await flush();
+    expect(listRequests(send)).toHaveLength(1);
 
     // Further output stays paused until a fresh snapshot arrives.
     client.applyOutput(outputBatch(5, "more"));
-    expect(send).toHaveBeenCalledTimes(1);
+    await flush();
+    expect(listRequests(send)).toHaveLength(1);
     expect(tab.calls).toEqual([]);
   });
 
-  test("duplicate sequence is ignored without advancing", () => {
+  test("duplicate sequence is ignored without advancing", async () => {
     const tab = fakeTab();
-    const client = new TerminalClient({ send: vi.fn(), createTab: () => tab });
-    client.applySnapshot(snapshot({ watermark: 2, journal: [] }));
+    const send = vi.fn();
+    const client = new TerminalClient({ send, createTab: () => tab });
+    client.setWorkspaceGeneration(0);
+    await client.applySnapshot(snapshot({ watermark: 2, journal: [] }));
     tab.calls.length = 0;
     client.applyOutput(outputBatch(3, "three"));
-    expect(tab.calls).toEqual(["write:three", "ack:3"]);
+    await flush();
+    expect(tab.calls).toEqual(["write:three"]);
+    expect(acks(send)).toEqual([3]);
     // Replay of the same sequence must not duplicate or advance.
     client.applyOutput(outputBatch(3, "three"));
-    expect(tab.calls).toEqual(["write:three", "ack:3"]);
+    await flush();
+    expect(tab.calls).toEqual(["write:three"]);
+    expect(acks(send)).toEqual([3]);
+  });
+
+  test("delivery credit follows the parser, not the enqueue", async () => {
+    const send = vi.fn();
+    const tab = fakeTab({ deferOutput: true });
+    const client = new TerminalClient({ send, createTab: () => tab });
+    client.setWorkspaceGeneration(0);
+    await client.applySnapshot(snapshot({ watermark: 0, journal: [] }));
+    send.mockClear();
+
+    client.applyOutput(outputBatch(1, "one"));
+    client.applyOutput(outputBatch(2, "two"));
+    const entry = client.tabs.get("t1");
+    // Both batches were accepted in order, but neither has been parsed.
+    expect(entry.lastDeliveredSequence).toBe(2);
+    expect(entry.lastParsedSequence).toBe(0);
+    expect(acks(send)).toEqual([]);
+    expect(listRequests(send)).toEqual([]);
+
+    await flush();
+    tab.pending.shift().resolve();
+    await flush();
+    expect(entry.lastParsedSequence).toBe(1);
+    expect(acks(send)).toEqual([1]);
+
+    tab.pending.shift().resolve();
+    await flush();
+    expect(entry.lastParsedSequence).toBe(2);
+    expect(acks(send)).toEqual([1, 2]);
+  });
+
+  test("checkpoint captures the parsed watermark, not the delivered one", async () => {
+    const send = vi.fn();
+    const tab = fakeTab({ deferOutput: true });
+    const client = new TerminalClient({ send, createTab: () => tab });
+    client.setWorkspaceGeneration(0);
+    await client.applySnapshot(snapshot({ watermark: 0, journal: [], checkpoint: "" }));
+    send.mockClear();
+
+    client.applyOutput(outputBatch(1, "one"));
+    // Capture is inserted between the two outputs and must observe only the
+    // parsed prefix even though output 2 is delivered before it settles.
+    const capture = client.captureCheckpoint("t1");
+    client.applyOutput(outputBatch(2, "two"));
+    await flush();
+    tab.pending.shift().resolve();
+
+    expect(await capture).toEqual({ watermark: 1, snapshotBase64: btoa("one") });
+    expect(client.tabs.get("t1").lastDeliveredSequence).toBe(2);
+    await flush();
+    tab.pending.shift().resolve();
+    await flush();
+  });
+
+  test("history gaps replay the retained tail and still wait for the parser", async () => {
+    const send = vi.fn();
+    const tab = fakeTab({ deferOutput: true });
+    const client = new TerminalClient({ send, createTab: () => tab });
+    client.setWorkspaceGeneration(0);
+    const restore = client.applySnapshot({
+      terminalId: "t1",
+      generation: 1,
+      checkpoint: null,
+      checkpointWatermark: 0,
+      historyGap: true,
+      journal: [batch(4, "tail")],
+    });
+    await flush();
+    expect(acks(send)).toEqual([]);
+    tab.pending.shift().resolve();
+    await restore;
+    expect(acks(send)).toEqual([4]);
+    expect(listRequests(send)).toEqual([]);
+
+    client.applyOutput(outputBatch(5, "next"));
+    await flush();
+    tab.pending.shift().resolve();
+    await flush();
+    expect(tab.calls).toContain("write:next");
+    expect(acks(send)).toEqual([4, 5]);
+  });
+
+  test("a rejected write stops input and never advances the parsed counter", async () => {
+    const send = vi.fn();
+    const tab = fakeTab({ deferOutput: true });
+    tab.writeOutput = () => Promise.reject(new Error("parser exploded"));
+    const client = new TerminalClient({ send, createTab: () => tab });
+    client.setWorkspaceGeneration(0);
+    await client.applySnapshot(snapshot({ watermark: 0, journal: [] }));
+    send.mockClear();
+
+    client.applyOutput(outputBatch(1, "one"));
+    await flush();
+    const entry = client.tabs.get("t1");
+    expect(entry.lastParsedSequence).toBe(0);
+    expect(entry.failed).toBe(true);
+    expect(acks(send)).toEqual([]);
+    // Later output is refused while the tab is failed instead of being parsed
+    // out of order.
+    client.applyOutput(outputBatch(2, "two"));
+    await flush();
+    expect(entry.lastDeliveredSequence).toBe(1);
+  });
+
+  test("an empty checkpoint still replaces the projection", async () => {
+    const tab = fakeTab();
+    const client = new TerminalClient({ send: vi.fn(), createTab: () => tab });
+    await client.applySnapshot(snapshot({ watermark: 0, journal: [], checkpoint: "" }));
+    expect(tab.calls).toEqual(["write:snapshot"]);
+  });
+
+  test("a same-generation re-list replaces the projection and ignores stale parses", async () => {
+    const send = vi.fn();
+    const tab = fakeTab({ deferOutput: true });
+    const client = new TerminalClient({ send, createTab: () => tab });
+    client.setWorkspaceGeneration(0);
+    await client.applySnapshot(snapshot({ watermark: 0, journal: [], checkpoint: "" }));
+
+    client.applyOutput(outputBatch(1, "old"));
+    await flush();
+    const stalePending = tab.pending.shift();
+    // A fresh authoritative list arrives before the old parse completes.
+    const relist = client.applyListed({
+      tabs: [
+        {
+          terminalId: "t1",
+          generation: 1,
+          checkpoint: "snap2",
+          checkpointWatermark: 7,
+          historyGap: false,
+          journal: null,
+        },
+      ],
+    });
+    stalePending.resolve();
+    await relist;
+    const entry = client.tabs.get("t1");
+    expect(entry.lastParsedSequence).toBe(7);
+    expect(entry.lastDeliveredSequence).toBe(7);
+    expect(tab.calls).toEqual(["write:snapshot", "write:old", "write:snapshot"]);
+    expect(acks(send)).toEqual([]);
+  });
+
+  test("a generation replacement destroys the old tab", async () => {
+    const tabs = [];
+    const client = new TerminalClient({
+      send: vi.fn(),
+      createTab: (terminalId, generation) => {
+        const tab = fakeTab();
+        tabs.push({ tab, terminalId, generation });
+        return tab;
+      },
+    });
+    await client.applySnapshot(snapshot({ generation: 1 }));
+    await client.applyListed({
+      tabs: [
+        {
+          terminalId: "t1",
+          generation: 2,
+          checkpoint: "snap",
+          checkpointWatermark: 0,
+          historyGap: false,
+        },
+      ],
+    });
+    expect(tabs).toHaveLength(2);
+    expect(tabs[0].tab.calls).toContain("destroy");
+    expect(client.tabs.get("t1").generation).toBe(2);
+  });
+
+  test("invalidation cancels a pending parse without advancing it", async () => {
+    const send = vi.fn();
+    const tab = fakeTab({ deferOutput: true });
+    const client = new TerminalClient({ send, createTab: () => tab });
+    client.setWorkspaceGeneration(0);
+    await client.applySnapshot(snapshot({ watermark: 0, journal: [] }));
+    send.mockClear();
+    client.applyOutput(outputBatch(1, "late"));
+    await flush();
+    const pending = tab.pending.shift();
+    const entry = client.tabs.get("t1");
+
+    client.reset();
+    pending.resolve();
+    await flush();
+    expect(entry.lastParsedSequence).toBe(0);
+    expect(acks(send)).toEqual([]);
+    expect(client.tabs.size).toBe(0);
+  });
+
+  test("captureCheckpoint rejects an unknown terminal", async () => {
+    const client = new TerminalClient({ send: vi.fn(), createTab: fakeTab });
+    await expect(client.captureCheckpoint("nope")).rejects.toThrow("unknown terminal");
+  });
+
+  test("checkpointAll submits an empty snapshot and fails when the host never answers", async () => {
+    vi.useFakeTimers();
+    const send = vi.fn();
+    const client = new TerminalClient({ send, createTab: () => fakeTab() });
+    client.setWorkspaceGeneration(0);
+    await client.applySnapshot(snapshot({ watermark: 3, journal: [], checkpoint: "" }));
+    const failure = client.checkpointAll();
+    const assertion = expect(failure).rejects.toThrow("terminal checkpoint timed out");
+    await vi.advanceTimersByTimeAsync(5000);
+    await assertion;
+    vi.useRealTimers();
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payload: expect.objectContaining({
+          type: "terminal_checkpoint",
+          terminalId: "t1",
+          watermark: 3,
+          snapshotBase64: "",
+        }),
+      }),
+    );
+  });
+
+  test("checkpointAll resolves once every correlated checkpoint is acknowledged", async () => {
+    const send = vi.fn();
+    const client = new TerminalClient({ send, createTab: () => fakeTab() });
+    client.setWorkspaceGeneration(0);
+    await client.applySnapshot(snapshot({ watermark: 1, journal: [], checkpoint: "" }));
+    const done = client.checkpointAll();
+    await flush();
+    const requestId = send.mock.calls.at(-1)[0].requestId;
+    client.resolveResponse({ type: "terminal_checkpoint_acked", terminalId: "t1", requestId });
+    await expect(done).resolves.toBeUndefined();
   });
 
   test("tracks start-class command types so failures can be classified", () => {
@@ -141,10 +424,10 @@ describe("TerminalClient replay", () => {
     );
   });
 
-  test("applyListed rebuilds tabs from descriptors", () => {
+  test("applyListed rebuilds tabs from descriptors", async () => {
     const send = vi.fn();
-    const client = new TerminalClient({ send, createTab: fakeTab });
-    client.applyListed({
+    const client = new TerminalClient({ send, createTab: () => fakeTab() });
+    await client.applyListed({
       tabs: [
         {
           terminalId: "a",
@@ -156,23 +439,24 @@ describe("TerminalClient replay", () => {
       ],
     });
     expect(client.tabs.size).toBe(1);
-    expect(client.tabs.get("a").lastAppliedSequence).toBe(5);
+    expect(client.tabs.get("a").lastParsedSequence).toBe(5);
   });
 
-  test("reset destroys all tabs", () => {
+  test("reset destroys all tabs", async () => {
     const tab = fakeTab();
     const client = new TerminalClient({ send: vi.fn(), createTab: () => tab });
-    client.applySnapshot(snapshot());
+    await client.applySnapshot(snapshot());
     client.reset();
     expect(client.tabs.size).toBe(0);
     expect(tab.calls).toContain("destroy");
   });
 
-  test("history gaps keep the retained tail without retrying forever", () => {
+  test("history gaps keep the retained tail without retrying forever", async () => {
     const send = vi.fn();
     const tab = fakeTab();
     const client = new TerminalClient({ send, createTab: () => tab });
-    client.applySnapshot({
+    client.setWorkspaceGeneration(0);
+    await client.applySnapshot({
       terminalId: "t1",
       generation: 1,
       checkpoint: null,
@@ -180,33 +464,33 @@ describe("TerminalClient replay", () => {
       historyGap: true,
       journal: [batch(4, "tail")],
     });
-    expect(tab.calls).toEqual(["write:tail", "ack:4"]);
-    expect(send).not.toHaveBeenCalledWith(
-      expect.objectContaining({ payload: { type: "terminal_list" } }),
-    );
+    expect(tab.calls).toEqual(["write:tail"]);
+    expect(acks(send)).toEqual([4]);
+    expect(listRequests(send)).toEqual([]);
     client.applyOutput(outputBatch(5, "next"));
+    await flush();
     expect(tab.calls).toContain("write:next");
   });
 
-  test("stale exit generation does not remove a replacement tab", () => {
+  test("stale exit generation does not remove a replacement tab", async () => {
     const tab = fakeTab();
     const client = new TerminalClient({ send: vi.fn(), createTab: () => tab });
-    client.applySnapshot(snapshot({ watermark: 0 }));
+    await client.applySnapshot(snapshot({ watermark: 0 }));
     expect(client.removeTab("t1", 2)).toBe(false);
     expect(client.tabs.has("t1")).toBe(true);
     expect(client.removeTab("t1", 1)).toBe(true);
     expect(client.tabs.has("t1")).toBe(false);
   });
 
-  test("applyListed replays journal after checkpoint and drops absent tabs", () => {
+  test("applyListed replays journal after checkpoint and drops absent tabs", async () => {
     const created = {};
     const client = new TerminalClient({
       send: vi.fn(),
       createTab: (id) => (created[id] = fakeTab()),
     });
     // Seed a tab that the next list no longer reports → it must be dropped.
-    client.applySnapshot(snapshot({ watermark: 0 }));
-    client.applyListed({
+    await client.applySnapshot(snapshot({ watermark: 0 }));
+    await client.applyListed({
       tabs: [
         {
           terminalId: "new",
@@ -220,12 +504,13 @@ describe("TerminalClient replay", () => {
     });
     expect(client.tabs.has("t1")).toBe(false);
     expect(client.tabs.has("new")).toBe(true);
-    expect(created.new.calls).toEqual(["write:snapshot", "write:three", "ack:3"]);
+    expect(created.new.calls).toEqual(["write:snapshot", "write:three"]);
+    expect(created.new.parsedText).toEqual(["snap", "three"]);
   });
 
-  test("restored metadata does not create a fake xterm tab", () => {
+  test("restored metadata does not create a fake xterm tab", async () => {
     const client = new TerminalClient({ send: vi.fn(), createTab: vi.fn() });
-    client.applyListed({
+    await client.applyListed({
       tabs: [
         {
           terminalId: "restored-0",
@@ -324,11 +609,11 @@ describe("Remote binding", () => {
     expect(client.binding).toBeNull();
   });
 
-  test("invalidation closes the gate, drops local tabs, and never sends a close", () => {
+  test("invalidation closes the gate, drops local tabs, and never sends a close", async () => {
     const { client, send } = bound();
     const tab = fakeTab();
     client.createTab = () => tab;
-    client.applySnapshot(snapshot());
+    await client.applySnapshot(snapshot());
     send.mockClear();
 
     client.invalidateBinding();
