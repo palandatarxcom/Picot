@@ -515,6 +515,16 @@ export class WsTransport {
     return this._control("session_delete_batch", { filePaths });
   }
 
+  /**
+   * Tabbed interface: run one complete history scan for a project and record
+   * every directory it owns. Native-only (management face) — the remote shell
+   * reads the registered directories and must surface "possibly incomplete"
+   * instead of calling this.
+   */
+  historyDiscover(workspaceId) {
+    return this._control("workspace.history_discover", { workspaceId });
+  }
+
   /** Tabbed interface only: permanent (unlink) session-file deletion. */
   sessionDeletePermanent(filePaths) {
     return this._control("session_delete_permanent", { filePaths });
@@ -528,11 +538,6 @@ export class WsTransport {
       tabs,
       activeSessionId,
     });
-  }
-
-  /** Tabbed interface: which recorded session files still exist. */
-  sessionFilesStatus(filePaths) {
-    return this._control("session_files_status", { filePaths });
   }
 
   /** Tabbed interface: the last host-observed run state for a session. */

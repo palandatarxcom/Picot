@@ -1,6 +1,8 @@
 // ABOUTME: Persists each workspace's open session tabs and active id.
 // ABOUTME: Backend-agnostic: daemon preferences when available, else local storage.
 
+import { normalizeTabState } from "./session-tabs.js";
+
 export const TAB_STORE_PREFIX = "ui.sessionTabs";
 export const LAST_WORKSPACE_KEY = `${TAB_STORE_PREFIX}.lastWorkspace`;
 
@@ -10,25 +12,15 @@ export function projectKey(workspaceId) {
 
 /**
  * Sanitize one stored document. Unknown shapes degrade to an empty set instead
- * of throwing: a corrupt row must never take the whole sidebar down. The active
- * id is kept only when it names a tab that exists.
+ * of throwing: a corrupt row must never take the whole sidebar down. The tab
+ * rules own the entry shape (id, recorded file, cached title) and one tab per
+ * session file, so a stale duplicate cannot come back as two tabs.
  */
 export function normalizeTabDoc(value) {
   const source = value && typeof value === "object" && !Array.isArray(value) ? value : {};
-  const seen = new Set();
-  const tabs = [];
-  for (const entry of Array.isArray(source.tabs) ? source.tabs : []) {
-    const sessionId = typeof entry?.sessionId === "string" ? entry.sessionId : "";
-    if (!sessionId || seen.has(sessionId)) continue;
-    seen.add(sessionId);
-    const sessionFile = typeof entry.sessionFile === "string" ? entry.sessionFile : "";
-    tabs.push(sessionFile ? { sessionId, sessionFile } : { sessionId });
-  }
-  const active = typeof source.activeSessionId === "string" ? source.activeSessionId : null;
   return {
     revision: Number.isInteger(source.revision) && source.revision >= 0 ? source.revision : 0,
-    tabs,
-    activeSessionId: active && seen.has(active) ? active : null,
+    ...normalizeTabState(source),
   };
 }
 

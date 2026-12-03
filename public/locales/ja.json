@@ -415,7 +415,8 @@
     "updateAll": "すべて更新（{count}）",
     "updatingAll": "拡張機能を更新中 {done}/{total}…",
     "updatedAllMessage": "{count} 個の拡張機能を更新しました。",
-    "updatedAllWithFailures": "{count} 個を更新、{failed} 個が失敗しました。"
+    "updatedAllWithFailures": "{count} 個を更新、{failed} 個が失敗しました。",
+    "projectReadOnly": "このプロジェクトがインストールしたものです。Pi が読み込み、Picot はグローバルインストールのみ管理します。"
   },
   "actions": {
     "retry": "再試行",
@@ -1065,7 +1066,8 @@
         "needsAuthHint": "このサーバーはサインインが必要です。「グローバル」タブで行ってください。このプロジェクト項目は公開設定のみを上書きします。"
       },
       "noSession": "MCP 設定に使用できるアクティブなセッションがありません。",
-      "targetChanged": "MCP リクエストの送信前にワークスペースが変わりました。"
+      "targetChanged": "MCP リクエストの送信前にワークスペースが変わりました。",
+      "projectReadOnly": "プロジェクト固有の MCP 設定は Pi がこのワークスペースから読み込みます。Picot は参照表示のみで、変更するにはプロジェクトファイルを直接編集してください。"
     },
     "usage": "使用量",
     "quota": "クォータ",
@@ -1348,7 +1350,8 @@
       "refresh": "更新",
       "retry": "再試行",
       "scopeSummary": "{skills}個のスキル · {packages}個の拡張パッケージ",
-      "title": "拡張パッケージのスキル"
+      "title": "拡張パッケージのスキル",
+      "projectReadOnly": "プロジェクト固有のパッケージは Pi がこのワークスペースから読み込みます。Picot はグローバルインストールのみ管理します。"
     },
     "providers": {
       "addTitle": "プロバイダーを追加",
@@ -1996,7 +1999,8 @@
       "no-history": "このプロジェクトにはまだセッション履歴がありません。",
       "all-open": "このプロジェクトのセッションはすべて開いています。",
       "no-match": "検索に一致するセッション名はありません。",
-      "bucket-unknown": "このプロジェクトの履歴の場所はまだ登録されていません。"
+      "bucket-unknown": "このプロジェクトの履歴の場所はまだ登録されていません。",
+      "incomplete": "履歴を完全に読み取れませんでした。これは履歴が無いことを意味しません。再度開いて再スキャンしてください。"
     },
     "renameTitle": "セッション名を変更",
     "renameLabel": "セッション名",
@@ -2036,6 +2040,7 @@
     },
     "newUnavailable": "この接続では独立したセッションを開始できないため、新しいセッションは作成しませんでした。",
     "restoreUnavailable": "前回のタブのセッションを復元できませんでした。一覧からセッションを開いてください。",
-    "selectProjectFirst": "先にプロジェクトを選択してください。"
+    "selectProjectFirst": "先にプロジェクトを選択してください。",
+    "openIncomplete": "一部の履歴を読み取れませんでした。この一覧は不完全な可能性があります。"
   }
 }

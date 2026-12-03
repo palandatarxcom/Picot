@@ -43,7 +43,6 @@ import {
 } from "./i18n.js";
 import { createIcon, replaceButtonGlyph, setButtonIcon } from "./icons.js";
 import { setupLandingAddHost } from "./landing/add-host.js";
-import { setupLandingConfigRuntime } from "./landing/landing-config-runtime.js";
 import { setupNotificationWindowEvents } from "./notification-window-events.js";
 import { renderPackageInstallFailure } from "./packages/install-status.js";
 import {
@@ -53,6 +52,7 @@ import {
 } from "./preferences-client.js";
 import { renderPreviewThemeOptions } from "./preview-themes.js";
 import { QuickChatDialog } from "./quick-chat-dialog.js";
+import { setupConfigRuntime } from "./settings/config-runtime.js";
 import { setupDaemonSection } from "./settings/daemon-section.js";
 import { setupEnvironmentPage } from "./settings/environment-page.js";
 import { setupExtensionsTabShell } from "./settings/extensions-tab-shell.js";
@@ -116,7 +116,7 @@ const transport = initTransport({ wsClient, env: window });
 const preferencesClient = createPreferencesClient({ transport });
 // Landing bridge-service config runtime (spec v2): lazy spawn on first
 // bridge-face use; the proxies below make it transparent to every page.
-const landingConfig = setupLandingConfigRuntime({ transport, wsClient });
+const landingConfig = setupConfigRuntime({ transport, wsClient });
 
 // Landing-local serializations: picking a folder and transitioning into the
 // selected workspace are separate async phases and must not share a lock.
@@ -347,14 +347,17 @@ async function startTabbedLanding() {
   // publish their counts before anything else on this page renders.
   await publishProjectTabCounts();
 
-  // No open tab in ANY project: cold start shows the landing page. Forcing the
-  // workspace shell here would expand a chat nobody asked for. With a saved tab
-  // the existing restore rules apply.
-  if (!(await hasAnySavedTabs())) return false;
+  const rows = (await transport.listWorkspaces().catch(() => null))?.workspaces;
+  // P7a: only an EMPTY registry cold-starts on the landing page. Zero open tabs
+  // is not "no project": the recorded project is restored to its static page.
+  if (Array.isArray(rows) && rows.length === 0) return false;
+  // An unreadable registry proves nothing either way: keep the landing unless a
+  // saved tab already justifies the shell.
+  if (!Array.isArray(rows) && !(await hasAnySavedTabs())) return false;
 
   const root = document.getElementById("session-tab-bar");
   if (!root) {
-    await restoreTabbedLaunch();
+    await restoreTabbedLaunch(rows);
     return true;
   }
   root.hidden = false;
@@ -387,7 +390,7 @@ async function startTabbedLanding() {
 
   // Restore the recorded project/active tab when one exists; otherwise the
   // shell simply shows its empty state.
-  await restoreTabbedLaunch();
+  await restoreTabbedLaunch(rows);
   return true;
 }
 
@@ -433,6 +436,18 @@ async function enterLandingProject(workspace) {
   if (active?.sessionFile) {
     return enterWorkspace(path, { sessionPath: active.sessionFile });
   }
+  return bindLandingProject(workspace);
+}
+
+/**
+ * Enter a project with an empty tab set: a Registered binding and the
+ * workspace-only route, no session created (P5). The shell renders the
+ * project's static page.
+ */
+async function bindLandingProject(workspace) {
+  // Registry rows carry `canonicalPath`; the seams hand a row with `.path`.
+  const path = workspace?.path || workspace?.canonicalPath || "";
+  if (!path) return false;
   try {
     const prepared = await transport.prepareWorkspaceTarget(path, { bindOnly: true });
     if (typeof prepared?.transitionGeneration !== "number") {
@@ -441,8 +456,6 @@ async function enterLandingProject(workspace) {
     await transport.commitWorkspaceTransition(prepared.transitionGeneration, {
       permitId: prepared.permitId,
     });
-    // The workspace-only route: the workspace document renders the tabbed
-    // surface with this project's (empty) tab set.
     navigateInWindow(prepared.targetOrigin);
     return true;
   } catch (error) {
@@ -474,34 +487,41 @@ async function startLandingSession() {
   await enterWorkspace(landingSelectedProject.path, { forceNewSession: true });
 }
 
-async function restoreTabbedLaunch() {
+/**
+ * Restore the recorded project on a cold start (P7/P7a). The recorded project
+ * is entered with its saved set: active started, empty set shown as the static
+ * page. Only an EMPTY registry stays on the landing page; a recorded project
+ * that no longer exists degrades to a remaining one instead of landing, because
+ * "this project is gone" is not "no project".
+ */
+async function restoreTabbedLaunch(rows = null) {
   const store = createSessionTabStore({
     backend: preferenceTabBackend({ client: preferencesClient }),
   });
   const workspaceId = await store.loadLastWorkspaceId();
-  if (!workspaceId) return false;
+  const registry = rows ?? (await transport.listWorkspaces().catch(() => null))?.workspaces;
+  if (!Array.isArray(registry) || registry.length === 0) return false;
 
-  const registry = await transport.listWorkspaces().catch(() => null);
   const canonical = (value) => String(value || "").replace(/^(ws|workspace|history|path):/, "");
-  const workspace = (registry?.workspaces || []).find(
+  const recorded = registry.find(
     (entry) =>
-      canonical(entry?.workspaceId) === canonical(workspaceId) ||
-      canonical(entry?.id) === canonical(workspaceId),
+      workspaceId &&
+      (canonical(entry?.workspaceId) === canonical(workspaceId) ||
+        canonical(entry?.id) === canonical(workspaceId)),
   );
+  const workspace = recorded ?? registry[0];
   const path = workspace?.canonicalPath || workspace?.path || "";
-  if (!path) {
-    // The recorded project is gone: the shell keeps its empty state.
+  if (!path) return false;
+  if (!recorded && workspaceId) {
+    // Fact, not a guess: the project that was open at exit is gone.
     renderLandingNotice(t("tabs.restoreUnavailable"));
-    return false;
   }
   selectLandingProject(workspace);
-  const doc = await store.loadProject(workspaceId);
-  const active = doc.tabs.find((tab) => tab.sessionId === doc.activeSessionId);
-  if (!active?.sessionFile) {
-    if (doc.tabs.length > 0) renderLandingNotice(t("tabs.restoreUnavailable"));
-    return false;
-  }
-  return enterWorkspace(path, { sessionPath: active.sessionFile });
+  const doc = await store.loadProject(canonical(workspace.workspaceId)).catch(() => null);
+  const active = doc?.tabs?.find((tab) => tab.sessionId === doc.activeSessionId);
+  if (active?.sessionFile) return enterWorkspace(path, { sessionPath: active.sessionFile });
+  if (doc?.tabs?.length > 0) renderLandingNotice(t("tabs.restoreUnavailable"));
+  return bindLandingProject(workspace);
 }
 
 // ── Sidebar seams (all four route into enterWorkspace) ─────────────────────

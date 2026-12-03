@@ -170,6 +170,43 @@ describe("tabs mode project entry is one click, every time (A→B→A)", () => {
     const entered = onTabProjectEnter.mock.calls.map(([workspace]) => workspace.workspaceId);
     expect(entered).toEqual(["ws-alpha", "ws-beta", "ws-alpha"]);
   });
+
+  // Dr. Lin field report 2026-12-02: adding a project here started its first
+  // session. That runtime is spawned with no session file, so the host cannot
+  // prove which JSONL it writes, and every later open of that project's history
+  // is refused ("runtime identity for this session is unverified"). Adding a
+  // project is a row, not a task: tabs mode enters it empty (P5).
+  test("adding a project enters it empty instead of starting its first session", async () => {
+    const onRegisterWorkspace = vi.fn(async () => true);
+    const onTabProjectEnter = vi.fn();
+    const { sidebar, transport } = setup({
+      tabsMode: true,
+      onRegisterWorkspace,
+      onTabProjectEnter,
+    });
+    transport.pickFolder = vi.fn(async () => "/work/beta");
+    transport.addWorkspace = vi.fn(async () => ({
+      added: true,
+      workspace: { workspaceId: "beta-uuid", canonicalPath: "/work/beta" },
+    }));
+    transport.listWorkspaces = vi.fn(async () => ({
+      workspaces: [{ workspaceId: "beta-uuid", canonicalPath: "/work/beta" }],
+      removed: [],
+    }));
+
+    await sidebar.addProjectViaPicker();
+
+    expect(transport.addWorkspace).toHaveBeenCalledWith("/work/beta");
+    // The registering seam is the classic spawn path: tabs mode must not use it.
+    expect(onRegisterWorkspace).not.toHaveBeenCalled();
+    expect(onTabProjectEnter).toHaveBeenCalledTimes(1);
+    const [workspace] = onTabProjectEnter.mock.calls[0];
+    expect(workspace.path).toBe("/work/beta");
+    expect(String(workspace.workspaceId).replace(/^(ws|workspace|history|path):/, "")).toBe(
+      "beta-uuid",
+    );
+    expect(sidebar.expandedWorkspaces.has("ws:beta-uuid")).toBe(true);
+  });
 });
 
 describe("tabs mode project rows carry real project facts (A3)", () => {
@@ -345,7 +382,7 @@ describe("tabbed project row affordances (Dr. Lin 2026-11-30)", () => {
   });
 
   test("the project menu offers closing the project and no batch session delete", () => {
-    const { sidebar, container } = twoProjects();
+    const { sidebar, container } = twoProjects({ onOpenWorkspaceNewWindow: vi.fn() });
     sidebar.projects[0].registryId = "w-alpha";
     sidebar._registryPins = [];
     sidebar.render();
@@ -357,6 +394,7 @@ describe("tabbed project row affordances (Dr. Lin 2026-11-30)", () => {
       node.textContent.trim(),
     );
     expect(labels).toContain("Close project");
+    expect(labels).not.toContain("Open in New Window");
     expect(labels).not.toContain("Delete all main sessions");
     // Tabs mode closes the project as a whole; the classic list-removal entry
     // (which leaves the runtime and the tab set behind) is not offered.

@@ -9,7 +9,6 @@ import {
   normalizeTabState,
   openTab,
   tabStatuses,
-  trustedSessionList,
 } from "./session-tabs.js";
 
 const state = (ids, active = ids[0] ?? null) => ({
@@ -97,21 +96,53 @@ describe("findTab", () => {
   });
 });
 
-describe("trustedSessionList", () => {
-  test("a fully resolved bucket is authoritative", () => {
-    const sessions = [{ id: "a", filePath: "/s/a.jsonl" }];
-    expect(trustedSessionList({ sessions, sessionCount: 1 })).toEqual(sessions);
-    expect(trustedSessionList({ sessions: [], sessionCount: 0 })).toEqual([]);
+// Dr. Lin 2026-12-02: the tab document carries the last known title as a
+// DISPLAY CACHE. The session file stays the authority for names; nothing here
+// may decide a rename.
+describe("the stored title is a display cache", () => {
+  test("a record keeps its title", () => {
+    const next = normalizeTabState({
+      tabs: [{ sessionId: "a", sessionFile: "/s/a.jsonl", title: "Alpha" }],
+      activeSessionId: "a",
+    });
+    expect(next.tabs).toEqual([{ sessionId: "a", sessionFile: "/s/a.jsonl", title: "Alpha" }]);
   });
 
-  test("an unrecorded bucket, unreadable directory or unparsed file is unknown", () => {
-    // Unrecorded bucket / read_dir failure / partial parse: the host sends
-    // sessionCount: null, which must not be read as "no sessions".
-    expect(trustedSessionList({ sessions: [], sessionCount: null, dirName: null })).toBeNull();
-    expect(trustedSessionList({ sessions: [{ id: "a" }], sessionCount: null })).toBeNull();
-    expect(trustedSessionList({ sessions: [] })).toBeNull();
-    expect(trustedSessionList(null)).toBeNull();
-    expect(trustedSessionList({ sessions: "nope", sessionCount: 1 })).toBeNull();
+  test("one session file is one tab, and the active id follows the kept record", () => {
+    // A record written before the adoption rebind can carry the provisional id
+    // next to the persistent one for the same file.
+    const next = normalizeTabState({
+      tabs: [
+        { sessionId: "provisional", sessionFile: "/s/a.jsonl" },
+        { sessionId: "header-a", sessionFile: "/s/a.jsonl" },
+        { sessionId: "b" },
+      ],
+      activeSessionId: "header-a",
+    });
+    expect(next.tabs.map((tab) => tab.sessionId)).toEqual(["provisional", "b"]);
+    expect(next.activeSessionId).toBe("provisional");
+  });
+
+  test("opening a file that is already open does not duplicate it", () => {
+    const current = {
+      tabs: [{ sessionId: "provisional", sessionFile: "/s/a.jsonl" }],
+      activeSessionId: "provisional",
+    };
+    const next = openTab(current, {
+      sessionId: "header-a",
+      sessionFile: "/s/a.jsonl",
+      title: "Alpha",
+    });
+    expect(next.tabs).toEqual([
+      { sessionId: "provisional", sessionFile: "/s/a.jsonl", title: "Alpha" },
+    ]);
+    expect(next.activeSessionId).toBe("provisional");
+  });
+
+  test("opening an already-open tab records the title it was picked with", () => {
+    const next = openTab(state(["a"], "b"), { sessionId: "a", title: "Alpha" });
+    expect(next.tabs).toEqual([{ sessionId: "a", title: "Alpha" }]);
+    expect(next.activeSessionId).toBe("a");
   });
 });
 

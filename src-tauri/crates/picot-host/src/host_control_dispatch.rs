@@ -267,6 +267,33 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         {
                             project_trust::trust_registered_workspace(canonical);
                         }
+                        // A project added with existing Pi history must list
+                        // and open it without spawning a probe runtime (Dr.
+                        // Lin 2026-12-02). Detection only fills a bucket Pi
+                        // has not reported; nothing is guessed from the path
+                        // alone.
+                        if let Some(workspace_id) = result
+                            .pointer("/workspace/workspaceId")
+                            .and_then(Value::as_str)
+                        {
+                            record_detected_session_bucket(&metadata, &host_events, workspace_id);
+                        }
+                    }
+                    if command == "workspace.history_discover" {
+                        // Open-time, user-initiated, native-only: it writes the
+                        // verified directory set, which the remote/relay face
+                        // must not be able to change.
+                        let workspace_id = args
+                            .get("workspaceId")
+                            .and_then(Value::as_str)
+                            .ok_or("workspaceId is required")?;
+                        let result =
+                            dispatch_history_discover(metadata.clone(), workspace_id).await?;
+                        host_events.broadcast_native_event(serde_json::json!({
+                            "type": "registry_changed",
+                            "reason": "session_bucket_recorded",
+                        }));
+                        return Ok(result);
                     }
                     return Ok(result);
                 }
@@ -278,8 +305,7 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         // parity): the page viewing workspace B must see
                         // workspace A's live sessions for sidebar status dots.
                         // Command admission remains owner+generation scoped.
-                        let session_root =
-                            dirs::home_dir().map(|home| home.join(".pi/agent/sessions"));
+                        let session_root = crate::pi_launch::resolve_pi_sessions_root();
                         Ok(serde_json::json!({
                             "instances": runtime_instance_summaries(
                                 &runtimes,
@@ -1054,11 +1080,7 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         let canonical =
                             fs::canonicalize(&file_path).map_err(|_| "Session is unavailable")?;
                         let data = host_data::HostDataPlane::new(metadata.clone())
-                            .with_session_root(
-                                dirs::home_dir()
-                                    .ok_or("Session is unavailable")?
-                                    .join(".pi/agent/sessions"),
-                            );
+                            .with_session_root(session_root_for_host("Session is unavailable")?);
                         let session_root =
                             data.session_root_path().ok_or("Session is unavailable")?;
                         let root = session_root.canonicalize().unwrap_or(session_root);
@@ -1109,11 +1131,7 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         // path must itself resolve to a registered
                         // workspace's session file.
                         let data = host_data::HostDataPlane::new(metadata.clone())
-                            .with_session_root(
-                                dirs::home_dir()
-                                    .ok_or("Session unavailable")?
-                                    .join(".pi/agent/sessions"),
-                            );
+                            .with_session_root(session_root_for_host("Session unavailable")?);
                         let (allowed_paths, rejected_paths) =
                             filter_session_delete_paths(&file_paths, &metadata);
                         let running = runtimes
@@ -1158,11 +1176,7 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                             .map(str::to_owned)
                             .collect::<Vec<_>>();
                         let data = host_data::HostDataPlane::new(metadata.clone())
-                            .with_session_root(
-                                dirs::home_dir()
-                                    .ok_or("Session unavailable")?
-                                    .join(".pi/agent/sessions"),
-                            );
+                            .with_session_root(session_root_for_host("Session unavailable")?);
                         let (allowed_paths, rejected_paths) =
                             filter_session_delete_paths(&file_paths, &metadata);
                         // Capture each authorized file's filesystem identity now:
@@ -1365,11 +1379,7 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                             .map(str::to_owned)
                             .collect::<Vec<_>>();
                         let data = host_data::HostDataPlane::new(metadata.clone())
-                            .with_session_root(
-                                dirs::home_dir()
-                                    .ok_or("Session unavailable")?
-                                    .join(".pi/agent/sessions"),
-                            );
+                            .with_session_root(session_root_for_host("Session unavailable")?);
                         Ok(json!({ "statuses": data.session_file_states(&paths) }))
                     }
                     "session_ui_profile_load" => {
@@ -2312,6 +2322,76 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
     handler
 }
 
+/// The Pi session root every session-file op in this module reads: the same
+/// resolver Pi's spawn env uses, so `PI_CODING_AGENT_DIR` cannot point Pi at one
+/// directory while these ops validate paths in another.
+fn session_root_for_host(unavailable: &str) -> Result<std::path::PathBuf, String> {
+    crate::pi_launch::resolve_pi_sessions_root().ok_or_else(|| unavailable.to_string())
+}
+
+/// Add-time history registration: run one COMPLETE attribution scan of Pi's
+/// session root and record every directory this project owns, so Open lists
+/// existing history before any runtime exists. No probe runtime is started and
+/// nothing is guessed from a path — see
+/// [`host_data::HostDataPlane::discover_workspace_session_dirs`]. Failure only
+/// logs: registration itself must not fail on a session-root hiccup.
+fn record_detected_session_bucket(
+    metadata: &SharedMetadataStore,
+    host_events: &HostEventSink,
+    workspace_id: &str,
+) {
+    let Some(session_root) = crate::pi_launch::resolve_pi_sessions_root() else {
+        return;
+    };
+    let data = host_data::HostDataPlane::new(metadata.clone()).with_session_root(session_root);
+    match data.discover_workspace_session_dirs(workspace_id) {
+        Ok(discovery) => {
+            if discovery.complete {
+                host_events.broadcast_native_event(serde_json::json!({
+                    "type": "registry_changed",
+                    "reason": "session_bucket_recorded",
+                }));
+            } else {
+                log::warn!(
+                    "[picot-native] session history scan for workspace {workspace_id} was incomplete ({} dirs / {} files); nothing recorded",
+                    discovery.scanned_dirs,
+                    discovery.scanned_files
+                );
+            }
+        }
+        Err(error) => log::warn!(
+            "[picot-native] Pi session directory discovery failed for workspace {workspace_id}: {error}"
+        ),
+    }
+}
+
+/// Open-time discovery (native owner only): the Open dialog calls this when the
+/// user asks for history, and a scan failure never becomes "no history".
+async fn dispatch_history_discover(
+    metadata: SharedMetadataStore,
+    workspace_id: &str,
+) -> Result<serde_json::Value, String> {
+    let Some(session_root) = crate::pi_launch::resolve_pi_sessions_root() else {
+        return Err("Pi session root unavailable".to_string());
+    };
+    let workspace_id = workspace_id.to_string();
+    // A complete scan reads files: it must never block the control plane.
+    let discovery = tokio::task::spawn_blocking(move || {
+        host_data::HostDataPlane::new(metadata)
+            .with_session_root(session_root)
+            .discover_workspace_session_dirs(&workspace_id)
+    })
+    .await
+    .map_err(|_| "session history scan failed".to_string())??;
+    Ok(serde_json::json!({
+        "dirs": discovery.dir_names,
+        "scannedDirs": discovery.scanned_dirs,
+        "scannedFiles": discovery.scanned_files,
+        // The UI must warn (not show "no history") when this is false.
+        "complete": discovery.complete,
+    }))
+}
+
 /// Record the session bucket for a freshly spawned runtime, host-side.
 ///
 /// The registry's session_bucket column is otherwise only written from the
@@ -2357,9 +2437,7 @@ pub async fn record_session_bucket_after_spawn(
     else {
         return;
     };
-    let session_root = dirs::home_dir()
-        .unwrap_or_default()
-        .join(".pi/agent/sessions");
+    let session_root = crate::pi_launch::resolve_pi_sessions_root().unwrap_or_default();
     let data = host_data::HostDataPlane::new(metadata).with_session_root(session_root);
     // Retain the same host-validated file so runtime_instance_summaries reads
     // it without rescanning the workspace bucket.
@@ -3394,7 +3472,7 @@ async fn dispatch_device_navigation(
         "get_app_version" => Ok(Value::from(env!("CARGO_PKG_VERSION"))),
         "is_dev" => Ok(Value::from(cfg!(debug_assertions))),
         "runtime_instances" => {
-            let session_root = dirs::home_dir().map(|home| home.join(".pi/agent/sessions"));
+            let session_root = crate::pi_launch::resolve_pi_sessions_root();
             Ok(serde_json::json!({
                 "instances": runtime_instance_summaries(
                     &state.runtimes,

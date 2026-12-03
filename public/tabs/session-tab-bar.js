@@ -125,11 +125,13 @@ export function createSessionTabBar({ root, t, onActivate, onClose, onOpen, onNe
       list.className = "chat-tab-list";
       list.setAttribute("role", "tablist");
       for (const tab of tabs) {
+        const status = statusBySessionId[tab.sessionId] ?? null;
         renderTab({
           tab,
           active: tab.sessionId === activeSessionId,
-          status: statusBySessionId[tab.sessionId] ?? null,
-          canClose,
+          status,
+          // P6: a running turn is not closable, so no close control is drawn.
+          canClose: canClose && status !== STATUS_STATE.working,
         });
       }
       root.appendChild(list);

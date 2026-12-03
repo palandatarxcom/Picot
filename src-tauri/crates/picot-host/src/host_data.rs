@@ -93,6 +93,16 @@ pub struct SessionMetrics {
     pub(crate) tool_cost_by_name: HashMap<String, f64>,
 }
 
+/// Why a by-id session lookup produced nothing. `Duplicate` is a real state,
+/// not a miss: two files in the project's directories claim one session id, and
+/// guessing one of them would silently show the wrong transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionLookupError {
+    UnknownWorkspace,
+    NotFound,
+    Duplicate,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostDataError {
     UnknownWorkspace,
@@ -218,47 +228,304 @@ impl HostDataPlane {
             .then(|| session_root.join(bucket))
     }
 
-    /// Read one persisted workspace bucket once. Count-only only enumerates
-    /// JSONL directory entries and never opens their content.
+    /// Record every Pi session directory this workspace ALREADY has on disk, so
+    /// a project added with existing history can list and open it without
+    /// spawning a probe runtime (Dr. Lin 2026-12-02).
+    ///
+    /// This is a COMPLETE per-file attribution scan, not a sample: every
+    /// directory in the session root and every `.jsonl` header in it is read
+    /// (bounded by [`DISCOVERY_DIR_CAP`]/[`DISCOVERY_FILE_CAP`], which exist to
+    /// protect the host, not to make the answer cheap). Consequences:
+    /// - a directory is claimed only when one of its headers names this
+    ///   workspace's cwd — the encoding alone is ambiguous (`/a/b-c` and
+    ///   `/a/b/c` fold to one name) and another project's history must never be
+    ///   claimed;
+    /// - alias spellings Pi cannot be told about (`/tmp/x` vs `/private/tmp/x`,
+    ///   a symlinked ancestor) are found because the HEADER decides, not the
+    ///   name;
+    /// - when the scan completes and no directory holds this project's sessions,
+    ///   the canonical Pi name is recorded instead, which the read path turns
+    ///   into "0 sessions" — a proven empty history, not "not registered yet";
+    /// - an unreadable root/directory/file, or a cap hit, reports
+    ///   `complete: false` and writes NOTHING: the caller must present that as
+    ///   "可能不完整", never as "no history".
+    pub fn discover_workspace_session_dirs(
+        &self,
+        workspace_id: &str,
+    ) -> Result<SessionDirDiscovery, String> {
+        let Some(session_root) = self.session_root.as_ref() else {
+            return Ok(SessionDirDiscovery::incomplete());
+        };
+        let workspace = self
+            .workspace_root(workspace_id)
+            .map_err(|_| "workspace_not_found".to_string())?;
+        // A brand-new install has no session root yet: that is an EMPTY history
+        // (proven 0), not a failed scan. Only a permission/I-O failure is
+        // "incomplete" (Dr. Lin 2026-12-02 acceptance finding).
+        let canonical_root = match session_root.canonicalize() {
+            Ok(root) => root,
+            Err(error) if entry_error_is_race(&error) => {
+                let outcome = SessionDirDiscovery {
+                    dir_names: Vec::new(),
+                    scanned_dirs: 0,
+                    scanned_files: 0,
+                    complete: true,
+                };
+                self.record_discovered_session_dirs(workspace_id, &outcome.dir_names)?;
+                return Ok(outcome);
+            }
+            Err(_) => return Ok(SessionDirDiscovery::incomplete()),
+        };
+        let entries = match std::fs::read_dir(&canonical_root) {
+            Ok(entries) => entries,
+            Err(error) if entry_error_is_race(&error) => {
+                let outcome = SessionDirDiscovery {
+                    dir_names: Vec::new(),
+                    scanned_dirs: 0,
+                    scanned_files: 0,
+                    complete: true,
+                };
+                self.record_discovered_session_dirs(workspace_id, &outcome.dir_names)?;
+                return Ok(outcome);
+            }
+            Err(_) => return Ok(SessionDirDiscovery::incomplete()),
+        };
+        let mut outcome = SessionDirDiscovery {
+            dir_names: Vec::new(),
+            scanned_dirs: 0,
+            scanned_files: 0,
+            complete: true,
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if entry_error_is_race(&error) => continue,
+                Err(_) => {
+                    outcome.complete = false;
+                    break;
+                }
+            };
+            if outcome.scanned_dirs >= DISCOVERY_DIR_CAP {
+                outcome.complete = false;
+                break;
+            }
+            // A directory that vanished mid-scan (or a symlink out of the root)
+            // is skipped; anything else that cannot be resolved is incomplete.
+            let directory = match entry.path().canonicalize() {
+                Ok(directory) => directory,
+                Err(error) if entry_error_is_race(&error) => continue,
+                Err(_) => {
+                    outcome.complete = false;
+                    continue;
+                }
+            };
+            if directory.strip_prefix(&canonical_root).is_err() || !directory.is_dir() {
+                // A symlink out of the root is not Pi history we may read.
+                continue;
+            }
+            let Some(name) = directory
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+            else {
+                continue;
+            };
+            if !crate::metadata_store::MetadataStore::is_valid_session_bucket_name(&name) {
+                continue;
+            }
+            outcome.scanned_dirs += 1;
+            match directory_holds_workspace_sessions(&directory, &workspace, &mut outcome) {
+                Some(true) => outcome.dir_names.push(name),
+                Some(false) => {}
+                None => outcome.complete = false,
+            }
+        }
+        if outcome.complete {
+            self.record_discovered_session_dirs(workspace_id, &outcome.dir_names)?;
+        }
+        Ok(outcome)
+    }
+
+    /// Persist the verified set. A completed scan that found nothing records the
+    /// canonical Pi name so the project reads as "0 sessions" (proven empty)
+    /// instead of "not registered yet"; anything found is appended, never
+    /// replacing a directory already known.
+    fn record_discovered_session_dirs(
+        &self,
+        workspace_id: &str,
+        dir_names: &[String],
+    ) -> Result<(), String> {
+        let mut store = self
+            .metadata
+            .lock()
+            .map_err(|_| "Picot metadata lock poisoned".to_string())?;
+        let already_recorded = store
+            .get_workspace(workspace_id)?
+            .ok_or_else(|| "workspace_not_found".to_string())?
+            .session_bucket
+            .is_some()
+            || !store.workspace_session_dirs(workspace_id)?.is_empty();
+        if dir_names.is_empty() {
+            if already_recorded {
+                return Ok(());
+            }
+            let workspace = store
+                .canonical_root_for_workspace_id(workspace_id)
+                .map_err(|_| "workspace_not_found".to_string())?;
+            let canonical_name = encode_session_dir_name(&workspace);
+            if crate::metadata_store::MetadataStore::is_valid_session_bucket_name(&canonical_name) {
+                store.set_workspace_session_bucket_detected(workspace_id, &canonical_name)?;
+            }
+            return Ok(());
+        }
+        for name in dir_names {
+            store.add_workspace_session_dir(workspace_id, name)?;
+        }
+        Ok(())
+    }
+
+    /// Read the workspace's history from EVERY directory the project owns
+    /// (Pi's primary bucket plus each discovered one). Nothing here is a
+    /// sample: counts and listings verify each file's header cwd, so a
+    /// colliding directory (`/a/b-c` and `/a/b/c` fold to one name) can never
+    /// leak another project's sessions or inflate a count.
+    ///
+    /// Three outcomes are deliberately distinct:
+    /// - `Err(..Duplicate..)`: two files claim one session id. The whole list
+    ///   fails explicitly instead of picking a file the other entry points
+    ///   would disagree with.
+    /// - `incomplete`: some directory or file could not be read. Results are
+    ///   still returned, but the caller must warn — an unreadable history is
+    ///   never "no history".
+    /// - `session_count: None`: unknown (no owned directory at all, or an
+    ///   unreadable one). Zero is only reported when zero was proven.
     pub fn read_workspace_session_bucket(
         &self,
         workspace_id: &str,
         count_only: bool,
-    ) -> WorkspaceSessionBucketResult {
-        let Some(bucket) = self.session_bucket_for_workspace(workspace_id) else {
+    ) -> Result<WorkspaceSessionBucket, HostDataError> {
+        let names = self.session_dir_names_for_workspace(workspace_id);
+        if names.is_empty() {
             // No recorded bucket is UNKNOWN, not zero: Pi has not reported a
             // session file yet, so nothing has counted this workspace. A zero
             // here latches in the sidebar (it treats any number as
             // authoritative and never re-counts), turning a not-yet-recorded
             // bucket into a permanently empty workspace.
-            return (None, Vec::new(), None, None);
-        };
-        let workspace = match self.workspace_root(workspace_id) {
-            Ok(workspace) => workspace,
-            Err(_) => return (None, Vec::new(), None, None),
-        };
-        let bucket_name = bucket
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned());
-        if !bucket.exists() {
-            return (bucket_name, Vec::new(), Some(0), Some(0));
+            return Ok(WorkspaceSessionBucket::unknown());
         }
-        let files = match std::fs::read_dir(&bucket) {
-            Ok(files) => files.filter_map(Result::ok).collect::<Vec<_>>(),
-            Err(_) => return (bucket_name, Vec::new(), None, None),
-        };
-        let jsonl_files = files
-            .into_iter()
-            .map(|file| file.path())
-            .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("jsonl"))
-            .collect::<Vec<_>>();
+        let workspace = self
+            .workspace_root(workspace_id)
+            .map_err(|_| HostDataError::UnknownWorkspace)?;
+        let dir_names = names;
+        // A recorded directory that is gone contributes 0 sessions (it does NOT
+        // make the history unknown). Only an unreadable one is incomplete.
+        let (directories, unreadable_directory) = self.session_dir_inventory(workspace_id);
+        if unreadable_directory {
+            // Never let a permission failure collapse into a confident count.
+            return Ok(WorkspaceSessionBucket {
+                dir_name: dir_names.first().cloned(),
+                dir_names,
+                sessions: Vec::new(),
+                session_count: None,
+                hidden_subagent_count: None,
+                incomplete: true,
+            });
+        }
+        if directories.is_empty() {
+            // Legacy contract: a recorded bucket whose directory vanished reads
+            // as "0 sessions" in both modes, never as unknown.
+            return Ok(WorkspaceSessionBucket {
+                dir_name: dir_names.first().cloned(),
+                dir_names,
+                sessions: Vec::new(),
+                session_count: Some(0),
+                hidden_subagent_count: Some(0),
+                incomplete: false,
+            });
+        }
+        let mut incomplete = false;
+        let mut jsonl_files = Vec::new();
+        for directory in &directories {
+            let entries = match std::fs::read_dir(directory) {
+                Ok(entries) => entries,
+                // A recorded directory that vanished contributes 0 sessions;
+                // any other read failure makes the answer unknown.
+                Err(error) if entry_error_is_race(&error) => continue,
+                Err(_) => {
+                    incomplete = true;
+                    continue;
+                }
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) if entry_error_is_race(&error) => continue,
+                    Err(_) => {
+                        incomplete = true;
+                        continue;
+                    }
+                };
+                let path = entry.path();
+                if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                // A `.jsonl` symlink pointing out of the owned directory is not
+                // this project's history; a vanished one is a race.
+                match path.canonicalize() {
+                    Ok(resolved) => {
+                        if resolved.strip_prefix(directory).is_err() {
+                            continue;
+                        }
+                        jsonl_files.push(resolved);
+                    }
+                    Err(error) if entry_error_is_race(&error) => continue,
+                    Err(_) => incomplete = true,
+                }
+            }
+        }
         if count_only {
-            // Count mode is deliberately independent of the classification cache:
-            // cold-start badges must be exact without opening any JSONL content.
-            return (bucket_name, Vec::new(), Some(jsonl_files.len()), None);
+            // Count mode NO LONGER trusts the directory entry list: a shared
+            // directory holds other projects' files, so the only honest count
+            // is "files whose header names this workspace". First-line reads
+            // only, no full parse.
+            let mut ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for path in &jsonl_files {
+                match probe_session_header(path) {
+                    HeaderProbe::Found { id, cwd } => {
+                        // A recorded cwd that no longer resolves belongs to a
+                        // path that is gone, not to this workspace.
+                        if cwd.canonicalize().ok().as_deref() != Some(workspace.as_path()) {
+                            continue;
+                        }
+                        if !ids.insert(id.clone()) {
+                            return Err(HostDataError::Io(duplicate_session_id_message(&id)));
+                        }
+                    }
+                    // Gone between readdir and read: a race, not hidden history.
+                    HeaderProbe::Vanished => {}
+                    HeaderProbe::Unreadable => incomplete = true,
+                }
+            }
+            let session_count = (!incomplete).then_some(ids.len());
+            return Ok(WorkspaceSessionBucket {
+                dir_name: dir_names.first().cloned(),
+                dir_names,
+                sessions: Vec::new(),
+                session_count,
+                // The deprecated hidden-subagent field keeps its wire value in
+                // count mode (always null).
+                hidden_subagent_count: None,
+                incomplete,
+            });
         }
         if jsonl_files.is_empty() {
-            return (bucket_name, Vec::new(), Some(0), Some(0));
+            return Ok(WorkspaceSessionBucket {
+                dir_name: dir_names.first().cloned(),
+                dir_names,
+                sessions: Vec::new(),
+                session_count: (!incomplete).then_some(0),
+                hidden_subagent_count: (!incomplete).then_some(0),
+                incomplete,
+            });
         }
 
         let workers = std::thread::available_parallelism()
@@ -287,47 +554,51 @@ impl HostDataPlane {
                 .collect::<Result<Vec<_>, _>>()
         });
 
-        let mut sessions = Vec::new();
-        let mut visible_count = 0;
-        let hidden_count = 0;
-        let mut all_resolved = true;
         let Ok(classification_chunks) = classification_chunks else {
-            return (bucket_name, sessions, None, None);
+            return Err(HostDataError::Io("session history scan failed".to_string()));
         };
+        let mut sessions = Vec::new();
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         for chunk in classification_chunks {
             for (path, classification) in chunk {
                 let Some(classification) = classification else {
-                    all_resolved = false;
+                    // Gone between listing and classification: a race that must
+                    // not be presented as a partial read.
+                    if !path.exists() {
+                        continue;
+                    }
+                    incomplete = true;
                     continue;
                 };
                 if !classification.resolved {
-                    all_resolved = false;
+                    incomplete = true;
                     continue;
                 }
                 if !classification.is_sidebar_visible {
                     continue;
                 }
                 let Some(header) = classification.header else {
-                    all_resolved = false;
+                    incomplete = true;
                     continue;
                 };
-                visible_count += 1;
+                if !seen_ids.insert(header.id.clone()) {
+                    return Err(HostDataError::Io(duplicate_session_id_message(&header.id)));
+                }
                 sessions.push(session_summary_value(&path, &header));
             }
         }
         sessions.sort_by(|left, right| {
             session_activity_time(right).total_cmp(&session_activity_time(left))
         });
-        if all_resolved {
-            (
-                bucket_name,
-                sessions,
-                Some(visible_count),
-                Some(hidden_count),
-            )
-        } else {
-            (bucket_name, sessions, None, None)
-        }
+        let session_count = (!incomplete).then_some(sessions.len());
+        Ok(WorkspaceSessionBucket {
+            dir_name: dir_names.first().cloned(),
+            dir_names,
+            sessions,
+            session_count,
+            hidden_subagent_count: (!incomplete).then_some(0),
+            incomplete,
+        })
     }
 
     fn classify_sidebar_file(
@@ -358,10 +629,120 @@ impl HostDataPlane {
         })
     }
 
-    /// Session file path for a workspace session in Pi's persisted bucket.
+    /// A lookup that produced no path: say whether the project owns the id
+    /// twice (explicit conflict) or not at all.
+    fn duplicate_or_missing(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<PathBuf, HostDataError> {
+        match self.session_file_lookup(workspace_id, session_id) {
+            Err(SessionLookupError::Duplicate) => Err(HostDataError::Io(format!(
+                "session {session_id} exists in more than one history directory"
+            ))),
+            _ => Err(HostDataError::Io(format!("session {session_id} not found"))),
+        }
+    }
+
+    /// Session file path for a workspace session, across every directory this
+    /// project owns. `None` covers "not found" AND "the same id exists twice":
+    /// a caller that must tell the user refuses instead of picking a file.
     pub fn session_file_path(&self, workspace_id: &str, session_id: &str) -> Option<PathBuf> {
-        let bucket = self.session_bucket_for_workspace(workspace_id)?;
-        self.session_file_path_in_bucket(&bucket, session_id)
+        self.session_file_lookup(workspace_id, session_id).ok()
+    }
+
+    /// By-id lookup with the reason kept: a duplicate id is an explicit
+    /// conflict (two files claiming one session), never a silent first pick.
+    pub fn session_file_lookup(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<PathBuf, SessionLookupError> {
+        let workspace = self
+            .workspace_root(workspace_id)
+            .map_err(|_| SessionLookupError::UnknownWorkspace)?;
+        let mut matches = Vec::new();
+        for directory in self.session_dirs_for_workspace(workspace_id) {
+            if let Some(path) = session_file_in_dir(&directory, &workspace, session_id) {
+                matches.push(path);
+            }
+        }
+        match matches.len() {
+            0 => Err(SessionLookupError::NotFound),
+            1 => Ok(matches.remove(0)),
+            _ => Err(SessionLookupError::Duplicate),
+        }
+    }
+
+    /// Recorded directory NAMES for one workspace (primary first), without
+    /// touching the filesystem. A recorded directory that no longer exists is
+    /// still a fact ("0 sessions"), which is why the read path needs the names
+    /// and not only the existing directories.
+    pub fn session_dir_names_for_workspace(&self, workspace_id: &str) -> Vec<String> {
+        let Ok(mut store) = self.metadata.lock() else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = store
+            .get_workspace(workspace_id)
+            .ok()
+            .flatten()
+            .and_then(|row| row.session_bucket)
+            .into_iter()
+            .collect();
+        if let Ok(discovered) = store.workspace_session_dirs(workspace_id) {
+            for name in discovered {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        names
+    }
+
+    /// Every Pi session directory this project owns: the Pi-authoritative
+    /// primary (`workspaces.session_bucket`) plus each directory discovered
+    /// for it. Names are validated and must resolve inside the session root —
+    /// a directory that is a symlink out of the root is ignored.
+    pub fn session_dirs_for_workspace(&self, workspace_id: &str) -> Vec<PathBuf> {
+        self.session_dir_inventory(workspace_id).0
+    }
+
+    /// Existing, contained owned directories PLUS whether any recorded
+    /// directory could not be resolved for a reason other than "it is gone".
+    /// An unreadable directory must make the history read incomplete — dropping
+    /// it silently would report a confident, wrong count.
+    fn session_dir_inventory(&self, workspace_id: &str) -> (Vec<PathBuf>, bool) {
+        let Some(session_root) = self.session_root.as_ref() else {
+            return (Vec::new(), true);
+        };
+        let canonical_root = match session_root.canonicalize() {
+            Ok(root) => root,
+            Err(error) => return (Vec::new(), !entry_error_is_race(&error)),
+        };
+        let mut directories = Vec::new();
+        let mut unreadable = false;
+        for name in self.session_dir_names_for_workspace(workspace_id) {
+            if !crate::metadata_store::MetadataStore::is_valid_session_bucket_name(&name) {
+                continue;
+            }
+            let directory = match session_root.join(&name).canonicalize() {
+                Ok(directory) => directory,
+                // Recorded but gone: 0 sessions, still a complete answer.
+                Err(error) if entry_error_is_race(&error) => continue,
+                // Permission or I/O: this directory's history is unknown.
+                Err(_) => {
+                    unreadable = true;
+                    continue;
+                }
+            };
+            if directory.strip_prefix(&canonical_root).is_err() || !directory.is_dir() {
+                continue;
+            }
+            if !directories.contains(&directory) {
+                directories.push(directory);
+            }
+        }
+        (directories, unreadable)
     }
 
     /// Active-branch transcript messages for the main chat (upstream
@@ -401,9 +782,10 @@ impl HostDataPlane {
         session_id: &str,
         session_path: Option<&str>,
     ) -> Result<(Vec<serde_json::Value>, bool), HostDataError> {
-        let path = self
-            .resolve_session_file(workspace_id, session_id, session_path)
-            .ok_or_else(|| HostDataError::Io(format!("session {session_id} not found")))?;
+        let path = match self.resolve_session_file(workspace_id, session_id, session_path) {
+            Some(path) => path,
+            None => self.duplicate_or_missing(workspace_id, session_id)?,
+        };
         let file = std::fs::File::open(&path).map_err(|e| HostDataError::Io(e.to_string()))?;
         let lines = parse_session_lines(file);
         let Some((chain, _)) = active_chain(&lines) else {
@@ -452,9 +834,10 @@ impl HostDataPlane {
         workspace_id: &str,
         session_id: &str,
     ) -> Result<SessionTreeSnapshot, HostDataError> {
-        let path = self
-            .session_file_path(workspace_id, session_id)
-            .ok_or_else(|| HostDataError::Io(format!("session {session_id} not found")))?;
+        let path = match self.session_file_path(workspace_id, session_id) {
+            Some(path) => path,
+            None => self.duplicate_or_missing(workspace_id, session_id)?,
+        };
         let file = std::fs::File::open(&path).map_err(|e| HostDataError::Io(e.to_string()))?;
         let lines = parse_session_lines(file);
         let entries: Vec<serde_json::Value> = lines.iter().map(|l| l.entry.clone()).collect();
@@ -469,8 +852,9 @@ impl HostDataPlane {
     }
 
     /// Resolve a sidebar-scanned JSONL path. The path stays untrusted: it must
-    /// canonicalize inside this workspace's persisted bucket and its session
-    /// header must match the separately supplied stable ID.
+    /// canonicalize inside one of this workspace's owned session directories,
+    /// and its header must match the separately supplied stable ID AND name
+    /// this workspace's cwd.
     pub fn session_file_path_by_path(
         &self,
         workspace_id: &str,
@@ -480,25 +864,26 @@ impl HostDataPlane {
         if session_id.is_empty() || session_path.is_empty() {
             return None;
         }
-        let bucket = self.session_bucket_for_workspace(workspace_id)?;
-        let session_root = self.session_root.as_ref()?;
-        let canonical_root = session_root.canonicalize().ok()?;
-        let canonical_bucket = bucket.canonicalize().ok()?;
-        if canonical_bucket.strip_prefix(&canonical_root).is_err() {
+        let workspace = self.workspace_root(workspace_id).ok()?;
+        let directories = self.session_dirs_for_workspace(workspace_id);
+        if directories.is_empty() {
             return None;
         }
         let resolved = Path::new(session_path).canonicalize().ok()?;
-        if resolved.strip_prefix(&canonical_bucket).is_err()
-            || !resolved.is_file()
+        if !resolved.is_file()
             || resolved
                 .extension()
                 .and_then(|extension| extension.to_str())
                 != Some("jsonl")
+            || !directories
+                .iter()
+                .any(|directory| resolved.strip_prefix(directory).is_ok())
         {
             return None;
         }
         let header = parse_session_header(&resolved)?;
-        (header.id == session_id).then_some(resolved)
+        (header.id == session_id && session_header_matches_workspace(&header, &workspace))
+            .then_some(resolved)
     }
 
     /// Resolve a session file, preferring a validated caller-supplied hint
@@ -534,40 +919,6 @@ impl HostDataPlane {
                 .and_then(|extension| extension.to_str())
                 == Some("jsonl"))
         .then_some(resolved)
-    }
-
-    fn session_file_path_in_bucket(&self, bucket: &Path, session_id: &str) -> Option<PathBuf> {
-        if session_id.is_empty()
-            || session_id.contains('/')
-            || session_id.contains('\\')
-            || session_id.contains("..")
-            || session_id.contains('\0')
-        {
-            return None;
-        }
-        let session_root = self.session_root.as_ref()?;
-        let canonical_root = session_root.canonicalize().ok()?;
-        let canonical_bucket = bucket.canonicalize().ok()?;
-        if canonical_bucket.strip_prefix(&canonical_root).is_err() {
-            return None;
-        }
-        // Pi may prefix the JSONL filename with a timestamp. The session
-        // header is therefore the stable identity, not the filename stem.
-        std::fs::read_dir(&canonical_bucket)
-            .ok()?
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .find_map(|path| {
-                (path.extension().and_then(|extension| extension.to_str()) == Some("jsonl"))
-                    .then(|| path.canonicalize().ok())
-                    .flatten()
-                    .filter(|resolved| {
-                        resolved.strip_prefix(&canonical_bucket).is_ok() && resolved.is_file()
-                    })
-                    .filter(|resolved| {
-                        parse_session_header(resolved).is_some_and(|header| header.id == session_id)
-                    })
-            })
     }
 
     /// Append a `session_info` name record to a session file (rename).
@@ -1069,18 +1420,22 @@ impl HostDataPlane {
 
     pub fn list_sessions(&self, workspace_id: &str) -> Result<Vec<SessionSummary>, HostDataError> {
         let workspace = self.workspace_root(workspace_id)?;
-        let Some(bucket) = self.session_bucket_for_workspace(workspace_id) else {
-            return Ok(Vec::new());
-        };
-        if !bucket.is_dir() {
-            return Ok(Vec::new());
+        // Every directory the project owns: Pi's primary bucket plus any alias
+        // spelling registered for it (a project's history can be split).
+        let mut files = Vec::new();
+        for directory in self.session_dirs_for_workspace(workspace_id) {
+            files.extend(
+                match std::fs::read_dir(&directory) {
+                    Ok(entries) => entries,
+                    // A recorded directory that vanished holds no sessions.
+                    Err(error) if entry_error_is_race(&error) => continue,
+                    Err(error) => return Err(HostDataError::Io(error.to_string())),
+                }
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("jsonl")),
+            );
         }
-        let files = std::fs::read_dir(&bucket)
-            .map_err(|error| HostDataError::Io(error.to_string()))?
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("jsonl"))
-            .collect::<Vec<_>>();
         let mut sessions = Vec::new();
         for path in files {
             let Some(classification) = self.classify_sidebar_file(&path, &workspace) else {
@@ -1104,19 +1459,24 @@ impl HostDataPlane {
     ) -> Result<Vec<SessionSearchResult>, HostDataError> {
         const MAX_RESULTS: usize = 30;
         let workspace = self.workspace_root(workspace_id)?;
-        let Some(bucket) = self.session_bucket_for_workspace(workspace_id) else {
-            return Ok(Vec::new());
-        };
         let query = query.trim().to_lowercase();
-        if query.len() < 2 || !bucket.is_dir() {
+        if query.len() < 2 {
             return Ok(Vec::new());
         }
-        let files = std::fs::read_dir(&bucket)
-            .map_err(|error| HostDataError::Io(error.to_string()))?
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("jsonl"))
-            .collect::<Vec<_>>();
+        let mut files = Vec::new();
+        for directory in self.session_dirs_for_workspace(workspace_id) {
+            files.extend(
+                match std::fs::read_dir(&directory) {
+                    Ok(entries) => entries,
+                    // A recorded directory that vanished holds no sessions.
+                    Err(error) if entry_error_is_race(&error) => continue,
+                    Err(error) => return Err(HostDataError::Io(error.to_string())),
+                }
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("jsonl")),
+            );
+        }
         let mut results = Vec::new();
         for path in files {
             if results.len() >= MAX_RESULTS {
@@ -1389,15 +1749,32 @@ struct SidebarScan {
     header: Option<SessionHeader>,
 }
 
-/// `(bucket_name, sessions, visible_count, hidden_subagent_count)` returned
-/// by workspace session discovery. The fourth value is deprecated and always
-/// zero; it remains only for frontend wire compatibility.
-pub(crate) type WorkspaceSessionBucketResult = (
-    Option<String>,
-    Vec<serde_json::Value>,
-    Option<usize>,
-    Option<usize>,
-);
+/// One workspace's history across every directory it owns.
+///
+/// `dir_name` stays the first (primary) directory name for wire compatibility
+/// with older readers; `dir_names` carries the whole set and `incomplete`
+/// tells the UI the list could not be fully read (never present that as
+/// "no history").
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceSessionBucket {
+    pub dir_name: Option<String>,
+    pub dir_names: Vec<String>,
+    pub sessions: Vec<serde_json::Value>,
+    pub session_count: Option<usize>,
+    pub hidden_subagent_count: Option<usize>,
+    pub incomplete: bool,
+}
+
+impl WorkspaceSessionBucket {
+    /// Nothing is recorded for this project: unknown, not empty.
+    fn unknown() -> Self {
+        Self::default()
+    }
+}
+
+fn duplicate_session_id_message(session_id: &str) -> String {
+    format!("session {session_id} exists in more than one history directory")
+}
 
 fn cache_path(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
@@ -1422,6 +1799,205 @@ fn sidebar_file_metadata(path: &Path) -> Option<SidebarFileMetadata> {
         modified_at_ms,
         size_bytes,
     })
+}
+
+/// Pi's own session-directory encoding (`coding-agent` session-manager):
+/// `--${path.resolve(cwd).replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`.
+/// Windows verbatim prefixes are stripped first because that is the cwd the Pi
+/// process itself sees (`process.cwd()` has no `\\?\`).
+pub fn encode_session_dir_name(cwd: &Path) -> String {
+    let text = crate::pi_launch::strip_verbatim_prefix(&cwd.to_string_lossy());
+    let stripped = text
+        .strip_prefix('/')
+        .or_else(|| text.strip_prefix('\\'))
+        .unwrap_or(&text);
+    let folded: String = stripped
+        .chars()
+        .map(|character| match character {
+            '/' | '\\' | ':' => '-',
+            other => other,
+        })
+        .collect();
+    format!("--{folded}--")
+}
+
+/// One session file inside `directory` carrying `session_id` AND this
+/// workspace's cwd. The cwd check is what keeps a colliding directory
+/// (`/a/b-c` and `/a/b/c` fold to one name) from handing out another project's
+/// transcript.
+fn session_file_in_dir(directory: &Path, workspace: &Path, session_id: &str) -> Option<PathBuf> {
+    if session_id.is_empty()
+        || session_id.contains('/')
+        || session_id.contains('\\')
+        || session_id.contains("..")
+        || session_id.contains('\0')
+    {
+        return None;
+    }
+    // Pi may prefix the JSONL filename with a timestamp, so the header is the
+    // stable identity, not the filename stem.
+    std::fs::read_dir(directory)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find_map(|path| {
+            (path.extension().and_then(|extension| extension.to_str()) == Some("jsonl"))
+                .then(|| path.canonicalize().ok())
+                .flatten()
+                .filter(|resolved| resolved.strip_prefix(directory).is_ok() && resolved.is_file())
+                .filter(|resolved| {
+                    parse_session_header(resolved).is_some_and(|header| {
+                        header.id == session_id
+                            && session_header_matches_workspace(&header, workspace)
+                    })
+                })
+        })
+}
+
+/// Safety caps for the discovery scan. They exist so a pathological session
+/// root cannot stall the host; reaching one reports "incomplete", it does not
+/// silently produce a short answer.
+const DISCOVERY_DIR_CAP: usize = 4096;
+const DISCOVERY_FILE_CAP: usize = 20000;
+
+/// Outcome of one complete discovery pass.
+#[derive(Debug, Clone, Default)]
+pub struct SessionDirDiscovery {
+    /// Verified directories, in root order.
+    pub dir_names: Vec<String>,
+    pub scanned_dirs: usize,
+    pub scanned_files: usize,
+    /// False when the root, a directory or a file could not be read, or a cap
+    /// was hit: the answer may be incomplete and must be presented as such.
+    pub complete: bool,
+}
+
+impl SessionDirDiscovery {
+    fn incomplete() -> Self {
+        Self {
+            dir_names: Vec::new(),
+            scanned_dirs: 0,
+            scanned_files: 0,
+            complete: false,
+        }
+    }
+}
+
+/// Every file in `directory` decides the attribution: `Some(true)` when one
+/// header names this workspace, `Some(false)` only when EVERY `.jsonl` was read
+/// and none did, `None` when the answer could not be completed (unreadable
+/// directory/entry, cap hit). A first-N sample is never used: it would silently
+/// miss a project's own file that sorts behind another project's files in a
+/// colliding directory (Dr. Lin 2026-12-02).
+fn directory_holds_workspace_sessions(
+    directory: &Path,
+    workspace: &Path,
+    outcome: &mut SessionDirDiscovery,
+) -> Option<bool> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        // The directory itself vanished between readdir and use: it holds
+        // nothing, which is a proven "not ours".
+        Err(error) if entry_error_is_race(&error) => return Some(false),
+        Err(_) => return None,
+    };
+    let mut ours = false;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if entry_error_is_race(&error) => continue,
+            // Never swallow a readdir error: it means this directory's answer
+            // is unproven, so the scan is incomplete.
+            Err(_) => return None,
+        };
+        let path = entry.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
+            continue;
+        }
+        if outcome.scanned_files >= DISCOVERY_FILE_CAP {
+            outcome.complete = false;
+            return None;
+        }
+        // A `.jsonl` that is a symlink out of the directory is not Pi history
+        // we may read: skip it (the header check would reject it anyway).
+        match path.canonicalize() {
+            Ok(resolved) => {
+                if resolved.strip_prefix(directory).is_err() {
+                    continue;
+                }
+            }
+            Err(error) if entry_error_is_race(&error) => continue,
+            Err(_) => return None,
+        }
+        outcome.scanned_files += 1;
+        match probe_session_header(&path) {
+            HeaderProbe::Found { cwd, .. } => {
+                // A recorded cwd that no longer resolves belongs to a path that
+                // is gone, not to this workspace.
+                if cwd.canonicalize().ok().as_deref() == Some(workspace) {
+                    ours = true;
+                }
+            }
+            HeaderProbe::Vanished => {}
+            HeaderProbe::Unreadable => return None,
+        }
+    }
+    Some(ours)
+}
+
+/// First JSONL line only — deliberately not `parse_session_header`, which
+/// streams a whole session to build its summary.
+/// What a scan learned about one file. The difference between `Vanished` and
+/// `Unreadable` is the difference between a race and a failed scan.
+#[derive(Debug)]
+enum HeaderProbe {
+    Found {
+        id: String,
+        cwd: PathBuf,
+    },
+    /// The file is gone (ENOENT): a concurrent delete, not hidden history.
+    Vanished,
+    /// Permission, I/O or a malformed first line: the answer is unproven.
+    Unreadable,
+}
+
+/// A readdir/open failure that only means "this entry no longer exists" is a
+/// race and may be skipped; every other error means the scan could not finish
+/// and MUST be reported (Dr. Lin 2026-12-02).
+fn entry_error_is_race(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+}
+
+fn probe_session_header(path: &Path) -> HeaderProbe {
+    use std::io::BufRead;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if entry_error_is_race(&error) => return HeaderProbe::Vanished,
+        Err(_) => return HeaderProbe::Unreadable,
+    };
+    let mut line = String::new();
+    if std::io::BufReader::new(file).read_line(&mut line).is_err() {
+        return HeaderProbe::Unreadable;
+    }
+    let Ok(entry) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+        return HeaderProbe::Unreadable;
+    };
+    if entry.get("type").and_then(serde_json::Value::as_str) != Some("session") {
+        return HeaderProbe::Unreadable;
+    }
+    let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) else {
+        return HeaderProbe::Unreadable;
+    };
+    let Some(cwd) = entry.get("cwd").and_then(serde_json::Value::as_str) else {
+        return HeaderProbe::Unreadable;
+    };
+    if id.is_empty() {
+        return HeaderProbe::Unreadable;
+    }
+    HeaderProbe::Found {
+        id: id.to_string(),
+        cwd: PathBuf::from(cwd),
+    }
 }
 
 fn session_header_matches_workspace(header: &SessionHeader, workspace: &Path) -> bool {
@@ -2612,6 +3188,29 @@ fn safe_join(root: &Path, relative_path: &str) -> Result<PathBuf, HostDataError>
 
 #[cfg(test)]
 mod tests {
+    /// Legacy tuple view of the owned-directory read, for the pre-existing
+    /// assertions. New tests use the struct directly.
+    fn bucket_parts(
+        data: &HostDataPlane,
+        workspace_id: &str,
+        count_only: bool,
+    ) -> (
+        Option<String>,
+        Vec<serde_json::Value>,
+        Option<usize>,
+        Option<usize>,
+    ) {
+        let bucket = data
+            .read_workspace_session_bucket(workspace_id, count_only)
+            .expect("owned-directory read");
+        (
+            bucket.dir_name,
+            bucket.sessions,
+            bucket.session_count,
+            bucket.hidden_subagent_count,
+        )
+    }
+
     use super::{
         classify_mention_body_for_platform, should_project_sidebar_file, FileKind, HostDataError,
         HostDataPlane, SidebarFileClassification, SESSION_MESSAGES_BYTES_BUDGET,
@@ -3485,14 +4084,15 @@ mod tests {
             session_fixture("standalone-child", &cwd, None, "need refactor") + &subagent_marker(),
         );
 
-        let (_, cold_sessions, cold_count, cold_hidden) =
-            data.read_workspace_session_bucket(&workspace_id, true);
+        let (_, cold_sessions, cold_count, cold_hidden) = bucket_parts(&data, &workspace_id, true);
         assert!(cold_sessions.is_empty());
-        assert_eq!(cold_count, Some(6));
+        // 5, not 6: the sixth JSONL in this directory belongs to
+        // `other-workspace` and the count now verifies each header cwd instead
+        // of trusting the directory entry list (Dr. Lin 2026-12-02).
+        assert_eq!(cold_count, Some(5));
         assert_eq!(cold_hidden, None);
 
-        let (_, sessions, visible_count, hidden_count) =
-            data.read_workspace_session_bucket(&workspace_id, false);
+        let (_, sessions, visible_count, hidden_count) = bucket_parts(&data, &workspace_id, false);
         let mut ids = sessions
             .iter()
             .map(|row| row["id"].as_str().unwrap())
@@ -3517,12 +4117,12 @@ mod tests {
         assert_eq!(lineage_child["parentSession"], "/sessions/parent.jsonl");
 
         let (_, cached_sessions, cached_count, cached_hidden) =
-            data.read_workspace_session_bucket(&workspace_id, true);
+            bucket_parts(&data, &workspace_id, true);
         assert!(cached_sessions.is_empty());
-        // Count-only reads always return the raw .jsonl entry count, warm or
-        // cold: no session-count cache, no visibility classification
-        // (ARCHITECTURE.md, sidebar session discovery).
-        assert_eq!(cached_count, Some(6));
+        // Count mode verifies each header cwd (Dr. Lin 2026-12-02): the sixth
+        // JSONL here belongs to `other-workspace`, so 5 is the honest count.
+        // There is still no session-count cache.
+        assert_eq!(cached_count, Some(5));
         assert_eq!(cached_hidden, None);
 
         let search_results = data.search_sessions(&workspace_id, "refactor").unwrap();
@@ -3568,8 +4168,7 @@ mod tests {
             session_fixture("grown", &workspace.to_string_lossy(), None, "main"),
         );
 
-        let (_, _, first_count, first_hidden) =
-            data.read_workspace_session_bucket(&workspace_id, false);
+        let (_, _, first_count, first_hidden) = bucket_parts(&data, &workspace_id, false);
         assert_eq!(first_count, Some(1));
         assert_eq!(first_hidden, Some(0));
         fs::OpenOptions::new()
@@ -3579,8 +4178,7 @@ mod tests {
             .write_all(format!("{}\n", subagent_marker()).as_bytes())
             .unwrap();
 
-        let (_, sessions, second_count, second_hidden) =
-            data.read_workspace_session_bucket(&workspace_id, false);
+        let (_, sessions, second_count, second_hidden) = bucket_parts(&data, &workspace_id, false);
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0]["id"], "grown");
         assert_eq!(second_count, Some(1));
@@ -3670,7 +4268,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            data.read_workspace_session_bucket(&workspace_id, true),
+            bucket_parts(&data, &workspace_id, true),
             (Some(bucket_name.clone()), Vec::new(), Some(0), Some(0)),
         );
 
@@ -3684,8 +4282,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let (dir_name, sessions, count, hidden_count) =
-            data.read_workspace_session_bucket(&workspace_id, false);
+        let (dir_name, sessions, count, hidden_count) = bucket_parts(&data, &workspace_id, false);
         assert_eq!(dir_name, Some(bucket_name));
         assert_eq!(count, Some(1));
         assert_eq!(hidden_count, Some(0));
@@ -3963,7 +4560,7 @@ mod tests {
 
         for count_only in [true, false] {
             let (dir_name, sessions, session_count, hidden_subagent_count) =
-                data.read_workspace_session_bucket(&row.workspace_id, count_only);
+                bucket_parts(&data, &row.workspace_id, count_only);
             assert_eq!(dir_name, None);
             assert!(sessions.is_empty());
             assert_eq!(
@@ -3971,6 +4568,691 @@ mod tests {
                 "an unrecorded bucket must read as unknown, not zero (count_only={count_only})"
             );
             assert_eq!(hidden_subagent_count, None);
+        }
+    }
+
+    /// A registry row plus a hermetic session root, with NO recorded bucket —
+    /// the state a project is in the moment the user adds it.
+    struct DetectionFixture {
+        _db: Arc<Mutex<MetadataStore>>,
+        workspace_id: String,
+        workspace: std::path::PathBuf,
+        sessions: std::path::PathBuf,
+        data: HostDataPlane,
+    }
+
+    fn detection_fixture(temp: &Path) -> DetectionFixture {
+        let workspace = temp.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let sessions = temp.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let db = temp.join("metadata.sqlite3");
+        let metadata = Arc::new(Mutex::new(MetadataStore::open(&db).unwrap()));
+        let (row, _) = metadata.lock().unwrap().add_workspace(&workspace).unwrap();
+        let data = HostDataPlane::new(metadata.clone()).with_session_root(sessions.clone());
+        DetectionFixture {
+            _db: metadata,
+            workspace_id: row.workspace_id,
+            workspace,
+            sessions,
+            data,
+        }
+    }
+
+    /// One Pi-written session file: header (the identity Pi encodes) plus a
+    /// user message so the sidebar classification keeps it.
+    fn write_history_session(bucket: &Path, id: &str, cwd: &Path) {
+        let cwd = serde_json::to_string(&cwd.to_string_lossy()).unwrap();
+        fs::write(
+            bucket.join(format!("2026-01-01T00-00-00-000Z_{id}.jsonl")),
+            format!(
+                "{{\"type\":\"session\",\"id\":\"{id}\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":{cwd}}}\n\
+                 {{\"type\":\"message\",\"id\":\"m-{id}\",\"parentId\":null,\"message\":{{\"role\":\"user\",\"content\":\"hello\"}}}}\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    /// A project whose history is split across two directories (Pi encodes a
+    /// lexical cwd, so `/tmp/x` and `/private/tmp/x` are two): every owned
+    /// directory is searched, and the by-path form accepts the alias one.
+    #[test]
+    fn a_second_owned_directory_is_searchable_and_openable() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = detection_fixture(temp.path());
+        let primary = fixture.sessions.join("--primary--");
+        let alias = fixture.sessions.join("--alias--");
+        fs::create_dir_all(&primary).unwrap();
+        fs::create_dir_all(&alias).unwrap();
+        write_history_session(&primary, "sess-primary", &fixture.workspace);
+        write_history_session(&alias, "sess-alias", &fixture.workspace);
+        let metadata = fixture._db.clone();
+        metadata
+            .lock()
+            .unwrap()
+            .set_workspace_session_bucket_from_pi(&fixture.workspace_id, "--primary--")
+            .unwrap();
+        metadata
+            .lock()
+            .unwrap()
+            .add_workspace_session_dir(&fixture.workspace_id, "--alias--")
+            .unwrap();
+
+        assert_eq!(
+            fixture
+                .data
+                .session_dirs_for_workspace(&fixture.workspace_id),
+            vec![
+                primary.canonicalize().unwrap(),
+                alias.canonicalize().unwrap()
+            ]
+        );
+        let alias_file = alias.join("2026-01-01T00-00-00-000Z_sess-alias.jsonl");
+        assert_eq!(
+            fixture
+                .data
+                .session_file_path(&fixture.workspace_id, "sess-alias"),
+            Some(alias_file.canonicalize().unwrap())
+        );
+        assert_eq!(
+            fixture.data.session_file_path_by_path(
+                &fixture.workspace_id,
+                "sess-alias",
+                &alias_file.to_string_lossy(),
+            ),
+            Some(alias_file.canonicalize().unwrap())
+        );
+    }
+
+    /// Two files claiming one session id are a conflict: no silent pick, and
+    /// the transcript read says so instead of serving an arbitrary one.
+    #[test]
+    fn a_duplicate_session_id_is_a_conflict_not_a_guess() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = detection_fixture(temp.path());
+        let first = fixture.sessions.join("--first--");
+        let second = fixture.sessions.join("--second--");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        write_history_session(&first, "sess-dup", &fixture.workspace);
+        write_history_session(&second, "sess-dup", &fixture.workspace);
+        let metadata = fixture._db.clone();
+        metadata
+            .lock()
+            .unwrap()
+            .set_workspace_session_bucket_from_pi(&fixture.workspace_id, "--first--")
+            .unwrap();
+        metadata
+            .lock()
+            .unwrap()
+            .add_workspace_session_dir(&fixture.workspace_id, "--second--")
+            .unwrap();
+
+        assert_eq!(
+            fixture
+                .data
+                .session_file_lookup(&fixture.workspace_id, "sess-dup"),
+            Err(super::SessionLookupError::Duplicate)
+        );
+        assert_eq!(
+            fixture
+                .data
+                .session_file_path(&fixture.workspace_id, "sess-dup"),
+            None
+        );
+        let error = fixture
+            .data
+            .read_session_messages(&fixture.workspace_id, "sess-dup", None)
+            .expect_err("a duplicate id must not serve a transcript");
+        assert!(
+            format!("{error:?}").contains("more than one history directory"),
+            "explicit conflict expected, got {error:?}"
+        );
+    }
+
+    /// A colliding directory can hold another project's session; the by-id
+    /// path must verify the header cwd before handing out a transcript.
+    #[test]
+    fn a_foreign_session_in_a_shared_directory_is_not_readable() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = detection_fixture(temp.path());
+        let other = temp.path().join("other");
+        fs::create_dir_all(&other).unwrap();
+        let other = other.canonicalize().unwrap();
+        let shared = fixture.sessions.join("--shared--");
+        fs::create_dir_all(&shared).unwrap();
+        write_history_session(&shared, "sess-foreign", &other);
+        fixture
+            .data
+            .record_pi_session_bucket(
+                &fixture.workspace_id,
+                "/home/user/.pi/agent/sessions/--shared--/x.jsonl",
+            )
+            .unwrap();
+
+        assert_eq!(
+            fixture
+                .data
+                .session_file_lookup(&fixture.workspace_id, "sess-foreign"),
+            Err(super::SessionLookupError::NotFound)
+        );
+        assert_eq!(
+            fixture.data.session_file_path_by_path(
+                &fixture.workspace_id,
+                "sess-foreign",
+                &shared
+                    .join("2026-01-01T00-00-00-000Z_sess-foreign.jsonl")
+                    .to_string_lossy(),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn encode_session_dir_name_matches_pis_own_formula() {
+        assert_eq!(
+            super::encode_session_dir_name(Path::new("/Users/lin/work/pi-code")),
+            "--Users-lin-work-pi-code--"
+        );
+        assert_eq!(
+            super::encode_session_dir_name(Path::new("/tmp/scratch:1")),
+            "--tmp-scratch-1--"
+        );
+        // Windows spelling as Pi's Node process sees it (`process.cwd()` has
+        // no `\\?\` verbatim prefix).
+        assert_eq!(
+            super::encode_session_dir_name(Path::new(r"C:\Users\lin\app")),
+            "--C--Users-lin-app--"
+        );
+    }
+
+    /// The field bug: a project added with existing Pi history must LIST and
+    /// OPEN that history without a probe runtime, so the directory Pi already
+    /// wrote is registered at add time.
+    #[test]
+    fn discovery_records_the_existing_pi_directory_so_its_history_opens() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = detection_fixture(temp.path());
+        let bucket_name = super::encode_session_dir_name(&fixture.workspace);
+        let bucket = fixture.sessions.join(&bucket_name);
+        fs::create_dir_all(&bucket).unwrap();
+        write_history_session(&bucket, "sess-1", &fixture.workspace);
+
+        let discovery = fixture
+            .data
+            .discover_workspace_session_dirs(&fixture.workspace_id)
+            .unwrap();
+        assert!(discovery.complete);
+        assert_eq!(discovery.dir_names, vec![bucket_name.clone()]);
+
+        // The read path now lists the history (sidebar counts + Open dialog).
+        let (dir_name, listed, count, _) =
+            bucket_parts(&fixture.data, &fixture.workspace_id, false);
+        assert_eq!(dir_name.as_deref(), Some(bucket_name.as_str()));
+        assert_eq!(count, Some(1));
+        assert_eq!(listed[0]["id"], "sess-1");
+
+        // ...and the transcript/open path resolves inside the recorded directory.
+        let session_file = bucket.join("2026-01-01T00-00-00-000Z_sess-1.jsonl");
+        let canonical_session = session_file.canonicalize().unwrap();
+        assert_eq!(
+            fixture
+                .data
+                .session_file_path(&fixture.workspace_id, "sess-1"),
+            Some(canonical_session.clone())
+        );
+        assert_eq!(
+            fixture.data.session_file_path_by_path(
+                &fixture.workspace_id,
+                "sess-1",
+                &session_file.to_string_lossy(),
+            ),
+            Some(canonical_session)
+        );
+
+        // A second pass is idempotent.
+        let again = fixture
+            .data
+            .discover_workspace_session_dirs(&fixture.workspace_id)
+            .unwrap();
+        assert_eq!(again.dir_names, vec![bucket_name]);
+    }
+
+    /// A COMPLETED scan that finds nothing is proof of "no history": the
+    /// canonical name is recorded and the project reads as 0 sessions. Unknown
+    /// is reserved for a scan that could not finish (see the unreadable test).
+    #[test]
+    fn a_completed_scan_without_history_reports_zero_not_unknown() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = detection_fixture(temp.path());
+        let discovery = fixture
+            .data
+            .discover_workspace_session_dirs(&fixture.workspace_id)
+            .unwrap();
+        assert!(discovery.complete);
+        assert!(discovery.dir_names.is_empty());
+        let (dir_name, listed, count, hidden) =
+            bucket_parts(&fixture.data, &fixture.workspace_id, false);
+        assert_eq!(
+            dir_name,
+            Some(super::encode_session_dir_name(&fixture.workspace))
+        );
+        assert!(listed.is_empty());
+        assert_eq!(count, Some(0), "proven empty history, not unknown");
+        assert_eq!(hidden, Some(0));
+    }
+
+    /// An unreadable session file proves nothing: the scan reports incomplete
+    /// and records NOTHING (the UI must warn instead of showing "no history").
+    #[test]
+    fn an_unreadable_file_makes_discovery_incomplete_and_records_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = detection_fixture(temp.path());
+        let bucket = fixture
+            .sessions
+            .join(super::encode_session_dir_name(&fixture.workspace));
+        fs::create_dir_all(&bucket).unwrap();
+        let broken = bucket.join("broken.jsonl");
+        fs::write(&broken, "not json\n").unwrap();
+        let discovery = fixture
+            .data
+            .discover_workspace_session_dirs(&fixture.workspace_id)
+            .unwrap();
+        assert!(!discovery.complete, "a header-less file proves nothing");
+        assert_eq!(
+            fixture
+                .data
+                .session_dir_names_for_workspace(&fixture.workspace_id),
+            Vec::<String>::new(),
+            "an incomplete scan must not claim any history state"
+        );
+        let (dir_name, _, count, _) = bucket_parts(&fixture.data, &fixture.workspace_id, false);
+        assert_eq!(dir_name, None);
+        assert_eq!(count, None);
+    }
+
+    /// A brand-new install has NO session root at all. That is "no history",
+    /// not "the scan failed": a missing engine directory must never turn into
+    /// an incomplete-result warning (Dr. Lin 2026-12-02 acceptance finding).
+    #[test]
+    fn a_missing_session_root_is_completed_empty_history_not_incomplete() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = detection_fixture(temp.path());
+        // A root that was never created: the fresh-install state.
+        let missing_root = temp.path().join("never-created-sessions");
+        assert!(!missing_root.exists());
+        let data = fixture.data.clone().with_session_root(missing_root);
+        let discovery = data
+            .discover_workspace_session_dirs(&fixture.workspace_id)
+            .unwrap();
+        assert!(
+            discovery.complete,
+            "a missing engine root is empty, not unreadable"
+        );
+        assert!(discovery.dir_names.is_empty());
+        // ...and the project reads as a proven 0, not as "not registered yet".
+        assert_eq!(bucket_parts(&data, &fixture.workspace_id, false).2, Some(0));
+    }
+
+    /// Permission/I-O failure on the root is NOT absence: nothing is recorded
+    /// and the caller must report an incomplete result.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_session_root_is_incomplete_and_records_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = detection_fixture(temp.path());
+        let bucket = fixture
+            .sessions
+            .join(super::encode_session_dir_name(&fixture.workspace));
+        fs::create_dir_all(&bucket).unwrap();
+        write_history_session(&bucket, "sess-1", &fixture.workspace);
+        fs::set_permissions(&fixture.sessions, fs::Permissions::from_mode(0o000)).unwrap();
+        let discovery = fixture
+            .data
+            .discover_workspace_session_dirs(&fixture.workspace_id)
+            .unwrap();
+        fs::set_permissions(&fixture.sessions, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!discovery.complete, "unreadable root must be incomplete");
+        assert!(discovery.dir_names.is_empty());
+        assert_eq!(
+            fixture
+                .data
+                .session_dir_names_for_workspace(&fixture.workspace_id),
+            Vec::<String>::new()
+        );
+    }
+
+    /// A directory that vanishes between readdir and use is a race, not hidden
+    /// history: it must not downgrade the whole scan to incomplete.
+    #[cfg(unix)]
+    #[test]
+    fn a_vanished_entry_during_the_scan_is_skipped_not_incomplete() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = detection_fixture(temp.path());
+        let bucket_name = super::encode_session_dir_name(&fixture.workspace);
+        let bucket = fixture.sessions.join(&bucket_name);
+        fs::create_dir_all(&bucket).unwrap();
+        write_history_session(&bucket, "sess-1", &fixture.workspace);
+        // A dangling symlink is exactly what a concurrent delete leaves behind.
+        std::os::unix::fs::symlink(
+            bucket.join("deleted-target.jsonl"),
+            bucket.join("gone.jsonl"),
+        )
+        .unwrap();
+        let discovery = fixture
+            .data
+            .discover_workspace_session_dirs(&fixture.workspace_id)
+            .unwrap();
+        assert!(
+            discovery.complete,
+            "a vanished entry is a race, not a failure"
+        );
+        assert_eq!(discovery.dir_names, vec![bucket_name]);
+    }
+
+    /// A per-entry readdir error is NOT silently dropped: it makes the result
+    /// incomplete.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_subdirectory_is_incomplete() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = detection_fixture(temp.path());
+        let locked = fixture.sessions.join("--locked--");
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let discovery = fixture
+            .data
+            .discover_workspace_session_dirs(&fixture.workspace_id)
+            .unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !discovery.complete,
+            "an unreadable directory proves nothing"
+        );
+        assert!(discovery.dir_names.is_empty());
+    }
+
+    /// Count mode must skip a vanished file (race) but never present an
+    /// unreadable one as a proven count.
+    #[cfg(unix)]
+    #[test]
+    fn count_mode_separates_vanished_files_from_unreadable_ones() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = detection_fixture(temp.path());
+        let bucket_name = super::encode_session_dir_name(&fixture.workspace);
+        let bucket = fixture.sessions.join(&bucket_name);
+        fs::create_dir_all(&bucket).unwrap();
+        write_history_session(&bucket, "sess-1", &fixture.workspace);
+        fixture
+            .data
+            .record_pi_session_bucket(
+                &fixture.workspace_id,
+                &format!("/x/.pi/agent/sessions/{bucket_name}/s.jsonl"),
+            )
+            .unwrap();
+        std::os::unix::fs::symlink(bucket.join("gone-target.jsonl"), bucket.join("gone.jsonl"))
+            .unwrap();
+        let vanished = bucket_parts(&fixture.data, &fixture.workspace_id, true);
+        assert_eq!(vanished.2, Some(1), "the vanished entry is not counted");
+
+        let locked = bucket.join("locked.jsonl");
+        write_history_session(&bucket, "sess-2", &fixture.workspace);
+        fs::rename(
+            bucket.join("2026-01-01T00-00-00-000Z_sess-2.jsonl"),
+            &locked,
+        )
+        .unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = bucket_parts(&fixture.data, &fixture.workspace_id, true);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            unreadable.2, None,
+            "an unreadable file means the count is unknown, never a number"
+        );
+    }
+
+    /// A `.jsonl` symlink pointing outside the owned directory is not our
+    /// history: it must not be listed or counted.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_session_file_escaping_the_directory_is_never_listed() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = detection_fixture(temp.path());
+        let bucket_name = super::encode_session_dir_name(&fixture.workspace);
+        let bucket = fixture.sessions.join(&bucket_name);
+        fs::create_dir_all(&bucket).unwrap();
+        write_history_session(&bucket, "sess-1", &fixture.workspace);
+        let outside = temp.path().join("outside.jsonl");
+        write_history_session(temp.path(), "escaping", &fixture.workspace);
+        fs::rename(
+            temp.path().join("2026-01-01T00-00-00-000Z_escaping.jsonl"),
+            &outside,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, bucket.join("escape.jsonl")).unwrap();
+        fixture
+            .data
+            .record_pi_session_bucket(
+                &fixture.workspace_id,
+                &format!("/x/.pi/agent/sessions/{bucket_name}/s.jsonl"),
+            )
+            .unwrap();
+        let (_, listed, count, _) = bucket_parts(&fixture.data, &fixture.workspace_id, false);
+        assert_eq!(listed.len(), 1, "only the real file is listed: {listed:?}");
+        assert_eq!(count, Some(1));
+        assert_eq!(
+            bucket_parts(&fixture.data, &fixture.workspace_id, true).2,
+            Some(1),
+            "the escaping symlink is not counted"
+        );
+        assert_eq!(
+            fixture
+                .data
+                .session_file_path(&fixture.workspace_id, "escaping"),
+            None
+        );
+    }
+
+    /// An empty Pi directory holds no sessions of ours: a completed scan says 0.
+    #[test]
+    fn an_empty_pi_directory_reads_as_zero_sessions() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = detection_fixture(temp.path());
+        let bucket_name = super::encode_session_dir_name(&fixture.workspace);
+        fs::create_dir_all(fixture.sessions.join(&bucket_name)).unwrap();
+        let discovery = fixture
+            .data
+            .discover_workspace_session_dirs(&fixture.workspace_id)
+            .unwrap();
+        assert!(discovery.complete);
+        assert!(discovery.dir_names.is_empty());
+        assert_eq!(
+            bucket_parts(&fixture.data, &fixture.workspace_id, false).2,
+            Some(0)
+        );
+    }
+
+    /// Encoding is lossy (`/a/b-c` and `/a/b/c` fold to one name): a directory
+    /// holding only ANOTHER project's sessions is not claimed for this one, and
+    /// this project's listing stays empty.
+    #[test]
+    fn a_directory_holding_another_projects_sessions_is_not_claimed() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = detection_fixture(temp.path());
+        let other = temp.path().join("other");
+        fs::create_dir_all(&other).unwrap();
+        let other = other.canonicalize().unwrap();
+        let bucket = fixture
+            .sessions
+            .join(super::encode_session_dir_name(&fixture.workspace));
+        fs::create_dir_all(&bucket).unwrap();
+        write_history_session(&bucket, "foreign", &other);
+
+        let discovery = fixture
+            .data
+            .discover_workspace_session_dirs(&fixture.workspace_id)
+            .unwrap();
+        assert!(discovery.complete);
+        assert!(discovery.dir_names.is_empty(), "foreign dir is not ours");
+        let (_, listed, count, _) = bucket_parts(&fixture.data, &fixture.workspace_id, false);
+        assert!(listed.is_empty());
+        assert_eq!(count, Some(0));
+    }
+
+    /// Pi's own report wins for the primary column; discovery only appends.
+    #[test]
+    fn discovery_never_overrides_the_bucket_pi_reported() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = detection_fixture(temp.path());
+        let bucket_name = super::encode_session_dir_name(&fixture.workspace);
+        let bucket = fixture.sessions.join(&bucket_name);
+        fs::create_dir_all(&bucket).unwrap();
+        write_history_session(&bucket, "sess-1", &fixture.workspace);
+        fixture
+            .data
+            .record_pi_session_bucket(
+                &fixture.workspace_id,
+                "/home/user/.pi/agent/sessions/--pi-returned-bucket--/chat.jsonl",
+            )
+            .unwrap();
+        fixture
+            .data
+            .discover_workspace_session_dirs(&fixture.workspace_id)
+            .unwrap();
+        assert_eq!(
+            fixture
+                .data
+                .session_bucket_for_workspace(&fixture.workspace_id)
+                .and_then(|path| path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())),
+            Some("--pi-returned-bucket--".to_string()),
+            "the primary column keeps Pi's report"
+        );
+        // ...and the discovered alias directory is still appended for reading.
+        assert_eq!(
+            fixture
+                .data
+                .session_dir_names_for_workspace(&fixture.workspace_id),
+            vec!["--pi-returned-bucket--".to_string(), bucket_name]
+        );
+    }
+
+    /// A bucket name inside the root can still be a symlink out of it.
+    #[test]
+    fn a_symlinked_directory_never_enters_the_owned_set() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = detection_fixture(temp.path());
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        write_history_session(&outside, "sess-1", &fixture.workspace);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            &outside,
+            fixture
+                .sessions
+                .join(super::encode_session_dir_name(&fixture.workspace)),
+        )
+        .unwrap();
+        let discovery = fixture
+            .data
+            .discover_workspace_session_dirs(&fixture.workspace_id)
+            .unwrap();
+        assert!(
+            discovery.dir_names.is_empty(),
+            "no directory outside the root"
+        );
+        assert_eq!(
+            fixture
+                .data
+                .session_dirs_for_workspace(&fixture.workspace_id),
+            Vec::<std::path::PathBuf>::new()
+        );
+        assert_eq!(
+            fixture
+                .data
+                .session_file_path(&fixture.workspace_id, "sess-1"),
+            None,
+            "a symlinked directory must not serve a transcript"
+        );
+    }
+
+    /// macOS aliases: a terminal Pi started in `/tmp/x` writes `--tmp-x--`
+    /// while the registry holds `/private/tmp/x`. The HEADER decides, so the
+    /// alias directory is found even though its name cannot be derived.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_alias_spelling_directory_is_discovered() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = detection_fixture(temp.path());
+        let Ok(alias) = fixture
+            .workspace
+            .strip_prefix("/private")
+            .map(|rest| std::path::Path::new("/").join(rest))
+        else {
+            panic!("tempdirs are canonical /private paths on macOS");
+        };
+        assert_eq!(alias.canonicalize().unwrap(), fixture.workspace);
+        let bucket_name = super::encode_session_dir_name(&alias);
+        assert_ne!(
+            bucket_name,
+            super::encode_session_dir_name(&fixture.workspace),
+            "the alias must be a DIFFERENT directory name"
+        );
+        let bucket = fixture.sessions.join(&bucket_name);
+        fs::create_dir_all(&bucket).unwrap();
+        write_history_session(&bucket, "sess-alias", &alias);
+        let discovery = fixture
+            .data
+            .discover_workspace_session_dirs(&fixture.workspace_id)
+            .unwrap();
+        assert!(discovery.complete);
+        assert_eq!(discovery.dir_names, vec![bucket_name]);
+    }
+
+    /// Two verified directories are BOTH recorded and merged: no guessing, no
+    /// half-visible history.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn two_historical_directories_are_both_recorded_and_merged() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = detection_fixture(temp.path());
+        let alias = fixture
+            .workspace
+            .strip_prefix("/private")
+            .map(|rest| std::path::Path::new("/").join(rest))
+            .unwrap();
+        for (spelling, id) in [
+            (&fixture.workspace, "sess-canonical"),
+            (&alias, "sess-alias"),
+        ] {
+            let bucket = fixture
+                .sessions
+                .join(super::encode_session_dir_name(spelling));
+            fs::create_dir_all(&bucket).unwrap();
+            write_history_session(&bucket, id, spelling);
+        }
+        let discovery = fixture
+            .data
+            .discover_workspace_session_dirs(&fixture.workspace_id)
+            .unwrap();
+        assert!(discovery.complete);
+        assert_eq!(discovery.dir_names.len(), 2);
+        let (_, listed, count, _) = bucket_parts(&fixture.data, &fixture.workspace_id, false);
+        assert_eq!(count, Some(2));
+        assert_eq!(listed.len(), 2);
+        for id in ["sess-canonical", "sess-alias"] {
+            assert!(
+                fixture
+                    .data
+                    .session_file_path(&fixture.workspace_id, id)
+                    .is_some(),
+                "{id} must open from its own directory"
+            );
         }
     }
 
@@ -4139,8 +5421,7 @@ mod tests {
         let (data, workspace_id) = test_data(&workspace);
         let data = data.with_session_root(temp.join("sessions"));
 
-        let (bucket_name, bucket_sessions, _, _) =
-            data.read_workspace_session_bucket(&workspace_id, false);
+        let (bucket_name, bucket_sessions, _, _) = bucket_parts(&data, &workspace_id, false);
         assert_eq!(
             bucket_sessions
                 .first()

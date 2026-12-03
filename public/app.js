@@ -107,7 +107,9 @@ import { createScrollOwner } from "./session/scroll-ownership.js";
 import { SessionUiStateStore } from "./session-ui-state.js";
 import { setupChatInterfaceModeSelect } from "./settings/chat-interface-mode-select.js";
 import { ConfigGateway, consumeConfigResponseFrame } from "./settings/config-gateway.js";
+import { createConfigPlaneRouter } from "./settings/config-plane-router.js";
 import { createConfigReadiness } from "./settings/config-readiness.js";
+import { setupConfigRuntime } from "./settings/config-runtime.js";
 import { setupDaemonSection, tauriDaemonTransport } from "./settings/daemon-section.js";
 import { setupEnvironmentPage } from "./settings/environment-page.js";
 import { setupExtensionsTabShell } from "./settings/extensions-tab-shell.js";
@@ -159,7 +161,7 @@ import {
   localStorageTabBackend,
   preferenceTabBackend,
 } from "./tabs/session-tab-store.js";
-import { activationReached, tabStatuses, trustedSessionList } from "./tabs/session-tabs.js";
+import { activationReached, tabStatuses } from "./tabs/session-tabs.js";
 import { createSessionTaskAnalysis } from "./task-debugger/session-task-analysis.js";
 import { buildTurnsFromEntries } from "./task-debugger/turn-history.js";
 import { createTurnTraceRecorder } from "./task-debugger/turn-trace.js";
@@ -649,6 +651,35 @@ const oauthGateway = createOauthGateway({
   runtime: settingsRuntime,
   getTarget: getSettingsRuntimeTarget,
 });
+// Settings config plane: models, MCP (global layer), package skills,
+// configuration and extension settings ride an on-demand sessionless runtime
+// (shared with Landing) instead of borrowing the chat runtime, so they work
+// with no session and never disturb a running turn. Project-layer data stays
+// marker-gated: only the live session runtime may read it (see the router).
+const settingsConfigRuntime = setupConfigRuntime({ transport, wsClient });
+const settingsConfigGateway = createConfigPlaneRouter({
+  sessionGateway: configGateway,
+  // Remote pages cannot spawn the sessionless runtime (native owner only).
+  globalGateway: remoteHost ? null : settingsConfigRuntime.configGateway,
+  hasSessionTarget: () => {
+    const target = getSettingsRuntimeTarget();
+    return Boolean(target?.workspaceId && target?.sessionId);
+  },
+});
+const settingsOauthGateway = remoteHost ? oauthGateway : settingsConfigRuntime.oauthGateway;
+// Release on Settings close must never stop a runtime another surface is
+// using, so the panel holds one lease keyed by its own open state.
+let settingsRuntimeLeased = false;
+function leaseSettingsRuntime() {
+  if (settingsRuntimeLeased) return;
+  settingsRuntimeLeased = true;
+  settingsConfigRuntime.retain();
+}
+function releaseSettingsRuntime() {
+  if (!settingsRuntimeLeased) return;
+  settingsRuntimeLeased = false;
+  settingsConfigRuntime.release();
+}
 // The settings usage tab renders in THIS document (no iframe): the dashboard
 // shares the main window's authenticated transport. It is imported
 // dynamically AFTER initI18n so the custom-element upgrade (whose shell
@@ -878,8 +909,8 @@ const sidebar = new SessionSidebar(
     // To re-enable, restore: onWorkspaceFocus: (project) => enterFocus(project),
     // A project closed from this or another window: this window leaves it for
     // landing instead of keeping a project the host no longer lists.
-    onProjectClosed: () => {
-      void leaveClosedTabsProject();
+    onProjectClosed: (workspace) => {
+      void leaveClosedTabsProject(workspace);
     },
     isCurrentWorkspace: (project) => project?.path === getCurrentWorkspacePath(),
     onSessionNotice: (message) => {
@@ -894,45 +925,7 @@ const sidebar = new SessionSidebar(
       if (filePath) void composerDraftStore.clearForSessionFile(filePath);
     },
     // Tabbed interface: entering a project restores its tab set in place.
-    onTabProjectEnter: (workspace) => {
-      if (!sessionTabsUi) return;
-      tabsProjectRegistryId = canonicalWorkspaceId(workspace) || tabsProjectRegistryId;
-      // Entering a project is async; Open (and anything else reading the current
-      // project) must wait for it, or a click during the switch queries the
-      // project we are leaving.
-      const entry = sessionTabsUi;
-      // Serialized, not fire-and-forget: entering B while A is still loading used
-      // to let A's late answer win and revert the project.
-      tabsProjectEntry = tabsProjectEntry
-        .catch(() => {})
-        .then(() =>
-          entry.enter({
-            workspaceId: canonicalWorkspaceId(workspace),
-            cwd: workspace.path,
-            // Entering a project restores its ACTIVE session (spec P8), not just
-            // the tab projection; the other tabs stay lazy.
-            startActive: true,
-            verifySessions: true,
-          }),
-        )
-        .then(async () => {
-          sessionTabsUi?.render();
-          // N5(c): an empty project has no active tab. Give the window a
-          // legitimate Registered binding for THAT project (bindOnly: no
-          // runtime, no placeholder session), then clear the foreground instead
-          // of leaving the previous project's runtime as the send target.
-          if (sessionTabs?.view().activeSessionId === null) {
-            await bindWorkspaceWithoutRuntime(workspace);
-            tabsEmptyState = true;
-            clearConversationRenderers();
-            renderWorkspaceWelcome();
-            updateUI();
-          }
-        })
-        .catch((error) => {
-          console.warn("[tabs] project entry failed:", error);
-        });
-    },
+    onTabProjectEnter: (workspace) => void enterTabsProject(workspace),
     isFocusActive: () => currentFocusProject !== null,
     getFocusWorkspacePath: () => currentFocusProject?.path || null,
     onFocusRefresh: () => refreshFocusView(),
@@ -2024,6 +2017,10 @@ wsClient.addEventListener("ownerBootstrap", async (event) => {
   if (!remoteHost && typeof event.detail?.workspaceGeneration === "number") {
     terminalClient.setWorkspaceGeneration(event.detail.workspaceGeneration);
     gitClient.setWorkspaceGeneration(event.detail.workspaceGeneration);
+    // A workspace transition sweeps ephemeral config runtimes host-side: drop
+    // the cached target so the next Settings request spawns a fresh one
+    // instead of addressing a swept instance.
+    settingsConfigRuntime.invalidate();
     // The generation is now known: (re)probe status unconditionally. Covers
     // both a panel-open click whose probe was swallowed pre-bootstrap and a
     // mirror sync that outran owner_bootstrap on a hidden panel.
@@ -5155,7 +5152,7 @@ async function listSlashCommandsViaRuntime() {
 // against the active workspace exactly as chat does. The bridge resolves
 // { ok, data }; rpcCommand callers expect the bare data payload.
 const bridgeData = (op, params) =>
-  configGateway.call(op, params).then((result) => {
+  settingsConfigGateway.call(op, params).then((result) => {
     if (!result?.ok) throw new Error(result?.error || `${op} failed`);
     return result.data ?? {};
   });
@@ -6916,6 +6913,9 @@ globalThis.__picotSessionView = {
 globalThis.__picotSidebar = {
   removeWorkspace: (workspace) => sidebar.removeFromList(workspace),
   addProjectViaPicker: () => sidebar.addProjectViaPicker(),
+  // The rows this window shows, in sidebar order, and the close-project path.
+  projects: () => sidebar.projects,
+  closeProject: (workspace) => sidebar.closeProject(workspace),
   // Whether a spawned-but-unpersisted session row is pending materialization.
   isProvisionalPending: () => Boolean(sidebar.provisionalSession),
   // Expand one workspace row and load its history (the picker/expand path).
@@ -8088,6 +8088,8 @@ wsClient.addEventListener("registryChanged", (event) => {
   // count). Rows, counts and fold state of every other project stay untouched.
   const closedId = detail.reason === "removed" ? String(detail.workspaceId || "") : "";
   if (closedId) {
+    // Before the row leaves: P7b's neighbour is decided by this order.
+    const order = sidebar.projects.map((item) => canonicalWorkspaceId(item));
     const row = sidebar.projects.find((item) => workspaceIdsMatch(item, closedId));
     if (row) sidebar.removeProjectRow(row);
     // This window's own project is gone: leaving is still the host registry's
@@ -8096,7 +8098,7 @@ wsClient.addEventListener("registryChanged", (event) => {
       tabsProjectRegistryId &&
       canonicalWorkspaceId({ registryId: closedId }) === tabsProjectRegistryId
     ) {
-      void leaveClosedTabsProject();
+      void leaveClosedTabsProject({ registryId: closedId }, order);
     }
     return;
   }
@@ -8246,12 +8248,138 @@ function navigateToLanding() {
 }
 
 /**
- * After a registry change, leave the project when the host no longer lists it.
- * The host answer is the authority: a failed list read leaves the window where
- * it is (an unreadable registry is not proof that the project was closed).
+ * Enter a project's tab surface: restore its set and start its active session
+ * (P8), or bind it empty when it has no open tab (P5). Serialized, because a
+ * project entered while another is still loading must not lose to the earlier
+ * one's late answer. Shared by the sidebar click and the P7b heir.
+ *
+ * Resolves whether the window really moved: a refused empty-project binding is
+ * reported, never painted as an entered project.
  */
-async function leaveClosedTabsProject() {
+function enterTabsProject(workspace, { restoreSource = true } = {}) {
+  if (!sessionTabsUi) return tabsProjectEntry;
+  const previous = tabsProjectRegistryId;
+  const targetId = canonicalWorkspaceId(workspace) || previous;
+  // Open (and anything else reading the current project) waits on this, or a
+  // click during the switch queries the project we are leaving.
+  const entry = sessionTabsUi;
+  const failEntry = async (error) => {
+    // §6.1: a failed switch keeps the source. Nothing new is claimed as current,
+    // and the window is not sent to the landing page — the source project still
+    // exists, so landing would be a lie about it.
+    reportSwitchFailure(workspace, error);
+    tabsProjectRegistryId = previous ?? null;
+    // With a source project, put its surface back. Without one (the project was
+    // closed) the caller owns the end state: it either tries the next candidate
+    // or drops the projection, so nothing is dropped here.
+    if (restoreSource && previous) await restoreTabsProjection(previous);
+    else if (!previous) dropTabsProjection({ navigate: false });
+    return false;
+  };
+  tabsProjectEntry = tabsProjectEntry
+    .catch(() => {})
+    .then(() =>
+      entry.enter({
+        workspaceId: targetId,
+        cwd: workspace.path || workspace.canonicalPath,
+        startActive: true,
+      }),
+    )
+    .then(async () => {
+      // The tab document really is this project's now, so this is the current
+      // project — but only a proven binding (or an adopted session) makes the
+      // window actually be on it.
+      tabsProjectRegistryId = targetId;
+      sessionTabsUi?.render();
+      // N5(c): an empty project has no active tab. Give the window a
+      // legitimate Registered binding for THAT project (bindOnly: no runtime,
+      // no placeholder session), then clear the foreground instead of leaving
+      // the previous project's runtime as the send target.
+      if (sessionTabs?.view().activeSessionId !== null) return true;
+      const bound = await bindWorkspaceWithoutRuntime(workspace);
+      if (bound.ok) {
+        showEmptyTabsProject();
+        return true;
+      }
+      if (bound.committed) {
+        // The host already committed the transition: the window IS on this
+        // project, so reporting the local follow-up failure must not pretend
+        // the source is still current. Reconcile to what the host did.
+        showEmptyTabsProject();
+        reportSwitchFailure(workspace, null);
+        return true;
+      }
+      return failEntry(null);
+    })
+    .catch((error) => {
+      console.warn("[tabs] project entry failed:", error);
+      return failEntry(error);
+    });
+  return tabsProjectEntry;
+}
+
+/** The sidebar row for a project id, if this window still shows it. */
+function tabsProjectRow(workspaceId) {
+  if (!workspaceId) return null;
+  return sidebar.projects.find((item) => workspaceIdsMatch(item, workspaceId)) ?? null;
+}
+
+function reportSwitchFailure(workspace, error) {
+  console.warn("[tabs] project switch failed:", error ?? workspace?.path);
+  messageRenderer.renderError(
+    t("errors.failedToSwitchSession", {
+      error: workspace?.path || workspace?.canonicalPath || "",
+    }),
+  );
+}
+
+/** Put the tab surface back on a project the window was already showing. */
+async function restoreTabsProjection(workspaceId) {
+  const row = tabsProjectRow(workspaceId);
+  if (!sessionTabsUi || !row) return;
+  try {
+    // Display only: the source session was never stopped, so nothing spawns.
+    await sessionTabsUi.enter({
+      workspaceId: canonicalWorkspaceId(row),
+      cwd: row.path || row.canonicalPath,
+      startActive: false,
+    });
+  } catch (error) {
+    console.warn("[tabs] restoring the previous project failed:", error);
+    return;
+  }
+  tabsProjectRegistryId = canonicalWorkspaceId(row);
+  tabsEmptyState = sessionTabs?.view().activeSessionId === null;
+  sessionTabsUi.render();
+  updateUI();
+}
+
+/** A bound project with no open tab: the static empty page. */
+function showEmptyTabsProject() {
+  tabsEmptyState = true;
+  clearConversationRenderers();
+  renderWorkspaceWelcome();
+  updateUI();
+}
+
+/**
+ * A project left the list. When it was THIS window's project, P7b hands the
+ * window to a project that still exists: the first survivor BELOW it in the
+ * pre-close sidebar order, else the first survivor above it, else one only the
+ * newest registry knows. The landing page is left for "no project remains".
+ * Closing any other project changes nothing here. The host answer is the
+ * authority: a failed list read leaves the window where it is (an unreadable
+ * registry is not proof of where to go).
+ */
+async function leaveClosedTabsProject(closedWorkspace = null, sidebarOrder = null) {
   if (!tabsProjectRegistryId || !sidebar.tabsMode) return;
+  const leaving = tabsProjectRegistryId;
+  const closedId = canonicalWorkspaceId(closedWorkspace) || leaving;
+  if (closedId !== leaving) return; // another project's close is not ours to follow
+  // The order the user saw before the close: the neighbour is the project next
+  // to the closed one, not whatever the refreshed registry happens to start
+  // with. Callers that already dropped the row pass their pre-close order.
+  const order = sidebarOrder ?? sidebar.projects.map((item) => canonicalWorkspaceId(item));
   let rows;
   try {
     rows = (await transport.listWorkspaces())?.workspaces;
@@ -8260,37 +8388,108 @@ async function leaveClosedTabsProject() {
     return;
   }
   if (!Array.isArray(rows)) return;
-  const stillListed = rows.some((row) => String(row?.workspaceId) === tabsProjectRegistryId);
-  if (stillListed) return;
+  // The user may have switched projects while the registry answer was in
+  // flight; that project is not the one that closed.
+  if (tabsProjectRegistryId !== leaving) return;
+  if (rows.some((row) => workspaceIdsMatch({ registryId: row?.workspaceId }, leaving))) return;
+
+  // Candidates in the order the window actually shows them: everything BELOW
+  // the closed project first (a vanished neighbour is not a reason to land),
+  // then everything above it, then whatever only the newest registry knows
+  // about — a project this window never showed is still a project to show.
+  const index = order.indexOf(closedId);
+  const below = index === -1 ? order : order.slice(index + 1);
+  const above = index > 0 ? order.slice(0, index).reverse() : [];
+  const candidates = [
+    ...new Set([
+      ...below,
+      ...above,
+      ...rows.map((row) => canonicalWorkspaceId({ registryId: row?.workspaceId })),
+    ]),
+  ];
+  const rowById = new Map(
+    rows.map((row) => [canonicalWorkspaceId({ registryId: row?.workspaceId }), row]),
+  );
+  let lastRefused = "";
+  for (const candidate of candidates) {
+    const heirRow = candidate && candidate !== closedId ? rowById.get(candidate) : null;
+    if (!heirRow) continue;
+    // No source to restore here: the project we came from is gone, so a refused
+    // candidate must fall through to the next one, never back to it.
+    const entered = await enterTabsProject(
+      { ...heirRow, path: heirRow.canonicalPath || heirRow.path || "" },
+      { restoreSource: false },
+    );
+    if (entered) return;
+    // The user switched while this entry was running: their choice wins.
+    if (tabsProjectRegistryId !== leaving) return;
+    lastRefused = heirRow.canonicalPath || heirRow.path || candidate;
+  }
+  if (rows.length === 0) {
+    // Nothing registered: the landing page is the only surface left.
+    showTabsLanding();
+    return;
+  }
+  // Projects remain but none could be entered. The closed project's projection
+  // cannot stay, and the landing page would claim "no project at all", so stay
+  // here with the projection dropped and the failure reported.
+  dropTabsProjection({ navigate: false });
+  messageRenderer.renderError(
+    t("errors.failedToSwitchSession", { error: lastRefused || closedId }),
+  );
+}
+
+/**
+ * Drop the tab projection: no project this window is on. `navigate` is false
+ * when other projects still exist (landing would claim there is none).
+ */
+function dropTabsProjection({ navigate = true } = {}) {
   tabsProjectRegistryId = null;
   sessionTabs?.forget?.(null);
   tabsEmptyState = true;
   sessionTabsUi?.render();
   clearConversationRenderers();
   updateUI();
-  navigateToLanding();
+  if (navigate) navigateToLanding();
 }
 
+/** No project registered at all: the landing page is the only surface. */
+function showTabsLanding() {
+  dropTabsProjection({ navigate: true });
+}
+
+/**
+ * Bind a project without a runtime. Resolves `{ok, committed}`: `committed` says
+ * whether the HOST already moved the window, so a later local failure is
+ * reconciled against what the host did instead of pretending nothing happened.
+ */
 async function bindWorkspaceWithoutRuntime(workspace) {
-  if (!workspace?.path || typeof transport?.prepareWorkspaceTarget !== "function") return false;
+  if (!workspace?.path || typeof transport?.prepareWorkspaceTarget !== "function") {
+    return { ok: false, committed: false };
+  }
+  let committed = false;
   try {
     const prepared = await transport.prepareWorkspaceTarget(workspace.path, { bindOnly: true });
-    if (typeof prepared?.transitionGeneration !== "number") return false;
-    const committed = await transport.commitWorkspaceTransition(prepared.transitionGeneration, {
+    if (typeof prepared?.transitionGeneration !== "number") return { ok: false, committed };
+    const commitReply = await transport.commitWorkspaceTransition(prepared.transitionGeneration, {
       permitId: prepared.permitId,
     });
+    // From here the host owns this binding; anything that throws below is a
+    // local follow-up failure, not "the switch did not happen".
+    committed = true;
     // Every workspace-scoped panel follows the new binding: Git/terminal
     // generation, the file tree root, and the session-scoped panels, which are
     // empty because this project has no open session yet.
-    if (typeof committed?.workspaceGeneration === "number") {
-      terminalClient.setWorkspaceGeneration(committed.workspaceGeneration);
-      gitClient.setWorkspaceGeneration(committed.workspaceGeneration);
+    if (typeof commitReply?.workspaceGeneration === "number") {
+      terminalClient.setWorkspaceGeneration(commitReply.workspaceGeneration);
+      gitClient.setWorkspaceGeneration(commitReply.workspaceGeneration);
     }
     foregroundWorkspacePath = workspace.path;
     updateWorkspaceIndicator(workspace.path);
     mirrorActiveSessionFile = null;
     pendingMirrorSessionFile = null;
     sidebar.setActive(null);
+    sidebar.render();
     infoPanel.updateSessionFile("");
     infoPanel.updateTree({ entries: [], leafId: null });
     if (!filePreviewPanel.hasPersistedTabs?.(workspace.path)) {
@@ -8319,10 +8518,10 @@ async function bindWorkspaceWithoutRuntime(workspace) {
     } catch (error) {
       console.warn("[tabs] workspace-only route update failed:", error);
     }
-    return true;
+    return { ok: true, committed };
   } catch (error) {
     console.warn("[tabs] workspace binding failed:", error);
-    return false;
+    return { ok: false, committed };
   }
 }
 
@@ -8337,7 +8536,6 @@ async function syncSessionTabsAfterAdoption(target, sessionFile) {
         cwd: project?.path || sessionFile?.cwd || getCurrentWorkspacePath(),
         // The adoption already owns the foreground runtime: only display.
         startActive: false,
-        verifySessions: true,
       });
       ui.render();
     }
@@ -8541,11 +8739,6 @@ async function initSessionTabs() {
     },
     runtimeTargetFor: (sessionId) => tabsRuntimeInstance(sessionId, tabSessionFile(sessionId)),
     stopRuntime: (args) => tauriDaemonTransport().stopAgent(args),
-    confirmStopWorking: () =>
-      dialogHandler.showLocalConfirm({
-        title: t("settings.daemon.stopWorkingConfirmTitle"),
-        message: t("settings.daemon.stopWorkingConfirmBody"),
-      }),
     // A shell without the exact-stop capability gets no close path at all
     // (Dr. Lin 2026-11-29): the controller refuses, the bar renders no ×, so a
     // remote tab can never look closed while its runtime keeps running.
@@ -8577,14 +8770,6 @@ async function initSessionTabs() {
         return null;
       }
     },
-    // Only a fully resolved bucket may prove a recorded session absent; an
-    // unrecorded bucket, an unreadable directory or one unparsed file comes
-    // back with a null count and must keep every tab.
-    listSessions: async (workspaceId) =>
-      trustedSessionList(await transport.workspaceSessions(workspaceId)),
-    // Host-proven existence: only a filesystem NotFound may drop a tab.
-    filesStatus: async (filePaths) =>
-      (await transport.sessionFilesStatus(filePaths))?.statuses ?? null,
     notify: tabsNotify,
     // Closing the last tab must leave a real empty surface, not a chat that
     // still belongs to the closed session.
@@ -8719,6 +8904,10 @@ async function initSessionTabs() {
     t,
     canManage: canManage(),
     listSessions: (workspaceId) => transport.workspaceSessions(workspaceId),
+    // Management face: only the native shell may run (and record) the full
+    // history scan. A paired device keeps reading what is registered and is
+    // told the answer may be incomplete instead.
+    discoverHistory: canManage() ? (workspaceId) => transport.historyDiscover(workspaceId) : null,
     renameSession: (filePath, name) => transport.sessionRename(filePath, name),
     deleteSession: (filePaths) => transport.sessionDeletePermanent(filePaths),
     onOpen: (session) => {
@@ -8784,7 +8973,6 @@ async function initSessionTabs() {
     // Restore semantics (spec P7): the active tab of the restored project is
     // started/reattached; every other restored tab stays lazy.
     startActive: true,
-    verifySessions: true,
   });
   // Same reason as the history-open path: the restored active tab is idle only
   // once this launch has read the live runtime list.
@@ -9254,6 +9442,8 @@ async function openSettings(tabKey = "general", options = {}) {
   const targetTabKey = normalizeSettingsTabKey(tabKey);
   if (!selectSettingsTab(targetTabKey)) return;
   if (options.updateHash !== false) updateSettingsHash(targetTabKey);
+  // The panel owns the on-demand config runtime for as long as it is open.
+  leaseSettingsRuntime();
   settingsPanel.classList.remove("hidden");
   messagesContainer.style.display = "none";
   document.querySelector(".input-area").style.display = "none";
@@ -9317,6 +9507,7 @@ function closeSettings(options = {}) {
   daemonSection.leave();
   if (options.clearHash !== false) clearSettingsHash();
   settingsPanel.classList.add("hidden");
+  releaseSettingsRuntime();
   messagesContainer.style.display = "";
   document.querySelector(".input-area").style.display = "";
   document.querySelector(".mode-link:first-child")?.classList.add("active");
@@ -9430,7 +9621,7 @@ const daemonSection = setupDaemonSection({
 setupHostSwitcher({ flush: flushDraftNow });
 
 ({ loadInlineConfigEditor, loadAgentsMdEditor, loadAppendSystemMdEditor } = setupSettingsConfig({
-  configGateway,
+  configGateway: settingsConfigGateway,
   clearSettingsSaveMessage,
   setSettingsSaveButtonSaving,
   showSettingsSaveError,
@@ -9438,8 +9629,8 @@ setupHostSwitcher({ flush: flushDraftNow });
 }));
 
 modelsPage = setupModelsPage({
-  configGateway,
-  oauthGateway,
+  configGateway: settingsConfigGateway,
+  oauthGateway: settingsOauthGateway,
   onModelConfigurationChanged: async () => {
     await fetchModelInfo();
     updateUI();
@@ -9507,7 +9698,9 @@ const mcpPage = setupMcpPage({
   detailEl: document.getElementById("mcp-detail"),
   tabs: document.querySelectorAll("[data-mcp-tab]"),
   navItem: document.querySelector('[data-settings-tab="mcp"]'),
-  configGateway,
+  // Global-layer MCP rides the on-demand runtime; the project layer is
+  // read-only and only the session runtime may read it (marker-gated).
+  configGateway: settingsConfigGateway,
   // Sign-in rides the host control plane (the Rust host spawns `pi mcp`), not
   // the session runtime the config gateway needs.
   mcpLogin: createMcpHostOps(transport),
@@ -9528,7 +9721,7 @@ packageManager = setupPackageManager({
   nativeAvailable,
   t,
   onUpdatesChecked: (count) => extensionUpdateIndicator.setCount(count),
-  configGateway,
+  configGateway: settingsConfigGateway,
 });
 const extensionUpdateIndicator = setupExtensionUpdateIndicator({
   transport,

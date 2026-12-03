@@ -2,7 +2,7 @@
 
 **日期：** 2026-11-29
 
-**状态：** 用户已委派实施（2026-11-29）；§2 是已确认产品契约，§4 中 Q2/Q3/Q4/Q6 已拍板并入正文，Q1/Q5 与远程 close 权限仍待裁决。实施只改工作区，不提交、不迁移、不对真实用户数据做破坏操作；§12 记录实施与验证证据。
+**状态：** 用户已委派实施（2026-11-29）；§2 是已确认产品契约，§4 记录已确认决定。实施只改工作区，不提交、不迁移、不对真实用户数据做破坏操作；§12 记录实施与验证证据。
 
 **原型：** [多 Session 页签 HTML](prototypes/2026-11-29-multi-session-tabs-prototype.html)。本次不修改；示例状态、默认值和内存操作不构成实现契约。
 
@@ -29,17 +29,32 @@
 | 编号 | 内容 |
 | --- | --- |
 | P1 | Settings 选择旧界面（session list，无 tab）或新界面；下次 app 启动生效，不热切换。 |
-| P2 | 新界面侧栏只保留项目及其目录/Git 信息，不显示 Session 行或搜索框。目录对所有项目显示；**Git 状态只显示当前项目**（既有 `git_status` 只推送当前 workspace；2026-11-29 Dr. Lin 裁决不新增按项目的 git 读取面，其他项目不显示 Git 行，不冒称工作区干净）。项目名称旁显示未关闭的页签数，包括已恢复但未启动的页签；当前项目以背景高亮。点击项目切换项目，不改变 folder 图标的开合状态。File/Git 跟随当前项目；Session Info 跟随活动页签及其 session file，无活动页签时显示空状态。 |
+| P2 | 新界面左侧栏只保留项目及其目录信息，不显示 Session 行或搜索框。目录对所有项目显示；**所有项目（包括当前项目）均不显示 Git 信息或 Git 行**，不新增按项目的 Git 读取面。项目名称旁显示未关闭的页签数，包括已恢复但未启动的页签；当前项目以背景高亮。点击项目切换项目，不改变 folder 图标的开合状态。**File/Git 面板仍跟随当前项目**，不因左侧栏隐藏 Git 信息而移除或改变作用域；Session Info 跟随活动页签及其 session file，无活动页签时显示空状态。 |
 | P3 | 每项目独立 tab 集合与活动项；tab 使用现有聊天 container。tab bar 提供 Open session / New session。状态灯沿用现有 Session 状态语义和样式，按各 Session 状态独立更新；选中状态只由页签背景表示，不改变状态灯。 |
 | P4 | Open 为模态对话框，打开时不可操作背景，包括左侧项目列表；只列当前项目未打开的历史，支持标题搜索、load more、rename、delete。Rename 与 Delete 使用各自的模态对话框；删除需确认并物理永久删除该 Session 文件。 |
-| P5 | 进入没有已打开 tab 的项目时，聊天区显示静态空状态，提供 Open session / New session 两个按钮，不自动创建任务。所有已添加项目均无打开页签时，冷启动显示 landing 页面（P7a）。 |
+| P5 | 添加项目或进入没有已打开 tab 的项目时，项目保持激活，聊天区显示静态空状态，提供 Open session / New session 两个按钮，不自动创建 Session。当前项目的最后一个 tab 关闭后也显示此静态状态；项目仍在侧栏，页签数为 0。 |
 | P6 | 切 tab/项目，后台继续；空闲页签悬停状态图标显示关闭按钮，关闭停止对应 runtime。任务执行中不显示关闭按钮；关闭 tab 不停止 daemon，不删除 Session。 |
-| P7 | 数据库保存 tab 集合、顺序、各项目 active 和退出时项目；重开恢复退出项目及活动 Session。无 live 时仅启动当前活动项，其余恢复项激活才启动。 |
-| P7a | 多页签模式下，所有已添加项目均无打开的页签时，冷启动显示 landing 页面；聊天界面模式仍为多页签。 |
+| P7 | 数据库保存 tab 集合、顺序、各项目 active 和退出时项目；重开恢复退出时激活的项目及其活动 Session。该项目无打开页签时，保持项目激活并显示静态空状态，不启动 Session。无 live 时仅启动当前活动项，其余恢复项激活才启动。 |
+| P7a | 多页签模式下，没有已添加项目时冷启动显示 landing 页面；所有项目没有打开页签并不等于没有项目，不能因此跳转 landing。 |
+| P7b | 关闭当前项目成功后，从关闭前的侧栏顺序选择下一项目；没有下一项目则选择上一项目。恢复目标项目的页签和 active；没有页签时显示静态空状态。没有剩余项目时显示 landing。关闭非当前项目不改变当前项目。 |
 | P8 | 切其他项目恢复其集合和 active；需要时启动该 active，先前已启动的后台 runtime 继续。daemon 尚存时重开优先接回，不为满足“仅启动活动项”杀掉后台任务。 |
 | P9 | 中断任务不自动续跑，并明确提示；不把正常结束、断线、接回仍运行进程误判为中断。Pi 1.7 OSC 7577 不提供 RPC 任务续跑。 |
 
 P7 的“仅启动”限制新增 spawn，不限制原有存活进程数量。P5 不应重新包装成“是否允许空项目”的待决问题；现有注册后自动建 Session 的入口需适配新模式。项目移除、app 退出与 daemon 是否退出保持现有独立设置，不因 tab close 改变。
+
+### 2.1 项目与会话场景（2026-12-03 修订）
+
+以下为目标契约；§12 中较早的实现和测试记录只反映当时状态，不代表本次修订已经实现或验收。§12 中侧栏显示当前项目 Git 信息的旧记录保留作历史证据，现行要求以 P2、A3、A24 为准。
+
+1. **添加无历史的项目：** 项目成为当前项目并高亮，页签数为 0，显示静态空状态。Open 显示无历史；New 创建并激活独立 Session 页签，取得 Session ID 和文件路径后持久化。
+2. **添加有历史的项目：** 项目成为当前项目并高亮，页签数为 0，同样显示静态空状态。添加时查找并登记已有 Pi session 目录；历史不会自动打开。Open 列出当前项目尚未打开的历史，选择后打开并激活页签；New 创建独立 Session，不覆盖历史。打开或新建的页签及对应 Session 文件路径持久化。
+3. **切换项目：** 高亮、File 与 Git 面板跟随当前项目；左侧栏所有项目均不显示 Git 信息。恢复目标项目已保存的页签和 active，没有页签则显示静态空状态。切换不列举或遍历历史 Session 文件；侧栏数字是未关闭页签数，不是历史会话数。
+4. **关闭当前项目最后一个页签：** 页签数变为 0，项目仍激活，聊天区显示静态空状态。关闭页签不删除历史文件。
+5. **关闭项目：** 关闭该项目所有页签并移出项目列表，保留历史 Session 文件。关闭当前项目后按 P7b 激活相邻项目；关闭非当前项目不切换。关闭失败时不应呈现成功的项目移除状态。
+6. **退出后重新启动：** 只要仍有已添加项目，恢复退出前激活的项目；有打开页签则恢复其集合及 active，没有页签则显示该项目静态空状态。关闭所有页签不等于关闭项目。
+7. **关闭所有项目后重新启动：** 显示 landing，侧栏无项目；重新添加项目时仍可通过 Open 查看保留的历史。
+
+Open 应区分可确认的无历史与读取不完整或失败；不能把未知状态显示为无历史，也不能静默遗漏已有历史。
 
 ## 3. 源码依据与必须补齐的差距
 
@@ -55,7 +70,7 @@ P7 的“仅启动”限制新增 spawn，不限制原有存活进程数量。P5
 | stop 验证 target、closing 落碑、停进程树并 wait/reap，失败留证，`native_pi_manager.rs:1151-1267` | 复用真实完成结果；WS 断开或 accepted 不能代替停止成功。 |
 | daemon restart 已由 app replacement 事务处理，`src-tauri/src/daemon_client/commands.rs:140-147`；Settings 先 refresh 再确认受影响进程，`public/settings/daemon-section.js:365-379` | 保留现有 restart；不让 tab 系统接管全局重启。 |
 | generation 切换保留进程；事件与命令授权分开，`ARCHITECTURE.md:246-267` | 后台继续不等于后台任意可写；沿用授权和审批路由。 |
-| 新注册入口自动建主 Session，bucket 只信 Pi `get_state.sessionFile`，`public/workspace/actions.js:120-161`、`ARCHITECTURE.md:362-374` | tabs 模式注册/选择空项目需无 spawn 的 Registered 绑定。无 bucket 显示“历史位置尚未登记”，不扫全局、不冒称无历史；classic 不变。 |
+| 新注册入口自动建主 Session，bucket 只信 Pi `get_state.sessionFile`，`public/workspace/actions.js:120-161`、`ARCHITECTURE.md:362-374` | tabs 模式注册/选择空项目需无 spawn 的 Registered 绑定。~~无 bucket 显示“历史位置尚未登记”，不扫全局、不冒称无历史~~ → 2026-12-02 追加：`workspace.add` 时按 Pi 编码公式 + session header cwd 证据认领磁盘上已存在的 Pi session 目录并登记 bucket（§12.9），不启动探测 runtime、不枚举全局 sessions root、只按目录名不认领；无法证明时仍显示“历史位置尚未登记”，不冒称无历史；classic 不变。 |
 | 冷启动 landing 与 workspace 模块图不同，`ARCHITECTURE.md:93-107` | tabs 启动恢复需接入现有启动路径，不是假设加 tab DOM 就完成。 |
 | `workspace_sessions` 单 bucket 有并发上限，`ARCHITECTURE.md:376-380`；旧 search 少于 2 字节空结果、最多 30 条，`host_data.rs:903-945` | 复用单桶解析/扫描限制；Open 搜索 load more 必须消除 30 条截断，不能宣称旧 search 已满足。 |
 | rename append `session_info`，`host_data.rs:573-601`；前端 `renameSession/startRename` 查 `.session-item/.session-title`，`public/sidebar/index.js:1724-1758` | 复用数据操作与名称校验；Open 需自己的输入/行适配，不能无改动调用旧 sidebar 行方法。 |
@@ -73,12 +88,12 @@ P7 的“仅启动”限制新增 spawn，不限制原有存活进程数量。P5
 
 | 问题 | 建议 | 影响 |
 | --- | --- | --- |
-| Q1 多窗口共享集合还是各窗口独立？重开恢复几个窗口？ | 可恢复窗口 scope 下按项目保存；同 Session 单写 owner 冲突仍 focus。不要因新模式默默禁止现有多窗口。 | 持久化 scope/主键、窗口恢复与关闭广播；这是主要待决。 |
+| ~~Q1~~ 已拍板（2026-12-03） | 多窗口共享同一套项目页签；同一 Session 已由其他窗口持有时聚焦该窗口，不重复启动 runtime。重启后恢复 **1 个窗口**。 | 多窗口变更共享同一集合，恢复、聚焦和关闭广播需验证；不推断每个窗口独立集合。 |
 | ~~Q2~~ 已拍板（2026-11-29） | 缺键默认 tabs，旧界面始终 landing；新模式只恢复已保存集合，**不导入当前 session**，无需迁移当前 Session。 | 首次运行即空集合。 |
 | ~~Q3~~ 已拍板（2026-11-29） | 关闭 active 选右邻，无右邻选左邻；关闭最后一项显示静态空状态。 | 焦点与下一次激活，已实现。 |
 | ~~Q4~~ 已拍板（2026-11-29） | **搜索仅标题**（不搜正文/首消息正文），非空词即搜，按 mtime 降序 + Session key 稳定打平，每批 20 条。 | 查询语义，已实现。 |
-| Q5 未在本窗口打开、但 daemon 管理的其他 runtime live 时能否 rename？ | 首版禁 rename/delete，并标明占用；rename 原生 RPC 若以后验证可用再放开。 | rename 相比旧模式更严，须确认；delete 不能删除 live 文件。 |
-| ~~Q6~~ 已拍板（2026-11-29，部分） | 页面组进入时核对已记录 session 文件：**只有列举成功且明确不存在**才自动删除失效 tab；不可访问/读取失败保留 tab。激活失败保留错误 tab，用户手动重试。项目移除后再注册仍待定。 | 已实现“明确不存在”判定；重新注册关联仍待定。 |
+| ~~Q5~~ 已拍板（2026-12-03） | 已打开、有 runtime 的 Session 可以通过 Pi 自身的 rename 改名，保持经典模式能力；不能因 live 一律禁止 rename。多页签中已打开的 Session 目前没有改名入口；页签右键菜单及其改名、关闭等操作留待后续讨论，不纳入本次需求。 | 验证 Pi rename 路径及名称同步；永久删除仍不得删除 live Session。 |
+| ~~Q6~~ 已拍板（2026-11-29，2026-12-02 修订） | 页面组进入时核对已记录 session 文件：~~只有列举成功且明确不存在才自动删除失效 tab~~ → **作废**。2026-12-02 Dr. Lin 裁决：切换与恢复直接读数据库里已保存的 `sessionId`/`sessionFile`，不预检文件是否存在、不列举项目历史（该列举会等整桶扫描，是切换卡顿根因）。session 文件被删除、路径缺失或读取失败时保留 tab、打开时显示明确错误，数据库记录只有用户手动关闭该 tab 才移除。项目移除后再注册：tab 集合不迁移，但重新注册时按 §12.9 认领磁盘上既有的 Pi session 目录，历史本身可直接列出并打开。 | 已实现“不核对、不删记录、手动关闭才删”；重新注册的历史关联由 §12.9 解决（tab 集合仍不迁移）。 |
 | Q7 远程多页签的能力边界（Dr. Lin 2026-11-29 已裁决，非实现者自选） | 首版远程页签：**可查看、打开、切换**；**不提供关闭 ×**，也不保留任何可调用的关闭路径；**暂缓**远程 stop runtime、rename、永久删除、数据库持久化；不新增远程权限。远程 tab 集合是本 shell 的本地 UI 状态（按 host 隔离的本地存储），**不是数据库持久化**，浏览器存储清理后恢复位置会丢失。 | 实现必须在 API 层拒绝关闭（不只隐藏按钮），Open 不渲染 rename/delete，重开远程页签不承诺恢复；桌面端完整功能不受影响。 |
 
 不用再问：是否后台继续、是否只恢复活动项新增 spawn、是否删除必须永久、是否空项目不造任务。这些已确认。未知 busy 状态应先重查，无法确认则暂不执行并提供重试，不把全部 idle close 改为确认。
@@ -99,7 +114,7 @@ daemon：MetadataStore 保存 tab/位置；现有历史数据操作
 ```
 
 - `public/app.js` / `public/landing.js` 只协调启动与 adoption；独立小模块承载 tab UI/集合，不把新逻辑全堆进 app.js。
-- `public/sidebar/index.js` 新模式只渲染项目/Git，不创建 Session 行、搜索输入或旧侧栏历史预热。classic 路径保留。
+- `public/sidebar/index.js` 新模式只渲染项目、目录及页签数，所有项目均不渲染 Git 信息，不创建 Session 行、搜索输入或旧侧栏历史预热。File/Git 面板仍跟随当前项目；classic 路径保留。
 - `public/workspace/actions.js` 复用新建/切换流程，补无 runtime 的空项目绑定。New、原生菜单、快捷键走同一入口。
 - Settings/`public/preferences-client.js` 保存启动模式；沿用 DB 与保存错误提示，不用立即 apply 的 helper 热切换。
 - `metadata_store.rs` 保存 tab 与恢复位置；历史 query、rename/permanent delete 在现有 host 数据/控制边界内适配。exact stop 和 restart 不另建一套。
@@ -123,18 +138,18 @@ daemon 的 SQLite 保存：
 2. 每 scope 的 last workspace；与相应 active 在短 SQLite 事务提交。交互成功即保存，不只在退出写一次。
 3. 为中断提示保存最小 per-Session 运行观测：runtime instance、最后已观测 working/settled/执行中停止及原因。仅记录 host 事实；不存 prompt、正文、工具参数，不建完整事件日志或独立 lifecycle 服务。记录如何接入既有事件处理、写失败如何降级由 Plan 明确并测试。
 
-具体表名、scope 和尺寸限制在 Q1 后固定；active 必须属于集合，key 唯一。host 验证格式/归属，上限明确拒绝，不能静默截断。名称与内容来自 JSONL，不在 tab 表制造第二权威；草稿继续现有 DB namespace。
+多窗口共享项目页签集合；active 必须属于集合，key 唯一。host 验证格式/归属，上限明确拒绝，不能静默截断。名称与内容来自 JSONL，不在 tab 表制造第二权威；草稿继续现有 DB namespace。
 
 新建正式身份取得前仅内存 pending；取得 Pi session ID/file 后纳入集合并复用 identity 迁移。历史载入校验 bucket、header ID/cwd 与项目；重复 ID 冲突显式报错，不任取文件。
 
-UI 串行提交该集合变更，revision 拒绝旧快照覆盖，冲突拉新状态。多窗口细节随 Q1 定稿，不提前建设通用幂等/补偿平台。DB 事务不跨 spawn、扫描或 wait/reap；结果未知先查询，不盲目重复 New、unlink 或 stop。
+UI 串行提交该集合变更，revision 拒绝旧快照覆盖，冲突拉新状态。多窗口共享集合，不提前建设通用幂等/补偿平台。DB 事务不跨 spawn、扫描或 wait/reap；结果未知先查询，不盲目重复 New、unlink 或 stop。
 
 ## 6. 主要流程
 
 ### 6.1 启动与激活
 
 1. 确保现有 daemon，读取 launch mode；classic 保持原 landing。
-2. tabs 读取恢复位置与集合，先显示 tab。只有当前项目 active 进入既有 prepare→commit→adopt；空集合不 spawn。其他项目的 active 也不因读取而启动。
+2. tabs 读取退出时的项目与集合，恢复当前项目并显示 tab。只有当前项目 active 进入既有 prepare→commit→adopt；空集合显示当前项目的静态空状态，不 spawn。没有已添加项目才显示 landing。其他项目的 active 也不因读取而启动。
 3. exact runtime 存活则接回；另一 owner 正持有则走已有 focus，不抢占/重复 spawn。无 live 时按 `--session` 启动当前 active。
 4. 已存在的后台 runtime 保留。恢复的其他 tab 激活时才 prepare；正常用户从 Open 选择则马上 prepare，不先留一个等待第二次点击的 Dormant tab。
 5. 快照/config-readiness 完成才允许发送；恢复不重放 prompt、steering、follow-up 或待发队列。
@@ -159,7 +174,7 @@ load more 不重置已有页/滚动；查询变化废弃迟到结果，加载中
 
 ### 6.3 Rename / 物理永久删除
 
-Rename 从 Open 的每条记录进入独立对话框，显示输入和错误；复用 host 名称校验与 `session_info` append；trim、1–200 Unicode scalar 字符，不把 JS UTF-16 长度当同一标准。成功后更新标题/重查，失败保留输入。Q5 决定 live rename；不可只因“不在本窗口 tab 集合”就允许写文件。
+Rename 从 Open 的每条记录进入独立对话框，显示输入和错误；复用 host 名称校验与既有 Pi rename 路径；trim、1–200 Unicode scalar 字符，不把 JS UTF-16 长度当同一标准。成功后更新标题/重查，失败保留输入。live Session 允许通过 Pi 自身 rename；不可因“不在本窗口 tab 集合”就直接修改运行中的 Session 文件。已打开页签的改名入口不在本次范围。
 
 永久删除确认显示 Session、当前项目与“永久删除会话文件，无法撤销；不会删除项目文件”。取消零写入。新模式明确 permanent host 操作，实际 unlink，不创建 `.picot-session-trash`；classic 仍 trash-first。
 
@@ -187,7 +202,7 @@ tab close 后 daemon 常驻；app 退出是否保留 daemon 沿用现有 keepRun
 
 | 动作 | 远程首版 |
 | --- | --- |
-| 侧栏项目/Git、tab 栏、空状态 | 可用（导航面 + data 面）。 |
+| 侧栏项目（不显示 Git 信息）、tab 栏、空状态 | 可用（导航面 + data 面）；File/Git 面板仍跟随当前项目。 |
 | 查看历史列表、搜索、load more、打开、切换 | 可用（`workspace_sessions` 等只读面）。 |
 | 运行状态图标 | 依据 `runtime_instances` 与 data 面 `agent_start/agent_end`；读不到时显示 unknown，不显示“未运行”。 |
 | 关闭 tab（含 ×） | **不提供**：bar 不渲染 ×，`sessionTabController.close()` 对无 exact-stop 能力的连接直接拒绝并提示，UI 与 API 双层一致。 |
@@ -210,7 +225,7 @@ tab close 后 daemon 常驻；app 退出是否保留 daemon 沿用现有 keepRun
 | stop 成功、DB 未保存或 app 此时崩溃 | 可留下已停止但仍显示的 tab；重开依实际 runtime 恢复/按需启动，不承诺关闭与 SQLite 跨进程原子。 |
 | unlink 成功、DB 未清理或 app 此时崩溃 | 显示 unavailable/already_missing 并修复引用，不重建空 JSONL、不重复删其他文件。 |
 | 文件损坏/重复 ID/header 不符、路径被替换 | tab 显示不可用，禁止写错文件；保留原数据供用户检查。 |
-| 目录离线、bucket unknown、registry prune | 保留 tab 恢复记录并说明不可达；未知不是 0，不按一次 I/O 失败清历史，不重建目录。Q6 决定重新注册关联。 |
+| 目录离线、bucket unknown、registry prune | 保留 tab 恢复记录并说明不可达；未知不是 0，不按一次 I/O 失败清历史，不重建目录。重新注册的历史关联已由 §12.9 的 add 时检测解决；tab 集合本身仍不迁移。 |
 | DB 损坏或未知格式 | 沿用现有 quarantine/报错，不加删库重建兜底；未知格式拒绝覆盖，不触碰 Session/项目。 |
 
 SIGKILL、断电、磁盘故障下不能保证最后一帧运行观测已落库；保留 unknown 是合理降级，不新建同步事件日志来追求不可证的“准确续跑”。新一轮 runtime 不能被旧 instance 的 settled 记录覆盖；当前 live 快照优先，记录异常应显示未知，而非沿用旧“已完成”。
@@ -248,7 +263,7 @@ WebView 参数、cursor、scope、路径和确认结果不可信，host 逐请�
 | --- | --- | --- |
 | A1 | 模式保存成功/失败，当前不热切；app 重开生效，reload/新窗口/daemon restart 不自行变模式 | preference/controller + 真 app |
 | A2 | classic Session list、搜索、rename、trash-first delete、New 原生入口不回归 | 现有前端/host 回归 |
-| A3 | tabs 侧栏无 Session 行/搜索；项目显示目录、Git 状态和包含未启动恢复项的打开页签数，当前项目背景高亮；点击不切换文件夹图标；Git 失败不显示干净 | DOM/调用计数 |
+| A3 | tabs 左侧栏无 Session 行/搜索；所有项目均不显示 Git 信息或 Git 行（包括当前项目，以及 Git 有数据、无数据或读取失败时）；项目显示目录和包含未启动恢复项的打开页签数，当前项目背景高亮；点击不切换文件夹图标 | DOM/调用计数 |
 | A4 | A→B→A 项目独立集合/active；已起 runtime PID/instance 不变 | controller + 真 Pi |
 | A5 | 同项目 X→Y 不 stop X；后台事件/审批不落 Y；草稿、附件、队列、滚动正确隔离，迟到激活不抢前台 | adoption 集成/手工 |
 | A6 | Open 排除包括 Dormant 的已打开项；用户选择即启动/接回；并发同 ID 不重复 tab/runtime；其他 owner 聚焦不抢占 | host/controller/多窗口 |
@@ -269,7 +284,7 @@ WebView 参数、cursor、scope、路径和确认结果不可信，host 逐请�
 | A21 | tab 键盘与焦点、modal Esc/焦点返回、窄窗 overflow、pane 覆盖、四语言 | DOM + 真 WebView |
 | A22 | 用基准规模与 10 倍 fixture 实测单桶扫描/正文搜索耗时及内存；不持 DB/全局 admission 锁慢扫描；记录可接受预算后复审，不预报未测性能 | 临时 fixture/基准 |
 | A23 | 无页签项目的静态页面提供 Open/New 两个按钮；切换页签不改变其他 Session 的执行/未读状态灯 | DOM + 真 WebView |
-| A24 | 项目行显示真实目录；Git 行只出现在当前项目，且来自真实 `git_status`（无数据不显示）；项目行计数为该项目未关闭页签数（含恢复未启动项）；点击项目不改文件夹图标开合 | DOM/调用计数 |
+| A24 | 项目行显示真实目录；切换项目后左侧栏所有项目仍无 Git 信息或 Git 行，File/Git 面板跟随新的当前项目，Git 面板无数据或失败不显示干净；项目行计数为该项目未关闭页签数（含恢复未启动项）；点击项目不改文件夹图标开合 | DOM/调用计数 |
 
 ### 10.1 可复用测试与命令
 
@@ -301,6 +316,8 @@ bun run check:rust
 
 ## 12. 实施记录（2026-11-29）
 
+本节保留各轮当时的实现与验证记录。与 §2、§2.1 的 2026-12-03 修订冲突时，以 §2 和 §2.1 为准；特别是零页签重启与关闭项目后的落点，旧测试通过不代表新契约已实现。
+
 本轮在工作区内实施首版，未提交、未推送、未启动真 app/Pi 验收。已落地：
 
 | 部分 | 位置 | 证据 |
@@ -323,7 +340,7 @@ bun run check:rust
 1. tab 集合存在既有 `preferences` 表（`ui.sessionTabs.project.<workspaceId>`、`ui.sessionTabs.lastWorkspace`），未新增表；revision 存于文档内。原因：additive、无迁移风险，且 `pref_get/set` 已是既有授权面。§5.2 的“新表”被此取代。
 2. §5.2 第 3 条（per-Session 运行观测记录）与 §7 的中断提示本轮未实现；状态无法确认时按 unknown 保守处理（保持 tab、不宣称已停）。P9 的“明确提示上次中断”仍是缺口。
    - 已知残留：圆点在“后台 runtime 由其他窗口改变”时可能滞后到下一次 tab 交互；关闭路径重新判定，安全语义不受影响。
-3. 多窗口 scope（Q1）、其他 owner live 时 rename（Q5）仍待定；远程能力边界按 Q7 的 Dr. Lin 裁决实现（不提供关闭/rename/删除/DB 持久化，不新增权限），这属于已确认的暂缓项，不计为已完成能力。
+3. 当时多窗口 scope（Q1）、其他 owner live 时 rename（Q5）尚待定；两项已由 §4 的 2026-12-03 决定取代。远程能力边界按 Q7 的 Dr. Lin 裁决实现（不提供关闭/rename/删除/DB 持久化，不新增权限），这属于已确认的暂缓项，不计为已完成能力。
 4. 未做：A5/A11/A14–A17/A21 的真 app/Pi/GUI 验收；`bun run check:rust` 需先 `bun run build:daemon:sidecar` 生成 gitignored 预构建产物。
 5. 启动装配（`initSessionTabs`）只有 classic 路径被 app 级测试覆盖；tabs 挂载/恢复的端到端行为依赖真 app 验收（A14/A21）。
 
@@ -421,7 +438,7 @@ tabs 模式的用户可见项与一个新 host 操作。经典模式的「移除
 3. `NativePiManager::stop_workspace_verified`：按 workspace id 精确停该项目所有 runtime（多窗口同项目、Side Chat 同 id），逐个要求「停止完成」，再复查该项目已无 runtime；任一不被证明即整次失败并列出原因，记录一行不动（无假成功），已停的不会自动重启。
 4. 单事务 `MetadataStore::close_project_records`：删 `ui.sessionTabs.project.<id>`；仅当 `ui.sessionTabs.lastWorkspace` 仍指向该项目才删；删 registry row。历史 JSONL、项目目录、其他项目记录不动。重复关闭返回 `removed: false`（终态相同，不算失败）。
 5. 广播 `registry_changed(removed)`；`EphemeralHub::forget_workspace` 释放该项目 Side Chat 的 render state、目标路由与配额租约（否则死实例仍可被寻址且占住 owner quota）。
-6. UI：菜单「关闭项目」→ 确认框（说明会停所有页签与 Side Chat、历史保留；有 streaming 时加一句「会丢弃未完成回合」）→ 成功后本窗口清页签投影/聊天面并回 landing；其他窗口收到 `registry_changed` 后用 host 的 registry 作答，确认项目不在列表才回 landing（读失败保持原地，不猜）。Quick Chat 不新增任何持久化与项目归属。
+6. 当时的 UI 实现：菜单「关闭项目」→ 确认框（说明会停所有页签与 Side Chat、历史保留；有 streaming 时加一句「会丢弃未完成回合」）→ 成功后本窗口清页签投影/聊天面并回 landing；其他窗口确认项目不在列表后也回 landing（读失败保持原地，不猜）。**此回 landing 行为已由 P7b 和 §2.1 修订；换相邻项目已实现，证据见 §12.10（真 app/GUI 验收仍未做）。** Quick Chat 不新增任何持久化与项目归属。
 
 （第 3 步的实现曾追加一个跨窗口的 `ProjectClose` 准入 guard，按 Dr. Lin 2026-12-01 决定已撤销，见 §12.6。）
 
@@ -439,3 +456,108 @@ Dr. Lin 裁决：停止为跨窗口严格并发做过度设计，复用现有 st
 | 进程树后代存活被当成「已证明终止」 | `process_tree::terminate` 在直接子进程收到 SIGTERM 退出时立即 `Ok(true)`，同组后代仍存活也算成功，随后 `reap_process_tree` 释放文件 claim。改为：SIGTERM 宽限 → 组仍非空则 SIGKILL 升级 → 空组（或并回 `termination_is_confirmed`）才算确认；不确认即让 `stop` 报错并保留 runtime 供重试 | `process_tree.rs` | `process_tree::tests::terminate_kills_a_descendant_that_ignores_sigterm`（真实 `sh` 后代忽略 SIGTERM，修复前失败、修复后 5/5 稳定通过） |
 
 本轮验证：`bun run test:focused public/tabs/ public/sidebar-tabs-mode.test.js public/app-session-tabs-desktop.test.js public/sidebar/workspace-registry.test.js public/side-chat-manager.test.js public/sidebar/streaming-unread-dots.test.js public/app-mobile-tabs.test.js public/landing.test.js` → 14 文件 / 300 测试通过；`bun run test` → 254 文件 / 3448 测试通过（首次全量有 1 项 `public/app-remote-session-route.test.js:879` bootstrap 计数失败，单跑 3/3、复跑全量 3448/3448 通过，判定为并行负载下的既有不稳定）；`bun run check` → 0 error（biome + design check 通过）。`cargo test -p picot-host --lib` → 785 passed / 8 ignored；`cargo test -p picot-host`（全部 target）全绿；`cargo check -p picot-host --all-targets`、`cargo check -p picot --all-targets` 通过；`cargo fmt --all --check` 通过；`cargo clippy -p picot-host --lib -- -D warnings` 通过。`cargo clippy -p picot-host --tests` 在本轮未触碰的两个测试文件上失败（`relay_real_relay_e2e.rs:323` result_large_err、`relay_e2e.rs:1787` redundant reference），`cargo check --workspace --all-targets` 被既有 `target/debug/build/picot-daemon` 文件/目录冲突阻断，两者都与本轮改动无关，属既有工具链/构建产物问题。**未启动真 app/Pi/WebView**：关闭项目后本窗口与其他窗口回 landing、Side Chat 面板消失、刷新后 Git 行保持、active idle 静态环观感，仍需 GUI 手工验收。
+
+### 12.7 Dr. Lin 2026-12-02 第八轮（切换/恢复不再扫描历史）
+
+根因：进入项目的 `verifySessions: true` 触发 reconcile → `workspace_sessions`，要等整桶历史扫描；页签切换因此随项目历史规模变慢。确认的替代契约：**切换与恢复只读数据库里已保存的 `sessionId`/`sessionFile`**，不预检文件、不列举历史；文件丢失时保留页签并给出明确错误，记录只有用户手动关闭才删除。
+
+| 项 | 结果 | 位置 | 证据 |
+| --- | --- | --- | --- |
+| 进入项目不再列举历史 / 不核对文件存在 | `reconcile`、`dropProvenAbsentTabs`、`migrateAndRelinkFromListing`、`trustedSessionList` 与 `listSessions`/`filesStatus` 依赖整体删除；`enterWorkspace({workspaceId, cwd, startActive})` 只做一次 `loadProject`，没改动就不写库 | `public/tabs/session-tab-controller.js`、`public/tabs/session-tabs.js`、`public/app.js`（3 处 `verifySessions` 与依赖接线）、`public/app/transport.js`（`sessionFilesStatus` 移除） | controller 新增「entry 只 load：`seen === ["load"]`」「恢复两条记录不写库」；app 级 `switching projects never reads the project's session history` 断言 `workspace_sessions`/`session_files_status` 帧数为 0 |
+| 标题改为文档里的显示缓存 | `[{sessionId, sessionFile?, title?}]`；`view()` 取内存 Map → 文档 `title` 的回退；`noteTitle` 在标题变化时写一次；adoption rebind 携带标题；Open 选中的标题随 `openTab` 落文档 | `session-tabs.js`、`session-tab-store.js`（复用 `normalizeTabState`）、`session-tab-controller.js` | `session-tabs.test.js` 4 项、store 1 项、controller「有标题/无标题/学习一次只写一次/重入保留」4 项 |
+| 缺文件保留 + 明确错误 + 手动关闭才删 | 打开失败的 tab 记 `unavailable` 并提示 `tabs.notice.activateFailed:<原因>`，聊天区同时显示 `errors.failedToSwitchSession`；失败不写库 | `session-tab-controller.js`（activate 失败分支）、`app.js` | controller「restore failure keeps the record」；app 级 `a restored tab whose file is gone is kept until the user closes it`（修复前该测试红：boot 就发出 `session_tabs_put` 删记录） |
+| 临时 id ↔ 持久 id | 唯一改写者是 adoption 期按文件 rebind；文档与打开动作按 `sessionFile` 去重（重复记录塌成一条，active 跟随保留项），避免取消扫描后旧记录出现两份同一文件 | `session-tabs.js`（`normalizeTabState`/`openTab`）、controller `rebindSession` 用 spread 保留标题 | `session-tabs.test.js`「one session file is one tab」「opening a file that is already open does not duplicate it」、controller「entry 不改写 provisional id」「rebind 携带标题」 |
+| 不再产生空写 | `apply` 只在不同状态时置 `dirty`，`persist()` 无脏数据直接返回：重复点当前 tab、标题未变、失败重试都不再写库、不再推进 revision | `session-tab-controller.js` | controller「a newly learned title is written to the record once」「failure 不写库」；既有 `A→B→A 不误报冲突` 用例仍绿 |
+
+本轮验证：`bun run test:focused public/tabs/ public/app-session-tabs-desktop.test.js public/app-mobile-tabs.test.js public/sidebar-tabs-mode.test.js public/landing.test.js public/app-startup.test.js public/app-cross-workspace-inplace.test.js public/session-sidebar-registry-id.test.js public/side-chat-manager.test.js` → 16 文件 / 321 测试通过；`bun run test` → 256 文件 / 3486 测试通过；`bun run check` → 0 error（biome + design check 通过）。红测证据：实现前直接跑两个新增 app 级用例，分别以 `workspace_sessions` 有 2 帧、boot 即发 `session_tabs_put` 失败；tabs 单测 11 项在实现前红。未改 Rust；`session_files_status` host op 仍在（前端已无调用者），删除它属独立清理，本轮不动。未启动真 app/Pi/WebView：切换/恢复的真实体感（A14/A15）仍需 GUI 验收。
+
+### 12.8 Dr. Lin 2026-12-02 第九轮（添加项目不再启动 session）
+
+现场：关闭全部项目（回 landing）→ 添加 `datarx-picot-ext` → 聊天区自动出现一个新 session → 之后 Open 该项目任一既有历史，报 `runtime identity for this session is unverified; retry`，重试仍打不开。
+
+根因（一条因果链，非两个独立缺陷）：`addProjectViaPicker` 在载入注册表后无条件调用 `onRegisterWorkspace`（landing `handleRegisterWorkspace` / app `handleRegisteredWorkspace` 都直接 `forceNewSession` 起主 Session）。新 spawn 的 runtime 启动时没有 session 文件，`session_file_for` 只认"磁盘上确实存在的已验证文件"，因此在 Pi 回写 JSONL 之前该 runtime 属于"无法证明文件"；此时带 `sessionPath` 的 prepare 命中 `plan_prepare_reuse` 的 fail-closed 分支（`PrepareReuse::Unproven`），返回上面那句错误。守卫本身正确（并发第二写入者的唯一防线），不绕过、不改 Rust。
+
+| 项 | 结果 | 位置 | 证据 |
+| --- | --- | --- | --- |
+| 添加项目 = 注册空项目（tabs） | 侧栏在 tabs 模式不再走「注册即建主 Session」入口，改走项目入口 `onTabProjectEnter`：先 `refresh()` 让行存在（Open 依赖行找项目），再用 `{...workspace, path}` 进入该项目；classic 分支原样保留 | `public/sidebar/index.js`（`addProjectViaPicker`） | `public/sidebar-tabs-mode.test.js`「adding a project enters it empty instead of starting its first session」（修复前红：`onRegisterWorkspace` 被调用）、「classic mode still registers through the spawn seam」 |
+| 进入即静态页，无 runtime | landing 已是 `bindOnly` 绑定 + workspace-only 路由；app 侧沿用 `bindWorkspaceWithoutRuntime` + 空状态（B5，未改） | `public/landing.js`、`public/app.js` | `public/app-session-tabs-desktop.test.js`「adding a project in tabs mode enters it empty and starts no session」（修复前红：出现 `forceNewSession:true`、无 `bindOnly` 帧）、`public/landing.test.js`「registering a project at the tabbed landing binds it and starts no session」 |
+| Open 既有历史可用、标题与内容对 | 不再有不被证明的 runtime，prepare 走 `sessionPath` spawn；对话框按**已注册项目**的历史列举（行已刷新，故不会串到上一个项目）；标题来自 Open 选中项落库，正文来自 adoption 的 runtime snapshot | `public/app.js`（未改，路径验证） | 同文件「the project just added opens its existing session with its name and history」：断言 `sessionPath=/sessions/w2-b1.jsonl`、`forceNewSession:false`、tab 标题 `Beta session`、`#messages` 含 snapshot 两条正文、对话框只列该项目一条 |
+
+本轮验证：`bun run test:focused public/tabs/ public/sidebar-tabs-mode.test.js public/app-session-tabs-desktop.test.js public/sidebar/workspace-registry.test.js public/landing.test.js public/app-cross-workspace-inplace.test.js public/app-mobile-tabs.test.js public/session-sidebar-registry-id.test.js public/side-chat-manager.test.js` → 16 文件 / 351 测试通过；`bun run test` → 256 文件 / 3496 测试通过；`bun run check` → 0 error。未改 Rust（宿主 fail-closed 守卫按设计工作），未启动真 app/Pi/WebView：landing 添加项目 → 静态空页 → Open 既有 session 的现场观感仍需 GUI 验收。已知限制：任何刚 spawn 的 runtime（含 `+ New session` 后的那一刻）在其 JSONL 落盘前同样属于"文件未证明"，此时打开同项目其他历史仍会得到同一句可重试错误——这是守卫的既有语义，本轮不处理。
+
+### 12.9 Dr. Lin 2026-12-02 第十轮（多目录历史登记与一致性修复，D2）
+
+现场（接 §12.8）：tabs 模式添加一个已有 Pi 历史的项目 → 聊天区静态空页（正确），但 Open 只能显示「会话历史位置尚未登记」，既有历史打不开。根因不在前端：`session_bucket` 只有 Pi `get_state.sessionFile` 一个写入者，而 tabs 模式添加项目不 spawn，于是该列永远是 NULL，`workspace_sessions` 没有目录可读。
+
+**被否决的两版草案（保留以免回退）**：①「按目录名编码认领 + 每目录只读 8 条 header」——第 9 个文件会被静默漏掉；②「目录名枚举无命中即写 0=无历史」——名字枚举不构成证据（别名拼写不可枚举），会假报无历史。
+
+| 项 | 结果 | 位置 | 证据 |
+| --- | --- | --- | --- |
+| 完整逐文件归属扫描 | 遍历 session root 每个目录、每个 `.jsonl` 首行 header，`cwd` canonicalize 等于本项目才认领；上限 4096 目录 / 20000 文件，触达即 `complete:false` | `host_data.rs` `discover_workspace_session_dirs`、`directory_holds_workspace_sessions` | 别名目录（名字推不出来）被发现、双目录都登记并合并、无采样 |
+| 三态历史语义 | 扫描完成且零命中 → 写 Pi 公式名 → 读取报 **0**（已证明无历史）；集合为空 → `sessionCount: null`（未登记）；不可读/上限 → **不写任何登记** + `complete:false` → UI 显示「可能不完整」 | `host_data.rs`、`open-session-dialog.js`（`incomplete` 空态 + 常驻警告）、四语言 `tabs.openIncomplete` / `tabs.openEmpty.incomplete` | 「completed scan without history reports zero」「unreadable file makes discovery incomplete and records nothing」「incomplete scan warns even when rows did load」 |
+| 多目录存储（原列格式不动） | `session_bucket` 语义/格式不变；新增增量表 `workspace_session_dirs`；Pi 报告与发现都**追加**，移除/prune/关闭项目在各自事务内级联删除 | `metadata_store.rs` | 追加不丢别名、三处级联 |
+| 多目录读取 + 逐文件 cwd 校验 | 列表/计数/搜索/按 id/按路径都跨集合；计数不再信任目录项列表（碰撞目录里他人文件不计入）；按 id 与按路径先证 header cwd | `host_data.rs`；`host_server.rs` 数据帧新增 `dirNames`/`historyIncomplete` | 「a second owned directory is searchable and openable」「foreign session in a shared directory is not readable」；既有计数期望 6→5 的修正即为隔离漏洞修复 |
+| 重复 id 显式冲突 | 同一 id 在两个目录 → 列表/计数整次失败（`HostDataError`），按 id 读取报 "exists in more than one history directory"，不取第一个 | `host_data.rs` `session_file_lookup`/`duplicate_or_missing` | 「a duplicate session id is a conflict not a guess」 |
+| session root 一致性 | 新增 `pi_launch::resolve_pi_sessions_root()`（读 `PI_CODING_AGENT_DIR`，非空优先，回落 HOME/USERPROFILE，**不建目录**）；`HostServer::start`、`runtime_instances`（2 处）、改名/删除/永久删除/状态（4 处）、spawn 后写 bucket、add 时发现全部改用它 | `pi_launch.rs`、`host_server.rs`、`host_control_dispatch.rs`、`host_data.rs` | 「sessions root follows the agent dir Pi receives」（含「解析不创建目录」断言） |
+| Open 时按需全面发现 | 新原生专属控制面 `workspace.history_discover`（走既有 `workspace.*` 原生门禁，远端天然拒绝），`spawn_blocking` 执行，完成后广播 `session_bucket_recorded` | `host_control_dispatch.rs`、`public/app/transport.js`、`public/app.js` | 桌面壳 Open 先 discover 后 list；远端不调用且显示「可能不完整」，不扩远端权限 |
+| 切换项目不扫描 | `enterWorkspace` 未新增任何调用 | 无改动 | §12.7 的 app 级断言（切项目 `workspace_sessions` 帧数 0）仍绿 |
+| 错误分类（验收补齐） | `NotFound`（全新 session root 未创建、目录/文件扫描期间被删）＝竞态/全新安装 → 跳过、不降级，全新根即「已证明无历史」；权限/I-O、`readdir` 逐项错误、header 不可解析、触达上限 → `complete:false` 且不写登记。所有 `filter_map(Result::ok)` 静默吞错已删除；记录目录不可读时计数返回 unknown 而不是"少算一个目录后仍报数字"；`.jsonl` 越出所属目录的符号链接跳过 | `host_data.rs` `entry_error_is_race`/`probe_session_header`/`session_dir_inventory` | 「a missing session root is completed empty history」「an unreadable session root is incomplete」「a vanished entry during the scan is skipped」「an unreadable subdirectory is incomplete」「count mode separates vanished files from unreadable ones」「a symlinked session file escaping the directory is never listed」 |
+
+**已知限制（事实，不宣称完全兼容）**
+
+1. 旧客户端只读 `session_bucket`：多目录项目对它们只呈现主目录那一份。新表对旧版本无副作用、无数据丢失，但**不是完整兼容**。
+2. 「已证明无历史」以「扫描完整」为前提：扫描期间新建的目录、超出上限的 root、不可读目录都会降级为「可能不完整」，不会降级成 0。
+3. 远端没有扫描面：只能读已登记目录，空结果一律提示「可能不完整」。
+4. 计数改为逐文件首行校验后，classic 侧栏计数预热比原来的 readdir 计数更重（同一工作区通常一个目录、数十文件）；tabs 模式不请求计数，不受影响。未做性能基准测量，不承诺具体时延。
+5. 未启动真 app/Pi/WebView：添加项目 → Open 列出既有历史 → 打开的真机链路仍需 GUI 验收（沿用 §12.8 未验收项）。
+
+本轮验证：`cargo test -p picot-host --lib` → 801 passed / 0 failed / 8 ignored；`cargo clippy -p picot-host --lib -D warnings`、`cargo fmt --all --check`、`cargo check -p picot --all-targets` 通过；`bun run test:focused public/tabs/ public/app-session-tabs-desktop.test.js public/sidebar-tabs-mode.test.js public/i18n-keys-completeness.test.js public/sidebar/workspace-registry.test.js` → 302 passed。红测证据见各条「证据」列对应的用例名（实现前红、实现后绿）。
+
+### 12.10 Dr. Lin 2026-12-03 静态审查第 4、5、6 项（第十一轮）
+
+只改这三项的已确认契约（P7a、P7b、P6/§6.4）；OAuth、Git 行、live rename、名称同步、跨项目重复 ID 与多窗口共享不在本轮授权内，未动。每项先写红测再改代码。
+
+| 项 | 根因 | 修复位置 | 证据 |
+| --- | --- | --- | --- |
+| 4 重启时仍有已添加项目但当前项目零页签，却回到 landing | `startTabbedLanding` 用「任何项目是否有已保存页签」决定要不要进入 workspace 壳：零页签即 `return false` 留在 landing，即使注册表里还有项目；`restoreTabbedLaunch` 在记录的项目没有 active sessionFile 时也直接留在 landing | `public/landing.js`：先读注册表，**只有空注册表（或读不到且无已保存页签）才 landing**；`restoreTabbedLaunch(rows)` 解析记录项目 → 有 active sessionFile 走既有 prepare/commit/navigate，没有则 `bindLandingProject()`（`bindOnly` 绑定 + workspace-only 路由）；记录项目已不存在时降级到剩余项目并给出 `tabs.restoreUnavailable` | `public/landing.test.js`：新增「a restored project with no open tab shows its static page, not the landing」「a recorded project that no longer exists restores a remaining one empty」「an unreadable registry keeps the landing instead of guessing a project」，改写「tabs mode with no saved tabs restores the registered project empty」「a different project's saved tabs are not started for the empty current project」「both modes read the same registered project list」「a failed preference read never guesses a session to start」「an unlocatable active record is not replaced by another tab」。实现前 5 项红（零页签留在 landing / 不进入项目），实现后 36/36 绿 |
+| 5 关闭当前项目后一律回 landing | `onProjectClosed` 不带项目信息，`leaveClosedTabsProject` 只判断「当前项目还在不在注册表」然后无条件回 landing；P7b 的相邻项目规则从未实现 | `public/app.js`：项目入口抽成 `enterTabsProject()`（侧栏点击与相邻项目共用同一串行链）；`leaveClosedTabsProject(closedWorkspace, sidebarOrder)` 在关闭前捕获侧栏顺序，取**下一项目，无下一个取上一个**，目标项目恢复自己的页签与 active、无页签走 `bindOnly` 静态空页；没有剩余项目才 landing；`closedWorkspace` 不是当前项目、注册表读失败、或注册表答复到达时当前项目已切换，都保持原地。广播路径在 `removeProjectRow` **之前**捕获顺序 | `public/app-session-tabs-desktop.test.js`：新增「closing this window's project opens the next project in the sidebar order」「with no project after it, the previous project takes over」「closing another project from this window keeps the current project」「a failed registry read during the close leaves the window where it is」「a close answer that lands after the user switched projects is dropped」；原「a named close … sends it back to landing」改名并在无剩余项目时仍断言回 landing。实现前「下一项目」「上一项目」两项红（回到 landing / 不切项目），实现后 34/34 绿。测试缝新增 `__picotSidebar.projects()` / `closeProject()` 与 `workspace.list` 的 gate |
+| 6 working 页签仍显示关闭按钮，busy 时走确认后仍然停 | 页签条只按 `canClose`（连接能力）渲染 ×，不看运行状态；关闭路径在 working 时弹确认框并照常停进程，等于「确认即可中断」 | `public/tabs/session-tab-bar.js`：`working` 状态不渲染关闭控件（状态灯保留）；`public/tabs/session-tab-controller.js`：working（含 occupancy 复查时才变 busy）一律拒绝关闭并提示 `tabs.notice.busyNotClosable`，不再调用 `confirmStopWorking`（依赖与 `app.js` 接线一并删除，Settings 自己的确认行为不变）；unknown 仍拒绝并提示重试 | `public/tabs/session-tab-bar.test.js`「a working tab shows the running status and no close control」「a non-active working tab also offers no close control」；`public/tabs/session-tab-controller.test.js`「a busy tab refuses to close at the operation boundary」「a runtime that turns busy behind the occupancy probe is refused」，并把原 confirm 竞态用例改成 occupancy 迟到答复的竞态用例。实现前 4 项红，实现后 73/73 绿 |
+
+本轮验证：`bun run test:focused public/tabs/ public/landing.test.js public/app-session-tabs-desktop.test.js public/app-mobile-tabs.test.js public/sidebar-tabs-mode.test.js public/app-startup.test.js public/app-cross-workspace-inplace.test.js public/i18n-keys-completeness.test.js public/session-rename-delete-gating.test.js public/session-sidebar-rename.test.js public/side-chat-manager.test.js` → 18 文件 / 374 测试通过；`bun run test` → 256 文件 / 3501 测试通过；`bun run check` → 0 error（biome + design check 通过）。未改 Rust，未跑 `bun run check:rust`。
+
+已知限制：
+
+1. 未启动真 app/Pi/WebView：零页签重启进入项目静态页（A14）、关闭项目后换相邻项目、working 页签无 × 的观感仍需 GUI 验收（A11/A12/A14/A21）。
+2. 「关闭前侧栏顺序」取自本窗口当时的行序；不携带 `workspaceId` 的旧式 `registry_changed` 事件仍走全量刷新，顺序回落到刷新后的行序（取第一项），不保证等于关闭前顺序。
+3. 关闭与另一窗口的新 spawn 之间的既有非原子窗口不变（§12.6 已记录）；本轮不新增跨窗口协调。
+4. unknown 状态仍只拒绝并提示重试，没有「重查后放行」的自动重试入口（与 §6.4 一致）。
+
+#### 12.10.1 复核补修（同一轮第 4–6 项范围）
+
+| 复核问题 | 修复 | 证据 |
+| --- | --- | --- |
+| 第 5 项的相邻项目只取 order 中紧邻的那一个：该邻项在注册表返回前也被关掉时，即使还有别的项目也直接回 landing，违背「只有无剩余项目才 landing」 | `leaveClosedTabsProject` 改为**候选扫描**：先按关闭前顺序向下取第一个仍在注册表里的项目，再向上取第一个，两侧都没有时取只出现在最新注册表里的项目（本窗口从未显示过的项目仍是项目）；只有候选耗尽才 landing。候选去重，每次尝试前/后都核对「用户是否已切走」 | `public/app-session-tabs-desktop.test.js` 新增「a vanished neighbour hands the window to the next surviving project below」（A 关闭、B 同时消失、C 尚存）、「with nothing below, a vanished neighbour hands it to the next survivor above」（顺序 C,B,A；A 关闭且 B 消失 → C）、「a survivor only the newest registry knows about is taken instead of landing」。实现前 3 项红（全部停在关闭项目原路由），实现后 38/38 绿 |
+| `enterTabsProject` 忽略 `bindWorkspaceWithoutRuntime` 的失败：空项目绑定被 host 拒绝时仍设 `tabsEmptyState`、清空聊天区并画静态页，等于假装切换成功 | `enterTabsProject` 解析「是否真的切过去了」：有 active 页签即成功；空项目则以 `bindOnly` 绑定的真实结果为准。绑定失败时丢弃页签投影（`showTabsLanding`）、显示 `errors.failedToSwitchSession` 原因并回 landing，不再呈现属于「无项目」的空聊天 | 新增「an empty-project binding the host refuses is reported, not presented as entered」：绑定被拒后**没有**该项目的 workspace-only 路由、页签投影被清空、错误文案可见；测试夹具加 `failBindOnly` 开关，并让 `bindOnly` 应答按 targetCwd 返回对应项目（此前恒回 W1） |
+
+本轮验证（补修）：`bun run test:focused public/tabs/ public/landing.test.js public/app-session-tabs-desktop.test.js` → 10 文件 / 253 测试通过；`bun run test:focused public/app-mobile-tabs.test.js public/sidebar-tabs-mode.test.js public/app-startup.test.js public/app-cross-workspace-inplace.test.js public/i18n-keys-completeness.test.js public/session-rename-delete-gating.test.js public/session-sidebar-rename.test.js public/side-chat-manager.test.js` → 8 文件 / 125 测试通过；`bun run check` → 0 error。首次 `bun run test` 有 5 项失败（`app-mobile-tabs`、`app-session-switch-questionnaire` 两项、`app-session-tabs-desktop` 的「closing an idle tab…」、`sidebar/workspace-registry` 的 mirror rebind），这 4 个文件单独跑 58/58 与 38/38 通过，紧接着的第二次全量 `bun run test` → 256 文件 / 3505 测试全绿，判定为并行负载下的既有不稳定，与本次改动无关；首次失败记录保留以免把它当成已修。
+
+追加已知限制：
+
+5. 候选扫描逐个尝试意味着先失败的候选也可能已经起过 runtime（`controller.enter` 的 active 激活），失败后不回收该 runtime，与 §6.4「进程与持久化不是一个事务」一致，未新增回收逻辑。
+6. `bindOnly` 失败后回 landing 依赖页面导航；纯 jsdom 测试只能断言路由未变、页签投影被清空与错误文案，真实观感仍需 GUI 验收。
+
+#### 12.10.2 复核补修之二（同一轮第 4–6 项范围）
+
+| 复核问题 | 修复 | 证据 |
+| --- | --- | --- |
+| `enterTabsProject` 的 `bindOnly` 失败无条件 `showTabsLanding`：普通 A→B 切换中 B 绑定失败会清空 A 并跳 landing，违反 §6.1「失败保留来源内容」 | `enterTabsProject(workspace, {restoreSource})` 按来源区分失败处理：**有来源**（侧栏点击的普通切换）→ 报告原因、把页签投影退回来源项目（`restoreTabsProjection`，`startActive:false` 只显示、不 spawn，前台会话与转录未被清空）、**不导航**；**无来源**（关闭流程）→ 不动投影，由调用方继续下一个候选或收尾 | `public/app-session-tabs-desktop.test.js`「a refused binding keeps the project the window was already showing」：绑定被拒后页签仍是 `s1,s2`、`s1` 仍 active、不出现 `tabs-empty-project`、路由不变、没有导航到 `/`。实现前红（页签被清空为 `[]`） |
+| `leaveClosedTabsProject` 在调用 `enterTabsProject` 之前就把 `tabsProjectRegistryId` 设成候选，失败后 `!== leaving` 误判成"用户已切走"而停止候选扫描 | `enterTabsProject` 不再提前改 `tabsProjectRegistryId`：先捕获来源 id，`entry.enter` 解析后才置为目标；失败时恢复成来源（`previous`）。关闭流程（`restoreSource:false`）失败后 id 回到 `leaving`，循环里的"用户切走"守卫因此只对真正的用户切换生效 | 新「a refused neighbour binding hands the close to the next candidate」：A 关闭、B 是相邻但绑定被拒、C 仍存在 → 窗口落在 C（实现前停在 A 的路由，红） |
+| 所有候选都失败但注册表仍有项目时，直接回 landing 等于谎称"没有项目" | 候选耗尽后分两种收尾：`rows` 为空 → `showTabsLanding()`（确实没有项目）；`rows` 非空 → `dropTabsProjection({navigate:false})` 丢掉已关项目的投影 + 显示 `errors.failedToSwitchSession`（含最后尝试的项目路径），**不导航**，其余项目行仍可点击 | 新「when every candidate refuses, the window stays instead of landing」：没有任何去 `/` 的导航、页签清空、错误可见、剩余项目行仍在（实现前红：导航到 `/`） |
+| host 已 commit 时以实际状态对账 | `bindWorkspaceWithoutRuntime` 改为返回 `{ok, committed}`：commit 调用成功后即 `committed = true`。`enterTabsProject` 在 `ok=false, committed=true` 时按"窗口确实在该项目上"处理（显示空页 + 报本地后续失败），不回退来源、不跳 landing；`committed=false` 才走保留来源/继续候选 | 代码路径已实现并加注释；**无自动化覆盖**（见限制 7） |
+
+本轮验证：`bun run test:focused public/app-session-tabs-desktop.test.js` → 修前 3 failed / 37 passed（页签被清空、扫描停止、导航到 `/`），修后 **40/40 通过**；`bun run test:focused public/tabs/ public/landing.test.js public/app-session-tabs-desktop.test.js` → 10 文件 / 255 通过；`bun run test:focused`（mobile / sidebar-tabs-mode / startup / cross-workspace / i18n / rename-delete gating / sidebar-rename / side-chat / workspace-registry）→ 9 文件 / 164 通过；`bun run check` → 0 error；`bun run test` → 256 文件 / 3507 测试通过。未改 Rust、未提交、未新增暂存。
+
+追加已知限制：
+
+7. `committed=true` 分支（host 已 commit、本地后续步骤抛错）无自动化测试：要在 commit 之后注入一次本地异常，只能加仅测试用的生产开关或依赖脆弱的 DOM 移除故障注入，两者都不划算。该分支的判据是 host 的真实 commit 结果（不是推断），但未被运行覆盖，需 GUI/故障注入验收。
+8. 普通切换失败时"A 的页签投影"靠重新读一次 A 的已存文档恢复；若该次读取也失败（DB busy），投影可能停在目标项目的空集上，错误文案仍会提示切换失败。属于既有"DB busy 标注未保存"的降级范围，本轮不加第二次重试。

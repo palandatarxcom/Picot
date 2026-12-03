@@ -134,7 +134,7 @@ describe("Installed package manager", () => {
     expect(manager.getPackages()[0].disabled).toBe(true);
   });
 
-  it("uses scoped disable and project remove operations", async () => {
+  it("keeps a project install read-only (no disable, no remove)", async () => {
     const root = createRoot();
     const transport = {
       listPiPackages: vi.fn().mockResolvedValue(records),
@@ -148,17 +148,16 @@ describe("Installed package manager", () => {
 
     const sidebarRows = root.querySelectorAll(".pkg-manager-sidebar-row");
     sidebarRows[1].click();
-    await root.querySelector(".pkg-manager-toggle").click();
-    expect(transport.setPiPackageDisabled).toHaveBeenCalledWith(
-      "npm:project-tool",
-      "project",
-      false,
-      "",
-    );
-
-    await root.querySelector(".pkg-manager-actions button.is-danger").click();
-    expect(transport.removePiPackage).toHaveBeenCalledWith("npm:project-tool", { local: true });
-    expect(manager.getPackages()).toHaveLength(1);
+    // Project installs belong to Pi's project settings: the switch and the
+    // actions are inert, and nothing is sent.
+    expect(root.querySelector(".pkg-manager-toggle").disabled).toBe(true);
+    root.querySelector(".pkg-manager-toggle").click();
+    expect(root.querySelector(".pkg-manager-actions button.is-danger").disabled).toBe(true);
+    root.querySelector(".pkg-manager-actions button.is-danger").click();
+    expect(transport.setPiPackageDisabled).not.toHaveBeenCalled();
+    expect(transport.removePiPackage).not.toHaveBeenCalled();
+    expect(root.querySelector('[data-note="project-read-only"]')).not.toBeNull();
+    expect(manager.getPackages()).toHaveLength(2);
   });
 
   it("shows update availability for matching packages", async () => {
@@ -218,7 +217,9 @@ describe("Installed package manager", () => {
 
     resolveCheck([{ source: "npm:project-tool", scope: "project", available: true }]);
     await loading;
-    expect(root.querySelector(".pkg-manager-actions button").disabled).toBe(false);
+    // Update availability does not unlock a project install: Pi owns it.
+    expect(root.querySelector(".pkg-manager-actions button").disabled).toBe(true);
+    expect(transport.updatePiPackage).not.toHaveBeenCalled();
   });
 
   it("leaves update disabled when the check fails", async () => {
@@ -488,7 +489,7 @@ describe("Installed package manager", () => {
     expect(second.updateAvailable).toBe(true);
   });
 
-  it("update-all updates every updatable package sequentially", async () => {
+  it("update-all skips project installs (Pi owns them)", async () => {
     const root = createRoot();
     const transport = {
       listPiPackages: vi.fn().mockResolvedValue(records),
@@ -507,23 +508,25 @@ describe("Installed package manager", () => {
     await manager.load();
 
     const updateAllBtn = root.querySelector("#pkg-manager-update-all-btn");
-    expect(updateAllBtn.disabled).toBe(false);
-    expect(updateAllBtn.textContent).toContain("Update all (2)");
+    // The project install reports an update too, but Settings only manages
+    // global installs: the count and the batch must exclude it.
+    expect(updateAllBtn.textContent).toContain("Update all (1)");
     updateAllBtn.click();
     await settle();
 
-    expect(transport.updatePiPackage).toHaveBeenCalledTimes(2);
-    expect(transport.updatePiPackage).toHaveBeenNthCalledWith(1, "npm:global-tool", {
-      local: false,
-    });
-    expect(transport.updatePiPackage).toHaveBeenNthCalledWith(2, "npm:project-tool", {
-      local: true,
-    });
+    expect(transport.updatePiPackage).toHaveBeenCalledTimes(1);
+    expect(transport.updatePiPackage).toHaveBeenCalledWith("npm:global-tool", { local: false });
     expect(transport.checkPiPackageUpdates).toHaveBeenCalledTimes(1);
     expect(manager.getUpdateCount()).toBe(0);
+    // The project package keeps its update state; it was never touched.
+    expect(manager.getPackages()[1]).toMatchObject({
+      source: "npm:project-tool",
+      scope: "project",
+      updateAvailable: true,
+    });
     // render() rebuilt the footer; re-query the fresh button element.
     expect(root.querySelector("#pkg-manager-update-all-btn").disabled).toBe(true);
-    expect(root.querySelector("#pkg-manager-footer").textContent).toContain("Updated 2 extensions");
+    expect(root.querySelector("#pkg-manager-footer").textContent).toContain("Updated 1 extension");
   });
 
   it("refreshes records when native capability arrives after initial activation", async () => {
@@ -605,13 +608,10 @@ describe("Installed package manager", () => {
     resolveFirstUpdate({});
     await settle();
 
-    expect(transport.updatePiPackage).toHaveBeenCalledTimes(2);
-    expect(transport.updatePiPackage).toHaveBeenNthCalledWith(1, "npm:global-tool", {
-      local: false,
-    });
-    expect(transport.updatePiPackage).toHaveBeenNthCalledWith(2, "npm:project-tool", {
-      local: true,
-    });
+    // Only the global package was ever targeted — the project install stays
+    // Pi's business even while a batch is running.
+    expect(transport.updatePiPackage).toHaveBeenCalledTimes(1);
+    expect(transport.updatePiPackage).toHaveBeenCalledWith("npm:global-tool", { local: false });
   });
   it("reuses a pushed check result on the next auto load without re-checking", async () => {
     const root = createRoot();

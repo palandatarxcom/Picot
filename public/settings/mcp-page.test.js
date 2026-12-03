@@ -370,7 +370,9 @@ describe("mcp-page", () => {
     expect(tabButtons.map((b) => b.getAttribute("aria-selected"))).toEqual(["true", "false"]);
     expect(masterEl.querySelector(".models-provider-add")).not.toBeNull(); // user tab
     clickTab(tabs, "project");
-    expect(masterEl.querySelector(".models-provider-add")).not.toBeNull(); // project tab
+    // The project layer is read-only: no add affordance, only a notice.
+    expect(masterEl.querySelector(".models-provider-add")).toBeNull();
+    expect(masterEl.querySelector('[data-note="project-read-only"]')).not.toBeNull();
     expect(navItem.className).toBe("hidden"); // page never touches the nav anymore
   });
 
@@ -488,22 +490,16 @@ describe("mcp-page", () => {
     expect(payload).toEqual({ scope: "piGlobal", name: "context7", disable: true });
   });
 
-  it("project tab entry carries the project scope in its toggle payload", async () => {
+  it("project tab entries render read-only with no toggle at all", async () => {
     const gateway = makeGateway(LIST);
     const { page, masterEl, detailEl, tabs } = mount(gateway);
     await page.activate();
     clickTab(tabs, "project");
     clickRow(masterEl, "repoTool");
-    detailEl.querySelector('.mcp-entry [role="switch"]').click();
-    await vi.waitFor(() =>
-      expect(gateway.call).toHaveBeenCalledWith(
-        "mcp_toggle_server",
-        expect.anything(),
-        expect.anything(),
-      ),
-    );
-    const payload = gateway.call.mock.calls.find((c) => c[0] === "mcp_toggle_server")[1];
-    expect(payload.scope).toBe("project");
+    expect(detailEl.querySelector('.mcp-entry [role="switch"]')).toBeNull();
+    expect(detailEl.querySelector(".mcp-form")).toBeNull();
+    expect(detailEl.querySelector(".mcp-entry-raw")).not.toBeNull();
+    expect(gateway.call.mock.calls.some((c) => c[0] === "mcp_toggle_server")).toBe(false);
   });
 
   it("migration banners: one per available target, click migrates then reloads", async () => {
@@ -553,6 +549,77 @@ describe("mcp-page", () => {
     ]);
     expect(call.mock.calls[1][1]).toEqual({ target: "adapterGlobal" });
     expect(migrationsEl.querySelectorAll(".mcp-legacy-notice").length).toBe(0);
+  });
+
+  it("edits the global layer with no active session (on-demand runtime)", async () => {
+    // The project shell always passes getRuntimeTarget; before a session exists
+    // it returns null. Global reads/writes must still reach the gateway — the
+    // on-demand config runtime serves them.
+    const gateway = makeGateway(LIST);
+    const { page, masterEl, detailEl, tabs } = mount(gateway, {
+      getRuntimeTarget: () => null,
+      getContextKey: () => "no-workspace\u00000",
+    });
+    await page.activate();
+    expect(gateway.call).toHaveBeenCalledWith(
+      "mcp_list_servers",
+      expect.anything(),
+      expect.anything(),
+    );
+
+    clickRow(masterEl, "context7");
+    detailEl.querySelector('.mcp-entry [role="switch"]').click();
+    await vi.waitFor(() =>
+      expect(gateway.call).toHaveBeenCalledWith(
+        "mcp_toggle_server",
+        expect.anything(),
+        expect.anything(),
+      ),
+    );
+    const payload = gateway.call.mock.calls.find((c) => c[0] === "mcp_toggle_server")[1];
+    expect(payload).toMatchObject({ scope: "piGlobal", name: "context7" });
+    expect(detailEl.querySelector(".mcp-detail-status").textContent).not.toContain(
+      "No active session",
+    );
+    expect(tabs.querySelectorAll("[data-mcp-tab]")).toHaveLength(2);
+  });
+
+  it("never offers a project migration banner on the global tab", async () => {
+    const withProjectMigrations = {
+      ok: true,
+      data: {
+        ...LIST.data,
+        migrations: [
+          {
+            id: "adapterGlobal",
+            sourceFile: "/home/u/.pi/agent/mcp-adapter.json",
+            missing: ["zread"],
+          },
+          {
+            id: "adapterProject",
+            sourceFile: "/work/repo/.pi/mcp-adapter.json",
+            missing: ["repoTool"],
+          },
+          {
+            id: "sharedProject",
+            sourceFile: "/work/repo/.mcp.json",
+            missing: ["repoTool"],
+          },
+        ],
+      },
+    };
+    const { page, migrationsEl } = mount({
+      call: vi.fn().mockResolvedValue(withProjectMigrations),
+    });
+
+    await page.activate();
+    const banners = [...migrationsEl.querySelectorAll(".mcp-legacy-notice")];
+    // Project migration writes <root>/.pi/mcp.json: no entry may reach the UI,
+    // not even from the global tab.
+    expect(banners.length).toBe(1);
+    expect(banners[0].textContent).toContain("mcp-adapter.json");
+    expect(banners[0].textContent).not.toContain("/work/repo");
+    expect(migrationsEl.textContent).not.toContain(".mcp.json");
   });
 
   it("save and delete share one action row in the edit form; add has no delete", async () => {
@@ -911,8 +978,8 @@ const OVERRIDE_LIST = {
   },
 };
 
-describe("mcp-page project overrides", () => {
-  it("renders the three-field detail for an override and hides connection controls", async () => {
+describe("mcp-page project layer (read-only)", () => {
+  it("renders a project override without any mutation control", async () => {
     const gateway = makeGateway(OVERRIDE_LIST);
     const { page, masterEl, detailEl, tabs } = mount(gateway);
     await page.activate();
@@ -920,292 +987,55 @@ describe("mcp-page project overrides", () => {
     clickRow(masterEl, "docs");
 
     const entry = detailEl.querySelector(".mcp-entry");
-    expect(entry.querySelectorAll("input")).toHaveLength(0);
-    expect(entry.querySelectorAll("select")).toHaveLength(1);
-    expect(entry.querySelectorAll("textarea")).toHaveLength(1);
-    expect(entry.querySelector('[role="switch"]').getAttribute("aria-checked")).toBe("false");
+    expect(entry.dataset.readOnly).toBe("true");
+    expect(entry.querySelector(".mcp-badge").textContent).toBe("read-only");
+    // State in, no control out: the switch is inert and no form actions exist.
+    expect(entry.querySelector('[role="switch"]').disabled).toBe(true);
+    expect(entry.querySelector("select").disabled).toBe(true);
+    expect(entry.querySelector("textarea").readOnly).toBe(true);
+    expect(entry.querySelector(".mcp-form-actions")).toBeNull();
+    // The stored snapshot is still visible to the user.
     expect(entry.querySelector("textarea").value).toBe(
       JSON.stringify({ "delete_*": "hidden" }, null, 2),
     );
-    expect(entry.querySelector(".mcp-login")).toBeNull();
-    expect(
-      [...entry.querySelectorAll(".mcp-form-actions button")].map((b) => b.textContent),
-    ).toEqual(["Save", "Remove project override"]);
   });
 
-  it("saves the explicit three-field snapshot with revisions and the frozen binding", async () => {
+  it("never sends a project mutation from a read-only row", async () => {
     const gateway = makeGateway(OVERRIDE_LIST);
-    const target = { workspaceId: "w1", sessionId: "s1", instanceId: "i1" };
     const { page, masterEl, detailEl, tabs } = mount(gateway, {
-      getRuntimeTarget: () => target,
+      getRuntimeTarget: () => ({ workspaceId: "w1", sessionId: "s1", instanceId: "i1" }),
       getContextKey: () => "w1:7",
     });
     await page.activate();
     clickTab(tabs, "project");
     clickRow(masterEl, "docs");
-
-    detailEl.querySelector("form").dispatchEvent(new Event("submit"));
-    await vi.waitFor(() =>
-      expect(gateway.call).toHaveBeenCalledWith(
-        "mcp_save_server",
-        expect.anything(),
-        expect.anything(),
-      ),
-    );
-    const [, payload, options] = gateway.call.mock.calls.find((c) => c[0] === "mcp_save_server");
-    expect(payload).toEqual({
-      scope: "project",
-      name: "docs",
-      kind: "override",
-      intent: "edit",
-      entry: { enabled: false, exposure: "direct", toolExposure: { "delete_*": "hidden" } },
-      expectedRevision: "project-rev",
-      expectedGlobalRevision: "global-rev",
-    });
-    expect(options.target).toEqual(target);
-    expect(typeof options.beforeSend).toBe("function");
-  });
-
-  it("toggles only the enabled field with the rendered revision", async () => {
-    const gateway = makeGateway(OVERRIDE_LIST);
-    const { page, masterEl, detailEl, tabs } = mount(gateway, {
-      getRuntimeTarget: () => ({ workspaceId: "w1", sessionId: "s1" }),
-    });
-    await page.activate();
-    clickTab(tabs, "project");
-    clickRow(masterEl, "docs");
-
     detailEl.querySelector('[role="switch"]').click();
-    await vi.waitFor(() =>
-      expect(gateway.call).toHaveBeenCalledWith(
-        "mcp_toggle_server",
-        expect.anything(),
-        expect.anything(),
-      ),
-    );
-    const [, payload] = gateway.call.mock.calls.find((c) => c[0] === "mcp_toggle_server");
-    expect(payload).toEqual({
-      scope: "project",
-      name: "docs",
-      disable: false,
-      expectedRevision: "project-rev",
-      expectedGlobalRevision: "global-rev",
-    });
+    detailEl.querySelector("form").dispatchEvent(new Event("submit"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(gateway.call.mock.calls.filter(([op]) => op !== "mcp_list_servers")).toEqual([]);
   });
 
-  it("removes the override and explains that the global server still applies", async () => {
+  it("offers no add, import or migrate affordance on the project tab", async () => {
     const gateway = makeGateway(OVERRIDE_LIST);
-    const { page, masterEl, detailEl, tabs } = mount(gateway);
+    const { page, masterEl, tabs } = mount(gateway);
     await page.activate();
     clickTab(tabs, "project");
-    clickRow(masterEl, "docs");
-
-    detailEl.querySelector(".mcp-btn-danger").click();
-    await vi.waitFor(() =>
-      expect(gateway.call).toHaveBeenCalledWith(
-        "mcp_delete_server",
-        expect.anything(),
-        expect.anything(),
-      ),
-    );
-    const [, payload] = gateway.call.mock.calls.find((c) => c[0] === "mcp_delete_server");
-    expect(payload).toEqual({ scope: "project", name: "docs", expectedRevision: "project-rev" });
-    await vi.waitFor(() =>
-      expect(detailEl.querySelector(".mcp-detail-status").textContent).toContain(
-        "Removes this entry from the project mcp.json only.",
-      ),
-    );
+    expect(masterEl.querySelector('[data-note="project-read-only"]')).not.toBeNull();
+    expect(masterEl.querySelector(".models-provider-add")).toBeNull();
+    expect(masterEl.querySelector('[data-action="mcp-import-global"]')).toBeNull();
+    expect(masterEl.querySelector(".mcp-legacy-migrate")).toBeNull();
   });
 
-  it("shows an invalid project entry as remove-only with its diagnostic", async () => {
-    const gateway = makeGateway(OVERRIDE_LIST);
-    const { page, masterEl, detailEl, tabs } = mount(gateway);
-    await page.activate();
-    clickTab(tabs, "project");
-    clickRow(masterEl, "orphan");
-
-    const entry = detailEl.querySelector(".mcp-entry");
-    expect(entry.querySelector("form")).toBeNull();
-    expect(entry.querySelector(".mcp-group-error").textContent).toMatch(
-      /global server to override/,
-    );
-    expect(entry.querySelector('[role="switch"]').disabled).toBe(true);
-    expect(entry.querySelector(".mcp-btn-danger").disabled).toBe(false);
-  });
-
-  it("keeps full project definitions on the existing connection editor", async () => {
-    const gateway = makeGateway(OVERRIDE_LIST);
+  it("keeps a full project definition as raw JSON with no editor", async () => {
+    const gateway = makeGateway(LIST);
     const { page, masterEl, detailEl, tabs } = mount(gateway);
     await page.activate();
     clickTab(tabs, "project");
     clickRow(masterEl, "repoTool");
-    const form = detailEl.querySelector(".mcp-form");
-    expect(form.querySelector('input[placeholder="npx"]').value).toBe("run repo");
-    expect(detailEl.querySelector(".mcp-entry-raw")).toBeNull();
-  });
-});
-
-describe("mcp-page batch import", () => {
-  it("offers the import only for a trusted project and sends one bound batch request", async () => {
-    const gateway = makeGateway(OVERRIDE_LIST);
-    const target = { workspaceId: "w1", sessionId: "s1" };
-    const { page, masterEl, tabs } = mount(gateway, {
-      getRuntimeTarget: () => target,
-      getContextKey: () => "w1:7",
-    });
-    await page.activate();
-    expect(masterEl.querySelector('[data-action="mcp-import-global"]')).toBeNull();
-    clickTab(tabs, "project");
-    const button = masterEl.querySelector('[data-action="mcp-import-global"]');
-    expect(button).not.toBeNull();
-    expect(button.textContent).toBe("Import global settings");
-
-    button.click();
-    button.click(); // second click while the batch is pending is ignored
-    await vi.waitFor(() =>
-      expect(gateway.call).toHaveBeenCalledWith(
-        "mcp_import_global_overrides",
-        {},
-        expect.anything(),
-      ),
-    );
-    const calls = gateway.call.mock.calls.filter((c) => c[0] === "mcp_import_global_overrides");
-    expect(calls).toHaveLength(1);
-    expect(calls[0][2].target).toEqual(target);
-  });
-
-  it("hides the import without project trust", async () => {
-    const gateway = makeGateway({
-      ok: true,
-      data: {
-        ...OVERRIDE_LIST.data,
-        projectTrusted: false,
-        groups: { ...OVERRIDE_LIST.data.groups, project: [] },
-      },
-    });
-    const { page, masterEl, tabs } = mount(gateway, {
-      getRuntimeTarget: () => ({ workspaceId: "w1", sessionId: "s1" }),
-    });
-    await page.activate();
-    clickTab(tabs, "project");
-    expect(masterEl.querySelector('[data-action="mcp-import-global"]')).toBeNull();
-  });
-
-  it("reports added/existing/skipped counts with skip names and survives the list refresh", async () => {
-    const gateway = {
-      call: vi.fn(async (op) => {
-        if (op === "mcp_import_global_overrides") {
-          return {
-            ok: true,
-            data: {
-              imported: ["docs", "paused"],
-              skipped: [
-                { name: "keep", reason: "existing" },
-                { name: "dev-tools", reason: "namespace-conflict", conflictWith: "dev_tools" },
-                { name: "broken", reason: "invalid-global", detail: "command must be a string" },
-              ],
-              changed: true,
-              path: "/ws/repo/.pi/mcp.json",
-              revision: "new-rev",
-            },
-          };
-        }
-        return OVERRIDE_LIST;
-      }),
-    };
-    const { page, masterEl, detailEl, tabs } = mount(gateway, {
-      getRuntimeTarget: () => ({ workspaceId: "w1", sessionId: "s1" }),
-    });
-    await page.activate();
-    clickTab(tabs, "project");
-    masterEl.querySelector('[data-action="mcp-import-global"]').click();
-
-    await vi.waitFor(() =>
-      expect(detailEl.querySelector(".mcp-detail-status").textContent).toContain(
-        "Added 2, already present 1, skipped 2.",
-      ),
-    );
-    const text = detailEl.querySelector(".mcp-detail-status").textContent;
-    expect(text).toContain("keep: already in this project");
-    expect(text).toContain("dev-tools: collides with dev_tools");
-    expect(text).toContain("broken: not a valid global server (command must be a string)");
-  });
-
-  it("surfaces an import failure without pretending success", async () => {
-    const gateway = {
-      call: vi.fn(async (op) =>
-        op === "mcp_import_global_overrides"
-          ? { ok: false, error: "Project MCP config is unreadable" }
-          : OVERRIDE_LIST,
-      ),
-    };
-    const { page, masterEl, detailEl, tabs } = mount(gateway, {
-      getRuntimeTarget: () => ({ workspaceId: "w1", sessionId: "s1" }),
-    });
-    await page.activate();
-    clickTab(tabs, "project");
-    masterEl.querySelector('[data-action="mcp-import-global"]').click();
-    await vi.waitFor(() =>
-      expect(detailEl.querySelector(".mcp-detail-status").textContent).toContain(
-        "Import failed: Project MCP config is unreadable",
-      ),
-    );
-  });
-
-  it("rejects project mutations when the routing target disappears", async () => {
-    const gateway = makeGateway(OVERRIDE_LIST);
-    let target = { workspaceId: "w1", sessionId: "s1" };
-    const { page, masterEl, detailEl, tabs } = mount(gateway, { getRuntimeTarget: () => target });
-    await page.activate();
-    clickTab(tabs, "project");
-    target = null; // the workspace is being torn down
-    masterEl.querySelector('[data-action="mcp-import-global"]').click();
-    await vi.waitFor(() =>
-      expect(detailEl.querySelector(".mcp-detail-status").textContent).toContain(
-        "The workspace changed before the MCP request was sent.",
-      ),
-    );
-    expect(gateway.call.mock.calls.some((c) => c[0] === "mcp_import_global_overrides")).toBe(false);
-  });
-
-  it("drops a stale import result when the workspace changed while it was in flight", async () => {
-    let target = { workspaceId: "w1", sessionId: "s1" };
-    let resolveImport;
-    const pending = new Promise((resolve) => {
-      resolveImport = resolve;
-    });
-    const gateway = {
-      call: vi.fn(async (op, _params, options) => {
-        if (op !== "mcp_import_global_overrides") return OVERRIDE_LIST;
-        await pending;
-        try {
-          options?.beforeSend?.();
-        } catch (error) {
-          return { ok: false, error: error.message };
-        }
-        return { ok: true, data: { imported: ["docs"], skipped: [], changed: true } };
-      }),
-    };
-    const { page, masterEl, detailEl, tabs } = mount(gateway, {
-      getRuntimeTarget: () => target,
-      getContextKey: () => `${target.workspaceId}:1`,
-    });
-    await page.activate();
-    clickTab(tabs, "project");
-    masterEl.querySelector('[data-action="mcp-import-global"]').click();
-    // The workspace switches while the batch is still waiting.
-    target = { workspaceId: "w2", sessionId: "s2" };
-    resolveImport();
-    // The stale result is discarded: no summary, and no follow-up reload for
-    // the workspace the user already left.
-    await vi.waitFor(() =>
-      expect(
-        gateway.call.mock.calls.filter((c) => c[0] === "mcp_import_global_overrides"),
-      ).toHaveLength(1),
-    );
-    await Promise.resolve();
-    expect(detailEl.querySelector(".mcp-detail-status").textContent).not.toContain("Added");
-    expect(gateway.call.mock.calls.filter((c) => c[0] === "mcp_list_servers")).toHaveLength(1);
+    expect(detailEl.querySelector(".mcp-form")).toBeNull();
+    expect(detailEl.querySelector(".mcp-entry-raw")).not.toBeNull();
+    expect(detailEl.querySelector('[role="switch"]')).toBeNull();
+    expect(gateway.call.mock.calls.some(([op]) => op !== "mcp_list_servers")).toBe(false);
   });
 });
 
@@ -1363,154 +1193,6 @@ describe("mcp-page status freshness", () => {
 
 // ── Stale controls, status identity and draft survival (review regressions) ──
 
-describe("mcp-page stale rendered controls", () => {
-  function staleHarness(extra = {}) {
-    const gateway = makeGateway(OVERRIDE_LIST);
-    let target = { workspaceId: "A", sessionId: "sA", instanceId: "iA" };
-    const mounted = mount(gateway, {
-      getRuntimeTarget: () => target,
-      getContextKey: () => `${target.workspaceId}:${target.sessionId}`,
-      ...extra,
-    });
-    return { ...mounted, gateway, setTarget: (next) => (target = next) };
-  }
-
-  it("never sends from a control rendered for another workspace", async () => {
-    const h = staleHarness();
-    await h.page.activate();
-    clickTab(h.tabs, "project");
-    clickRow(h.masterEl, "docs");
-    // The workspace moves on without a re-render: the old A control is stale.
-    h.setTarget({ workspaceId: "B", sessionId: "sB", instanceId: "iB" });
-    h.detailEl.querySelector('[role="switch"]').click();
-
-    await vi.waitFor(() =>
-      expect(h.detailEl.querySelector(".mcp-detail-status").textContent).toContain(
-        "The workspace changed before the MCP request was sent.",
-      ),
-    );
-    expect(h.gateway.call.mock.calls.some((c) => c[0] === "mcp_toggle_server")).toBe(false);
-  });
-
-  it("never sends a definition form or its delete from a stale render", async () => {
-    const h = staleHarness();
-    await h.page.activate();
-    clickTab(h.tabs, "project");
-    clickRow(h.masterEl, "repoTool");
-    h.setTarget({ workspaceId: "B", sessionId: "sB" });
-    h.detailEl.querySelector(".mcp-form").dispatchEvent(new Event("submit"));
-    await vi.waitFor(() =>
-      expect(h.detailEl.querySelector(".mcp-detail-status").textContent).toContain(
-        "The workspace changed before the MCP request was sent.",
-      ),
-    );
-    expect(h.gateway.call.mock.calls.some((c) => c[0] === "mcp_save_server")).toBe(false);
-  });
-
-  it("never sends the import button rendered for another workspace", async () => {
-    const h = staleHarness();
-    await h.page.activate();
-    clickTab(h.tabs, "project");
-    h.setTarget({ workspaceId: "B", sessionId: "sB" });
-    h.masterEl.querySelector('[data-action="mcp-import-global"]').click();
-    await vi.waitFor(() =>
-      expect(h.detailEl.querySelector(".mcp-detail-status").textContent).toContain(
-        "The workspace changed before the MCP request was sent.",
-      ),
-    );
-    expect(h.gateway.call.mock.calls.some((c) => c[0] === "mcp_import_global_overrides")).toBe(
-      false,
-    );
-  });
-
-  it("drops the stale inventory instead of repainting it under the new target", async () => {
-    const h = staleHarness();
-    await h.page.activate();
-    clickTab(h.tabs, "project");
-    clickRow(h.masterEl, "docs");
-    h.setTarget({ workspaceId: "B", sessionId: "sB", instanceId: "iB" });
-    h.detailEl.querySelector('[role="switch"]').click();
-
-    await vi.waitFor(() =>
-      expect(h.detailEl.querySelector(".mcp-detail-status").textContent).toContain(
-        "The workspace changed before the MCP request was sent.",
-      ),
-    );
-    // The old rows are gone: a second click has no control to re-target at B.
-    expect(h.masterEl.querySelectorAll(".pkg-manager-sidebar-row")).toHaveLength(0);
-    expect(h.detailEl.querySelector('[role="switch"]')).toBeNull();
-    expect(h.gateway.call.mock.calls.some((c) => c[0] === "mcp_toggle_server")).toBe(false);
-  });
-
-  it("drops on a non-action repaint and reloads only for an explicit refresh", async () => {
-    const h = staleHarness();
-    await h.page.activate();
-    clickTab(h.tabs, "project");
-    clickRow(h.masterEl, "docs");
-    h.setTarget({ workspaceId: "B", sessionId: "sB" });
-    // A tab repaint is not an action, but it must not launder A's rows either.
-    clickTab(h.tabs, "piGlobal");
-    clickTab(h.tabs, "project");
-    expect(h.masterEl.querySelectorAll(".pkg-manager-sidebar-row")).toHaveLength(0);
-    const listCalls = () =>
-      h.gateway.call.mock.calls.filter((c) => c[0] === "mcp_list_servers").length;
-    expect(listCalls()).toBe(1);
-
-    h.masterEl.querySelector('[data-action="mcp-refresh"]').click();
-    await vi.waitFor(() => expect(listCalls()).toBe(2));
-    await vi.waitFor(() =>
-      expect(h.masterEl.querySelectorAll(".pkg-manager-sidebar-row").length).toBeGreaterThan(0),
-    );
-  });
-
-  it("drops the inventory on a same-workspace session adoption repaint", async () => {
-    const h = staleHarness();
-    await h.page.activate();
-    clickTab(h.tabs, "project");
-    clickRow(h.masterEl, "docs");
-    h.setTarget({ workspaceId: "A", sessionId: "sA2", instanceId: "iA2" });
-    clickTab(h.tabs, "piGlobal");
-    clickTab(h.tabs, "project");
-    expect(h.masterEl.querySelectorAll(".pkg-manager-sidebar-row")).toHaveLength(0);
-    expect(h.detailEl.querySelector('[role="switch"]')).toBeNull();
-  });
-
-  it("becomes actionable again only after refreshing against the current target", async () => {
-    const h = staleHarness();
-    await h.page.activate();
-    clickTab(h.tabs, "project");
-    clickRow(h.masterEl, "docs");
-    h.setTarget({ workspaceId: "B", sessionId: "sB" });
-    clickTab(h.tabs, "piGlobal");
-    clickTab(h.tabs, "project");
-    h.setTarget({ workspaceId: "A", sessionId: "sA", instanceId: "iA" });
-    h.masterEl.querySelector('[data-action="mcp-refresh"]').click();
-    await vi.waitFor(() =>
-      expect(h.masterEl.querySelector('[data-action="mcp-import-global"]')).not.toBeNull(),
-    );
-    clickRow(h.masterEl, "docs");
-    h.detailEl.querySelector('[role="switch"]').click();
-    await vi.waitFor(() =>
-      expect(h.gateway.call.mock.calls.some((c) => c[0] === "mcp_toggle_server")).toBe(true),
-    );
-  });
-
-  it("rejects a control rendered for the previous session of the same workspace", async () => {
-    const h = staleHarness();
-    await h.page.activate();
-    clickTab(h.tabs, "project");
-    clickRow(h.masterEl, "docs");
-    h.setTarget({ workspaceId: "A", sessionId: "sA2", instanceId: "iA2" });
-    h.detailEl.querySelector('[role="switch"]').click();
-    await vi.waitFor(() =>
-      expect(h.detailEl.querySelector(".mcp-detail-status").textContent).toContain(
-        "The workspace changed before the MCP request was sent.",
-      ),
-    );
-    expect(h.gateway.call.mock.calls.some((c) => c[0] === "mcp_toggle_server")).toBe(false);
-  });
-});
-
 describe("mcp-page override status identity", () => {
   const IDENTITY_LIST = {
     ok: true,
@@ -1628,274 +1310,6 @@ describe("mcp-page override status identity", () => {
     const other = await mountIdentity([{ ...report, source: "/elsewhere/mcp.json" }]);
     clickTab(other.tabs, "piGlobal");
     expect(rowFor(other.masterEl, "docs").querySelector(".mcp-status-badge")).toBeNull();
-  });
-});
-
-describe("mcp-page override draft survival", () => {
-  it("moves an unsaved map and exposure draft to the acknowledged revision", async () => {
-    let revision = "p1";
-    const gateway = {
-      call: vi.fn(async (op) => {
-        if (op === "mcp_toggle_server") {
-          revision = "p2";
-          return { ok: true, data: { revision: "p2", changed: true, enabled: true } };
-        }
-        if (op === "mcp_list_servers") {
-          return {
-            ok: true,
-            data: {
-              ...OVERRIDE_LIST.data,
-              revisions: { piGlobal: "global-rev", project: revision },
-              groups: {
-                ...OVERRIDE_LIST.data.groups,
-                project: OVERRIDE_LIST.data.groups.project.map((entry) =>
-                  entry.name === "docs"
-                    ? { ...entry, revision, effective: { ...entry.effective, enabled: true } }
-                    : entry,
-                ),
-              },
-            },
-          };
-        }
-        return OVERRIDE_LIST;
-      }),
-    };
-    const { page, masterEl, detailEl, tabs } = mount(gateway);
-    await page.activate();
-    clickTab(tabs, "project");
-    clickRow(masterEl, "docs");
-
-    // Unsaved edits: a map the user typed and an exposure change.
-    const textarea = detailEl.querySelector("textarea");
-    textarea.value = '{ "read": "hidden" }';
-    textarea.dispatchEvent(new Event("input"));
-    const select = detailEl.querySelector("select");
-    select.value = "deferred";
-    select.dispatchEvent(new Event("change"));
-
-    detailEl.querySelector('[role="switch"]').click();
-    await vi.waitFor(() =>
-      expect(gateway.call.mock.calls.some((c) => c[0] === "mcp_toggle_server")).toBe(true),
-    );
-    await vi.waitFor(() => {
-      const rendered = detailEl.querySelector("textarea");
-      expect(rendered.value).toBe('{ "read": "hidden" }');
-      expect(detailEl.querySelector("select").value).toBe("deferred");
-    });
-  });
-});
-
-describe("mcp-page toggle draft handoff (review regressions)", () => {
-  /** Gateway whose toggle acknowledgement is resolved by the test. */
-  function pendingToggleGateway(getRevision) {
-    let settle;
-    const gateway = {
-      call: vi.fn((op) => {
-        if (op === "mcp_toggle_server") {
-          return new Promise((resolve) => {
-            settle = resolve;
-          });
-        }
-        if (op === "mcp_list_servers") {
-          const revision = getRevision();
-          return Promise.resolve({
-            ok: true,
-            data: {
-              ...OVERRIDE_LIST.data,
-              revisions: { ...PROJECT_REVISIONS, project: revision },
-              groups: {
-                ...OVERRIDE_LIST.data.groups,
-                project: OVERRIDE_LIST.data.groups.project.map((entry) =>
-                  entry.name === "docs" ? { ...entry, revision } : entry,
-                ),
-              },
-            },
-          });
-        }
-        return Promise.resolve(OVERRIDE_LIST);
-      }),
-    };
-    return { gateway, settle: (value) => settle(value) };
-  }
-
-  it("keeps edits typed while the toggle is pending and moves them to the acked revision", async () => {
-    let revision = "project-rev";
-    const { gateway, settle } = pendingToggleGateway(() => revision);
-    const { page, masterEl, detailEl, tabs } = mount(gateway);
-    await page.activate();
-    clickTab(tabs, "project");
-    clickRow(masterEl, "docs");
-
-    let textarea = detailEl.querySelector("textarea");
-    textarea.value = '{"before":"hidden"}';
-    textarea.dispatchEvent(new Event("input"));
-    detailEl.querySelector('[role="switch"]').click();
-    await vi.waitFor(() => expect(settle).toBeTruthy());
-
-    // Edited while the acknowledgement is still in flight: the ack must carry
-    // the latest draft, not the object captured before the request.
-    textarea = detailEl.querySelector("textarea");
-    textarea.value = '{"during":"hidden"}';
-    textarea.dispatchEvent(new Event("input"));
-
-    revision = "project-rev-2";
-    settle({ ok: true, data: { revision: "project-rev-2", changed: true, enabled: true } });
-    // Synchronize on the acknowledgement being fully handled (reload included).
-    await vi.waitFor(() =>
-      expect(detailEl.querySelector(".mcp-detail-status").textContent).toContain(
-        "Saved. Reload the session to apply.",
-      ),
-    );
-    expect(detailEl.querySelector("textarea").value).toBe('{"during":"hidden"}');
-  });
-
-  it("keeps the draft when a no-op acknowledgement repeats the revision", async () => {
-    const { gateway, settle } = pendingToggleGateway(() => "project-rev");
-    const { page, masterEl, detailEl, tabs } = mount(gateway);
-    await page.activate();
-    clickTab(tabs, "project");
-    clickRow(masterEl, "docs");
-
-    const textarea = detailEl.querySelector("textarea");
-    textarea.value = '{"keep":"hidden"}';
-    textarea.dispatchEvent(new Event("input"));
-    detailEl.querySelector('[role="switch"]').click();
-    await vi.waitFor(() => expect(settle).toBeTruthy());
-    settle({ ok: true, data: { revision: "project-rev", changed: false, enabled: false } });
-
-    await vi.waitFor(() =>
-      expect(detailEl.querySelector(".mcp-detail-status").textContent).toContain(
-        "Saved. Reload the session to apply.",
-      ),
-    );
-    expect(detailEl.querySelector("textarea").value).toBe('{"keep":"hidden"}');
-  });
-});
-
-describe("mcp-page toggle reload window (review regressions)", () => {
-  /**
-   * Gateway that acknowledges the toggle immediately and can hold the
-   * follow-up inventory reload open, so the ack→reload window is observable.
-   */
-  function reloadWindowGateway() {
-    const state = { revision: "project-rev", enabled: false, deferList: false, pending: [] };
-    const listAt = () => ({
-      ok: true,
-      data: {
-        ...OVERRIDE_LIST.data,
-        revisions: { ...PROJECT_REVISIONS, project: state.revision },
-        groups: {
-          ...OVERRIDE_LIST.data.groups,
-          project: OVERRIDE_LIST.data.groups.project.map((entry) =>
-            entry.name === "docs"
-              ? {
-                  ...entry,
-                  revision: state.revision,
-                  enabled: state.enabled,
-                  effective: { ...entry.effective, enabled: state.enabled },
-                }
-              : entry,
-          ),
-        },
-      },
-    });
-    const gateway = {
-      call: vi.fn((op) => {
-        if (op === "mcp_toggle_server") {
-          state.revision = "project-rev-2";
-          state.enabled = true;
-          return Promise.resolve({
-            ok: true,
-            data: { revision: "project-rev-2", changed: true, enabled: true },
-          });
-        }
-        if (op === "mcp_list_servers") {
-          if (state.deferList) return new Promise((resolve) => state.pending.push(resolve));
-          return Promise.resolve(listAt());
-        }
-        return Promise.resolve(OVERRIDE_LIST);
-      }),
-    };
-    return { gateway, state, listAt };
-  }
-
-  async function openDocs(gateway) {
-    const mounted = mount(gateway);
-    await mounted.page.activate();
-    clickTab(mounted.tabs, "project");
-    clickRow(mounted.masterEl, "docs");
-    return mounted;
-  }
-
-  function setDraft(detailEl, { map, exposure }) {
-    if (map !== undefined) {
-      const textarea = detailEl.querySelector("textarea");
-      textarea.value = map;
-      textarea.dispatchEvent(new Event("input"));
-    }
-    if (exposure !== undefined) {
-      const select = detailEl.querySelector("select");
-      select.value = exposure;
-      select.dispatchEvent(new Event("change"));
-    }
-  }
-
-  it("keeps the acknowledged revision and both draft fields across a delayed reload", async () => {
-    const { gateway, state, listAt } = reloadWindowGateway();
-    const { masterEl, detailEl } = await openDocs(gateway);
-    setDraft(detailEl, { map: '{"user":"hidden"}', exposure: "hidden" });
-
-    state.deferList = true; // the post-ack inventory reload stays in flight
-    detailEl.querySelector('[role="switch"]').click();
-    await vi.waitFor(() => expect(state.pending).toHaveLength(1));
-
-    // The ack already advanced the row to the new revision: the pane must not
-    // fall back to the effective values while the reload is still pending.
-    expect(detailEl.querySelector("textarea").value).toBe('{"user":"hidden"}');
-    expect(detailEl.querySelector("select").value).toBe("hidden");
-    // The switch shows the state the host acknowledged.
-    expect(detailEl.querySelector('[role="switch"]').getAttribute("aria-checked")).toBe("true");
-
-    // Input typed inside the window belongs to the acknowledged revision.
-    setDraft(detailEl, { map: '{"after":"codemode"}', exposure: "deferred" });
-
-    state.pending[0](listAt());
-    await vi.waitFor(() =>
-      expect(detailEl.querySelector(".mcp-detail-status").textContent).toContain(
-        "Saved. Reload the session to apply.",
-      ),
-    );
-    expect(detailEl.querySelector("textarea").value).toBe('{"after":"codemode"}');
-    expect(detailEl.querySelector("select").value).toBe("deferred");
-    expect(masterEl.querySelectorAll(".pkg-manager-sidebar-row").length).toBeGreaterThan(0);
-  });
-
-  it("keeps window input across a failed reload and shows it again after a retry", async () => {
-    const { gateway, state } = reloadWindowGateway();
-    const { page, masterEl, detailEl, tabs } = await openDocs(gateway);
-    setDraft(detailEl, { map: '{"user":"hidden"}' });
-
-    state.deferList = true;
-    detailEl.querySelector('[role="switch"]').click();
-    await vi.waitFor(() => expect(state.pending).toHaveLength(1));
-    setDraft(detailEl, { map: '{"window":"hidden"}', exposure: "deferred" });
-    state.pending[0]({ ok: false, error: "reload failed" });
-
-    // A failed reload clears the inventory (existing contract) ...
-    await vi.waitFor(() =>
-      expect(masterEl.querySelectorAll(".pkg-manager-sidebar-row")).toHaveLength(0),
-    );
-
-    // ... and the retry repaints the row at the acknowledged revision with the
-    // text typed inside the window, not the effective values.
-    state.deferList = false;
-    await page.activate();
-    clickTab(tabs, "project");
-    clickRow(masterEl, "docs");
-    await vi.waitFor(() =>
-      expect(detailEl.querySelector("textarea").value).toBe('{"window":"hidden"}'),
-    );
-    expect(detailEl.querySelector("select").value).toBe("deferred");
   });
 });
 

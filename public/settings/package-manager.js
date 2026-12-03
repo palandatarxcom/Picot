@@ -307,9 +307,11 @@ export function setupPackageManager({
       "aria-label",
       pkg.disabled ? t("extensions.enablePackage") : t("extensions.disablePackage"),
     );
-    toggle.disabled = busy;
+    // Project installs belong to Pi's own project settings: read-only here.
+    const readOnly = pkg.scope === "project";
+    toggle.disabled = busy || readOnly;
     toggle.appendChild(root.createElement("span"));
-    toggle.addEventListener("click", () => setDisabled(pkg, key));
+    if (!readOnly) toggle.addEventListener("click", () => setDisabled(pkg, key));
     header.appendChild(toggle);
     const scope = root.createElement("span");
     scope.className = "pkg-manager-scope";
@@ -331,12 +333,22 @@ export function setupPackageManager({
     const actions = root.createElement("div");
     actions.className = "settings-extension-actions pkg-manager-actions";
     const update = button(root, t("extensions.update"), {
-      disabled: busy || pkg.updateAvailable !== true,
+      disabled: busy || readOnly || pkg.updateAvailable !== true,
     });
-    update.addEventListener("click", () => updatePackage(pkg, key));
-    const remove = button(root, t("extensions.remove"), { danger: true, disabled: busy });
-    remove.addEventListener("click", () => removePackage(pkg, key));
+    if (!readOnly) update.addEventListener("click", () => updatePackage(pkg, key));
+    const remove = button(root, t("extensions.remove"), {
+      danger: true,
+      disabled: busy || readOnly,
+    });
+    if (!readOnly) remove.addEventListener("click", () => removePackage(pkg, key));
     actions.append(update, remove);
+    if (readOnly) {
+      const note = root.createElement("div");
+      note.className = "pkg-manager-source";
+      note.dataset.note = "project-read-only";
+      note.textContent = t("extensions.projectReadOnly");
+      actions.appendChild(note);
+    }
     detailEl.appendChild(actions);
 
     const status = root.createElement("div");
@@ -392,8 +404,13 @@ export function setupPackageManager({
     parent.appendChild(row);
   }
 
+  /** Project installs are read-only here, so they never join a batch. */
+  function updatablePackages() {
+    return packages.filter((pkg) => pkg.updateAvailable === true && pkg.scope !== "project");
+  }
+
   function updateCount() {
-    return packages.filter((pkg) => pkg.updateAvailable === true).length;
+    return updatablePackages().length;
   }
 
   function renderFooter() {
@@ -423,7 +440,7 @@ export function setupPackageManager({
   }
 
   async function setDisabled(pkg, key) {
-    if (busyKey || updatingAll) return;
+    if (busyKey || updatingAll || pkg.scope === "project") return;
     busyKey = key;
     render();
     try {
@@ -442,7 +459,7 @@ export function setupPackageManager({
   }
 
   async function updatePackage(pkg, key) {
-    if (busyKey || updatingAll) return;
+    if (busyKey || updatingAll || pkg.scope === "project") return;
     busyKey = key;
     render();
     try {
@@ -462,7 +479,7 @@ export function setupPackageManager({
 
   async function updateAll() {
     if (busyKey || updatingAll) return;
-    const targets = packages.filter((pkg) => pkg.updateAvailable === true);
+    const targets = updatablePackages();
     if (!targets.length) return;
     updatingAll = true;
     render();
@@ -488,7 +505,7 @@ export function setupPackageManager({
   }
 
   async function removePackage(pkg, key) {
-    if (busyKey || updatingAll) return;
+    if (busyKey || updatingAll || pkg.scope === "project") return;
     busyKey = key;
     render();
     try {

@@ -415,7 +415,8 @@
     "updateAll": "一键更新（{count}）",
     "updatingAll": "正在更新扩展 {done}/{total}…",
     "updatedAllMessage": "已更新 {count} 个扩展。",
-    "updatedAllWithFailures": "已更新 {count} 个扩展，{failed} 个失败。"
+    "updatedAllWithFailures": "已更新 {count} 个扩展，{failed} 个失败。",
+    "projectReadOnly": "由本项目安装，Pi 会加载；Picot 仅管理全局安装。"
   },
   "actions": {
     "retry": "重试",
@@ -1065,7 +1066,8 @@
         "needsAuthHint": "该服务器需要登录。请到“全局”页签操作；本项目条目只覆盖暴露方式。"
       },
       "noSession": "当前没有可用于 MCP 配置的会话。",
-      "targetChanged": "工作区已变更，MCP 请求未发送。"
+      "targetChanged": "工作区已变更，MCP 请求未发送。",
+      "projectReadOnly": "项目级 MCP 配置由 Pi 从当前工作区加载。Picot 只只读展示，修改请直接编辑项目文件。"
     },
     "usage": "使用量",
     "quota": "配额",
@@ -1348,7 +1350,8 @@
       "candidateCount": "{count} 个候选",
       "scopeSummary": "{skills}个技能 · {packages}个扩展包",
       "enableAll": "全部启用",
-      "bulkFailure": "共 {total} 项技能中 {failed} 项更新失败。"
+      "bulkFailure": "共 {total} 项技能中 {failed} 项更新失败。",
+      "projectReadOnly": "项目级软件包由 Pi 从当前工作区加载。Picot 仅管理全局安装，修改请直接编辑项目设置文件。"
     },
     "providers": {
       "addTitle": "添加提供商",
@@ -1996,7 +1999,8 @@
       "no-history": "该项目还没有会话历史。",
       "all-open": "该项目的会话都已打开。",
       "no-match": "没有标题匹配的会话。",
-      "bucket-unknown": "该项目的会话历史位置尚未登记。"
+      "bucket-unknown": "该项目的会话历史位置尚未登记。",
+      "incomplete": "会话历史未能完整读取，这不代表该项目没有历史——可重新打开以重新扫描。"
     },
     "renameTitle": "重命名会话",
     "renameLabel": "会话名称",
@@ -2036,6 +2040,7 @@
     },
     "newUnavailable": "此连接无法启动独立会话，因此未新建会话。",
     "restoreUnavailable": "上次的页签会话无法恢复，请从列表中打开会话。",
-    "selectProjectFirst": "请先选择一个项目。"
+    "selectProjectFirst": "请先选择一个项目。",
+    "openIncomplete": "部分历史无法读取，此列表可能不完整。"
   }
 }

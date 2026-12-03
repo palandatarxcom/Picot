@@ -237,6 +237,7 @@ impl MetadataStore {
         // exist at every accepted schema level.
         if current >= WRITTEN_SCHEMA_VERSION {
             self.ensure_workspace_session_bucket_column()?;
+            self.ensure_workspace_session_dirs_table()?;
             self.ensure_paired_devices_owner_column()?;
             self.ensure_reset_credit_operations_table()?;
             self.sweep_abandoned_reset_credits()?;
@@ -326,6 +327,7 @@ impl MetadataStore {
         // Public-owned additions apply to every accepted schema level, so a
         // freshly migrated database needs the same existence-based pass.
         self.ensure_workspace_session_bucket_column()?;
+        self.ensure_workspace_session_dirs_table()?;
         self.ensure_paired_devices_owner_column()?;
         self.ensure_reset_credit_operations_table()?;
         self.sweep_abandoned_reset_credits()?;
@@ -390,6 +392,27 @@ impl MetadataStore {
     /// payloads. The id doubles as the upstream redeem_request_id idempotency
     /// key, so an unresolved (pending|ambiguous) row must be REUSED, not
     /// replaced — a fresh uuid would double-spend the credit.
+    /// Every Pi session directory this project is known to own (additive,
+    /// existence-based like the session_bucket column). `workspaces.
+    /// session_bucket` stays the Pi-authoritative PRIMARY directory and keeps
+    /// its single-value format, so existing readers and older clients are
+    /// untouched; a project whose history is split across several directories
+    /// (Pi encodes `path.resolve(cwd)`, so an alias spelling such as
+    /// `/tmp/x` vs `/private/tmp/x` is a different directory) lists them here.
+    fn ensure_workspace_session_dirs_table(&self) -> Result<(), String> {
+        self.connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS workspace_session_dirs (
+                    workspace_id TEXT NOT NULL,
+                    dir_name TEXT NOT NULL,
+                    discovered_at INTEGER NOT NULL,
+                    PRIMARY KEY (workspace_id, dir_name)
+                );",
+            )
+            .map_err(|error| format!("Cannot create Picot workspace session dirs: {error}"))?;
+        Ok(())
+    }
+
     fn ensure_reset_credit_operations_table(&self) -> Result<(), String> {
         self.connection
             .execute_batch(
@@ -540,6 +563,7 @@ impl MetadataStore {
                     )
                     .map_err(|error| format!("Cannot prune Picot workspace row: {error}"))?;
                 if deleted > 0 {
+                    self.forget_workspace_session_dirs(&row.workspace_id)?;
                     removed.push(RemovedWorkspace {
                         workspace_id: row.workspace_id.clone(),
                         canonical_path: row.canonical_path.clone(),
@@ -653,7 +677,87 @@ impl MetadataStore {
                 params![workspace_id, session_bucket],
             )
             .map_err(|error| format!("Cannot update Picot workspace session bucket: {error}"))?;
+        // Pi only reports its own directory; merged history from another
+        // spelling must survive (append, never replace the set).
+        self.add_workspace_session_dir(workspace_id, session_bucket)?;
         Ok(changed == 1)
+    }
+
+    /// Fill an EMPTY bucket from Picot's own directory detection (a project
+    /// added with existing Pi history). Never replaces a value Pi reported:
+    /// `get_state.sessionFile` stays authoritative, so the `session_bucket IS
+    /// NULL` guard also lets a concurrent Pi write win.
+    pub fn set_workspace_session_bucket_detected(
+        &mut self,
+        workspace_id: &str,
+        session_bucket: &str,
+    ) -> Result<bool, String> {
+        if !Self::is_valid_session_bucket_name(session_bucket) {
+            return Err("invalid_session_bucket".to_string());
+        }
+        let changed = self
+            .connection
+            .execute(
+                "UPDATE workspaces
+                 SET session_bucket = ?2
+                 WHERE workspace_id = ?1 AND session_bucket IS NULL",
+                params![workspace_id, session_bucket],
+            )
+            .map_err(|error| format!("Cannot update Picot workspace session bucket: {error}"))?;
+        self.add_workspace_session_dir(workspace_id, session_bucket)?;
+        Ok(changed == 1)
+    }
+
+    /// Append one Pi session directory this project owns. Additive: a
+    /// directory is never removed by a later Pi report, so an alias-spelling
+    /// directory found once stays listable after Pi reports its own primary.
+    pub fn add_workspace_session_dir(
+        &mut self,
+        workspace_id: &str,
+        dir_name: &str,
+    ) -> Result<bool, String> {
+        if !Self::is_valid_session_bucket_name(dir_name) {
+            return Err("invalid_session_bucket".to_string());
+        }
+        let changed = self
+            .connection
+            .execute(
+                "INSERT OR IGNORE INTO workspace_session_dirs
+                    (workspace_id, dir_name, discovered_at)
+                 VALUES (?1, ?2, ?3)",
+                params![workspace_id, dir_name, Self::now_secs()],
+            )
+            .map_err(|error| format!("Cannot record Picot workspace session dir: {error}"))?;
+        Ok(changed == 1)
+    }
+
+    /// Directories recorded for one workspace, in discovery order.
+    pub fn workspace_session_dirs(&self, workspace_id: &str) -> Result<Vec<String>, String> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT dir_name FROM workspace_session_dirs
+                 WHERE workspace_id = ?1
+                 ORDER BY discovered_at ASC, dir_name ASC",
+            )
+            .map_err(|error| format!("Cannot read Picot workspace session dirs: {error}"))?;
+        let rows = statement
+            .query_map([workspace_id], |row| row.get::<_, String>(0))
+            .map_err(|error| format!("Cannot read Picot workspace session dirs: {error}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Cannot read Picot workspace session dirs: {error}"))
+    }
+
+    /// A registry row is going away: its directory set goes with it, in the
+    /// caller's transaction, so no orphan row can keep claiming a directory.
+    fn forget_workspace_session_dirs(&mut self, workspace_id: &str) -> Result<(), String> {
+        self.connection
+            .execute(
+                "DELETE FROM workspace_session_dirs WHERE workspace_id = ?1",
+                [workspace_id],
+            )
+            .map_err(|error| format!("Cannot clear Picot workspace session dirs: {error}"))?;
+        Ok(())
     }
 
     /// Remove a registry row. Returns whether a row was deleted. Sessions and
@@ -666,6 +770,9 @@ impl MetadataStore {
                 [workspace_id],
             )
             .map_err(|error| format!("Cannot remove Picot workspace row: {error}"))?;
+        if deleted > 0 {
+            self.forget_workspace_session_dirs(workspace_id)?;
+        }
         Ok(deleted > 0)
     }
 
@@ -710,6 +817,15 @@ impl MetadataStore {
                 .execute("DELETE FROM preferences WHERE key = ?1", [last_key])
                 .map_err(|error| format!("Cannot clear Picot last-workspace pointer: {error}"))?;
         }
+        // The directory set belongs to the row: it goes in the same
+        // transaction, so a closed project can never leave a directory claim
+        // behind for a re-registered project to inherit.
+        transaction
+            .execute(
+                "DELETE FROM workspace_session_dirs WHERE workspace_id = ?1",
+                [workspace_id],
+            )
+            .map_err(|error| format!("Cannot clear Picot workspace session dirs: {error}"))?;
         let deleted = transaction
             .execute(
                 "DELETE FROM workspaces WHERE workspace_id = ?1",
@@ -1791,6 +1907,126 @@ mod tests {
         let not_dir = store.add_workspace(&file);
         assert!(matches!(not_dir, Err(AddWorkspaceError::NotADirectory(_))));
         assert_eq!(not_dir.unwrap_err().code(), "not_a_directory");
+    }
+
+    /// The directory set is additive: Pi's own report never drops a directory
+    /// already discovered for the project, and removing/closing/pruning the
+    /// project takes the whole set with it.
+    #[test]
+    fn workspace_session_dirs_append_without_loss_and_cascade_on_removal() {
+        let (_guard, mut store) = fresh_store("picot.sqlite3");
+        let dir = _guard.0.join("project");
+        fs::create_dir_all(&dir).unwrap();
+        let (row, _) = store.add_workspace(&dir).unwrap();
+
+        assert!(store
+            .add_workspace_session_dir(&row.workspace_id, "--alias-bucket--")
+            .unwrap());
+        assert!(
+            !store
+                .add_workspace_session_dir(&row.workspace_id, "--alias-bucket--")
+                .unwrap(),
+            "the same directory is recorded once"
+        );
+        // Pi reports ITS directory: the primary column moves, the alias stays.
+        assert!(store
+            .set_workspace_session_bucket_from_pi(&row.workspace_id, "--pi-bucket--")
+            .unwrap());
+        let dirs = store.workspace_session_dirs(&row.workspace_id).unwrap();
+        assert!(
+            dirs.contains(&"--alias-bucket--".to_string())
+                && dirs.contains(&"--pi-bucket--".to_string()),
+            "Pi's report must not erase an already-known directory: {dirs:?}"
+        );
+
+        assert!(store.remove_workspace(&row.workspace_id).unwrap());
+        assert!(store
+            .workspace_session_dirs(&row.workspace_id)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn closing_and_pruning_a_project_clear_its_directory_set() {
+        let (_guard, mut store) = fresh_store("picot.sqlite3");
+        let closed = _guard.0.join("closed");
+        let pruned = _guard.0.join("pruned");
+        fs::create_dir_all(&closed).unwrap();
+        fs::create_dir_all(&pruned).unwrap();
+        let (closed_row, _) = store.add_workspace(&closed).unwrap();
+        let (pruned_row, _) = store.add_workspace(&pruned).unwrap();
+        store
+            .add_workspace_session_dir(&closed_row.workspace_id, "--closed-bucket--")
+            .unwrap();
+        store
+            .add_workspace_session_dir(&pruned_row.workspace_id, "--pruned-bucket--")
+            .unwrap();
+
+        assert!(store
+            .close_project_records(&closed_row.workspace_id)
+            .unwrap());
+        assert!(store
+            .workspace_session_dirs(&closed_row.workspace_id)
+            .unwrap()
+            .is_empty());
+
+        fs::remove_dir_all(&pruned).unwrap();
+        store.list_workspaces_and_prune().unwrap();
+        assert!(store
+            .workspace_session_dirs(&pruned_row.workspace_id)
+            .unwrap()
+            .is_empty());
+    }
+
+    /// Detection fills only an EMPTY bucket: a value Pi reported stays, so the
+    /// two writers cannot fight over one column.
+    #[test]
+    fn detected_session_bucket_never_replaces_the_pi_reported_one() {
+        let (_guard, mut store) = fresh_store("picot.sqlite3");
+        let dir = _guard.0.join("project");
+        fs::create_dir_all(&dir).unwrap();
+        let (row, _) = store.add_workspace(&dir).unwrap();
+
+        assert!(
+            store
+                .set_workspace_session_bucket_detected(&row.workspace_id, "--detected--")
+                .unwrap(),
+            "an empty column accepts the detected directory"
+        );
+        assert_eq!(
+            store
+                .get_workspace(&row.workspace_id)
+                .unwrap()
+                .unwrap()
+                .session_bucket
+                .as_deref(),
+            Some("--detected--")
+        );
+
+        // Pi speaks afterwards: its report replaces the detected value.
+        assert!(store
+            .set_workspace_session_bucket_from_pi(&row.workspace_id, "--from-pi--")
+            .unwrap());
+        assert!(
+            !store
+                .set_workspace_session_bucket_detected(&row.workspace_id, "--second-guess--")
+                .unwrap(),
+            "detection must not overwrite Pi's report"
+        );
+        assert_eq!(
+            store
+                .get_workspace(&row.workspace_id)
+                .unwrap()
+                .unwrap()
+                .session_bucket
+                .as_deref(),
+            Some("--from-pi--")
+        );
+
+        // Malformed names are rejected by the same validator.
+        assert!(store
+            .set_workspace_session_bucket_detected(&row.workspace_id, "../escape")
+            .is_err());
     }
 
     #[test]

@@ -4,9 +4,7 @@ use crate::daemon::app_surface::PaneOp;
 use crate::git_service::GitService;
 use crate::host_capability::HostCapabilityStore;
 use crate::host_control::{ControlHandler, HostEventSink, ProgressSink, VerifiedClientContext};
-use crate::host_data::{
-    HostDataError, HostDataPlane, SessionSearchResult, WorkspaceSessionBucketResult,
-};
+use crate::host_data::{HostDataError, HostDataPlane, SessionSearchResult, WorkspaceSessionBucket};
 use crate::host_router::{HostClientContext, HostRouter, RoutedAction, PROTOCOL_VERSION};
 use crate::metadata_store::SharedMetadataStore;
 use crate::native_pi_manager::NativePiManager;
@@ -345,7 +343,9 @@ impl HostServer {
         auth: Arc<Mutex<RemoteAuth>>,
         metadata: SharedMetadataStore,
     ) -> Result<Self, String> {
-        let session_root = dirs::home_dir().map(|home| home.join(".pi/agent/sessions"));
+        // Pi's own write root (PI_CODING_AGENT_DIR aware): reading a different
+        // root would hide every session a configured agent dir holds.
+        let session_root = crate::pi_launch::resolve_pi_sessions_root();
         Self::start_with_session_root(static_dir, runtimes, auth, metadata, session_root).await
     }
 
@@ -1151,20 +1151,23 @@ async fn compat_workspace_sessions(
         .workspace_root(&workspace_id)
         .map_err(host_data_error_response)?;
     let count_only = query.mode.as_deref() == Some("count");
-    let (dir_name, sessions, session_count, hidden_subagent_count) =
-        read_workspace_session_bucket_blocking(
-            state.data.clone(),
-            Arc::clone(&state.session_scan_permits),
-            workspace_id,
-            count_only,
-        )
-        .await?;
+    let bucket = read_workspace_session_bucket_blocking(
+        state.data.clone(),
+        Arc::clone(&state.session_scan_permits),
+        workspace_id,
+        count_only,
+    )
+    .await?;
     Ok(Json(json!({
         "path": root,
-        "dirName": dir_name,
-        "sessions": sessions,
-        "sessionCount": session_count,
-        "hiddenSubagentCount": hidden_subagent_count,
+        "dirName": bucket.dir_name,
+        "dirNames": bucket.dir_names,
+        "sessions": bucket.sessions,
+        "sessionCount": bucket.session_count,
+        "hiddenSubagentCount": bucket.hidden_subagent_count,
+        // An unreadable directory/file: the list may be incomplete and must
+        // never read as "no history".
+        "historyIncomplete": bucket.incomplete,
     })))
 }
 
@@ -1469,7 +1472,7 @@ async fn read_workspace_session_bucket_blocking(
     session_scan_permits: Arc<Semaphore>,
     workspace_id: String,
     count_only: bool,
-) -> Result<WorkspaceSessionBucketResult, (StatusCode, Json<Value>)> {
+) -> Result<WorkspaceSessionBucket, (StatusCode, Json<Value>)> {
     let permit = session_scan_permits.acquire_owned().await.map_err(|_| {
         host_data_error_response(HostDataError::Io("session scan queue closed".to_owned()))
     })?;
@@ -1478,7 +1481,8 @@ async fn read_workspace_session_bucket_blocking(
         data.read_workspace_session_bucket(&workspace_id, count_only)
     })
     .await
-    .map_err(|_| host_data_error_response(HostDataError::Io("session scan failed".to_owned())))
+    .map_err(|_| host_data_error_response(HostDataError::Io("session scan failed".to_owned())))?
+    .map_err(host_data_error_response)
 }
 
 async fn list_sessions_blocking(
@@ -4411,15 +4415,22 @@ async fn dispatch(
                         .get("countOnly")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    let (dir_name, sessions, session_count, hidden_subagent_count) =
-                        read_workspace_session_bucket_blocking(
-                            state.data.clone(),
-                            Arc::clone(&state.session_scan_permits),
-                            workspace_id.to_owned(),
-                            count_only,
-                        )
-                        .await
-                        .map_err(|_| ("session_scan_failed", "Session scan failed".to_owned()))?;
+                    let bucket = read_workspace_session_bucket_blocking(
+                        state.data.clone(),
+                        Arc::clone(&state.session_scan_permits),
+                        workspace_id.to_owned(),
+                        count_only,
+                    )
+                    .await
+                    .map_err(|_| ("session_scan_failed", "Session scan failed".to_owned()))?;
+                    let WorkspaceSessionBucket {
+                        dir_name,
+                        dir_names,
+                        sessions,
+                        session_count,
+                        hidden_subagent_count,
+                        incomplete,
+                    } = bucket;
                     Ok(json!({
                         "type": "data_response",
                         "requestId": request_id,
@@ -4427,9 +4438,13 @@ async fn dispatch(
                         "workspaceId": workspace_id,
                         "path": root.to_string_lossy(),
                         "dirName": dir_name,
+                        "dirNames": dir_names,
                         "sessions": sessions,
                         "sessionCount": session_count,
                         "hiddenSubagentCount": hidden_subagent_count,
+                        // An unreadable directory/file: the list may be
+                        // incomplete and must never read as "no history".
+                        "historyIncomplete": incomplete,
                     }))
                 }
                 Some("read_session_messages") => {

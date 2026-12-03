@@ -27,6 +27,9 @@ const harness = {
   // Registry rows the sidebar lists, and the per-project tab documents the
   // daemon would return for `preference.list`.
   workspaces: [{ workspaceId: W1_ID, canonicalPath: W1, displayName: "w1", pinned: false }],
+  // A registry read a test can hold open, to prove a late answer cannot take
+  // over a project the user already switched to.
+  workspaceListGate: null,
   targetCwd: W1,
   projectDocs: {},
   // The Git status answer the host pushes for the probed workspace (null = not
@@ -45,6 +48,17 @@ const harness = {
   // Runtimes that only exist AFTER an open commits: a session nobody has opened
   // has no runtime row in the live list yet.
   instancesOnCommit: [],
+  // Recorded session paths the host cannot prepare (file deleted/renamed away).
+  failPreparePaths: [],
+  // Empty-project bindings the host refuses, by target cwd (prepare failed).
+  failBindPaths: [],
+  // Adding a project through the toolbar picker: what the host picks and what
+  // the registry returns for it.
+  pickPath: null,
+  addedWorkspace: null,
+  // Per-session snapshot facts (a session nobody opened yet has no default).
+  sessionFilesById: {},
+  snapshotMessages: {},
 };
 
 /** Desktop IPC: only the two daemon ops the tab shell calls are real here. */
@@ -129,12 +143,14 @@ class FakeWebSocket extends EventTarget {
         state: {
           lifecycle: "Idle",
           pi: {
-            sessionFile: envelope.target?.sessionId === "s2" ? S2 : S1,
+            sessionFile:
+              harness.sessionFilesById[sessionId] ??
+              (envelope.target?.sessionId === "s2" ? S2 : S1),
             isStreaming: false,
             sessionId,
             model: { provider: "anthropic", id: "claude-test" },
           },
-          messages: [],
+          messages: harness.snapshotMessages[sessionId] ?? [],
         },
       });
       return;
@@ -188,7 +204,13 @@ class FakeWebSocket extends EventTarget {
             });
             return;
           }
-          respond({ workspaces: harness.workspaces, removed: [] });
+          if (harness.workspaceListGate) {
+            harness.workspaceListGate.then(() =>
+              respond({ workspaces: harness.workspaces, removed: [] }),
+            );
+          } else {
+            respond({ workspaces: harness.workspaces, removed: [] });
+          }
           return;
         case "preference.list": {
           if (harness.failPreferenceList) {
@@ -252,6 +274,45 @@ class FakeWebSocket extends EventTarget {
           respond({ observation: null, degraded: false });
           return;
         case "workspace_target_prepare": {
+          if (envelope.args?.bindOnly) {
+            // Empty-project entry: a Registered binding owns a workspace-only
+            // route and no runtime, exactly as the host answers it.
+            if (harness.failBindPaths.includes(envelope.args?.targetCwd)) {
+              this.reply({
+                type: "host_response",
+                requestId: envelope.requestId,
+                ok: false,
+                error: "workspace binding refused",
+              });
+              return;
+            }
+            const added = harness.addedWorkspace;
+            // The bound project is the one the target cwd names, so a fixture
+            // with several projects gets its own route back.
+            const target = (harness.workspaces || []).find(
+              (row) => (row.canonicalPath || row.path) === envelope.args?.targetCwd,
+            );
+            const workspaceId = added?.workspaceId ?? target?.workspaceId ?? W1_ID;
+            respond({
+              classification: "cross",
+              transitionGeneration: 210,
+              targetOrigin: `${globalThis.location.origin}/workspaces/${workspaceId}`,
+              targetWorkspaceId: workspaceId,
+              targetSessionId: null,
+              targetCwd: envelope.args?.targetCwd ?? "",
+            });
+            return;
+          }
+          if (harness.failPreparePaths.includes(envelope.args?.sessionPath)) {
+            // The recorded file is gone: the host cannot prepare that session.
+            this.reply({
+              type: "host_response",
+              requestId: envelope.requestId,
+              ok: false,
+              error: "session file not found",
+            });
+            return;
+          }
           // A second project's session lives in W2: the prepare answer names the
           // workspace it really belongs to, as the host does.
           const secondProject = envelope.args?.sessionPath === "/sessions/w2-b1.jsonl";
@@ -308,6 +369,12 @@ class FakeWebSocket extends EventTarget {
             else this.reply(answer);
           }
           return;
+        case "pick_folder":
+          respond(harness.pickPath);
+          return;
+        case "workspace.add":
+          respond({ added: true, workspace: harness.addedWorkspace });
+          return;
         default:
           respond({});
       }
@@ -339,6 +406,13 @@ beforeEach(async () => {
   harness.gitGenerationOffset = 0;
   harness.failPreferenceList = false;
   harness.instancesOnCommit = [];
+  harness.failPreparePaths = [];
+  harness.failBindPaths = [];
+  harness.workspaceListGate = null;
+  harness.pickPath = null;
+  harness.addedWorkspace = null;
+  harness.sessionFilesById = {};
+  harness.snapshotMessages = {};
   // Real instances carry their workspace: the background event router resolves a
   // runtime's jsonl row through this list, so the fixture must look like one.
   harness.instances = [
@@ -386,8 +460,10 @@ beforeEach(async () => {
   harness.tabsDoc = {
     revision: 1,
     tabs: [
-      { sessionId: "s1", sessionFile: S1 },
-      { sessionId: "s2", sessionFile: S2 },
+      // Titles ride along as a display cache (Dr. Lin 2026-12-02): no history
+      // read on entry, so this is what a restored tab is labelled with.
+      { sessionId: "s1", sessionFile: S1, title: "First session" },
+      { sessionId: "s2", sessionFile: S2, title: "Second session" },
     ],
     activeSessionId: "s1",
   };
@@ -603,6 +679,11 @@ test("the static empty state yields to the session the user opened", async () =>
     expect(empty.hidden).toBe(true);
     expect(document.body.classList.contains("tabs-empty-project")).toBe(false);
   });
+  // The title the user picked is what a later restore has to show: entry reads
+  // no history, so the pick must be the label that gets stored.
+  expect(document.querySelector(".chat-tab-item .chat-tab-label").textContent).toBe(
+    "First session",
+  );
 });
 
 // Dr. Lin field report 2026-11-30: a session opened and activated from history
@@ -673,6 +754,106 @@ test("opening a cold history session rings idle once its runtime exists", async 
   expect(
     document.querySelector('.chat-tab-item[data-session-id="s2"]').classList.contains("active"),
   ).toBe(true);
+});
+
+// Dr. Lin 2026-12-02: switching projects used to reconcile the recorded set by
+// listing the whole project history. Entry now reads the recorded ids/paths and
+// nothing else, and the label comes from the record.
+test("switching projects never reads the project's session history", async () => {
+  harness.workspaces = [
+    { workspaceId: W1_ID, canonicalPath: W1, displayName: "w1", pinned: false },
+    { workspaceId: W2_ID, canonicalPath: W2, displayName: "w2", pinned: false },
+  ];
+  harness.projectDocs = {
+    [`ui.sessionTabs.project.${W2_ID}`]: {
+      revision: 2,
+      tabs: [
+        { sessionId: "b1", sessionFile: "/sessions/w2-b1.jsonl", title: "Beta session" },
+        { sessionId: "b2", sessionFile: "/sessions/w2-b2.jsonl" },
+      ],
+      activeSessionId: "b1",
+    },
+  };
+  // Nothing to list: the switch must not ask. The restored active tab needs its
+  // live runtime, exactly as the host reports it.
+  harness.sessionsByWorkspace[W2_ID] = [];
+  harness.instances = [
+    ...harness.instances,
+    {
+      workspaceId: W2_ID,
+      sessionId: "b1",
+      instanceId: "inst-b1",
+      sessionFile: "/sessions/w2-b1.jsonl",
+      cwd: W2,
+      streaming: false,
+    },
+  ];
+  await import("./app.js?tabs-desktop-switch-reads-record");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+
+  const w2Header = () =>
+    [...document.querySelectorAll(".workspace-header")].find((header) =>
+      header.parentElement.dataset.workspaceId.includes(W2_ID),
+    );
+  w2Header().click();
+  await vi.waitFor(
+    () =>
+      expect(
+        [...document.querySelectorAll(".chat-tab-item")].map((node) => node.dataset.sessionId),
+      ).toEqual(["b1", "b2"]),
+    { timeout: 3000 },
+  );
+
+  expect(socket.frames("workspace_sessions")).toEqual([]);
+  expect(socket.frames("session_files_status")).toEqual([]);
+  // The switch cost is the recorded document: one preference read.
+  const docReads = socket
+    .frames("preference.get")
+    .filter((frame) => frame.args?.key === `ui.sessionTabs.project.${W2_ID}`);
+  expect(docReads).toHaveLength(1);
+  const label = (sessionId) =>
+    document.querySelector(`.chat-tab-item[data-session-id="${sessionId}"] .chat-tab-label`)
+      .textContent;
+  expect(label("b1")).toBe("Beta session");
+  // A record without a title stays unnamed instead of borrowing another one.
+  expect(label("b2")).toBe("Untitled session");
+});
+
+test("a restored tab whose file is gone is kept until the user closes it", async () => {
+  harness.tabsDoc = {
+    revision: 1,
+    tabs: [{ sessionId: "ghost", sessionFile: "/sessions/ghost.jsonl" }],
+    activeSessionId: "ghost",
+  };
+  harness.instances = [];
+  harness.occupancy = [];
+  harness.failPreparePaths = ["/sessions/ghost.jsonl"];
+  await import("./app.js?tabs-desktop-missing-file");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+
+  // The restore failure is visible, and the record is left exactly as stored:
+  // nothing is dropped, nothing is written back.
+  await vi.waitFor(
+    () =>
+      expect(document.querySelector(".error-message")?.textContent ?? "").toContain(
+        "Failed to switch session",
+      ),
+    { timeout: 3000 },
+  );
+  expect(document.querySelector('.chat-tab-item[data-session-id="ghost"]')).not.toBeNull();
+  expect(socket.frames("session_tabs_put")).toEqual([]);
+
+  // Only the user's close removes it.
+  document.querySelector('.chat-tab-item[data-session-id="ghost"] .chat-tab-close').click();
+  await vi.waitFor(
+    () => expect(document.querySelector('.chat-tab-item[data-session-id="ghost"]')).toBeNull(),
+    { timeout: 3000 },
+  );
+  const puts = socket.frames("session_tabs_put");
+  expect(puts).toHaveLength(1);
+  expect(puts[0].args.tabs).toEqual([]);
 });
 
 test("entering another project shows its restored tab's idle ring", async () => {
@@ -1110,7 +1291,7 @@ test("a failed tab-count read never turns another project's count into 0", async
   expect(counts()).toEqual(["2", "4"]);
 });
 
-test("a named close of this window's own project still sends it back to landing", async () => {
+test("closing this window's project with no project left sends it back to landing", async () => {
   await import("./app.js?tabs-desktop-close-own");
   const socket = await afterBoot();
   await expectTabsMounted();
@@ -1123,6 +1304,370 @@ test("a named close of this window's own project still sends it back to landing"
     },
     { timeout: 3000 },
   );
+});
+
+// ── P7b: the neighbour takes over when this window's project closes ────────
+const W3_ID = "w3-uuid";
+const W3 = "/w3";
+const W4_ID = "w4-uuid";
+const W4 = "/w4";
+const W2_B1 = "/sessions/w2-b1.jsonl";
+
+function registryRow(workspaceId, path, name) {
+  return { workspaceId, canonicalPath: path, displayName: name, pinned: false };
+}
+
+/** Record landing navigations without losing the live location fields. */
+function trackLandingNavigation() {
+  const real = window.location;
+  const calls = [];
+  const wrapper = {
+    get href() {
+      return real.href;
+    },
+    get origin() {
+      return real.origin;
+    },
+    get protocol() {
+      return real.protocol;
+    },
+    get host() {
+      return real.host;
+    },
+    get pathname() {
+      return real.pathname;
+    },
+    get search() {
+      return real.search;
+    },
+    get hash() {
+      return real.hash;
+    },
+    assign: (url) => calls.push(String(url)),
+    replace: (url) => real.replace(url),
+    reload: () => real.reload(),
+    toString: () => real.toString(),
+  };
+  Object.defineProperty(window, "location", { configurable: true, value: wrapper });
+  return calls;
+}
+
+/** A project nobody opened: the host answers its set as empty, not as W1's. */
+function emptyProjectDoc() {
+  return { revision: 1, tabs: [], activeSessionId: null };
+}
+
+const tabIds = () =>
+  [...document.querySelectorAll(".chat-tab-item")].map((item) => item.dataset.sessionId);
+
+/** Close a project through the sidebar's own menu path, accepting its confirm. */
+async function closeProjectFromSidebar(workspaceId) {
+  const row = globalThis.__picotSidebar
+    .projects()
+    .find((item) => String(item.workspaceId).includes(workspaceId));
+  const closing = globalThis.__picotSidebar.closeProject(row);
+  await vi.waitFor(() => expect(document.querySelector(".sidebar-confirm-yes")).not.toBeNull(), {
+    timeout: 3000,
+  });
+  document.querySelector(".sidebar-confirm-yes").click();
+  await closing;
+}
+
+test("closing this window's project opens the next project in the sidebar order", async () => {
+  harness.workspaces = [
+    registryRow(W1_ID, W1, "w1"),
+    registryRow(W2_ID, W2, "w2"),
+    registryRow(W3_ID, W3, "w3"),
+  ];
+  harness.projectDocs[`ui.sessionTabs.project.${W2_ID}`] = {
+    revision: 2,
+    tabs: [{ sessionId: "b1", sessionFile: W2_B1 }],
+    activeSessionId: "b1",
+  };
+  harness.instances = [
+    ...harness.instances,
+    {
+      workspaceId: W2_ID,
+      sessionId: "b1",
+      instanceId: "inst-b1",
+      sessionFile: W2_B1,
+      cwd: W2,
+      streaming: false,
+    },
+  ];
+  await import("./app.js?tabs-desktop-close-own-next");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+
+  // The host's registry no longer lists the closed project.
+  harness.workspaces = [registryRow(W2_ID, W2, "w2"), registryRow(W3_ID, W3, "w3")];
+  await closeProjectFromSidebar(W1_ID);
+
+  // The NEXT project (`w2`, not the first registered row and not `w3`) takes
+  // over, with its own tabs and its active session restored.
+  await vi.waitFor(() => expect(tabIds()).toEqual(["b1"]), { timeout: 3000 });
+  expect(
+    socket.frames("workspace_target_prepare").map((frame) => frame.args?.sessionPath),
+  ).toContain(W2_B1);
+  expect(
+    document
+      .querySelector(`.workspace-group[data-workspace-id="ws:${W2_ID}"]`)
+      ?.classList.contains("tabs-current"),
+  ).toBe(true);
+  expect(document.body.classList.contains("tabs-empty-project")).toBe(false);
+});
+
+test("with no project after it, the previous project takes over", async () => {
+  harness.workspaces = [registryRow(W2_ID, W2, "w2"), registryRow(W1_ID, W1, "w1")];
+  harness.projectDocs[`ui.sessionTabs.project.${W2_ID}`] = {
+    revision: 1,
+    tabs: [],
+    activeSessionId: null,
+  };
+  await import("./app.js?tabs-desktop-close-own-previous");
+  await afterBoot();
+  await expectTabsMounted();
+
+  harness.workspaces = [registryRow(W2_ID, W2, "w2")];
+  await closeProjectFromSidebar(W1_ID);
+
+  // The closed project was the last row: the previous one is entered empty.
+  await vi.waitFor(() => expect(window.location.pathname).toBe(`/workspaces/${W2_ID}`), {
+    timeout: 3000,
+  });
+  expect(document.body.classList.contains("tabs-empty-project")).toBe(true);
+  expect(tabIds()).toEqual([]);
+});
+
+test("closing another project from this window keeps the current project", async () => {
+  harness.workspaces = [registryRow(W1_ID, W1, "w1"), registryRow(W2_ID, W2, "w2")];
+  await import("./app.js?tabs-desktop-close-other-keeps-current");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  const preparesBefore = socket.frames("workspace_target_prepare").length;
+
+  harness.workspaces = [registryRow(W1_ID, W1, "w1")];
+  await closeProjectFromSidebar(W2_ID);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  // Not this window's project: no switch, no restart, same tabs.
+  expect(tabIds()).toEqual(["s1", "s2"]);
+  expect(window.location.pathname).toBe(`/workspaces/${W1_ID}/sessions/s1`);
+  expect(socket.frames("workspace_target_prepare").length).toBe(preparesBefore);
+});
+
+test("a failed registry read during the close leaves the window where it is", async () => {
+  await import("./app.js?tabs-desktop-close-own-read-fail");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+
+  // The host says the project is gone, but the registry cannot be read back: an
+  // unreadable registry is no proof of where to go, so nothing is dropped.
+  harness.workspaces = [];
+  harness.failWorkspaceList = 1;
+  socket.reply({ type: "registry_changed", reason: "removed", workspaceId: W1_ID });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
+  expect(tabIds()).toEqual(["s1", "s2"]);
+  expect(document.body.classList.contains("tabs-empty-project")).toBe(false);
+});
+
+test("a close answer that lands after the user switched projects is dropped", async () => {
+  harness.workspaces = [registryRow(W1_ID, W1, "w1"), registryRow(W2_ID, W2, "w2")];
+  harness.projectDocs[`ui.sessionTabs.project.${W2_ID}`] = {
+    revision: 2,
+    tabs: [{ sessionId: "b1", sessionFile: W2_B1 }],
+    activeSessionId: "b1",
+  };
+  harness.instances = [
+    ...harness.instances,
+    {
+      workspaceId: W2_ID,
+      sessionId: "b1",
+      instanceId: "inst-b1",
+      sessionFile: W2_B1,
+      cwd: W2,
+      streaming: false,
+    },
+  ];
+  await import("./app.js?tabs-desktop-close-own-race");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+
+  let release = () => {};
+  harness.workspaceListGate = new Promise((resolve) => {
+    release = resolve;
+  });
+  harness.workspaces = [registryRow(W2_ID, W2, "w2")];
+  socket.reply({ type: "registry_changed", reason: "removed", workspaceId: W1_ID });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  // The user picks the other project while the close's registry read is still
+  // in flight; its late answer must not take the window over.
+  [...document.querySelectorAll(".workspace-header")]
+    .find((header) => header.parentElement.dataset.workspaceId.includes(W2_ID))
+    .click();
+  await vi.waitFor(() => expect(tabIds()).toEqual(["b1"]), { timeout: 3000 });
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
+  expect(tabIds()).toEqual(["b1"]);
+  expect(
+    document
+      .querySelector(`.workspace-group[data-workspace-id="ws:${W2_ID}"]`)
+      ?.classList.contains("tabs-current"),
+  ).toBe(true);
+});
+
+// P7b, the gap a review found: the immediate neighbour can be gone too (closed
+// from another window in the same breath). The scan continues DOWN the
+// pre-close order for the first project the registry still lists, and only
+// when nothing below survives does it look UP. Landing is reserved for an
+// empty registry, not for "the neighbour disappeared".
+test("a vanished neighbour hands the window to the next surviving project below", async () => {
+  harness.workspaces = [
+    registryRow(W1_ID, W1, "w1"),
+    registryRow(W2_ID, W2, "w2"),
+    registryRow(W3_ID, W3, "w3"),
+  ];
+  harness.projectDocs[`ui.sessionTabs.project.${W3_ID}`] = emptyProjectDoc();
+  await import("./app.js?tabs-desktop-close-neighbour-gone-below");
+  await afterBoot();
+  await expectTabsMounted();
+
+  // A and B are both gone by the time the registry answers; C survives.
+  harness.workspaces = [registryRow(W3_ID, W3, "w3")];
+  await closeProjectFromSidebar(W1_ID);
+  await vi.waitFor(() => expect(window.location.pathname).toBe(`/workspaces/${W3_ID}`), {
+    timeout: 3000,
+  });
+  expect(document.body.classList.contains("tabs-empty-project")).toBe(true);
+  expect(tabIds()).toEqual([]);
+});
+
+test("with nothing below, a vanished neighbour hands it to the next survivor above", async () => {
+  // Order: C, B, A(current). A closes and B is gone too: C is above A but is the
+  // only survivor, so the scan must climb past B.
+  harness.workspaces = [
+    registryRow(W3_ID, W3, "w3"),
+    registryRow(W2_ID, W2, "w2"),
+    registryRow(W1_ID, W1, "w1"),
+  ];
+  harness.projectDocs[`ui.sessionTabs.project.${W3_ID}`] = emptyProjectDoc();
+  await import("./app.js?tabs-desktop-close-neighbour-gone-above");
+  await afterBoot();
+  await expectTabsMounted();
+
+  harness.workspaces = [registryRow(W3_ID, W3, "w3")];
+  await closeProjectFromSidebar(W1_ID);
+
+  await vi.waitFor(() => expect(window.location.pathname).toBe(`/workspaces/${W3_ID}`), {
+    timeout: 3000,
+  });
+  expect(document.body.classList.contains("tabs-empty-project")).toBe(true);
+});
+
+test("a survivor only the newest registry knows about is taken instead of landing", async () => {
+  // This window only ever showed A, so its captured order names no successor;
+  // the registry (another window added D) still has a project to show.
+  harness.workspaces = [registryRow(W1_ID, W1, "w1")];
+  harness.projectDocs[`ui.sessionTabs.project.${W4_ID}`] = emptyProjectDoc();
+  await import("./app.js?tabs-desktop-close-survivor-only-in-registry");
+  await afterBoot();
+  await expectTabsMounted();
+
+  harness.workspaces = [registryRow(W4_ID, W4, "w4")];
+  await closeProjectFromSidebar(W1_ID);
+
+  await vi.waitFor(() => expect(window.location.pathname).toBe(`/workspaces/${W4_ID}`), {
+    timeout: 3000,
+  });
+});
+
+// The other half of the same rule: a binding the host refuses must never be
+// painted as an entered project. The window keeps the surface it had and shows
+// the failure instead of an empty chat that belongs to nobody.
+// §6.1: a failed switch keeps the source. A refused binding must not clear the
+// project the window was already showing, and must not navigate away from it.
+test("a refused binding keeps the project the window was already showing", async () => {
+  harness.workspaces = [registryRow(W1_ID, W1, "w1"), registryRow(W2_ID, W2, "w2")];
+  harness.projectDocs[`ui.sessionTabs.project.${W2_ID}`] = emptyProjectDoc();
+  await import("./app.js?tabs-desktop-bind-refused");
+  await afterBoot();
+  await expectTabsMounted();
+  const landed = trackLandingNavigation();
+  harness.failBindPaths = [W2];
+
+  [...document.querySelectorAll(".workspace-header")]
+    .find((header) => header.parentElement.dataset.workspaceId.includes(W2_ID))
+    .click();
+  await vi.waitFor(
+    () =>
+      expect(document.querySelector(".error-message")?.textContent ?? "").toContain(
+        "Failed to switch session",
+      ),
+    { timeout: 3000 },
+  );
+
+  // The source project is untouched: same tabs, same active tab, no empty
+  // project surface, no landing navigation, no fabricated current project.
+  expect(tabIds()).toEqual(["s1", "s2"]);
+  expect(
+    document.querySelector('.chat-tab-item[data-session-id="s1"]')?.classList.contains("active"),
+  ).toBe(true);
+  expect(document.body.classList.contains("tabs-empty-project")).toBe(false);
+  expect(window.location.pathname).toBe(`/workspaces/${W1_ID}/sessions/s1`);
+  expect(new URL(landed.at(-1) ?? window.location.href).pathname).not.toBe("/");
+});
+
+// The close flow has no source to restore (the project is gone), so a refused
+// candidate must hand the window to the NEXT candidate instead of stopping.
+test("a refused neighbour binding hands the close to the next candidate", async () => {
+  harness.workspaces = [
+    registryRow(W1_ID, W1, "w1"),
+    registryRow(W2_ID, W2, "w2"),
+    registryRow(W3_ID, W3, "w3"),
+  ];
+  harness.projectDocs[`ui.sessionTabs.project.${W2_ID}`] = emptyProjectDoc();
+  harness.projectDocs[`ui.sessionTabs.project.${W3_ID}`] = emptyProjectDoc();
+  await import("./app.js?tabs-desktop-close-refused-then-next");
+  await afterBoot();
+  await expectTabsMounted();
+
+  harness.workspaces = [registryRow(W2_ID, W2, "w2"), registryRow(W3_ID, W3, "w3")];
+  harness.failBindPaths = [W2];
+  await closeProjectFromSidebar(W1_ID);
+
+  await vi.waitFor(() => expect(window.location.pathname).toBe(`/workspaces/${W3_ID}`), {
+    timeout: 3000,
+  });
+  expect(document.body.classList.contains("tabs-empty-project")).toBe(true);
+});
+
+// Every candidate refused while the registry still lists projects: the closed
+// project cannot stay, but the landing page would claim "no project at all".
+test("when every candidate refuses, the window stays instead of landing", async () => {
+  harness.workspaces = [registryRow(W1_ID, W1, "w1"), registryRow(W2_ID, W2, "w2")];
+  harness.projectDocs[`ui.sessionTabs.project.${W2_ID}`] = emptyProjectDoc();
+  await import("./app.js?tabs-desktop-close-all-candidates-refused");
+  await afterBoot();
+  await expectTabsMounted();
+  const landed = trackLandingNavigation();
+
+  harness.workspaces = [registryRow(W2_ID, W2, "w2")];
+  harness.failBindPaths = [W2];
+  await closeProjectFromSidebar(W1_ID);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
+  // No project this window is on (the closed one is gone), but no landing
+  // either: the closed project's projection is dropped and the failure is shown.
+  expect(tabIds()).toEqual([]);
+  expect(new URL(landed.at(-1) ?? window.location.href).pathname).not.toBe("/");
+  expect(document.querySelector(".error-message")?.textContent ?? "").toContain(
+    "Failed to switch session",
+  );
+  // The other project is still listed and still clickable.
+  expect(document.querySelectorAll(".workspace-group")).toHaveLength(1);
 });
 
 test("a registry change that still lists the project keeps the window in place", async () => {
@@ -1138,4 +1683,147 @@ test("a registry change that still lists the project keeps the window in place",
   // Same project, still listed: the window keeps its tabs and its surface.
   expect(document.querySelectorAll(".chat-tab-item").length).toBeGreaterThan(0);
   expect(document.body.classList.contains("tabs-empty-project")).toBe(false);
+});
+
+// Dr. Lin field report 2026-12-02: adding a project started its first session.
+// That runtime is spawned with no session file, so the host cannot prove which
+// JSONL it writes and the fail-closed prepare guard then refuses every open of
+// that project's history ("runtime identity for this session is unverified;
+// retry"). Adding a project must only register it: the tabbed shell shows the
+// project's static page and starts nothing.
+const W2_S1 = "/sessions/w2-b1.jsonl";
+
+function addedProjectFixture({ snapshotMessages = {} } = {}) {
+  harness.pickPath = W2;
+  harness.addedWorkspace = { workspaceId: W2_ID, canonicalPath: W2, displayName: "w2" };
+  // The host lists the project once it is added.
+  harness.workspaces = [
+    { workspaceId: W1_ID, canonicalPath: W1, displayName: "w1", pinned: false },
+    { workspaceId: W2_ID, canonicalPath: W2, displayName: "w2", pinned: false },
+  ];
+  // A project nobody opened has an empty recorded set.
+  harness.projectDocs[`ui.sessionTabs.project.${W2_ID}`] = {
+    revision: 1,
+    tabs: [],
+    activeSessionId: null,
+  };
+  harness.sessionsByWorkspace[W2_ID] = [
+    { id: "b1", filePath: W2_S1, cwd: W2, name: "Beta session", mtime: 3 },
+  ];
+  harness.sessionFilesById = { b1: W2_S1 };
+  harness.snapshotMessages = snapshotMessages;
+}
+
+test("adding a project in tabs mode enters it empty and starts no session", async () => {
+  addedProjectFixture();
+  await import("./app.js?tabs-desktop-add-project");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  const preparesBefore = socket.frames("workspace_target_prepare").length;
+
+  await globalThis.__picotSidebar.addProjectViaPicker();
+
+  // P5: the added project becomes the window's project, showing its static page
+  // on the workspace-only route (a reload restores it without spawning).
+  await vi.waitFor(() => expect(window.location.pathname).toBe(`/workspaces/${W2_ID}`), {
+    timeout: 3000,
+  });
+  await vi.waitFor(
+    () => {
+      expect(document.body.classList.contains("tabs-empty-project")).toBe(true);
+      expect(document.getElementById("tabs-empty-state").hidden).toBe(false);
+    },
+    { timeout: 3000 },
+  );
+  expect(document.querySelectorAll(".chat-tab-item")).toHaveLength(0);
+  // The classic register seam spawns a primary session; tabs mode must not.
+  const prepares = socket.frames("workspace_target_prepare").slice(preparesBefore);
+  expect(prepares.filter((frame) => frame.args?.forceNewSession === true)).toEqual([]);
+  expect(prepares.map((frame) => frame.args?.bindOnly)).toEqual([true]);
+  expect(prepares[0].args.targetCwd).toBe(W2);
+  expect(
+    document
+      .querySelector(`.workspace-group[data-workspace-id="ws:${W2_ID}"]`)
+      ?.classList.contains("tabs-current"),
+  ).toBe(true);
+});
+
+test("switching between empty projects updates the current project highlight", async () => {
+  addedProjectFixture();
+  await import("./app.js?tabs-desktop-empty-project-highlight");
+  await afterBoot();
+  await expectTabsMounted();
+  harness.projectDocs[`ui.sessionTabs.project.${W1_ID}`] = {
+    revision: 1,
+    tabs: [],
+    activeSessionId: null,
+  };
+  await globalThis.__picotSidebar.addProjectViaPicker();
+  await vi.waitFor(() => expect(window.location.pathname).toBe(`/workspaces/${W2_ID}`));
+  const row = (id) => document.querySelector(`.workspace-group[data-workspace-id="ws:${id}"]`);
+  row(W1_ID).querySelector(".workspace-header").click();
+  await vi.waitFor(() => expect(window.location.pathname).toBe(`/workspaces/${W1_ID}`));
+  expect(row(W1_ID).classList.contains("tabs-current")).toBe(true);
+  expect(row(W2_ID).classList.contains("tabs-current")).toBe(false);
+});
+
+test("the project just added opens its existing session with its name and history", async () => {
+  addedProjectFixture({
+    snapshotMessages: {
+      b1: [
+        { role: "user", content: [{ type: "text", text: "hello from w2" }] },
+        { role: "assistant", content: [{ type: "text", text: "w2 reply" }] },
+      ],
+    },
+  });
+  // The session nobody opened yet has no runtime row until its open commits.
+  harness.instancesOnCommit = [
+    {
+      workspaceId: W2_ID,
+      sessionId: "b1",
+      instanceId: "inst-b1",
+      sessionFile: W2_S1,
+      cwd: W2,
+      streaming: false,
+    },
+  ];
+  await import("./app.js?tabs-desktop-add-project-open");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+
+  await globalThis.__picotSidebar.addProjectViaPicker();
+  await vi.waitFor(() => expect(document.getElementById("tabs-empty-state").hidden).toBe(false), {
+    timeout: 3000,
+  });
+
+  const preparesBefore = socket.frames("workspace_target_prepare").length;
+  document.querySelector('#session-tab-bar [data-action="open"]').click();
+  await vi.waitFor(
+    () => expect(document.querySelectorAll(".tabs-open-title").length).toBeGreaterThan(0),
+    { timeout: 3000 },
+  );
+  // Open lists the ADDED project's history, never the one the window came from.
+  expect(
+    [...document.querySelectorAll(".tabs-open-title")].map((node) => node.textContent),
+  ).toEqual(["Beta session"]);
+  [...document.querySelectorAll(".tabs-open-title")]
+    .find((node) => node.textContent.includes("Beta session"))
+    .click();
+
+  await vi.waitFor(() => expect(document.querySelectorAll(".chat-tab-item")).toHaveLength(1), {
+    timeout: 3000,
+  });
+  // Opening a recorded history is not "start a new session": the prepared
+  // target is that file.
+  const [opened] = socket.frames("workspace_target_prepare").slice(preparesBefore);
+  expect(opened.args.sessionPath).toBe(W2_S1);
+  expect(opened.args.forceNewSession).toBe(false);
+  expect(document.querySelector(".chat-tab-item .chat-tab-label").textContent).toBe("Beta session");
+  await vi.waitFor(
+    () => {
+      expect(document.getElementById("messages").textContent).toContain("hello from w2");
+      expect(document.getElementById("messages").textContent).toContain("w2 reply");
+    },
+    { timeout: 3000 },
+  );
 });

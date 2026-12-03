@@ -625,3 +625,75 @@ describe("late responses never cross projects or dialogs", () => {
     expect(dialog.isOpen()).toBe(false);
   });
 });
+
+describe("history discovery and partial reads", () => {
+  function setupWithDiscovery({
+    sessions = [],
+    dirName = "--bucket--",
+    discovery = { complete: true },
+    historyIncomplete = false,
+    discover = true,
+    canManage = true,
+  } = {}) {
+    const root = mountShell();
+    const order = [];
+    const listSessions = vi.fn(async () => {
+      order.push("list");
+      return { sessions, dirName, historyIncomplete };
+    });
+    const discoverHistory = discover
+      ? vi.fn(async () => {
+          order.push("discover");
+          return discovery;
+        })
+      : null;
+    const dialog = createOpenSessionDialog({
+      root,
+      t,
+      canManage,
+      listSessions,
+      discoverHistory,
+      renameSession: vi.fn(async () => ({ ok: true })),
+      deleteSession: vi.fn(async () => ({ deleted: 1, errors: [] })),
+      onOpen: vi.fn(),
+    });
+    return { dialog, listSessions, discoverHistory, order, root };
+  }
+
+  test("the native shell scans history before listing", async () => {
+    const { dialog, order, root } = setupWithDiscovery();
+    await dialog.open({ workspaceId: "ws-a" });
+    expect(order).toEqual(["discover", "list"]);
+    expect(root.querySelector("[data-warning='incomplete']").hidden).toBe(true);
+  });
+
+  test("an incomplete scan warns even when rows did load", async () => {
+    const { dialog, root } = setupWithDiscovery({
+      sessions: [session(1, { name: "kept" })],
+      discovery: { complete: false },
+    });
+    await dialog.open({ workspaceId: "ws-a" });
+    expect(rows()).toHaveLength(1);
+    const warning = root.querySelector("[data-warning='incomplete']");
+    expect(warning.hidden).toBe(false);
+    expect(warning.textContent).toBe("tabs.openIncomplete");
+  });
+
+  test("a partial read reported by the host also warns", async () => {
+    const { dialog, root } = setupWithDiscovery({ historyIncomplete: true });
+    await dialog.open({ workspaceId: "ws-a" });
+    expect(root.querySelector("[data-warning='incomplete']").hidden).toBe(false);
+  });
+
+  test("the remote shell never scans and never claims an empty history", async () => {
+    const { dialog, discoverHistory, root } = setupWithDiscovery({
+      discover: false,
+      canManage: false,
+    });
+    await dialog.open({ workspaceId: "ws-a" });
+    expect(discoverHistory).toBeNull();
+    const empty = root.querySelector(".tabs-open-empty");
+    expect(empty.dataset.reason).toBe("incomplete");
+    expect(root.querySelector("[data-warning='incomplete']").hidden).toBe(false);
+  });
+});

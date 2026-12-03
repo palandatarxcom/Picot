@@ -415,7 +415,8 @@
     "updateAll": "Update all ({count})",
     "updatingAll": "Updating extensions {done}/{total}…",
     "updatedAllMessage": "Updated {count} extensions.",
-    "updatedAllWithFailures": "Updated {count} extensions, {failed} failed."
+    "updatedAllWithFailures": "Updated {count} extensions, {failed} failed.",
+    "projectReadOnly": "Installed by this project. Pi loads it; Picot manages global installs only."
   },
   "actions": {
     "retry": "Retry",
@@ -1065,7 +1066,8 @@
         "needsAuthHint": "This server needs sign-in. Use the Global tab; this project entry only overrides exposure."
       },
       "noSession": "No active session for MCP configuration.",
-      "targetChanged": "The workspace changed before the MCP request was sent."
+      "targetChanged": "The workspace changed before the MCP request was sent.",
+      "projectReadOnly": "Project-level MCP config is loaded by Pi from this workspace. Picot shows it read-only; edit the project file directly to change it."
     },
     "usage": "Usage",
     "quota": "Quota",
@@ -1348,7 +1350,8 @@
       "candidateCount": "{count} candidates",
       "scopeSummary": "{skills} skills · {packages} extension packages",
       "enableAll": "Enable all",
-      "bulkFailure": "Failed to update {failed} of {total} skills."
+      "bulkFailure": "Failed to update {failed} of {total} skills.",
+      "projectReadOnly": "Project-level packages are loaded by Pi from this workspace. Picot manages global installs only; edit the project settings file to change them."
     },
     "providers": {
       "addTitle": "Add provider",
@@ -1996,7 +1999,8 @@
       "no-history": "This project has no session history yet.",
       "all-open": "Every session in this project is already open.",
       "no-match": "No session title matches your search.",
-      "bucket-unknown": "This project's history location is not registered yet."
+      "bucket-unknown": "This project's history location is not registered yet.",
+      "incomplete": "History could not be read completely. This does not mean the project has no history — reopen to rescan."
     },
     "renameTitle": "Rename session",
     "renameLabel": "Session name",
@@ -2036,6 +2040,7 @@
     },
     "newUnavailable": "This connection cannot start an independent session, so no new session was created.",
     "restoreUnavailable": "The previous tabbed session could not be restored; open a session from the list.",
-    "selectProjectFirst": "Select a project first."
+    "selectProjectFirst": "Select a project first.",
+    "openIncomplete": "Some history could not be read; this list may be incomplete."
   }
 }

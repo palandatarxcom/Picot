@@ -17,6 +17,7 @@ const EXPOSURE_SET = new Set(EXPOSURES);
  *   onDraftChange: (draft: McpOverrideDraft) => void,
  *   status?: Object,
  *   pending?: boolean,
+ *   readOnly?: boolean,
  * }) => HTMLElement} McpOverrideRenderer
  */
 
@@ -35,11 +36,13 @@ export function renderMcpOverrideDetail({
   onDraftChange,
   status = null,
   pending = false,
+  readOnly = false,
 }) {
   const invalid = typeof item.validationError === "string" && item.validationError.length > 0;
   const enabled = Boolean(item.effective?.enabled);
   const wrap = document.createElement("div");
   wrap.className = "mcp-entry";
+  if (readOnly) wrap.dataset.readOnly = "true";
 
   const toggleRow = document.createElement("div");
   toggleRow.className = "mcp-toggle-row";
@@ -52,12 +55,15 @@ export function renderMcpOverrideDetail({
   toggle.setAttribute("role", "switch");
   toggle.setAttribute("aria-checked", String(enabled));
   toggle.setAttribute("aria-label", t("settings.mcp.enable"));
-  toggle.disabled = invalid || pending;
+  // Read-only project layer: report the state Pi loads, never offer a write.
+  toggle.disabled = invalid || pending || readOnly;
   toggle.appendChild(document.createElement("span"));
-  toggle.addEventListener("click", () => {
-    // Immediate save of one field: the page keeps unsaved exposure/map drafts.
-    onToggle({ disable: enabled });
-  });
+  if (!readOnly) {
+    toggle.addEventListener("click", () => {
+      // Immediate save of one field: the page keeps unsaved exposure/map drafts.
+      onToggle({ disable: enabled });
+    });
+  }
   toggleRow.append(toggleLabel, toggle);
   wrap.appendChild(toggleRow);
 
@@ -66,6 +72,12 @@ export function renderMcpOverrideDetail({
   const title = document.createElement("h4");
   title.textContent = item.name;
   head.appendChild(title);
+  if (readOnly) {
+    const badge = document.createElement("span");
+    badge.className = "mcp-badge";
+    badge.textContent = t("settings.mcp.readOnlyBadge");
+    head.appendChild(badge);
+  }
   wrap.appendChild(head);
 
   const source = document.createElement("div");
@@ -95,8 +107,10 @@ export function renderMcpOverrideDetail({
     wrap.appendChild(error);
     const actions = document.createElement("div");
     actions.className = "mcp-form-actions";
-    actions.appendChild(removeButton(onRemove));
-    wrap.appendChild(actions);
+    if (!readOnly) {
+      actions.appendChild(removeButton(onRemove));
+      wrap.appendChild(actions);
+    }
     return wrap;
   }
 
@@ -112,16 +126,22 @@ export function renderMcpOverrideDetail({
     exposureSelect.appendChild(option);
   }
   exposureSelect.value = EXPOSURE_SET.has(draft.exposure) ? draft.exposure : "codemode";
-  exposureSelect.addEventListener("change", () =>
-    onDraftChange({ exposure: exposureSelect.value, toolExposureText: mapInput.value }),
-  );
+  exposureSelect.disabled = readOnly;
+  if (!readOnly) {
+    exposureSelect.addEventListener("change", () =>
+      onDraftChange({ exposure: exposureSelect.value, toolExposureText: mapInput.value }),
+    );
+  }
 
   const mapInput = document.createElement("textarea");
   mapInput.rows = 4;
   mapInput.value = draft.toolExposureText;
-  mapInput.addEventListener("input", () =>
-    onDraftChange({ exposure: exposureSelect.value, toolExposureText: mapInput.value }),
-  );
+  mapInput.readOnly = readOnly;
+  if (!readOnly) {
+    mapInput.addEventListener("input", () =>
+      onDraftChange({ exposure: exposureSelect.value, toolExposureText: mapInput.value }),
+    );
+  }
 
   const help = document.createElement("div");
   help.className = "mcp-field-help";
@@ -138,10 +158,13 @@ export function renderMcpOverrideDetail({
   save.className = "mcp-btn mcp-btn-primary";
   save.textContent = t("settings.mcp.save");
   save.disabled = pending;
-  actions.appendChild(save);
-  actions.appendChild(removeButton(onRemove));
+  if (!readOnly) {
+    actions.appendChild(save);
+    actions.appendChild(removeButton(onRemove));
+  }
 
   form.addEventListener("submit", () => {
+    if (readOnly) return;
     const parsed = parseMapText(mapInput.value);
     if (typeof parsed === "string") {
       showError(errorLine, parsed);
@@ -160,7 +183,7 @@ export function renderMcpOverrideDetail({
     fieldRow(t("settings.mcp.override.toolExposure"), mapInput),
     help,
     errorLine,
-    actions,
+    ...(readOnly ? [] : [actions]),
   );
   wrap.appendChild(form);
   return wrap;

@@ -23,6 +23,10 @@ const ERROR_SUMMARY_CHARS = 48;
  * page consumes. Kept here so every host entry (landing + workspace shell)
  * wires MCP sign-in identically, and so the page stays testable with a stub.
  */
+// Migration ids that target project files. Settings writes no project MCP
+// config any more, so these are filtered out of the UI entirely.
+const PROJECT_MIGRATION_IDS = new Set(["adapterProject", "sharedProject"]);
+
 export function createMcpHostOps(transport) {
   return {
     start: (name) => transport.mcpLoginStart(name),
@@ -75,9 +79,7 @@ export function setupMcpPage({
   let disposed = false;
   /** Unsaved override drafts, keyed by source file + name + revision. */
   const drafts = new Map();
-  /** Override name whose enabled switch is waiting for an acknowledgement. */
-  let pendingToggle = null;
-  let batchPending = false;
+  const batchPending = false;
   let statusSeq = 0;
   let statusGeneration = 0;
   let statusDiagnostics = { errors: [], note: undefined };
@@ -136,7 +138,6 @@ export function setupMcpPage({
     selections.clear();
     drafts.clear();
     mode = "view";
-    pendingToggle = null;
     statusText = "";
     invalidateStatus();
   }
@@ -302,6 +303,10 @@ export function setupMcpPage({
     if (disposed) throw new Error(t("settings.mcp.status.unavailable"));
     if (!getRuntimeTarget) return { context: getContextKey(), target: null }; // landing: global-only
     const target = getRuntimeTarget();
+    // Global-layer reads and writes no longer ride the session runtime, so a
+    // missing session is not a reason to refuse them: the binding simply
+    // carries no target and `isMcpBindingCurrent` then only tracks the page
+    // context.
     if (
       typeof target?.workspaceId !== "string" ||
       !target.workspaceId ||
@@ -309,7 +314,7 @@ export function setupMcpPage({
       !target.sessionId ||
       (target.instanceId !== undefined && typeof target.instanceId !== "string")
     ) {
-      throw new Error(t("settings.mcp.noSession"));
+      return { context: getContextKey(), target: null };
     }
     return {
       context: getContextKey(),
@@ -358,7 +363,10 @@ export function setupMcpPage({
   function call(op, params, binding) {
     try {
       const active = binding === undefined ? captureMcpBinding() : binding;
-      if (getRuntimeTarget && !active?.target) throw new Error(t("settings.mcp.noSession"));
+      // Global-layer reads/writes ride the on-demand config runtime, so a
+      // missing session is not a blocker any more: the binding then carries no
+      // target and only tracks the page context. Project rows are read-only, so
+      // no project write can reach the runtime through this path.
       assertMcpBindingCurrent(active);
       const options = {
         ...(active?.target ? { target: active.target } : {}),
@@ -418,7 +426,6 @@ export function setupMcpPage({
     refreshRequired = true;
     selections.clear();
     mode = "view";
-    pendingToggle = null;
     if (!statusText) statusText = t("settings.mcp.targetChanged");
   }
 
@@ -533,6 +540,17 @@ export function setupMcpPage({
       masterEl.appendChild(row);
     }
 
+    // The project layer is read-only: Pi loads `<root>/.pi/mcp.json`, Picot
+    // only reports what it loads. No add, no import, no migration — those are
+    // all project writes this page must not perform.
+    if (activeTab === "project") {
+      const note = document.createElement("div");
+      note.className = "mcp-source";
+      note.dataset.note = "project-read-only";
+      note.textContent = t("settings.mcp.projectReadOnly");
+      masterEl.appendChild(note);
+      return;
+    }
     // Add affordance sits at the bottom of the master list (dashed, same
     // pattern as the Models page's provider add button) — pi-owned tabs only.
     const add = document.createElement("button");
@@ -545,27 +563,12 @@ export function setupMcpPage({
     });
     masterEl.appendChild(add);
 
-    // Batch snapshot of every global server into this project. Only offered
-    // where a trusted project exists: there is nothing to import into
-    // otherwise, and the backend would reject it anyway.
-    if (activeTab === "project" && data.projectTrusted) {
-      const importBtn = document.createElement("button");
-      importBtn.type = "button";
-      importBtn.className = "models-provider-add";
-      importBtn.dataset.action = "mcp-import-global";
-      importBtn.textContent = t("settings.mcp.importGlobal");
-      importBtn.disabled = batchPending;
-      importBtn.addEventListener("click", () => {
-        if (importBtn.disabled) return;
-        importBtn.disabled = true;
-        void importGlobalOverrides(renderScope);
-      });
-      masterEl.appendChild(importBtn);
-    }
-
     // Migration notices live OUTSIDE the master/detail layout entirely:
     // migrating is the user's call and must not compete with the live view.
+    // Only the global sources are migratable from Settings: the project ids
+    // write `<root>/.pi/mcp.json`, which this page no longer writes.
     for (const target of data.migrations ?? []) {
+      if (PROJECT_MIGRATION_IDS.has(target.id)) continue;
       const notice = document.createElement("div");
       notice.className = "mcp-legacy-notice";
       const text = document.createElement("span");
@@ -801,22 +804,6 @@ export function setupMcpPage({
     return [item.sourceFile, item.name, item.revision ?? ""].join("\u0000");
   }
 
-  /**
-   * Adopt the acknowledged toggle result in the in-memory row so every repaint
-   * between the acknowledgement and the inventory reload renders one revision.
-   * `load()` replaces the row with the file's truth; until then the row must not
-   * keep the revision the toggle just invalidated.
-   */
-  function applyToggleAcknowledgement(item, result) {
-    const revision = result?.revision ?? item.revision;
-    item.revision = revision;
-    if (typeof result?.enabled === "boolean") {
-      item.enabled = result.enabled;
-      if (item.effective) item.effective = { ...item.effective, enabled: result.enabled };
-    }
-    return revision;
-  }
-
   function overrideDraft(item) {
     const key = draftKey(item);
     const existing = drafts.get(key);
@@ -829,233 +816,26 @@ export function setupMcpPage({
     return { key, draft };
   }
 
-  function renderOverride(item, renderScope) {
-    const { key, draft } = overrideDraft(item);
+  /** Project override rows are read-only: state in, no control out. */
+  function renderOverride(item) {
+    const { draft } = overrideDraft(item);
     return renderMcpOverrideDetail({
       item,
       draft,
+      readOnly: true,
       status: statusForItem(item),
-      pending: pendingToggle === item.name,
-      onDraftChange: (next) => {
-        drafts.set(key, next); // unsaved text survives re-renders and locale repaints
-      },
-      onToggle: (intent) => {
-        if (batchPending) return;
-        void toggleOverride(item, intent, renderScope);
-      },
-      onSave: (values) => {
-        if (batchPending) return;
-        void saveOverride(item, values, renderScope);
-      },
-      onRemove: () => {
-        if (batchPending) return;
-        void removeOverride(item, renderScope);
-      },
     });
   }
 
   /** enabled is one field, saved on its own; other unsaved fields stay drafted. */
-  async function toggleOverride(item, intent, renderScope) {
-    let binding;
-    try {
-      binding = actionBinding(renderScope);
-    } catch (error) {
-      setStatus(error?.message ?? String(error));
-      render();
-      return;
-    }
-    const key = draftKey(item);
-    pendingToggle = item.name;
-    render();
-    const result = await call(
-      "mcp_toggle_server",
-      {
-        scope: "project",
-        name: item.name,
-        disable: intent.disable,
-        expectedRevision: item.revision,
-        expectedGlobalRevision: data?.revisions?.piGlobal,
-      },
-      binding,
-    );
-    pendingToggle = null;
-    if (!isMcpBindingCurrent(binding)) return;
-    if (!result.ok) {
-      setStatus(String(result.error ?? t("settings.mcp.status.unavailable")));
-      render();
-      return;
-    }
-    // The acknowledgement carries a new revision: move the unsaved draft to it
-    // so a switch click never discards exposure/map text the user typed.
-    // Adopt the acknowledged revision and enabled state in the in-memory row
-    // *before* repainting: the inventory reload below may take a while or fail,
-    // and repainting the invalidated revision would rebuild a default draft on
-    // the old key — losing whatever the user types while the reload is in
-    // flight. With the row advanced, the pane keeps one revision and one draft
-    // identity for the whole ack→reload window.
-    applyToggleAcknowledgement(item, result.data);
-    // Read the draft now, not before the request: the map field stayed editable
-    // while the toggle was pending and `onDraftChange` replaces the stored
-    // object. When the acknowledgement repeats the revision (a no-op) the key
-    // is unchanged, so the draft must stay where it is instead of being moved
-    // and deleted under itself.
-    const nextKey = draftKey(item);
-    const draft = drafts.get(key);
-    if (draft && nextKey !== key) {
-      drafts.set(nextKey, draft);
-      drafts.delete(key);
-    }
-    invalidateStatus();
-    render();
-    // Issue the host refresh before the reload it may not survive.
-    void loadStatus({ refresh: true });
-    await load();
-    if (!isMcpBindingCurrent(binding)) return;
-    // load() clears the status line, so the operation result is set after it.
-    setStatus(t("settings.mcp.reloadRequired"));
-  }
-
-  async function saveOverride(item, values, renderScope) {
-    let binding;
-    try {
-      binding = actionBinding(renderScope);
-    } catch (error) {
-      setStatus(error?.message ?? String(error));
-      render();
-      return;
-    }
-    const result = await call(
-      "mcp_save_server",
-      {
-        scope: "project",
-        name: item.name,
-        kind: "override",
-        intent: "edit",
-        entry: {
-          enabled: values.enabled,
-          exposure: values.exposure,
-          toolExposure: values.toolExposure,
-        },
-        expectedRevision: item.revision,
-        expectedGlobalRevision: data?.revisions?.piGlobal,
-      },
-      binding,
-    );
-    if (!isMcpBindingCurrent(binding)) return;
-    if (!result.ok) {
-      // Stale/conflicting revision: the draft stays, the user reloads.
-      setStatus(String(result.error ?? t("settings.mcp.status.unavailable")));
-      render();
-      return;
-    }
-    drafts.delete(draftKey(item));
-    invalidateStatus();
-    render();
-    // Issue the host refresh before the reload it may not survive.
-    void loadStatus({ refresh: true });
-    await load();
-    if (!isMcpBindingCurrent(binding)) return;
-    setStatus(t("settings.mcp.reloadRequired"));
-  }
-
-  async function removeOverride(item, renderScope) {
-    let binding;
-    try {
-      binding = actionBinding(renderScope);
-    } catch (error) {
-      setStatus(error?.message ?? String(error));
-      render();
-      return;
-    }
-    const result = await call(
-      "mcp_delete_server",
-      { scope: "project", name: item.name, expectedRevision: item.revision },
-      binding,
-    );
-    if (!isMcpBindingCurrent(binding)) return;
-    if (!result.ok) {
-      setStatus(String(result.error ?? t("settings.mcp.status.unavailable")));
-      render();
-      return;
-    }
-    drafts.delete(draftKey(item));
-    invalidateStatus();
-    render();
-    // Issue the host refresh before the reload it may not survive.
-    void loadStatus({ refresh: true });
-    await load();
-    if (!isMcpBindingCurrent(binding)) return;
-    setStatus(t("settings.mcp.override.removeWarning"));
-  }
-
-  /**
-   * One batch write of every valid global server as an explicit three-field
-   * snapshot. The initiating binding is frozen before the request, so a
-   * workspace switch while readiness opens rejects instead of importing into
-   * the new workspace.
-   */
-  async function importGlobalOverrides(renderScope) {
-    let binding;
-    try {
-      binding = actionBinding(renderScope);
-    } catch (error) {
-      batchPending = false;
-      setStatus(error?.message ?? String(error));
-      render();
-      return;
-    }
-    batchPending = true;
-    render();
-    const result = await call("mcp_import_global_overrides", {}, binding);
-    batchPending = false;
-    if (!isMcpBindingCurrent(binding)) return;
-    if (!result.ok) {
-      setStatus(t("settings.mcp.importFailed", { error: String(result.error ?? "") }));
-      render();
-      return;
-    }
-    const summary = importSummary(result.data);
-    invalidateStatus();
-    render();
-    // Issue the host refresh before the reload it may not survive.
-    void loadStatus({ refresh: true });
-    await load();
-    if (!isMcpBindingCurrent(binding)) return;
-    // load() clears the status line; the operation result is sticky.
-    setStatus(summary);
-  }
-
-  function importSummary(result) {
-    const imported = Array.isArray(result?.imported) ? result.imported : [];
-    const skipped = Array.isArray(result?.skipped) ? result.skipped : [];
-    const existing = skipped.filter((s) => s.reason === "existing").length;
-    const conflicts = skipped.filter((s) => s.reason !== "existing").length;
-    const counts = t("settings.mcp.importSummary", {
-      added: imported.length,
-      existing,
-      skipped: conflicts,
-    });
-    const details = skipped.map((skip) =>
-      skip.reason === "namespace-conflict"
-        ? t("settings.mcp.importSkip.namespaceConflict", {
-            name: skip.name,
-            conflict: skip.conflictWith ?? "",
-          })
-        : skip.reason === "invalid-global"
-          ? t("settings.mcp.importSkip.invalidGlobal", {
-              name: skip.name,
-              detail: skip.detail ?? "",
-            })
-          : t("settings.mcp.importSkip.existing", { name: skip.name }),
-    );
-    return details.length > 0 ? `${counts} ${details.join("; ")}` : counts;
-  }
-
   function renderEntry(item, renderScope) {
     const wrap = document.createElement("div");
     wrap.className = "mcp-entry";
 
-    wrap.appendChild(renderToggle(item, renderScope));
+    // Project entries are read-only: Picot reports what Pi loads and offers no
+    // control it is not allowed to write.
+    const readOnly = activeTab === "project";
+    if (!readOnly) wrap.appendChild(renderToggle(item, renderScope));
 
     const head = document.createElement("div");
     head.className = "mcp-entry-head";
@@ -1090,7 +870,8 @@ export function setupMcpPage({
     const oauthRow = renderOAuthRow(item);
     if (oauthRow) wrap.appendChild(oauthRow);
 
-    if (item.editable) {
+    // Read-only project rows report the stored definition, never an editor.
+    if (item.editable && !readOnly) {
       const form = renderForm(activeTab, item.name, renderScope);
       wrap.appendChild(form);
     } else {

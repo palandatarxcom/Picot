@@ -238,10 +238,14 @@ export function setupPackageSkillsTab({ container, rpcCommand, showSuccess, show
       type: "checkbox",
       class: "skills-switch",
       checked: candidate.enabled,
-      disabled: pendingTargets.has(targetId) || (card.scope === "project" && !inventory?.trusted),
+      // Project packages are loaded by Pi and reported read-only here.
+      disabled: pendingTargets.has(targetId) || card.scope === "project",
       dataset: { skillToggle: targetId },
       aria: { label: `${t("settings.skills.enableSkill")}: ${candidate.name}` },
-      onChange: (event) => void setEnabled(card, candidate, event.currentTarget.checked),
+      onChange:
+        card.scope === "project"
+          ? undefined
+          : (event) => void setEnabled(card, candidate, event.currentTarget.checked),
     });
   }
 
@@ -277,7 +281,7 @@ export function setupPackageSkillsTab({ container, rpcCommand, showSuccess, show
       state,
       enabled,
       total,
-      disabled: card.scope === "project" && !inventory?.trusted,
+      disabled: card.scope === "project",
       dataset: { packageEnableAll: card.id, groupState: state },
       ariaLabel: `${t("settings.packageSkills.enableAll")}: ${card.source}`,
       onToggle: (next) => void setAllEnabled(card, next),
@@ -397,7 +401,8 @@ export function setupPackageSkillsTab({ container, rpcCommand, showSuccess, show
       return;
     }
 
-    const untrusted = scope === "project" && !inventory.trusted;
+    const projectReadOnly = scope === "project";
+    const untrusted = projectReadOnly && !inventory.trusted;
 
     const fragment = document.createDocumentFragment();
 
@@ -428,6 +433,16 @@ export function setupPackageSkillsTab({ container, rpcCommand, showSuccess, show
 
     fragment.appendChild(renderScopeTabs());
 
+    if (projectReadOnly) {
+      // Only the global layer is managed here: project packages stay Pi's.
+      fragment.appendChild(
+        el("div", {
+          class: "skills-notice",
+          dataset: { note: "project-read-only" },
+          text: t("settings.packageSkills.projectReadOnly"),
+        }),
+      );
+    }
     if (untrusted) {
       fragment.appendChild(
         el("div", {

@@ -176,6 +176,14 @@ env -i HOME=/tmp/picot-fresh PATH="$PATH" USER="$USER" bun run dev
 7. 添加项目 → 进工作区 → config runtime 进程消失，工作区 Models 可用；
 8. 新会话可建、可对话（链路本身没断，回归确认）。
 
+## v3 增补（2026-12）：项目页 Settings 共用同一 runtime
+
+原决议 #2（A：landing-only）已扩展到项目页，但形态不是「工作区配置面整体搬迁」，而是**数据面按作用域分流**：
+
+- 全局配置面（models/密钥/OAuth、全局 MCP、包技能全局层、Configuration、扩展设置、默认档）→ 按需派生、无会话的 config runtime；实现从 `public/landing/landing-config-runtime.js` 提升为共享模块 `public/settings/config-runtime.js`（Landing 与项目页同一实现），并新增租约式释放：`retain()`/`release()`、在途命令与在途 spawn 的延迟关闭、`invalidate()` 失效重建。
+- 项目层数据（MCP 项目页签、包技能 inventory）仍只能由主会话 runtime 读：`PI_STUDIO_MCP_PROJECT_ROOT` 只在注册过的主会话启动上发行，无活动会话时不伪造数据（`public/settings/config-plane-router.js` 负责这次分流）。
+- 同一批变更把项目级 MCP 与项目级包技能入口降为只读（Pi 照旧加载磁盘配置），并保留自定义技能的项目级管理。
+
 ## 二期议题（不在本期）
 
 - B 方案：config runtime 升格常驻全局配置面，工作区也走它并删除

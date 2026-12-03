@@ -8,20 +8,36 @@ function tabEntry(source) {
   const sessionId = typeof source?.sessionId === "string" ? source.sessionId : "";
   if (!sessionId) return null;
   const sessionFile = typeof source?.sessionFile === "string" ? source.sessionFile : "";
-  return sessionFile ? { sessionId, sessionFile } : { sessionId };
+  // `title` is a DISPLAY CACHE of the name the session file carries (Dr. Lin
+  // 2026-12-02): entry no longer lists history, so the record supplies labels.
+  // It never decides a rename.
+  const title = typeof source?.title === "string" ? source.title.trim() : "";
+  return {
+    sessionId,
+    ...(sessionFile ? { sessionFile } : {}),
+    ...(title ? { title } : {}),
+  };
 }
 
-/** De-duplicate by session id; the active id must name a tab that exists. */
 export function normalizeTabState(source) {
   const seen = new Set();
+  const byFile = new Map();
   const tabs = [];
+  const activeSource = typeof source?.activeSessionId === "string" ? source.activeSessionId : null;
+  let active = activeSource;
   for (const entry of Array.isArray(source?.tabs) ? source.tabs : []) {
     const tab = tabEntry(entry);
     if (!tab || seen.has(tab.sessionId)) continue;
+    // One session file is one tab; the active id follows the kept record when
+    // the dropped duplicate was the active one.
+    if (tab.sessionFile && byFile.has(tab.sessionFile)) {
+      if (activeSource === tab.sessionId) active = byFile.get(tab.sessionFile);
+      continue;
+    }
     seen.add(tab.sessionId);
+    if (tab.sessionFile) byFile.set(tab.sessionFile, tab.sessionId);
     tabs.push(tab);
   }
-  const active = typeof source?.activeSessionId === "string" ? source.activeSessionId : null;
   return { tabs, activeSessionId: active && seen.has(active) ? active : null };
 }
 
@@ -29,13 +45,34 @@ export function findTab(state, sessionId) {
   return state?.tabs?.find((tab) => tab.sessionId === sessionId) ?? null;
 }
 
-/** Open = append when new, activate when already open. Never duplicates. */
+/**
+ * Open = append when new, activate when already open. A tab already open under
+ * another id for the same file is the same session: it keeps its record and
+ * gains the title it was picked with.
+ */
 export function openTab(state, tab) {
   const entry = tabEntry(tab);
   const current = normalizeTabState(state);
   if (!entry) return current;
-  const existing = findTab(current, entry.sessionId);
-  if (existing) return { ...current, activeSessionId: entry.sessionId };
+  const existing =
+    findTab(current, entry.sessionId) ??
+    (entry.sessionFile
+      ? current.tabs.find((item) => item.sessionFile === entry.sessionFile)
+      : null);
+  if (existing) {
+    return {
+      tabs: current.tabs.map((item) =>
+        item.sessionId === existing.sessionId
+          ? {
+              ...existing,
+              ...(entry.sessionFile ? { sessionFile: entry.sessionFile } : {}),
+              ...(entry.title ? { title: entry.title } : {}),
+            }
+          : item,
+      ),
+      activeSessionId: existing.sessionId,
+    };
+  }
   return { tabs: [...current.tabs, entry], activeSessionId: entry.sessionId };
 }
 
@@ -55,21 +92,6 @@ export function closeTab(state, sessionId) {
     return { tabs, activeSessionId: current.activeSessionId };
   const neighbour = tabs[index] ?? tabs[index - 1] ?? null;
   return { tabs, activeSessionId: neighbour?.sessionId ?? null };
-}
-
-/**
- * A `workspace_sessions` payload is authoritative about absence only when the
- * host resolved every file in the bucket. The host reports `sessionCount` as a
- * number only in that case: an unrecorded bucket, an unreadable directory, or
- * a single file that failed to parse all yield `null` (see
- * `read_workspace_session_bucket`). Anything else must be treated as unknown —
- * a tab may then be kept, never auto-dropped.
- */
-export function trustedSessionList(payload) {
-  if (!payload || typeof payload !== "object") return null;
-  if (typeof payload.sessionCount !== "number") return null;
-  if (!Array.isArray(payload.sessions)) return null;
-  return payload.sessions;
 }
 
 /**

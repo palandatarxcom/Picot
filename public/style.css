@@ -12765,11 +12765,20 @@ dialog.tabs-modal::backdrop {
 }
 .tabs-open-empty,
 .tabs-open-loading,
-.tabs-open-error {
+.tabs-open-error,
+.tabs-open-warning {
   margin: 0;
   color: var(--text-secondary);
   font-size: var(--font-size-sm);
 }
 .tabs-open-error {
   color: var(--text-primary);
+}
+/* A partial history read is a warning, never "no history": it stays visible
+   above the rows that did load. */
+.tabs-open-warning {
+  color: var(--warning, var(--text-secondary));
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: var(--space-2) var(--space-3);
 }

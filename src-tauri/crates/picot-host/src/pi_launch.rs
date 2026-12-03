@@ -149,6 +149,39 @@ pub fn strip_verbatim_prefix(path: &str) -> String {
     }
 }
 
+/// The directory Pi writes its session JSONL trees under: `<agent root>/sessions`.
+///
+/// Same precedence as [`resolve_pi_agent_root`] — an explicit non-empty
+/// `PI_CODING_AGENT_DIR` wins, then the user's home — but WITHOUT creating
+/// anything. History discovery and every read/authorization path build their
+/// data plane from this one resolver, so a configured agent dir can never
+/// desynchronize Pi's write root from Picot's read root (that mismatch used to
+/// hide all history when `PI_CODING_AGENT_DIR` was set).
+pub fn resolve_pi_sessions_root() -> Option<PathBuf> {
+    sessions_root_from(
+        std::env::var("PI_CODING_AGENT_DIR").ok(),
+        std::env::var("HOME").ok(),
+        std::env::var("USERPROFILE").ok(),
+    )
+}
+
+/// Pure core of [`resolve_pi_sessions_root`] (env read stays at the edge so the
+/// precedence is testable without mutating process state).
+fn sessions_root_from(
+    agent_dir: Option<String>,
+    home: Option<String>,
+    user_profile: Option<String>,
+) -> Option<PathBuf> {
+    let agent_root = match agent_dir.filter(|dir| !dir.trim().is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => home
+            .filter(|dir| !dir.is_empty())
+            .or_else(|| user_profile.filter(|dir| !dir.is_empty()))
+            .map(|home| PathBuf::from(home).join(".pi").join("agent"))?,
+    };
+    Some(agent_root.join("sessions"))
+}
+
 /// Prepare a Picot extension path for Pi's native RPC process.
 ///
 /// On Windows, the bundled Pi binary cannot load extension paths containing
@@ -437,6 +470,49 @@ mod launch_spec_tests {
         let cwd = std::env::temp_dir();
         native_launch_spec_for(&static_dir(), runtime_type, &cwd, session_path)
             .expect("builder must produce a launch spec")
+    }
+
+    /// The session root Pi writes to must be resolved from the SAME agent dir
+    /// Pi's spawn env gets, or `PI_CODING_AGENT_DIR` hides every session.
+    #[test]
+    fn sessions_root_follows_the_agent_dir_pi_receives() {
+        assert_eq!(
+            sessions_root_from(
+                Some("/custom/agent".to_string()),
+                Some("/home/user".to_string()),
+                None
+            ),
+            Some(PathBuf::from("/custom/agent/sessions"))
+        );
+        // An empty/whitespace override is not an override.
+        assert_eq!(
+            sessions_root_from(Some("  ".to_string()), Some("/home/user".to_string()), None),
+            Some(PathBuf::from("/home/user/.pi/agent/sessions"))
+        );
+        // HOME missing (Windows): USERPROFILE is the fallback.
+        assert_eq!(
+            sessions_root_from(None, None, Some(r"C:\Users\lin".to_string())),
+            Some(
+                PathBuf::from(r"C:\Users\lin")
+                    .join(".pi")
+                    .join("agent")
+                    .join("sessions")
+            )
+        );
+        assert_eq!(sessions_root_from(None, None, None), None);
+        // Resolution never creates anything: read paths must stay side-effect free.
+        let probe = sessions_root_from(
+            Some(
+                std::env::temp_dir()
+                    .join("picot-nonexistent-agent")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            None,
+            None,
+        )
+        .expect("root resolves");
+        assert!(!probe.exists(), "the resolver must not create the root");
     }
 
     #[test]

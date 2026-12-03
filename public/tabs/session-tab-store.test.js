@@ -50,6 +50,25 @@ describe("normalizeTabDoc", () => {
     });
     expect(doc.activeSessionId).toBeNull();
   });
+
+  test("keeps the display title and one tab per session file", () => {
+    // Dr. Lin 2026-12-02: the document is also the restore source for labels,
+    // so a stale provisional id beside the persistent one for the same file
+    // must collapse once here instead of showing two tabs for one session.
+    const doc = normalizeTabDoc({
+      revision: 2,
+      tabs: [
+        { sessionId: "provisional", sessionFile: "/s/a.jsonl", title: "Alpha" },
+        { sessionId: "header-a", sessionFile: "/s/a.jsonl" },
+      ],
+      activeSessionId: "header-a",
+    });
+    expect(doc.tabs).toEqual([
+      { sessionId: "provisional", sessionFile: "/s/a.jsonl", title: "Alpha" },
+    ]);
+    expect(doc.activeSessionId).toBe("provisional");
+    expect(doc.revision).toBe(2);
+  });
 });
 
 describe("createSessionTabStore", () => {

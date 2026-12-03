@@ -1226,7 +1226,10 @@ export class SessionSidebar {
       // Multi-window §5 entry 2 (landing project list): registry-backed rows
       // only — open_workspace fails closed for unregistered roots, so a
       // live-only row would render a permanently dead item.
-      ...(registryRow && this.isRegistryAvailable() && this.onOpenWorkspaceNewWindow
+      ...(!this.tabsMode &&
+      registryRow &&
+      this.isRegistryAvailable() &&
+      this.onOpenWorkspaceNewWindow
         ? [
             {
               iconKind: "external-link",
@@ -1677,6 +1680,21 @@ export class SessionSidebar {
     if (result?.workspace?.workspaceId) {
       const workspaceId = `ws:${result.workspace.workspaceId}`;
       this.expandedWorkspaces.add(workspaceId);
+    }
+    // Tabs mode: a registered project has no open tab, so it is entered as the
+    // empty project it is (P5) — never by starting its first session. A session
+    // spawned here runs with no session file, so the host cannot prove which
+    // JSONL it writes and its fail-closed prepare guard then refuses every open
+    // of that project's history ("runtime identity … is unverified; retry").
+    // Registry row first: the Open dialog resolves the project from these rows.
+    if (this.tabsMode && typeof this.onTabProjectEnter === "function") {
+      await this.refresh();
+      const entered = this.projects.find(
+        (candidate) =>
+          result?.workspace?.workspaceId && candidate.registryId === result.workspace.workspaceId,
+      ) ?? { ...result?.workspace, path: result?.workspace?.canonicalPath || pickedPath };
+      this.onTabProjectEnter(entered);
+      return;
     }
     if (typeof this.onRegisterWorkspace === "function") {
       const launched = await this.onRegisterWorkspace(

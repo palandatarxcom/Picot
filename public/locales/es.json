@@ -415,7 +415,8 @@
     "updateAll": "Actualizar todo ({count})",
     "updatingAll": "Actualizando extensiones {done}/{total}…",
     "updatedAllMessage": "Se actualizaron {count} extensiones.",
-    "updatedAllWithFailures": "{count} actualizadas, {failed} fallidas."
+    "updatedAllWithFailures": "{count} actualizadas, {failed} fallidas.",
+    "projectReadOnly": "Instalado por este proyecto. Pi lo carga; Picot solo gestiona instalaciones globales."
   },
   "actions": {
     "retry": "Reintentar",
@@ -1065,7 +1066,8 @@
         "needsAuthHint": "Este servidor requiere inicio de sesión. Usa la pestaña Global; esta entrada solo anula la exposición."
       },
       "noSession": "No hay sesión activa para la configuración MCP.",
-      "targetChanged": "El espacio de trabajo cambió antes de enviar la petición MCP."
+      "targetChanged": "El espacio de trabajo cambió antes de enviar la petición MCP.",
+      "projectReadOnly": "La configuración MCP del proyecto la carga Pi desde este espacio de trabajo. Picot solo la muestra en modo lectura; para cambiarla, edita el archivo del proyecto."
     },
     "usage": "Uso",
     "quota": "Cuota",
@@ -1348,7 +1350,8 @@
       "refresh": "Actualizar",
       "retry": "Reintentar",
       "scopeSummary": "{skills} habilidades · {packages} paquetes de extensión",
-      "title": "Habilidades de paquetes de extensión"
+      "title": "Habilidades de paquetes de extensión",
+      "projectReadOnly": "Los paquetes del proyecto los carga Pi desde este espacio de trabajo. Picot solo gestiona instalaciones globales."
     },
     "providers": {
       "addTitle": "Añadir proveedor",
@@ -1996,7 +1999,8 @@
       "no-history": "Este proyecto aún no tiene historial de sesiones.",
       "all-open": "Todas las sesiones de este proyecto ya están abiertas.",
       "no-match": "Ningún título de sesión coincide con la búsqueda.",
-      "bucket-unknown": "La ubicación del historial de este proyecto aún no está registrada."
+      "bucket-unknown": "La ubicación del historial de este proyecto aún no está registrada.",
+      "incomplete": "No se pudo leer el historial por completo. Esto no significa que el proyecto no tenga historial; vuelve a abrirlo para reexplorar."
     },
     "renameTitle": "Renombrar sesión",
     "renameLabel": "Nombre de la sesión",
@@ -2036,6 +2040,7 @@
     },
     "newUnavailable": "Esta conexión no puede iniciar una sesión independiente, así que no se creó ninguna sesión nueva.",
     "restoreUnavailable": "No se pudo restaurar la sesión anterior de las pestañas; abre una sesión de la lista.",
-    "selectProjectFirst": "Selecciona un proyecto primero."
+    "selectProjectFirst": "Selecciona un proyecto primero.",
+    "openIncomplete": "No se pudo leer parte del historial; esta lista puede estar incompleta."
   }
 }

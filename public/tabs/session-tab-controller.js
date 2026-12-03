@@ -1,7 +1,6 @@
 // ABOUTME: Coordinates one workspace's session tabs: persistence, activation, close.
-// ABOUTME: Close stops the exact runtime and confirms interruption of active work.
+// ABOUTME: Close stops the exact runtime; a running turn is refused, never interrupted.
 
-import { sessionTitle } from "./open-session-dialog.js";
 import { normalizeTabDoc } from "./session-tab-store.js";
 import { activateTab, closeTab, findTab, normalizeTabState, openTab } from "./session-tabs.js";
 
@@ -13,7 +12,9 @@ import { activateTab, closeTab, findTab, normalizeTabState, openTab } from "./se
  *   from the authoritative runtime list at close time.
  * - runtimeTargetFor(sessionId) → {instanceId} | null for the exact stop triple.
  * - stopRuntime({workspaceId, sessionId, instanceId}) → existing exact stop.
- * - listSessions(workspaceId) → session array, or null when unreadable.
+ * - occupancyFor({sessionId, sessionFile}) → authoritative live/closing state.
+ * - store → the tab document. Nothing here reads project history: entering a
+ *   project costs one document read (Dr. Lin 2026-12-02).
  * - notify(message, {tone}) → user-visible message.
  */
 export function createSessionTabController({
@@ -23,9 +24,6 @@ export function createSessionTabController({
   runtimeTargetFor,
   occupancyFor = null,
   stopRuntime,
-  confirmStopWorking,
-  listSessions,
-  filesStatus = null,
   notify,
   onEmptyActive = null,
   canCloseRuntime = () => true,
@@ -33,17 +31,23 @@ export function createSessionTabController({
 }) {
   let current = null; // { workspaceId, cwd, doc, unavailable:Set<string> }
   let titles = new Map();
+  // Entries reach `current.doc` only through `apply`, so this flag means
+  // exactly "the stored document is behind the screen". Entering writes nothing.
+  let dirty = false;
 
   const apply = (next) => {
     if (!current) return;
-    current.doc = { ...normalizeTabState(next), revision: current.doc.revision };
+    const state = normalizeTabState(next);
+    if (sameState(current.doc, state)) return;
+    current.doc = { ...state, revision: current.doc.revision };
+    dirty = true;
   };
 
   const view = () => ({
     tabs: (current?.doc.tabs ?? []).map((tab) => ({
       sessionId: tab.sessionId,
       sessionFile: tab.sessionFile ?? "",
-      title: titles.get(tab.sessionId) ?? "",
+      title: titles.get(tab.sessionId) ?? tab.title ?? "",
       unavailable: current?.unavailable.has(tab.sessionId) ?? false,
     })),
     activeSessionId: current?.doc.activeSessionId ?? null,
@@ -67,6 +71,7 @@ export function createSessionTabController({
         if (!current || current.doc !== savedDoc) return;
         current.doc = normalizeTabDoc(saved.current);
         current.unavailable.clear();
+        dirty = false;
         notify("tabs.notice.revisionConflict", { tone: "warning" });
         return;
       }
@@ -79,6 +84,9 @@ export function createSessionTabController({
     // queued save would otherwise write a pre-adoption revision and be rejected
     // as a conflict in a single window).
     if (!current || current.workspaceId !== savedWorkspaceId) return;
+    // An edit made while this save ran is still pending; otherwise the stored
+    // document is now what the screen shows.
+    dirty = current.doc !== savedDoc;
     current.doc = { ...current.doc, revision: saved.revision };
   }
 
@@ -90,11 +98,19 @@ export function createSessionTabController({
   // still lose the compare-and-set in the store.
   let persistChain = Promise.resolve();
   function persist() {
+    // A no-op edit (re-activating the tab already in front, a title that did
+    // not change) must not spend a database write or move the revision.
+    if (!dirty) return persistChain;
     const workspaceId = current?.workspaceId ?? null;
     const run = persistChain.then(() => {
       // The project may have changed while this save was queued: a late write
       // must never land on the set that is now on screen.
       if (!current || current.workspaceId !== workspaceId) return;
+      // A queued save is only one document's worth of truth: the edit it was
+      // queued for may already be stored by the save ahead of it (add then
+      // activate of the same tab), which would rewrite the same tabs and
+      // active id and move the revision for nothing.
+      if (!dirty) return;
       return persistNow();
     });
     persistChain = run.then(
@@ -104,108 +120,18 @@ export function createSessionTabController({
     return run;
   }
 
-  /**
-   * Drop only tabs whose file the host PROVES absent, and re-point moved files.
-   *
-   * The visible history list is not proof of absence (it hides files that fail
-   * to parse or classify), so the host's per-path existence answer wins when it
-   * is available: only `absent` (filesystem NotFound) drops a tab; `unknown`
-   * keeps it and marks the tab unavailable instead.
-   */
-  async function reconcile() {
-    const canProve = typeof filesStatus === "function";
-    const changed = await dropProvenAbsentTabs();
-    // The listing migrates provisional ids and re-points moved files. It may
-    // only decide absence when no existence machinery exists at all: otherwise
-    // a file missing from the visible list (unparsed, unclassified) is not gone.
-    const relinked = await migrateAndRelinkFromListing({ dropMissing: !canProve });
-    return changed || relinked;
-  }
-
-  /**
-   * Host-proven existence only: `absent` means the filesystem said NotFound.
-   * `unknown` keeps the tab and shows it as unavailable. When the proof itself
-   * fails, nothing is dropped — a read error must never masquerade as absence.
-   */
-  async function dropProvenAbsentTabs() {
-    const loaded = current;
-    if (!loaded) return false;
-    const recorded = loaded.doc.tabs
-      .map((tab) => tab.sessionFile)
-      .filter((file) => typeof file === "string" && file);
-    if (recorded.length === 0 || typeof filesStatus !== "function") return false;
-    const answers = await Promise.resolve(filesStatus(recorded)).catch(() => null);
-    // The project can be closed (or another set loaded) while the answer is
-    // pending: a reply may only be applied to the document it asked about.
-    if (!Array.isArray(answers) || current?.doc !== loaded.doc) return false;
-    const stateOf = new Map(answers.map((entry) => [entry?.path, entry?.state]));
-    const kept = [];
-    let dropped = false;
-    for (const tab of loaded.doc.tabs) {
-      const state = tab.sessionFile ? stateOf.get(tab.sessionFile) : undefined;
-      if (state === "absent") {
-        dropped = true;
-        continue;
-      }
-      kept.push(tab);
-      if (state === "unknown") loaded.unavailable.add(tab.sessionId);
-    }
-    if (!dropped) return false;
-    const active = kept.some((tab) => tab.sessionId === loaded.doc.activeSessionId)
-      ? loaded.doc.activeSessionId
-      : (kept[0]?.sessionId ?? null);
-    apply({ tabs: kept, activeSessionId: active });
-    return true;
-  }
-
-  /**
-   * The listing provides each session's persistent id and file path. A tab that
-   * still carries the provisional runtime id is migrated to the persistent id
-   * (matched by the file it already points at), so the same session is never
-   * both open and listed as history.
-   */
-  async function migrateAndRelinkFromListing({ dropMissing = true } = {}) {
-    const loaded = current;
-    if (!loaded) return false;
-    const listed = await listSessions(loaded.workspaceId).catch(() => null);
-    if (!Array.isArray(listed) || current?.doc !== loaded.doc) return false;
-    const byId = new Map(listed.map((entry) => [entry.id, entry]));
-    const byPath = new Map(
-      listed.filter((entry) => entry?.filePath).map((entry) => [entry.filePath, entry]),
-    );
-    const tabs = [];
-    const migrated = new Map();
-    for (const tab of loaded.doc.tabs) {
-      let found = byId.get(tab.sessionId);
-      let sessionId = tab.sessionId;
-      if (!found && tab.sessionFile) {
-        const byFile = byPath.get(tab.sessionFile);
-        if (byFile?.id) {
-          found = byFile;
-          sessionId = byFile.id;
-          migrated.set(tab.sessionId, byFile.id);
-        }
-      }
-      if (!found) {
-        if (dropMissing) continue;
-        tabs.push(tab);
-        continue;
-      }
-      if (tabs.some((entry) => entry.sessionId === sessionId)) continue;
-      // "No title in the listing" is unknown, not a rename to blank: a tab that
-      // already shows a name must keep it (field defect: labels became
-      // "Untitled session" after switching tabs).
-      const foundTitle = sessionTitle(found);
-      if (foundTitle) titles.set(sessionId, foundTitle);
-      tabs.push({ sessionId, ...(found.filePath ? { sessionFile: found.filePath } : {}) });
-    }
-    const activeId = migrated.get(loaded.doc.activeSessionId) ?? loaded.doc.activeSessionId;
-    const active = tabs.some((tab) => tab.sessionId === activeId)
-      ? activeId
-      : (tabs[0]?.sessionId ?? null);
-    const changed = migrated.size > 0 || tabs.length !== loaded.doc.tabs.length;
-    apply({ tabs, activeSessionId: active });
-    return changed;
+  /** Same tabs, same order, same active id, same labels: nothing to write. */
+  function sameState(a, b) {
+    if ((a?.activeSessionId ?? null) !== (b?.activeSessionId ?? null)) return false;
+    if ((a?.tabs?.length ?? 0) !== b.tabs.length) return false;
+    return b.tabs.every((tab, index) => {
+      const other = a.tabs[index];
+      return (
+        other.sessionId === tab.sessionId &&
+        (other.sessionFile ?? "") === (tab.sessionFile ?? "") &&
+        (other.title ?? "") === (tab.title ?? "")
+      );
+    });
   }
 
   const controller = {
@@ -259,16 +185,22 @@ export function createSessionTabController({
       const duplicate = tabs.findIndex((tab) => tab.sessionId === sessionId);
       const wasActive = current.doc.activeSessionId === oldSessionId;
       if (duplicate !== -1) {
-        // Both records exist: keep the persistent one, drop the provisional.
+        // Both records exist: keep the persistent one, drop the provisional —
+        // but what only the provisional record carried (path, label) survives.
+        const kept = tabs[duplicate];
+        tabs[duplicate] = {
+          ...kept,
+          ...(kept.sessionFile || !tabs[index].sessionFile
+            ? {}
+            : { sessionFile: tabs[index].sessionFile }),
+          ...(kept.title || !tabs[index].title ? {} : { title: tabs[index].title }),
+        };
         tabs.splice(index, 1);
       } else {
         tabs[index] = {
+          ...tabs[index],
           sessionId,
-          ...(sessionFile
-            ? { sessionFile }
-            : tabs[index].sessionFile
-              ? { sessionFile: tabs[index].sessionFile }
-              : {}),
+          ...(sessionFile ? { sessionFile } : {}),
         };
       }
       if (titles.has(oldSessionId)) {
@@ -297,25 +229,38 @@ export function createSessionTabController({
       return view();
     },
 
+    /**
+     * Record a name learned from the session file (an Open pick, the sidebar's
+     * cached row). The name is also kept in the record as the label a restore
+     * starts from (Dr. Lin 2026-12-02); writing only happens when it changed.
+     */
     noteTitle(sessionId, title) {
       const named = typeof title === "string" ? title.trim() : "";
-      if (sessionId && named) titles.set(sessionId, named);
+      if (!sessionId || !named) return;
+      titles.set(sessionId, named);
+      const tab = current ? findTab(current.doc, sessionId) : null;
+      if (!tab || tab.title === named) return;
+      apply({
+        tabs: current.doc.tabs.map((entry) =>
+          entry.sessionId === sessionId ? { ...entry, title: named } : entry,
+        ),
+        activeSessionId: current.doc.activeSessionId,
+      });
+      return persist();
     },
 
     /**
-     * Enter a project: load its set, and only when asked, verify the recorded
-     * files and start the active tab. A tab is dropped only when the session
-     * listing succeeded and no longer contains it; an unreadable bucket keeps
-     * every tab (unknown is not absent).
+     * Enter a project: read its recorded set and start the active tab when
+     * asked. Nothing is verified here — no history listing, no file-existence
+     * proof (Dr. Lin 2026-12-02). A recorded session that is gone is discovered
+     * when the tab is opened and keeps its record until the user closes it.
      */
-    async enterWorkspace({ workspaceId, cwd, startActive = false, verifySessions = false }) {
+    async enterWorkspace({ workspaceId, cwd, startActive = false }) {
       const doc = await store.loadProject(workspaceId);
-      // Re-entering the same project keeps names already resolved: a listing
-      // that fails or lags must not rename that project's tabs to "Untitled".
       if (current?.workspaceId !== workspaceId) titles = new Map();
       current = { workspaceId, cwd: cwd ?? null, doc, unavailable: new Set() };
+      dirty = false;
       void store.saveLastWorkspaceId(workspaceId);
-      if (verifySessions && (await reconcile())) await persist();
       if (startActive) await controller.activate(current.doc.activeSessionId);
       return view();
     },
@@ -365,7 +310,8 @@ export function createSessionTabController({
      */
     async addSession({ sessionId, sessionFile, title }) {
       if (!current || !sessionId) return view();
-      apply(openTab(current.doc, { sessionId, sessionFile }));
+      // A known title rides into the record: entry no longer reads history.
+      apply(openTab(current.doc, { sessionId, sessionFile, title }));
       if (title) titles.set(sessionId, title);
       await persist();
       return view();
@@ -374,7 +320,7 @@ export function createSessionTabController({
     /** The user picked a history entry (Open). */
     async openSession({ sessionId, sessionFile, title }) {
       if (!current || !sessionId) return view();
-      apply(openTab(current.doc, { sessionId, sessionFile }));
+      apply(openTab(current.doc, { sessionId, sessionFile, title }));
       if (title) titles.set(sessionId, title);
       return controller.activate(sessionId);
     },
@@ -383,7 +329,7 @@ export function createSessionTabController({
      * Close one tab. Re-reads the authoritative runtime state first:
      * - no live runtime: only the record is removed;
      * - idle: the exact runtime is stopped, then the record is removed;
-     * - working: confirm before stopping the exact runtime;
+     * - working: refused — a running turn is not closable (P6/§6.4);
      * - unknown (unreadable list, unprovable instance): refused.
      *
      * A shell without the exact-stop capability has no close path at all: this
@@ -392,6 +338,12 @@ export function createSessionTabController({
      */
     async close(sessionId) {
       if (!current) return view();
+      // The close belongs to the document loaded here: `forget` drops it and
+      // `enterWorkspace` builds a fresh one while an await below still runs, so
+      // every resumption proves the document is unchanged. A stale reply must
+      // not edit, save or activate anything in the set that is current by then.
+      const ctx = current;
+      const live = () => current === ctx;
       if (!canCloseRuntime()) {
         notify("tabs.notice.closeUnavailable", { tone: "warning" });
         return view();
@@ -406,21 +358,26 @@ export function createSessionTabController({
         const occupancy = await Promise.resolve(
           occupancyFor({ sessionId, sessionFile: tab.sessionFile ?? "" }),
         ).catch(() => null);
-        // Another window can close the project while the probe runs; a released
+        // Another window can close the project while the probe runs; a replaced
         // document has no tab left to close.
-        if (!current) return view();
+        if (!live()) return view();
         if (occupancy === null) {
           notify("tabs.notice.stateUnknown", { tone: "error" });
           return view();
         }
         if (occupancy.present === false) {
-          // Proven dormant: only the record goes away.
+          // Proven dormant: only the record goes away — but if it was the tab in
+          // front (a restore that failed leaves exactly this: active, no
+          // runtime), the foreground still has to follow the neighbour.
+          const wasActiveDormant = current.doc.activeSessionId === sessionId;
           apply(closeTab(current.doc, sessionId));
           titles.delete(sessionId);
           current.unavailable.delete(sessionId);
           await persist();
-          if (!current) return view();
-          if (current.doc.activeSessionId === null) await onEmptyActive?.();
+          if (!live()) return view();
+          const next = wasActiveDormant ? current.doc.activeSessionId : null;
+          if (next) await controller.activate(next);
+          else if (current.doc.activeSessionId === null) await onEmptyActive?.();
           return view();
         }
         if (occupancy.present === true && occupancy.closing === true) {
@@ -429,9 +386,13 @@ export function createSessionTabController({
           return view();
         }
         if (occupancy.present === true && occupancy.instanceId) {
-          const approvedByOccupancy = runtimeStateFor(sessionId);
-          if (approvedByOccupancy === "working" && !(await confirmStopWorking())) return view();
-          if (!current) return view();
+          // The state can change between the render and this click: a session
+          // that turned busy is refused, never interrupted from here.
+          if (runtimeStateFor(sessionId) === "working") {
+            notify("tabs.notice.busyNotClosable", { tone: "warning" });
+            return view();
+          }
+          if (!live()) return view();
           try {
             await stopRuntime({
               workspaceId: occupancy.workspaceId ?? current.workspaceId,
@@ -444,13 +405,13 @@ export function createSessionTabController({
             });
             return view();
           }
-          if (!current) return view();
+          if (!live()) return view();
           const wasActiveOccupancy = current.doc.activeSessionId === sessionId;
           apply(closeTab(current.doc, sessionId));
           titles.delete(sessionId);
           current.unavailable.delete(sessionId);
           await persist();
-          if (!current) return view();
+          if (!live()) return view();
           if (wasActiveOccupancy) {
             const next = current.doc.activeSessionId;
             if (next) await controller.activate(next);
@@ -465,9 +426,11 @@ export function createSessionTabController({
         notify("tabs.notice.stateUnknown", { tone: "error" });
         return view();
       }
-      if (state === "working" && !(await confirmStopWorking())) return view();
-      if (!current) return view();
-      if (state === "idle" || state === "working") {
+      if (state === "working") {
+        notify("tabs.notice.busyNotClosable", { tone: "warning" });
+        return view();
+      }
+      if (state === "idle") {
         const target = runtimeTargetFor(sessionId);
         if (!target?.instanceId) {
           notify("tabs.notice.stateUnknown", { tone: "error" });
@@ -486,14 +449,14 @@ export function createSessionTabController({
           notify(`tabs.notice.stopFailed:${String(error?.message || error)}`, { tone: "error" });
           return view();
         }
-        if (!current) return view();
+        if (!live()) return view();
       }
       const wasActive = current.doc.activeSessionId === sessionId;
       apply(closeTab(current.doc, sessionId));
       titles.delete(sessionId);
       current.unavailable.delete(sessionId);
       await persist();
-      if (!current) return view();
+      if (!live()) return view();
       // Closing the active tab must move the foreground to the neighbour the
       // rules picked, or leave a real empty state; renaming the label is not a
       // session switch.
