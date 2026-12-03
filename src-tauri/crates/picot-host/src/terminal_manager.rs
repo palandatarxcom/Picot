@@ -2033,6 +2033,84 @@ mod tests {
     }
 
     #[test]
+    fn two_terminals_have_independent_delivery_windows() {
+        let (mgr, owner, root, _terminal_id, _generation) = wedged_fixture(WedgedWriter::Silent);
+        let events = recording_sink(&mgr);
+        // A second terminal in the same owner/workspace partition.
+        mgr.dispatch(
+            &owner,
+            &root,
+            &json!({ "type": "terminal_create", "profileId": "default" }),
+        )
+        .expect("second terminal created");
+        let listed = mgr
+            .dispatch(&owner, &root, &json!({ "type": "terminal_list" }))
+            .unwrap();
+        let tabs = listed["tabs"].as_array().expect("tabs array");
+        assert_eq!(tabs.len(), 2, "two live tabs listed");
+        let id_a = tabs[0]["terminalId"].as_str().unwrap().to_string();
+        let gen_a = tabs[0]["generation"].as_u64().unwrap();
+        let id_b = tabs[1]["terminalId"].as_str().unwrap().to_string();
+        let gen_b = tabs[1]["generation"].as_u64().unwrap();
+        let epoch_a = tabs[0]["deliveryEpoch"].as_u64().unwrap();
+
+        // Same 40 KiB burst on each after the list opens each delivery: every
+        // tab may push only one 32 KiB window of live output.
+        for _ in 0..5 {
+            mgr.deliver_output(&owner, &id_a, gen_a, &vec![b'a'; 8192]);
+            mgr.deliver_output(&owner, &id_b, gen_b, &vec![b'b'; 8192]);
+        }
+
+        let pushed = |events: &Arc<Mutex<Vec<Value>>>, id: &str| -> usize {
+            event_payloads(events, "terminal_output")
+                .iter()
+                .filter(|payload| payload["terminalId"].as_str() == Some(id))
+                .map(|payload| {
+                    BASE64
+                        .decode(payload["dataBase64"].as_str().unwrap())
+                        .unwrap()
+                        .len()
+                })
+                .sum()
+        };
+        // Epochs are per-terminal counters; equal values across tabs are normal.
+        assert_eq!(
+            pushed(&events, &id_a),
+            DELIVERY_WINDOW_BYTES,
+            "tab A bounded by its window"
+        );
+        assert_eq!(
+            pushed(&events, &id_b),
+            DELIVERY_WINDOW_BYTES,
+            "tab B bounded by its window"
+        );
+
+        // An ACK on one terminal neither releases nor pumps the other.
+        mgr.dispatch(
+            &owner,
+            &root,
+            &json!({
+                "type": "terminal_ack",
+                "terminalId": id_a,
+                "generation": gen_a,
+                "deliveryEpoch": epoch_a,
+                "sequence": 4,
+            }),
+        )
+        .expect("ack for tab A accepted");
+        let after_a = pushed(&events, &id_a);
+        let after_b = pushed(&events, &id_b);
+        assert!(
+            after_a > DELIVERY_WINDOW_BYTES,
+            "tab A pumped by its own ack"
+        );
+        assert_eq!(
+            after_b, DELIVERY_WINDOW_BYTES,
+            "tab B is untouched by tab A's ack"
+        );
+    }
+
+    #[test]
     fn unacknowledged_viewer_overflow_announces_one_resync() {
         let (mgr, owner, root, terminal_id, generation) = wedged_fixture(WedgedWriter::Silent);
         let events = recording_sink(&mgr);
