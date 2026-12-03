@@ -1881,7 +1881,10 @@ wsClient.addEventListener("terminalCommandFailed", (event) => {
   ) {
     terminalPanel.showStartError?.(formatTerminalStartError(message));
   }
-  terminalClient.requestList();
+  // A rejected checkpoint must not re-list: the client owns the retry (halved
+  // scrollback), and a list resets and replays every tab — a visible flash —
+  // which used to loop once per second on a persistently rejected checkpoint.
+  if (commandType !== "terminal_checkpoint") terminalClient.requestList();
 });
 mountTerminalPanelIfNative();
 

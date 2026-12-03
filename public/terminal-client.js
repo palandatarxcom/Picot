@@ -12,6 +12,11 @@ const TRACKED_COMMAND_TYPES = new Set(["terminal_create", "terminal_restart"]);
 
 /** Periodic checkpoint cadence while parsed output keeps arriving. */
 const CHECKPOINT_INTERVAL_MS = 1000;
+// Host-side checkpoint budget (terminal_manager CHECKPOINT_MAX_BYTES). A larger
+// snapshot is rejected, and the rejection used to trigger a re-list whose full
+// replay flashed the screen every second — so the client shrinks the snapshot
+// itself instead of letting the host refuse it.
+const CHECKPOINT_MAX_BYTES = 2 * 1024 * 1024;
 
 /** A wire epoch is a number; `null`/`undefined` mean "not reported yet". */
 export function toExitCode(value) {
@@ -503,7 +508,7 @@ export class TerminalClient {
   } = {}) {
     const entry = this.tabs.get(terminalId);
     if (!entry || entry.generation !== Number(generation)) return;
-    if (entry.paused || entry.failed) return;
+    if (entry.paused || entry.failed || entry.exited) return;
     const eventEpoch = toEpoch(deliveryEpoch);
     if (eventEpoch !== null) {
       if (entry.deliveryEpoch !== null && eventEpoch !== entry.deliveryEpoch) {
@@ -551,8 +556,20 @@ export class TerminalClient {
     const entry = this.tabs.get(terminalId);
     if (!entry) return Promise.reject(new Error(`unknown terminal: ${terminalId}`));
     return this.enqueueRender(entry, () => {
-      const snapshot = entry.tab.serializeForCheckpoint?.(scrollback) ?? "";
       const { cols, rows } = entry.tab.getGeometry?.() ?? { cols: 0, rows: 0 };
+      // Shrink the scrollback window until the snapshot fits the host budget
+      // (spec: retry with less scrollback, then the visible screen). Resolves
+      // null when even the visible screen exceeds it; sending it would only be
+      // rejected, and the rejection path re-lists, which flashes the screen.
+      let attempt = Number.isFinite(scrollback) ? scrollback : 2000;
+      let snapshot = entry.tab.serializeForCheckpoint?.(attempt) ?? "";
+      let bytes = new TextEncoder().encode(snapshot).byteLength;
+      while (bytes > CHECKPOINT_MAX_BYTES && attempt > 0) {
+        attempt = attempt > 1 ? Math.floor(attempt / 2) : 0;
+        snapshot = entry.tab.serializeForCheckpoint?.(attempt) ?? "";
+        bytes = new TextEncoder().encode(snapshot).byteLength;
+      }
+      if (bytes > CHECKPOINT_MAX_BYTES) return null;
       return {
         watermark: entry.lastParsedSequence,
         snapshotBase64: encodeBase64(new TextEncoder().encode(snapshot)),
@@ -572,21 +589,23 @@ export class TerminalClient {
     this._clearCheckpointTimer();
     while (this._flushPromise) await this._flushPromise;
     const results = await Promise.all(
-      [...this.tabs.entries()].map(async ([terminalId, entry]) => {
-        const tuple = await this.captureCheckpoint(terminalId, scrollback);
-        return this.sendAndAwait(
-          {
-            type: "terminal_checkpoint",
-            terminalId,
-            generation: entry.generation,
-            watermark: tuple.watermark,
-            snapshotBase64: tuple.snapshotBase64,
-            cols: tuple.cols,
-            rows: tuple.rows,
-          },
-          (msg) => msg.type === "terminal_checkpoint_acked" && msg.terminalId === terminalId,
-        );
-      }),
+      [...this.tabs.entries()]
+        .filter(([, entry]) => !entry.exited)
+        .map(async ([terminalId, entry]) => {
+          const tuple = await this.captureCheckpoint(terminalId, scrollback);
+          return this.sendAndAwait(
+            {
+              type: "terminal_checkpoint",
+              terminalId,
+              generation: entry.generation,
+              watermark: tuple.watermark,
+              snapshotBase64: tuple.snapshotBase64,
+              cols: tuple.cols,
+              rows: tuple.rows,
+            },
+            (msg) => msg.type === "terminal_checkpoint_acked" && msg.terminalId === terminalId,
+          );
+        }),
     );
     if (results.some((result) => result === null)) {
       throw new Error("terminal checkpoint timed out");
@@ -674,8 +693,10 @@ export class TerminalClient {
    */
   flushCheckpoints(scrollback = 2000) {
     const run = (async () => {
+      // An exited terminal is rejected by the host (require_running), and a
+      // rejected checkpoint used to re-list — flashing the screen every second.
       const dirty = [...this.tabs.entries()].filter(
-        ([, entry]) => entry.dirty && !entry.failed && !entry.checkpointInFlight,
+        ([, entry]) => entry.dirty && !entry.failed && !entry.exited && !entry.checkpointInFlight,
       );
       if (!dirty.length) return;
       this._checkpointInFlight = true;
@@ -684,6 +705,17 @@ export class TerminalClient {
           entry.checkpointInFlight = true;
           try {
             const tuple = await this.captureCheckpoint(terminalId, scrollback);
+            if (tuple === null) {
+              // Even the visible screen exceeds the host budget: stop retrying
+              // and surface the failure; the journal retains the history.
+              entry.dirty = false;
+              this._setRecoveryState(
+                entry,
+                "error",
+                "terminal checkpoint exceeds the 2 MiB budget",
+              );
+              continue;
+            }
             const response = await this.sendAndAwait(
               {
                 type: "terminal_checkpoint",

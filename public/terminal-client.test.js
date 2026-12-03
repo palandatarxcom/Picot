@@ -868,6 +868,146 @@ describe("Exited tabs", () => {
   });
 });
 
+describe("Checkpoint size budget and exited-tab skips", () => {
+  const TWO_MIB = 2 * 1024 * 1024;
+
+  /** Fake tab whose serialized size depends on the requested scrollback. */
+  function sizedTab({ oversizedBelow } = {}) {
+    const serializeCalls = [];
+    const tab = fakeTab();
+    tab.geometryReady = true;
+    tab.serializeForCheckpoint = (scrollback = 2000) => {
+      serializeCalls.push(scrollback);
+      // Bytes over the budget until the scrollback drops under the threshold.
+      return scrollback < oversizedBelow ? "x" : "y".repeat(TWO_MIB + 1);
+    };
+    return { tab, serializeCalls };
+  }
+
+  test("an oversized snapshot halves the scrollback before sending", async () => {
+    const send = vi.fn();
+    const { tab, serializeCalls } = sizedTab({ oversizedBelow: 500 });
+    const client = new TerminalClient({ send, createTab: () => tab });
+    client.setWorkspaceGeneration(0);
+    await client.applySnapshot(snapshot({ watermark: 0, journal: [batch(1, "one")] }));
+    await flush();
+
+    const tuple = await client.captureCheckpoint("t1");
+    expect(tuple).not.toBeNull();
+    // 2000 -> 1000 -> 500 -> 250: halves until the snapshot fits.
+    expect(serializeCalls).toEqual([2000, 1000, 500, 250]);
+    expect(send.mock.calls.some((c) => c[0]?.payload?.type === "terminal_checkpoint")).toBe(false);
+  });
+
+  test("a hopeless snapshot surfaces an error once and stops the retry loop", async () => {
+    const send = vi.fn();
+    const states = [];
+    const { tab } = sizedTab({ oversizedBelow: 0 });
+    const client = new TerminalClient({
+      send,
+      createTab: () => tab,
+      onRecoveryState: (terminalId, state, message) => states.push({ terminalId, state, message }),
+    });
+    client.setWorkspaceGeneration(0);
+    await client.applySnapshot(snapshot({ watermark: 0, journal: [batch(1, "one")] }));
+    await flush();
+    const entry = client.tabs.get("t1");
+    entry.dirty = true;
+
+    await client.flushCheckpoints();
+    // No command was sent and the tab stopped being retried.
+    expect(send.mock.calls.some((c) => c[0]?.payload?.type === "terminal_checkpoint")).toBe(false);
+    expect(entry.dirty).toBe(false);
+    expect(states.at(-1).state).toBe("error");
+    await client.flushCheckpoints();
+    expect(send.mock.calls.some((c) => c[0]?.payload?.type === "terminal_checkpoint")).toBe(false);
+  });
+
+  test("checkpointAll skips exited tabs", async () => {
+    const tab = fakeTab();
+    const client = new TerminalClient({ send: vi.fn(), createTab: () => tab });
+    // A host that accepts every checkpoint immediately.
+    const sent = [];
+    client.send = (envelope) => {
+      sent.push(envelope);
+      if (envelope?.payload?.type === "terminal_checkpoint") {
+        queueMicrotask(() =>
+          client.resolveResponse({
+            type: "terminal_checkpoint_acked",
+            requestId: envelope.requestId,
+            terminalId: envelope.payload.terminalId,
+          }),
+        );
+      }
+    };
+    client.setWorkspaceGeneration(0);
+    await client.applyListed({
+      tabs: [
+        {
+          terminalId: "t-run",
+          generation: 1,
+          status: "running",
+          checkpoint: null,
+          checkpointWatermark: 0,
+          deliveryEpoch: 1,
+          historyGap: false,
+          journal: [],
+        },
+        {
+          terminalId: "t-exit",
+          generation: 1,
+          status: "exited",
+          exitCode: 0,
+          checkpoint: null,
+          checkpointWatermark: 0,
+          deliveryEpoch: 1,
+          historyGap: false,
+          journal: [],
+        },
+      ],
+    });
+    client.tabs.get("t-run").dirty = true;
+    client.tabs.get("t-exit").dirty = true;
+    await client.checkpointAll();
+    const checkpointed = sent
+      .map((envelope) => envelope?.payload)
+      .filter((p) => p?.type === "terminal_checkpoint")
+      .map((p) => p.terminalId);
+    expect(checkpointed).toEqual(["t-run"]);
+  });
+
+  test("output for an exited tab is ignored without ACK or dirty resurrection", () => {
+    const send = vi.fn();
+    const tab = fakeTab();
+    const client = new TerminalClient({ send, createTab: () => tab });
+    client.setWorkspaceGeneration(0);
+    client.tabs.set("t1", {
+      terminalId: "t1",
+      tab,
+      generation: 1,
+      lastDeliveredSequence: 1,
+      lastParsedSequence: 1,
+      renderTail: Promise.resolve(),
+      restoreRevision: 1,
+      paused: false,
+      failed: false,
+      exited: true,
+      exitCode: 0,
+      historyGap: false,
+      replayTarget: 1,
+      deliveryEpoch: 1,
+      dirty: false,
+      checkpointInFlight: false,
+      inputReady: false,
+    });
+    client.applyOutput(outputBatch(2, "late"));
+    const entry = client.tabs.get("t1");
+    expect(entry.lastDeliveredSequence).toBe(1);
+    expect(entry.dirty).toBe(false);
+    expect(acks(send)).toEqual([]);
+  });
+});
+
 describe("Delivery epoch, resync and periodic checkpoints", () => {
   function hosted({ geometryReady = true, checkpoint = "" } = {}) {
     const sent = [];
