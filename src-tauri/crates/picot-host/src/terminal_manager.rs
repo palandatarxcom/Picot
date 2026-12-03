@@ -15,7 +15,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use serde_json::{json, Value};
 
-use crate::terminal_output::{TerminalLimits, TerminalOutputStore};
+use crate::terminal_output::{CheckpointGeometry, TerminalLimits, TerminalOutputStore};
 use crate::terminal_profiles::{
     resolve_macos_default, resolve_windows_profile, ProfileError, ResolvedShell, ShellProbe,
     ShellProfileId, SystemShellProbe,
@@ -256,6 +256,8 @@ impl TerminalManager {
                     "failReason": d.fail_reason,
                     "checkpoint": output.and_then(|o| o.checkpoint()).map(|b| BASE64.encode(b)),
                     "checkpointWatermark": output.map(|o| o.checkpoint_watermark()).unwrap_or(0),
+                    "checkpointCols": output.and_then(|o| o.checkpoint_geometry()).map(|g| g.cols),
+                    "checkpointRows": output.and_then(|o| o.checkpoint_geometry()).map(|g| g.rows),
                     "historyGap": output.map(|o| o.history_gap()).unwrap_or(false),
                     "journal": output.and_then(|o| {
                         let wm = o.checkpoint_watermark();
@@ -353,7 +355,8 @@ impl TerminalManager {
         workspace_root: &Path,
         payload: &Value,
     ) -> Result<Value, String> {
-        let (terminal_id, generation, bytes) = decode_target_bytes(payload, INPUT_MAX_BYTES)?;
+        let (terminal_id, generation, bytes) =
+            decode_target_bytes(payload, "dataBase64", INPUT_MAX_BYTES)?;
         let key = self.key(owner, workspace_root);
         self.inner
             .registry
@@ -438,12 +441,31 @@ impl TerminalManager {
         workspace_root: &Path,
         payload: &Value,
     ) -> Result<Value, String> {
+        // The checkpoint snapshot travels as `snapshotBase64`, matching the
+        // wire command both the frontend and this handler define.
         let (terminal_id, generation, snapshot) =
-            decode_target_bytes(payload, CHECKPOINT_MAX_BYTES)?;
+            decode_target_bytes(payload, "snapshotBase64", CHECKPOINT_MAX_BYTES)?;
         let watermark = payload
             .get("watermark")
             .and_then(Value::as_u64)
             .ok_or_else(|| "watermark is required".to_string())?;
+        // Checkpoint dimensions are part of the checkpoint tuple: a snapshot
+        // without usable geometry cannot be replayed faithfully.
+        let cols = payload
+            .get("cols")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "cols is required".to_string())?;
+        let rows = payload
+            .get("rows")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "rows is required".to_string())?;
+        if cols == 0 || rows == 0 || cols > u16::MAX as u64 || rows > u16::MAX as u64 {
+            return Err("terminal dimensions out of range".to_string());
+        }
+        let geometry = CheckpointGeometry {
+            cols: cols as u16,
+            rows: rows as u16,
+        };
         let key = self.key(owner, workspace_root);
         self.inner
             .registry
@@ -454,7 +476,7 @@ impl TerminalManager {
             .entry(terminal_id.clone())
             .or_insert_with(|| TerminalOutputStore::new(TerminalLimits::default()));
         output
-            .accept_checkpoint(watermark, snapshot)
+            .accept_checkpoint(watermark, snapshot, geometry)
             .map_err(|e| format!("checkpoint rejected: {e:?}"))?;
         Ok(json!({ "type": "terminal_checkpoint_acked", "terminalId": terminal_id }))
     }
@@ -1368,6 +1390,7 @@ fn default_preferred_shell() -> String {
 
 fn decode_target_bytes(
     payload: &Value,
+    field: &str,
     max_bytes: usize,
 ) -> Result<(String, u64, Vec<u8>), String> {
     let terminal_id = payload
@@ -1380,9 +1403,9 @@ fn decode_target_bytes(
         .and_then(Value::as_u64)
         .ok_or_else(|| "generation is required".to_string())?;
     let data_b64 = payload
-        .get("dataBase64")
+        .get(field)
         .and_then(Value::as_str)
-        .ok_or_else(|| "dataBase64 is required".to_string())?;
+        .ok_or_else(|| format!("{field} is required"))?;
     let bytes = BASE64
         .decode(data_b64)
         .map_err(|e| format!("invalid base64: {e}"))?;
@@ -1804,6 +1827,78 @@ mod tests {
             &json!({ "type": "terminal_resize", "terminalId": "x", "generation": 1, "cols": 0, "rows": 24 }),
         );
         assert!(zero.is_err());
+    }
+
+    #[test]
+    fn checkpoint_and_list_carry_the_source_geometry() {
+        let (mgr, owner, root, terminal_id, generation) = wedged_fixture(WedgedWriter::Silent);
+        let acked = mgr
+            .dispatch(
+                &owner,
+                &root,
+                &json!({
+                    "type": "terminal_checkpoint",
+                    "terminalId": terminal_id,
+                    "generation": generation,
+                    "watermark": 0,
+                    "snapshotBase64": BASE64.encode(b"snap"),
+                    "cols": 80,
+                    "rows": 24,
+                }),
+            )
+            .expect("checkpoint accepted");
+        assert_eq!(acked["type"], "terminal_checkpoint_acked");
+
+        let listed = mgr
+            .dispatch(&owner, &root, &json!({ "type": "terminal_list" }))
+            .unwrap();
+        let tab = &listed["tabs"][0];
+        assert_eq!(tab["checkpointCols"], 80);
+        assert_eq!(tab["checkpointRows"], 24);
+        assert_eq!(tab["checkpointWatermark"], 0);
+    }
+
+    #[test]
+    fn invalid_checkpoint_geometry_preserves_the_previous_tuple() {
+        let (mgr, owner, root, terminal_id, generation) = wedged_fixture(WedgedWriter::Silent);
+        let checkpoint = |cols: Value, rows: Value, snapshot: &str| {
+            json!({
+                "type": "terminal_checkpoint",
+                "terminalId": terminal_id,
+                "generation": generation,
+                "watermark": 0,
+                "snapshotBase64": snapshot,
+                "cols": cols,
+                "rows": rows,
+            })
+        };
+        let valid = BASE64.encode(b"snap");
+        mgr.dispatch(&owner, &root, &checkpoint(json!(80), json!(24), &valid))
+            .expect("valid checkpoint accepted");
+
+        for (cols, rows) in [
+            (json!(0), json!(24)),
+            (json!(80), json!(0)),
+            (json!(-1), json!(24)),
+            (json!(80.5), json!(24)),
+            (json!(65536), json!(24)),
+            (Value::Null, json!(24)),
+        ] {
+            let rejected = mgr.dispatch(
+                &owner,
+                &root,
+                &checkpoint(cols.clone(), rows.clone(), &BASE64.encode(b"other")),
+            );
+            assert!(rejected.is_err(), "geometry {cols}x{rows} must be rejected");
+        }
+
+        let listed = mgr
+            .dispatch(&owner, &root, &json!({ "type": "terminal_list" }))
+            .unwrap();
+        let tab = &listed["tabs"][0];
+        assert_eq!(tab["checkpointCols"], 80);
+        assert_eq!(tab["checkpointRows"], 24);
+        assert_eq!(tab["checkpoint"].as_str().unwrap(), valid);
     }
 
     #[test]

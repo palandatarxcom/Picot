@@ -37,8 +37,19 @@ pub struct JournalBatch {
     pub bytes: Vec<u8>,
 }
 
+/// Source geometry of an accepted checkpoint. It is carried next to the opaque
+/// snapshot bytes so a restore replays at the size the capture was taken at;
+/// it is never inferred from the current PTY size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointGeometry {
+    pub cols: u16,
+    pub rows: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutputError {
+    /// A checkpoint carried a zero width or height.
+    InvalidGeometry { cols: u16, rows: u16 },
     /// A serialized checkpoint exceeded the per-terminal checkpoint limit.
     CheckpointTooLarge { size: usize, limit: usize },
     /// A checkpoint watermark was below the highest already-accepted watermark.
@@ -67,6 +78,7 @@ pub struct TerminalOutputStore {
     journal: VecDeque<JournalEntry>,
     journal_bytes: usize,
     checkpoint: Option<Vec<u8>>,
+    checkpoint_geometry: Option<CheckpointGeometry>,
     checkpoint_watermark: u64,
     highest_ack: u64,
     history_gap: bool,
@@ -80,6 +92,7 @@ impl TerminalOutputStore {
             journal: VecDeque::new(),
             journal_bytes: 0,
             checkpoint: None,
+            checkpoint_geometry: None,
             checkpoint_watermark: 0,
             highest_ack: 0,
             history_gap: false,
@@ -98,6 +111,11 @@ impl TerminalOutputStore {
     /// The latest accepted serialized checkpoint, if any.
     pub fn checkpoint(&self) -> Option<&[u8]> {
         self.checkpoint.as_deref()
+    }
+
+    /// The geometry the accepted checkpoint was captured at, if any.
+    pub fn checkpoint_geometry(&self) -> Option<CheckpointGeometry> {
+        self.checkpoint_geometry
     }
 
     pub fn history_gap(&self) -> bool {
@@ -139,7 +157,16 @@ impl TerminalOutputStore {
         &mut self,
         watermark: u64,
         snapshot: Vec<u8>,
+        geometry: CheckpointGeometry,
     ) -> Result<(), OutputError> {
+        // Validate every tuple member before mutating a field or popping a
+        // journal entry: a rejected checkpoint leaves the old tuple intact.
+        if geometry.cols == 0 || geometry.rows == 0 {
+            return Err(OutputError::InvalidGeometry {
+                cols: geometry.cols,
+                rows: geometry.rows,
+            });
+        }
         if snapshot.len() > self.limits.checkpoint_bytes {
             return Err(OutputError::CheckpointTooLarge {
                 size: snapshot.len(),
@@ -162,6 +189,7 @@ impl TerminalOutputStore {
         }
         self.checkpoint_watermark = watermark;
         self.checkpoint = Some(snapshot);
+        self.checkpoint_geometry = Some(geometry);
         while let Some(front) = self.journal.front() {
             if front.sequence <= watermark {
                 let entry = self.journal.pop_front().expect("front exists");
@@ -240,6 +268,10 @@ mod tests {
         TerminalLimits::default()
     }
 
+    fn full_geometry() -> CheckpointGeometry {
+        CheckpointGeometry { cols: 80, rows: 24 }
+    }
+
     #[test]
     fn append_assigns_strictly_increasing_sequences() {
         let mut output = TerminalOutputStore::new(limits());
@@ -253,7 +285,9 @@ mod tests {
         let mut output = TerminalOutputStore::new(limits());
         output.append(b"one"); // sequence 1
         output.append(b"two"); // sequence 2
-        output.accept_checkpoint(2, vec![1]).unwrap();
+        output
+            .accept_checkpoint(2, vec![1], full_geometry())
+            .unwrap();
         output.append(b"three"); // sequence 3
         let batch = output.journal_from(2).expect("journal past watermark");
         assert_eq!(batch.first_sequence, 3);
@@ -278,7 +312,9 @@ mod tests {
             ..limits()
         });
         output.append(b"data"); // sequence 1
-        let err = output.accept_checkpoint(1, vec![0u8; 10]).unwrap_err();
+        let err = output
+            .accept_checkpoint(1, vec![0u8; 10], full_geometry())
+            .unwrap_err();
         assert!(matches!(err, OutputError::CheckpointTooLarge { .. }));
         assert_eq!(output.checkpoint_watermark(), 0);
         assert!(output.checkpoint().is_none());
@@ -291,9 +327,13 @@ mod tests {
             output.append(b"x");
         }
         // watermark 5 is legal (== highest produced, next_sequence - 1).
-        output.accept_checkpoint(5, vec![1]).unwrap();
+        output
+            .accept_checkpoint(5, vec![1], full_geometry())
+            .unwrap();
         // watermark 3 regresses below the accepted 5.
-        assert!(output.accept_checkpoint(3, vec![1]).is_err());
+        assert!(output
+            .accept_checkpoint(3, vec![1], full_geometry())
+            .is_err());
     }
 
     #[test]
@@ -302,7 +342,9 @@ mod tests {
         output.append(b"a"); // sequence 1; next_sequence 2
                              // watermark 5 has not been produced yet; accepting it would let a caller
                              // discard not-yet-generated output.
-        assert!(output.accept_checkpoint(5, vec![1]).is_err());
+        assert!(output
+            .accept_checkpoint(5, vec![1], full_geometry())
+            .is_err());
     }
 
     #[test]
@@ -319,7 +361,9 @@ mod tests {
         });
         output.append(b"aaaa"); // sequence 1
         output.append(b"bbbb"); // sequence 2
-        output.accept_checkpoint(1, vec![1]).unwrap(); // reclaims sequence 1
+        output
+            .accept_checkpoint(1, vec![1], full_geometry())
+            .unwrap(); // reclaims sequence 1
         assert!(!output.history_gap());
         let batch = output.journal_from(1).expect("sequence 2 remains");
         assert_eq!(batch.bytes, b"bbbb");
@@ -333,8 +377,49 @@ mod tests {
         });
         output.append(b"hello");
         assert_eq!(output.retained_journal_bytes(), 5);
-        output.accept_checkpoint(1, vec![]).unwrap();
+        output
+            .accept_checkpoint(1, vec![], full_geometry())
+            .unwrap();
         assert_eq!(output.retained_journal_bytes(), 0);
+    }
+
+    #[test]
+    fn checkpoint_geometry_round_trip() {
+        let mut output = TerminalOutputStore::new(limits());
+        output.append(b"data"); // sequence 1
+        let geometry = CheckpointGeometry { cols: 80, rows: 24 };
+        output.accept_checkpoint(1, vec![7], geometry).unwrap();
+        assert_eq!(output.checkpoint_geometry(), Some(geometry));
+        assert_eq!(output.checkpoint(), Some(&[7u8][..]));
+        assert_eq!(output.checkpoint_watermark(), 1);
+    }
+
+    #[test]
+    fn invalid_geometry_preserves_checkpoint_and_journal() {
+        let mut output = TerminalOutputStore::new(limits());
+        output.append(b"one"); // sequence 1
+        output.append(b"two"); // sequence 2
+        let geometry = CheckpointGeometry {
+            cols: 120,
+            rows: 40,
+        };
+        output.accept_checkpoint(1, vec![9], geometry).unwrap();
+        let retained = output.retained_journal_bytes();
+        for invalid in [
+            CheckpointGeometry { cols: 0, rows: 40 },
+            CheckpointGeometry { cols: 120, rows: 0 },
+        ] {
+            let error = output
+                .accept_checkpoint(2, vec![1, 2, 3], invalid)
+                .unwrap_err();
+            assert!(matches!(error, OutputError::InvalidGeometry { .. }));
+        }
+        // Nothing about the accepted tuple moved: bytes, watermark, geometry and
+        // the retained journal all survive a rejected checkpoint.
+        assert_eq!(output.checkpoint(), Some(&[9u8][..]));
+        assert_eq!(output.checkpoint_geometry(), Some(geometry));
+        assert_eq!(output.checkpoint_watermark(), 1);
+        assert_eq!(output.retained_journal_bytes(), retained);
     }
 
     #[test]

@@ -8,16 +8,20 @@ import { TerminalClient } from "./terminal-client.js";
  * test releases them, so a test can hold a parse open and prove that delivery
  * credit (ACK) and checkpoint watermarks follow the parser, not the enqueue.
  */
-function fakeTab({ deferOutput = false } = {}) {
+function fakeTab({ deferOutput = false, geometry = { cols: 21, rows: 7 } } = {}) {
   const calls = [];
   const pending = [];
   const parsedText = [];
+  const snapshots = [];
   const tab = {
     calls,
     pending,
     parsedText,
-    writeSnapshot: (data) => {
+    snapshots,
+    getGeometry: () => geometry,
+    writeSnapshot: (data, restoreGeometry = null) => {
       calls.push("write:snapshot");
+      snapshots.push({ data, geometry: restoreGeometry });
       return Promise.resolve().then(() => {
         parsedText.length = 0;
         parsedText.push(data);
@@ -56,6 +60,8 @@ function snapshot({
     generation,
     checkpoint,
     checkpointWatermark: watermark,
+    checkpointCols: 21,
+    checkpointRows: 7,
     journal,
   };
 }
@@ -179,7 +185,12 @@ describe("TerminalClient replay", () => {
     await flush();
     tab.pending.shift().resolve();
 
-    expect(await capture).toEqual({ watermark: 1, snapshotBase64: btoa("one") });
+    expect(await capture).toEqual({
+      watermark: 1,
+      snapshotBase64: btoa("one"),
+      cols: 21,
+      rows: 7,
+    });
     expect(client.tabs.get("t1").lastDeliveredSequence).toBe(2);
     await flush();
     tab.pending.shift().resolve();
@@ -236,6 +247,79 @@ describe("TerminalClient replay", () => {
     expect(entry.lastDeliveredSequence).toBe(1);
   });
 
+  test("captureCheckpoint carries the source geometry with the watermark", async () => {
+    const tab = fakeTab({ geometry: { cols: 44, rows: 12 } });
+    const client = new TerminalClient({ send: vi.fn(), createTab: () => tab });
+    await client.applySnapshot(snapshot({ watermark: 0, journal: [], checkpoint: "" }));
+    expect(await client.captureCheckpoint("t1")).toEqual({
+      watermark: 0,
+      snapshotBase64: btoa(""),
+      cols: 44,
+      rows: 12,
+    });
+  });
+
+  test("applyListed restores at the descriptor's checkpoint geometry", async () => {
+    const tab = fakeTab();
+    const client = new TerminalClient({ send: vi.fn(), createTab: () => tab });
+    await client.applyListed({
+      tabs: [
+        {
+          terminalId: "t1",
+          generation: 1,
+          checkpoint: "snap",
+          checkpointWatermark: 1,
+          checkpointCols: 80,
+          checkpointRows: 24,
+          historyGap: false,
+        },
+      ],
+    });
+    expect(tab.snapshots).toEqual([{ data: "snap", geometry: { cols: 80, rows: 24 } }]);
+  });
+
+  test("a nonempty checkpoint without usable geometry is a visible failure", async () => {
+    const tab = fakeTab();
+    const client = new TerminalClient({ send: vi.fn(), createTab: () => tab });
+    await expect(
+      client.applyListed({
+        tabs: [
+          {
+            terminalId: "t1",
+            generation: 1,
+            checkpoint: "snap",
+            checkpointWatermark: 1,
+            checkpointCols: null,
+            checkpointRows: null,
+            historyGap: false,
+          },
+        ],
+      }),
+    ).rejects.toThrow("checkpoint geometry");
+    expect(tab.calls).toEqual([]);
+    expect(client.tabs.get("t1").lastParsedSequence).toBe(0);
+  });
+
+  test("an empty checkpoint needs no geometry", async () => {
+    const tab = fakeTab();
+    const client = new TerminalClient({ send: vi.fn(), createTab: () => tab });
+    await client.applyListed({
+      tabs: [
+        {
+          terminalId: "t1",
+          generation: 1,
+          checkpoint: "",
+          checkpointWatermark: 4,
+          checkpointCols: null,
+          checkpointRows: null,
+          historyGap: false,
+        },
+      ],
+    });
+    expect(tab.snapshots).toEqual([{ data: "", geometry: null }]);
+    expect(client.tabs.get("t1").lastParsedSequence).toBe(4);
+  });
+
   test("an empty checkpoint still replaces the projection", async () => {
     const tab = fakeTab();
     const client = new TerminalClient({ send: vi.fn(), createTab: () => tab });
@@ -261,6 +345,8 @@ describe("TerminalClient replay", () => {
           generation: 1,
           checkpoint: "snap2",
           checkpointWatermark: 7,
+          checkpointCols: 80,
+          checkpointRows: 24,
           historyGap: false,
           journal: null,
         },
@@ -293,6 +379,8 @@ describe("TerminalClient replay", () => {
           generation: 2,
           checkpoint: "snap",
           checkpointWatermark: 0,
+          checkpointCols: 80,
+          checkpointRows: 24,
           historyGap: false,
         },
       ],
@@ -345,6 +433,8 @@ describe("TerminalClient replay", () => {
           terminalId: "t1",
           watermark: 3,
           snapshotBase64: "",
+          cols: 21,
+          rows: 7,
         }),
       }),
     );
@@ -434,6 +524,8 @@ describe("TerminalClient replay", () => {
           generation: 1,
           checkpoint: "cA",
           checkpointWatermark: 5,
+          checkpointCols: 80,
+          checkpointRows: 24,
           historyGap: false,
         },
       ],
@@ -497,6 +589,8 @@ describe("TerminalClient replay", () => {
           generation: 1,
           checkpoint: "snap",
           checkpointWatermark: 2,
+          checkpointCols: 80,
+          checkpointRows: 24,
           historyGap: false,
           journal: { firstSequence: 3, lastSequence: 3, dataBase64: "three" },
         },

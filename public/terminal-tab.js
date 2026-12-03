@@ -35,6 +35,13 @@ export class TerminalTab {
     this.sendResize = sendResize;
     this.destroyed = false;
     this.resizeTimer = null;
+    /**
+     * True once a fit measured usable geometry. `ready` alone proves nothing:
+     * a hidden or collapsed container makes the fit a no-op.
+     */
+    this.geometryReady = false;
+    /** A snapshot restore suppresses the temporary restore-size resize message. */
+    this.restoringGeometry = false;
     /** Settle functions for writes awaiting their parser callback. */
     this.pendingWrites = new Set();
     this._fontReady = Promise.resolve()
@@ -100,9 +107,16 @@ export class TerminalTab {
     if (this.destroyed) return;
     try {
       this.fitAddon.fit();
+      const { cols, rows } = this.getGeometry();
+      if (cols > 0 && rows > 0) this.geometryReady = true;
     } catch {
       // Container not measurable yet (hidden/collapsed); caller refits on activation.
     }
+  }
+
+  /** The renderer's current geometry; the source of a checkpoint tuple. */
+  getGeometry() {
+    return { cols: Number(this.terminal?.cols) || 0, rows: Number(this.terminal?.rows) || 0 };
   }
 
   /**
@@ -172,14 +186,37 @@ export class TerminalTab {
    * Replace the screen with a serialized checkpoint. Resolves only when xterm
    * has parsed it, so callers can order a snapshot before later journal bytes.
    */
-  writeSnapshot(snapshotBase64) {
+  writeSnapshot(snapshotBase64, geometry = null) {
     if (this.destroyed) return Promise.reject(new Error("terminal destroyed"));
+    // The snapshot must be parsed at the geometry it was captured at, otherwise
+    // wrapping differs and the restored screen is not the saved screen. The
+    // measured target is reapplied afterwards.
+    const target = this.geometryReady ? this.getGeometry() : null;
+    this.restoringGeometry = true;
+    if (this.resizeTimer) {
+      clearTimeout(this.resizeTimer);
+      this.resizeTimer = null;
+    }
     try {
+      if (geometry?.cols > 0 && geometry?.rows > 0) {
+        this.terminal.resize(geometry.cols, geometry.rows);
+      }
       this.terminal.reset();
     } catch (error) {
+      this.restoringGeometry = false;
       return Promise.reject(error);
     }
-    return this._write(decodeBase64(snapshotBase64));
+    return this._write(decodeBase64(snapshotBase64)).finally(() => {
+      this.restoringGeometry = false;
+      if (target?.cols > 0 && target?.rows > 0 && !this.destroyed) {
+        try {
+          this.terminal.resize(target.cols, target.rows);
+          this._scheduleResize(target.cols, target.rows);
+        } catch {
+          // Teardown raced the restore; nothing to restore to.
+        }
+      }
+    });
   }
 
   /** Append opaque output bytes; resolves after the parser callback, never on enqueue. */
@@ -342,6 +379,9 @@ export class TerminalTab {
   }
 
   _scheduleResize(cols, rows) {
+    // Temporary restore geometry is a renderer concern and must never reach the
+    // PTY as a resize; the final measured size is scheduled after replay.
+    if (this.restoringGeometry) return;
     if (this.resizeTimer) {
       clearTimeout(this.resizeTimer);
     }

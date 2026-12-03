@@ -39,8 +39,16 @@ function fakeTerm() {
     addons: [],
     writeCallbacks: [],
   };
-  return {
+  const term = {
     state,
+    cols: 80,
+    rows: 24,
+    resize: (cols, rows) => {
+      state.resized = [...(state.resized || []), [cols, rows]];
+      term.cols = cols;
+      term.rows = rows;
+      for (const cb of state.resizeCbs) cb({ cols, rows });
+    },
     unicode: { activeVersion: "6" },
     onData: (cb) => {
       state.dataCbs.push(cb);
@@ -66,6 +74,7 @@ function fakeTerm() {
     },
     focus: () => {},
   };
+  return term;
 }
 
 function makeTab(overrides = {}, termOverrides = {}) {
@@ -127,6 +136,103 @@ test("writeSnapshot resets then writes; writeOutput appends", async () => {
   const output = tab.writeOutput(btoa("output-bytes"));
   expect(term.state.written.length).toBe(2);
   await Promise.all([parsed(term, snapshot), parsed(term, output)]);
+  tab.destroy();
+});
+
+test("getGeometry reports the renderer's measured size", () => {
+  const { tab, term } = makeTab({}, { cols: 132, rows: 43 });
+  expect(tab.getGeometry()).toEqual({ cols: 132, rows: 43 });
+  expect(term.cols).toBe(132);
+  tab.destroy();
+});
+
+test("geometryReady needs a positive measured size, not just a resolved fit", async () => {
+  const { tab, term } = makeTab({
+    fitAddonFactory: () => ({
+      fit: () => {
+        term.cols = 0;
+        term.rows = 0;
+      },
+    }),
+  });
+  expect(tab.geometryReady).toBe(false);
+  await tab.ready;
+  expect(tab.geometryReady).toBe(false);
+  tab.destroy();
+});
+
+test("a successful fit with positive dimensions marks geometry ready", async () => {
+  const { tab, term } = makeTab({
+    fitAddonFactory: () => ({
+      fit: () => {
+        term.cols = 90;
+        term.rows = 30;
+      },
+    }),
+  });
+  await tab.ready;
+  expect(tab.geometryReady).toBe(true);
+  expect(tab.getGeometry()).toEqual({ cols: 90, rows: 30 });
+  tab.destroy();
+});
+
+test("writeSnapshot restores at the saved geometry, then at the measured target", async () => {
+  vi.useFakeTimers();
+  const resizes = [];
+  const { tab, term } = makeTab({
+    sendResize: (...args) => resizes.push(args),
+    fitAddonFactory: () => ({
+      fit: () => {
+        term.cols = 100;
+        term.rows = 30;
+      },
+    }),
+  });
+  await tab.ready;
+  expect(tab.geometryReady).toBe(true);
+
+  const pending = tab.writeSnapshot(btoa("snap"), { cols: 8, rows: 3 });
+  expect(term.state.resized).toEqual([[8, 3]]);
+  await parsed(term, pending);
+  // The temporary restore size never reaches the PTY: only the final measured
+  // target is scheduled once replay finishes.
+  expect(term.state.resized).toEqual([
+    [8, 3],
+    [100, 30],
+  ]);
+  expect(resizes).toEqual([]);
+  vi.advanceTimersByTime(100);
+  expect(resizes).toEqual([["t1", 1, 100, 30]]);
+  vi.useRealTimers();
+  tab.destroy();
+});
+
+test("writeSnapshot without geometry does not resize the renderer", async () => {
+  const { tab, term } = makeTab();
+  await parsed(term, tab.writeSnapshot(btoa("snap")));
+  expect(term.state.resized).toBeUndefined();
+  tab.destroy();
+});
+
+test("a hidden tab keeps the saved geometry until it is measurable", async () => {
+  vi.useFakeTimers();
+  const resizes = [];
+  const { tab, term } = makeTab({
+    sendResize: (...args) => resizes.push(args),
+    fitAddonFactory: () => ({
+      fit: () => {
+        term.cols = 0;
+        term.rows = 0;
+      },
+    }),
+  });
+  await tab.ready;
+  expect(tab.geometryReady).toBe(false);
+  await parsed(term, tab.writeSnapshot(btoa("snap"), { cols: 8, rows: 3 }));
+  expect(term.state.resized).toEqual([[8, 3]]);
+  vi.advanceTimersByTime(100);
+  expect(resizes).toEqual([]);
+  vi.useRealTimers();
   tab.destroy();
 });
 

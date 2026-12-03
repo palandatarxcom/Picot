@@ -290,6 +290,8 @@ export class TerminalClient {
           generation: desc.generation,
           checkpoint: desc.checkpoint ?? null,
           checkpointWatermark: desc.checkpointWatermark,
+          checkpointCols: desc.checkpointCols ?? null,
+          checkpointRows: desc.checkpointRows ?? null,
           historyGap: desc.historyGap,
           journal: desc.journal ? [desc.journal] : [],
         }),
@@ -308,6 +310,8 @@ export class TerminalClient {
     generation,
     checkpoint = null,
     checkpointWatermark = 0,
+    checkpointCols = null,
+    checkpointRows = null,
     historyGap = false,
     journal = [],
   }) {
@@ -331,6 +335,17 @@ export class TerminalClient {
       this.tabs.set(terminalId, entry);
     }
     const hasCheckpoint = checkpoint !== null && checkpoint !== undefined;
+    // A snapshot with screen state cannot be replayed faithfully without the
+    // geometry it was captured at: reject it loudly instead of fitting it at an
+    // arbitrary size, and leave the host journal untouched.
+    const geometry =
+      Number.isInteger(checkpointCols) &&
+      Number.isInteger(checkpointRows) &&
+      checkpointCols > 0 &&
+      checkpointRows > 0
+        ? { cols: checkpointCols, rows: checkpointRows }
+        : null;
+    const emptyCheckpoint = !hasCheckpoint || String(checkpoint).length === 0;
     // Without a checkpoint nothing may be claimed as parsed: the retained tail
     // starts wherever the host says it starts.
     const base = hasCheckpoint ? Number(checkpointWatermark) || 0 : 0;
@@ -350,9 +365,14 @@ export class TerminalClient {
         entry.lastDeliveredSequence = last;
       }
     }
+    if (!emptyCheckpoint && !geometry) {
+      const failure = new Error("checkpoint geometry is missing");
+      this._failEntry(entry, failure);
+      return Promise.reject(failure);
+    }
     return this.enqueueRender(entry, async () => {
       if (hasCheckpoint) {
-        await entry.tab.writeSnapshot(String(checkpoint));
+        await entry.tab.writeSnapshot(String(checkpoint), geometry);
       }
       entry.lastParsedSequence = base;
       for (const batch of batches) {
@@ -418,9 +438,12 @@ export class TerminalClient {
     if (!entry) return Promise.reject(new Error(`unknown terminal: ${terminalId}`));
     return this.enqueueRender(entry, () => {
       const snapshot = entry.tab.serializeForCheckpoint?.(scrollback) ?? "";
+      const { cols, rows } = entry.tab.getGeometry?.() ?? { cols: 0, rows: 0 };
       return {
         watermark: entry.lastParsedSequence,
         snapshotBase64: encodeBase64(new TextEncoder().encode(snapshot)),
+        cols,
+        rows,
       };
     });
   }
@@ -440,6 +463,8 @@ export class TerminalClient {
             generation: entry.generation,
             watermark: tuple.watermark,
             snapshotBase64: tuple.snapshotBase64,
+            cols: tuple.cols,
+            rows: tuple.rows,
           },
           (msg) => msg.type === "terminal_checkpoint_acked" && msg.terminalId === terminalId,
         );
