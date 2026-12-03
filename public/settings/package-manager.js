@@ -73,7 +73,6 @@ export function setupPackageManager({
   getWorkspaceId,
   getSessionId,
   onRestarted,
-  onUpdatesChecked,
   configGateway = null,
 }) {
   const groupsEl = root.getElementById("pkg-manager-groups");
@@ -89,7 +88,7 @@ export function setupPackageManager({
   let pendingLoad = null;
   let notice = null;
 
-  const UPDATE_CHECK_TTL_MS = 5 * 60 * 1000; // Mirrors extension-update-indicator.js RECHECK_INTERVAL_MS.
+  const UPDATE_CHECK_TTL_MS = 5 * 60 * 1000;
   let lastUpdatesByKey = null;
   let lastCheckAt = 0;
 
@@ -162,7 +161,6 @@ export function setupPackageManager({
       // Skip the network update check: the caller just updated `updatedKeys`
       // and every other package keeps its last known update state.
       notice = null;
-      onUpdatesChecked?.(updateCount());
       return render();
     }
 
@@ -181,7 +179,6 @@ export function setupPackageManager({
         updateAvailable: availableByKey.get(packageKey(pkg)) ?? false,
       }));
       notice = null;
-      onUpdatesChecked?.(updateCount());
     } catch (error) {
       notice = errorText(error);
     }
@@ -203,28 +200,6 @@ export function setupPackageManager({
   // button and stale entries still force a full re-check.
   function auto() {
     return load({ recheck: !hasFreshCheck() });
-  }
-
-  // Shares one check result (e.g. the startup indicator's) with the loaded
-  // list; merging keeps the master list badges fresh without a re-check.
-  function applyUpdateStates(updates) {
-    lastUpdatesByKey = new Map(
-      (Array.isArray(updates) ? updates : []).map((update) => [
-        `${update.scope}\0${update.source}`,
-        update.available === true,
-      ]),
-    );
-    lastCheckAt = Date.now();
-    if (packages.length) {
-      packages = packages.map((pkg) => ({
-        ...pkg,
-        updateAvailable: lastUpdatesByKey.get(packageKey(pkg)) ?? false,
-      }));
-      render();
-      // Notify only when the list actually shows these states; with no list
-      // loaded the indicator still holds its own freshly computed count.
-      onUpdatesChecked?.(updateCount());
-    }
   }
 
   function render() {
@@ -539,7 +514,6 @@ export function setupPackageManager({
   return {
     load,
     auto,
-    applyUpdateStates,
     refresh: () => load(),
     updateAll: () => updateAll(),
     getPackages: () => packages.slice(),

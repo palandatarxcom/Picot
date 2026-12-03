@@ -46,7 +46,6 @@ import { planFollowUpSend, planSteeringSend } from "./composer-follow-up.js";
 import { setupComposerImageAttachments } from "./composer-image-attachments.js";
 import { setupComposerPasteOffload } from "./composer-paste-offload.js";
 import { EphemeralChatView } from "./ephemeral-chat-view.js";
-import { setupExtensionUpdateIndicator } from "./extension-update-indicator.js";
 import {
   createFilePreviewFollow,
   isSubagentTool,
@@ -7961,11 +7960,6 @@ wsClient.addEventListener("hostCapabilities", () => {
   const showEphemeral = nativeAvailable();
   document.getElementById("side-chat-btn")?.classList.toggle("hidden", !showEphemeral);
   document.getElementById("quick-chat-btn")?.classList.toggle("hidden", !showEphemeral);
-  if (showEphemeral) {
-    // The indicator's check feeds packageManager via onUpdates; the Installed
-    // list itself stays lazy and first loads when Settings opens.
-    void extensionUpdateIndicator?.refresh();
-  }
   // Registry rows require authenticated host capability. Native startup
   // refreshes exactly once here, after the hello handshake.
   void refreshInitialSidebar();
@@ -8723,16 +8717,7 @@ packageManager = setupPackageManager({
   getWorkspaceId: () => `workspace:${getCurrentWorkspacePath() || "unknown"}`,
   getSessionId: () => mirrorActiveSessionFile || sidebar.activeSessionFile || wsClient.sessionId,
   onRestarted: () => wsClient.forceReconnect(),
-  onUpdatesChecked: (count) => extensionUpdateIndicator.setCount(count),
   configGateway,
-});
-const extensionUpdateIndicator = setupExtensionUpdateIndicator({
-  transport,
-  nativeAvailable,
-  t,
-  buttonEl: document.getElementById("sidebar-extension-update-btn"),
-  onOpen: () => void openSettings("extensions"),
-  onUpdates: (updates) => packageManager?.applyUpdateStates(updates),
 });
 extensionsTabs = setupExtensionsTabShell({
   tabs: document.querySelectorAll("[data-extensions-tab]"),
