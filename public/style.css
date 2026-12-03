@@ -11346,7 +11346,11 @@ html.macos-overlay .file-preview-tabs-bar {
 }
 .terminal-body .xterm {
   position: absolute;
-  inset: var(--space-1);
+  inset: 0;
+  /* Padding, not inset: FitAddon subtracts the element's own padding from its
+     parent's width, so the fitted grid matches the visible box exactly and no
+     edge column tucks under the container edge. */
+  padding: var(--space-1);
   overflow: hidden;
   background: var(--bg-solid);
 }
