@@ -793,6 +793,81 @@ describe("Recovery readiness", () => {
   });
 });
 
+describe("Exited tabs", () => {
+  function exitedHarness() {
+    const send = vi.fn();
+    const tab = fakeTab({ deferOutput: true });
+    tab.geometryReady = true;
+    tab.inputEnabled = false;
+    tab.setInputEnabled = vi.fn((enabled) => {
+      tab.inputEnabled = enabled;
+    });
+    const client = new TerminalClient({ send, createTab: () => tab });
+    client.setWorkspaceGeneration(0);
+    return { client, tab, send };
+  }
+
+  test("markExited keeps the projection and never reopens input", async () => {
+    const { client, tab } = exitedHarness();
+    const restore = client.applySnapshot(snapshot({ watermark: 0, journal: [batch(1, "one")] }));
+    await flush();
+    tab.pending.shift().resolve();
+    await restore;
+    expect(tab.inputEnabled).toBe(true);
+
+    expect(client.markExited("t1", 1, 0)).toBe(true);
+    expect(tab.inputEnabled).toBe(false);
+    const entry = client.tabs.get("t1");
+    expect(entry.exited).toBe(true);
+    expect(entry.exitCode).toBe(0);
+    expect(client.tabs.has("t1")).toBe(true);
+
+    // A renderer refit re-evaluates readiness, but a dead shell stays closed.
+    await client.refitTab("t1");
+    expect(tab.inputEnabled).toBe(false);
+    expect(
+      client.command({
+        type: "terminal_input",
+        terminalId: "t1",
+        generation: 1,
+        dataBase64: "",
+      }),
+    ).toBeNull();
+  });
+
+  test("a stale generation exit event is ignored", () => {
+    const { client } = exitedHarness();
+    client.tabs.set("t1", client.tabs.get("t1"));
+    expect(client.markExited("t1", 99, 1)).toBe(false);
+  });
+
+  test("a listed exited tab replays its tail but keeps input closed", async () => {
+    const { client, tab } = exitedHarness();
+    const listed = client.applyListed({
+      tabs: [
+        {
+          terminalId: "t1",
+          generation: 1,
+          status: "exited",
+          exitCode: 127,
+          checkpoint: null,
+          checkpointWatermark: 0,
+          deliveryEpoch: 1,
+          historyGap: false,
+          journal: { firstSequence: 1, lastSequence: 1, dataBase64: "b3V0cHV0" },
+        },
+      ],
+    });
+    await flush();
+    tab.pending.shift().resolve();
+    await listed;
+    expect(client.tabs.get("t1").exited).toBe(true);
+    expect(client.tabs.get("t1").exitCode).toBe(127);
+    // The retained tail still replays for the record; input stays closed.
+    expect(tab.inputEnabled).toBe(false);
+  });
+});
+
 describe("Delivery epoch, resync and periodic checkpoints", () => {
   function hosted({ geometryReady = true, checkpoint = "" } = {}) {
     const sent = [];

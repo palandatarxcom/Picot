@@ -574,6 +574,7 @@
     "gitBashMissing": "Git for Windows was not found. Install it or choose another profile.",
     "statusCreating": "Starting…",
     "statusExited": "Exited",
+    "exitedWith": "Shell exited (code {{code}})",
     "statusFailed": "Failed to start",
     "statusRestarted": "Restarted after app relaunch",
     "recovering": "Restoring terminal…",

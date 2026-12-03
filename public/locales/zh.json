@@ -574,6 +574,7 @@
     "gitBashMissing": "未找到 Git for Windows。请安装它或选择其他配置。",
     "statusCreating": "启动中…",
     "statusExited": "已退出",
+    "exitedWith": "Shell 已退出（code {{code}}）",
     "statusFailed": "启动失败",
     "statusRestarted": "应用重启后已重启",
     "recovering": "正在恢复终端…",

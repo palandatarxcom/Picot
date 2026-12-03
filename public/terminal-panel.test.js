@@ -31,6 +31,53 @@ test("formats Git for Windows start failures with localized guidance", () => {
   expect(formatTerminalStartError("")).toBe("terminal.statusFailed");
 });
 
+test("an exited tab stays with a status line and keeps its bar actions", () => {
+  const restart = vi.fn();
+  const { panel } = mountedPanel({ client: { restart } });
+  panel.setTabs([
+    { terminalId: "t1", generation: 1, label: "zsh", profileId: "default", status: "running" },
+  ]);
+  panel.markExited("t1", 0);
+
+  const tab = panel.tabs.find((candidate) => candidate.terminalId === "t1");
+  expect(tab.status).toBe("exited");
+  expect(tab.exitCode).toBe(0);
+  // The tab is still projected: bar + body indicator, not removed.
+  expect(panel.bodyEl.querySelector("[data-terminal-exited]")).not.toBeNull();
+  const exitedEl = panel.bodyEl.querySelector("[data-terminal-exited]");
+  expect(exitedEl.getAttribute("role")).toBe("status");
+  // The panel suite runs without an initialized i18n: t() returns the key.
+  expect(exitedEl.textContent).toBe("terminal.exitedWith");
+  const restartBtn = panel.tabBarEl.querySelector(".terminal-tab-restart");
+  expect(restartBtn).not.toBeNull();
+  restartBtn.click();
+  expect(restart).toHaveBeenCalledWith("t1", 1);
+});
+
+test("an exited tab without a code falls back to the plain exited label", () => {
+  const { panel } = mountedPanel();
+  panel.setTabs([
+    { terminalId: "t1", generation: 1, label: "zsh", profileId: "default", status: "running" },
+  ]);
+  panel.markExited("t1", null);
+  expect(panel.bodyEl.querySelector("[data-terminal-exited]").textContent).toBe(
+    "terminal.statusExited",
+  );
+});
+
+test("setTabs clears a stale exited indicator", () => {
+  const { panel } = mountedPanel();
+  panel.setTabs([
+    { terminalId: "t1", generation: 1, label: "zsh", profileId: "default", status: "running" },
+  ]);
+  panel.markExited("t1", 1);
+  expect(panel.bodyEl.querySelector("[data-terminal-exited]")).not.toBeNull();
+  panel.setTabs([
+    { terminalId: "t1", generation: 2, label: "zsh", profileId: "default", status: "running" },
+  ]);
+  expect(panel.bodyEl.querySelector("[data-terminal-exited]")).toBeNull();
+});
+
 test("failed tab metadata shows the host error inside the panel", () => {
   const { panel } = mountedPanel();
   panel.setTabs([

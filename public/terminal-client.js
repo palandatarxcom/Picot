@@ -14,6 +14,13 @@ const TRACKED_COMMAND_TYPES = new Set(["terminal_create", "terminal_restart"]);
 const CHECKPOINT_INTERVAL_MS = 1000;
 
 /** A wire epoch is a number; `null`/`undefined` mean "not reported yet". */
+export function toExitCode(value) {
+  // Number(null) === 0: an absent code must stay null, not become 0.
+  if (value === null || value === undefined) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 function toEpoch(value) {
   if (value === null || value === undefined) return null;
   const number = Number(value);
@@ -341,6 +348,8 @@ export class TerminalClient {
           deliveryEpoch: desc.deliveryEpoch ?? null,
           historyGap: desc.historyGap,
           journal: desc.journal ? [desc.journal] : [],
+          status: desc.status,
+          exitCode: desc.exitCode ?? null,
         }),
       ),
     ).then(() => undefined);
@@ -362,6 +371,8 @@ export class TerminalClient {
     deliveryEpoch = null,
     historyGap = false,
     journal = [],
+    status = null,
+    exitCode = null,
   }) {
     const generationNumber = Number(generation);
     let entry = this.tabs.get(terminalId);
@@ -423,6 +434,10 @@ export class TerminalClient {
     entry.paused = false;
     entry.failed = false;
     entry.error = null;
+    // An exited terminal stays exited across lists: no output will ever follow,
+    // so its input gate stays closed even after the replay target parses.
+    entry.exited = status === "exited";
+    entry.exitCode = entry.exited ? toExitCode(exitCode) : null;
     entry.historyGap = Boolean(historyGap);
     // Readiness is per tab and per restore: a fresh snapshot re-closes the gate
     // until this replay target has parsed.
@@ -579,6 +594,24 @@ export class TerminalClient {
     for (const entry of this.tabs.values()) entry.dirty = false;
   }
 
+  /**
+   * The host reports this terminal's PTY exited. Keep the projection (the user
+   * still needs the output and the exit code): close the input gate, clear the
+   * dirty flag so the periodic checkpoint stops, and leave the host journal
+   * alone. Restart replaces the generation and reopens everything.
+   */
+  markExited(terminalId, generation, exitCode = null) {
+    const entry = this.tabs.get(terminalId);
+    if (!entry || entry.generation !== Number(generation)) return false;
+    entry.exited = true;
+    entry.exitCode = toExitCode(exitCode);
+    entry.inputReady = false;
+    entry.tab.setInputEnabled?.(false);
+    entry.dirty = false;
+    this._refreshRecoveryState(entry);
+    return true;
+  }
+
   /** Remove a tab from local state (closed/exited). */
   removeTab(terminalId, generation = null) {
     const entry = this.tabs.get(terminalId);
@@ -713,6 +746,14 @@ export class TerminalClient {
    * errors are a separate visible state, never hidden behind loading.
    */
   _refreshRecoveryState(entry) {
+    if (entry.exited) {
+      // A dead shell never becomes ready: keep the gate closed and any loading
+      // overlay off. The panel renders the exited state itself.
+      entry.inputReady = false;
+      entry.tab.setInputEnabled?.(false);
+      this._setRecoveryState(entry, "ready");
+      return;
+    }
     if (entry.failed) {
       this._setRecoveryState(entry, "error", entry.error?.message || "");
       return;

@@ -1789,8 +1789,11 @@ wsClient.addEventListener("terminalEvent", (event) => {
       // carries no terminal identity, so the list is this workspace's own.
       terminalClient.handleResync(payload);
     } else if (payload.type === "terminal_exited" || payload.type === "terminal_failed") {
-      terminalClient.removeTab(payload.terminalId, payload.generation);
-      terminalClient.command({ type: "terminal_list" });
+      // Spec: preserve output and the exit code, offer Restart and Close. Keep
+      // the tab; only the input gate closes. Restart replaces the generation.
+      const code = Number(payload.exitCode);
+      terminalClient.markExited(payload.terminalId, payload.generation, code);
+      terminalPanel.markExited(payload.terminalId, code);
     }
     return;
   }
@@ -1820,6 +1823,7 @@ wsClient.addEventListener("terminalEvent", (event) => {
           status: tab.status,
           historyGap: tab.historyGap,
           failReason: tab.failReason,
+          exitCode: tab.exitCode ?? null,
         })),
       );
       if (Number.isFinite(listed.panelHeightPx)) {

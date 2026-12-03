@@ -574,6 +574,7 @@
     "gitBashMissing": "Git for Windowsが見つかりませんでした。インストールするか別のプロファイルを選択してください。",
     "statusCreating": "起動中…",
     "statusExited": "終了しました",
+    "exitedWith": "シェルが終了しました（コード {{code}}）",
     "statusFailed": "起動に失敗しました",
     "statusRestarted": "アプリ再起動後に再起動しました",
     "recovering": "ターミナルを復元中…",

@@ -4,6 +4,7 @@
 
 import { t } from "./i18n.js";
 import { createIcon, setButtonIcon } from "./icons.js";
+import { toExitCode } from "./terminal-client.js";
 
 const MIN_HEIGHT_PX = 160;
 const DEFAULT_HEIGHT_RATIO = 0.3;
@@ -383,9 +384,43 @@ export class TerminalPanel {
     } else {
       this.clearStartError();
     }
+    this._renderExited();
     if (this.tabs.length === 0 && this.expanded) {
       this.collapse();
     }
+  }
+
+  /**
+   * The host reports this tab's PTY exited. Keep the tab (spec: preserve output
+   * and exit code, offer Restart and Close); surface a status line on the body
+   * and stop the activity dot. Restart/close stay on the tab bar.
+   */
+  markExited(terminalId, exitCode = null) {
+    const tab = this.tabs.find((candidate) => candidate.terminalId === terminalId);
+    if (!tab) return;
+    tab.status = "exited";
+    tab.exitCode = toExitCode(exitCode);
+    this.activityByTab.delete(terminalId);
+    this._renderTabBar();
+    this._renderExited();
+  }
+
+  /** Show/refresh the exited status line for the active tab. */
+  _renderExited() {
+    this.bodyEl?.querySelector("[data-terminal-exited]")?.remove();
+    if (!this.bodyEl) return;
+    const active = this.activeTerminalId;
+    const tab = active ? this.tabs.find((candidate) => candidate.terminalId === active) : null;
+    if (tab?.status !== "exited") return;
+    const el = document.createElement("div");
+    el.className = "terminal-recovery-status";
+    el.dataset.terminalExited = "";
+    el.setAttribute("role", "status");
+    el.textContent =
+      tab.exitCode === null || tab.exitCode === undefined
+        ? t("terminal.statusExited")
+        : t("terminal.exitedWith", { code: tab.exitCode });
+    this.bodyEl.prepend(el);
   }
 
   /**
@@ -402,6 +437,7 @@ export class TerminalPanel {
     this._renderTabBar();
     this._updateToggleAffordance();
     this._renderRecovery();
+    this.bodyEl?.querySelector("[data-terminal-exited]")?.remove();
     this.clearStartError();
   }
 
