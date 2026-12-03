@@ -1783,6 +1783,11 @@ wsClient.addEventListener("terminalEvent", (event) => {
     if (payload.type === "terminal_output") {
       terminalClient.applyOutput(payload);
       terminalPanel.markActivity(payload.terminalId);
+    } else if (payload.type === "terminal_journal_resync") {
+      // The host dropped a frame for this owner (transport lag) or the viewer
+      // fell behind the delivery window: re-list once per burst. The notice
+      // carries no terminal identity, so the list is this workspace's own.
+      terminalClient.handleResync(payload);
     } else if (payload.type === "terminal_exited" || payload.type === "terminal_failed") {
       terminalClient.removeTab(payload.terminalId, payload.generation);
       terminalClient.command({ type: "terminal_list" });

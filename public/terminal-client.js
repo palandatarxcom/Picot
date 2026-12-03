@@ -10,6 +10,16 @@ import { encodeBase64 } from "./terminal-tab.js";
  */
 const TRACKED_COMMAND_TYPES = new Set(["terminal_create", "terminal_restart"]);
 
+/** Periodic checkpoint cadence while parsed output keeps arriving. */
+const CHECKPOINT_INTERVAL_MS = 1000;
+
+/** A wire epoch is a number; `null`/`undefined` mean "not reported yet". */
+function toEpoch(value) {
+  if (value === null || value === undefined) return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
 /**
  * TerminalClient owns the broker protocol surface for one owner/workspace:
  * request correlation, the workspace-generation compare token, and the
@@ -27,6 +37,12 @@ export class TerminalClient {
     this.createTab = createTab;
     /** Per-tab recovery presentation callback: (terminalId, state, message). */
     this.onRecoveryState = onRecoveryState;
+    /** Periodic checkpoint timer for dirty tabs (parsed live output). */
+    this._checkpointTimer = null;
+    this._checkpointInFlight = false;
+    this._flushPromise = null;
+    /** One list request per burst of transport-lag resync notices. */
+    this._resyncQueued = false;
     /**
      * terminalId -> { tab, generation, lastDeliveredSequence, lastParsedSequence,
      * renderTail, restoreRevision, paused, failed, historyGap }
@@ -158,6 +174,7 @@ export class TerminalClient {
 
   /** Drop every tab and destroy its adapter (e.g. before a full rebuild). */
   reset() {
+    this._clearCheckpointTimer();
     for (const entry of this.tabs.values()) {
       // Supersede any in-flight restore/write so a late parser callback cannot
       // advance counters or send an ACK for a projection that no longer exists.
@@ -321,6 +338,7 @@ export class TerminalClient {
           checkpointWatermark: desc.checkpointWatermark,
           checkpointCols: desc.checkpointCols ?? null,
           checkpointRows: desc.checkpointRows ?? null,
+          deliveryEpoch: desc.deliveryEpoch ?? null,
           historyGap: desc.historyGap,
           journal: desc.journal ? [desc.journal] : [],
         }),
@@ -341,6 +359,7 @@ export class TerminalClient {
     checkpointWatermark = 0,
     checkpointCols = null,
     checkpointRows = null,
+    deliveryEpoch = null,
     historyGap = false,
     journal = [],
   }) {
@@ -361,11 +380,23 @@ export class TerminalClient {
         failed: false,
         historyGap: false,
         replayTarget: 0,
+        deliveryEpoch: toEpoch(deliveryEpoch),
+        dirty: false,
+        checkpointInFlight: false,
         inputReady: false,
         recoveryState: undefined,
         recoveryMessage: "",
       };
       this.tabs.set(terminalId, entry);
+      // The first fit (after the font loads) is what makes geometry measurable.
+      // Re-check readiness when it lands instead of awaiting it inside the
+      // replay: a hidden tab stays unready until it is activated and refitted.
+      void entry.tab.ready?.then(
+        () => {
+          if (this.tabs.get(terminalId) === entry) this._refreshRecoveryState(entry);
+        },
+        () => undefined,
+      );
     }
     const hasCheckpoint = checkpoint !== null && checkpoint !== undefined;
     // A snapshot with screen state cannot be replayed faithfully without the
@@ -383,6 +414,10 @@ export class TerminalClient {
     // starts wherever the host says it starts.
     const base = hasCheckpoint ? Number(checkpointWatermark) || 0 : 0;
     const batches = (journal || []).filter(Boolean);
+    // A fresh list starts a new delivery epoch: output from the previous one
+    // belongs to a page state that no longer exists.
+    const listedEpoch = toEpoch(deliveryEpoch);
+    if (listedEpoch !== null) entry.deliveryEpoch = listedEpoch;
     entry.restoreRevision += 1;
     const revision = entry.restoreRevision;
     entry.paused = false;
@@ -443,10 +478,26 @@ export class TerminalClient {
    * the write itself only advances the parsed counter and the ACK after the
    * parser confirms it. Asynchronous failures are observed here.
    */
-  applyOutput({ terminalId, generation, firstSequence, lastSequence, dataBase64 } = {}) {
+  applyOutput({
+    terminalId,
+    generation,
+    firstSequence,
+    lastSequence,
+    dataBase64,
+    deliveryEpoch,
+  } = {}) {
     const entry = this.tabs.get(terminalId);
     if (!entry || entry.generation !== Number(generation)) return;
     if (entry.paused || entry.failed) return;
+    const eventEpoch = toEpoch(deliveryEpoch);
+    if (eventEpoch !== null) {
+      if (entry.deliveryEpoch !== null && eventEpoch !== entry.deliveryEpoch) {
+        // A superseded delivery epoch (an older list or page): ignore it rather
+        // than interleaving bytes from two projections.
+        return;
+      }
+      entry.deliveryEpoch = eventEpoch;
+    }
     const first = Number(firstSequence);
     const last = Number(lastSequence);
     if (!Number.isFinite(first) || !Number.isFinite(last) || last < first) return;
@@ -467,6 +518,9 @@ export class TerminalClient {
       entry.lastParsedSequence = last;
       this._sendAck(entry, last);
       this._refreshRecoveryState(entry);
+      // Parsed live output is what a checkpoint would reclaim from the journal.
+      entry.dirty = true;
+      this._schedulePeriodicCheckpoint();
     }).catch((error) => {
       if (this.tabs.get(terminalId) !== entry || revision !== entry.restoreRevision) return;
       this._failEntry(entry, error);
@@ -498,6 +552,10 @@ export class TerminalClient {
    * transition: the PTYs and the recovery journal stay intact.
    */
   async checkpointAll(scrollback = 2000) {
+    // An explicit transition owns the final capture: no overlapping request and
+    // no regressing watermark from a periodic pass still in flight.
+    this._clearCheckpointTimer();
+    while (this._flushPromise) await this._flushPromise;
     const results = await Promise.all(
       [...this.tabs.entries()].map(async ([terminalId, entry]) => {
         const tuple = await this.captureCheckpoint(terminalId, scrollback);
@@ -518,6 +576,7 @@ export class TerminalClient {
     if (results.some((result) => result === null)) {
       throw new Error("terminal checkpoint timed out");
     }
+    for (const entry of this.tabs.values()) entry.dirty = false;
   }
 
   /** Remove a tab from local state (closed/exited). */
@@ -527,18 +586,103 @@ export class TerminalClient {
       return false;
     }
     entry.restoreRevision += 1;
+    entry.dirty = false;
     entry.tab.destroy?.();
     this.tabs.delete(terminalId);
     return true;
   }
 
   _sendAck(entry, sequence) {
+    // The host validates the delivery epoch with the sequence: without one the
+    // acknowledgement could release credit for the wrong projection.
+    if (entry.deliveryEpoch === null) return;
     this.sendRecoveryCommand({
       type: "terminal_ack",
       terminalId: entry.terminalId,
       generation: entry.generation,
       sequence,
+      deliveryEpoch: entry.deliveryEpoch,
     });
+  }
+
+  /**
+   * A transport-lag resync notice from the host: re-list once per burst. The
+   * notice carries no terminal identity, so the list is this owner's own.
+   */
+  handleResync() {
+    if (this._resyncQueued) return;
+    this._resyncQueued = true;
+    void Promise.resolve().then(() => {
+      this._resyncQueued = false;
+      this.sendRecoveryCommand({ type: "terminal_list" });
+    });
+  }
+
+  _schedulePeriodicCheckpoint() {
+    if (this._checkpointTimer || this._checkpointInFlight || this.frozen) return;
+    this._checkpointTimer = setTimeout(() => {
+      this._checkpointTimer = null;
+      void this.flushCheckpoints();
+    }, CHECKPOINT_INTERVAL_MS);
+  }
+
+  _clearCheckpointTimer() {
+    if (this._checkpointTimer) {
+      clearTimeout(this._checkpointTimer);
+      this._checkpointTimer = null;
+    }
+  }
+
+  /**
+   * Reclaim journal bytes for tabs with parsed live output. A fixed interval, so
+   * continuous output cannot postpone the capture forever; one in-flight
+   * checkpoint per tab, and a failed acceptance leaves the tab dirty for the next
+   * pass instead of a tight failure loop.
+   */
+  flushCheckpoints(scrollback = 2000) {
+    const run = (async () => {
+      const dirty = [...this.tabs.entries()].filter(
+        ([, entry]) => entry.dirty && !entry.failed && !entry.checkpointInFlight,
+      );
+      if (!dirty.length) return;
+      this._checkpointInFlight = true;
+      try {
+        for (const [terminalId, entry] of dirty) {
+          entry.checkpointInFlight = true;
+          try {
+            const tuple = await this.captureCheckpoint(terminalId, scrollback);
+            const response = await this.sendAndAwait(
+              {
+                type: "terminal_checkpoint",
+                terminalId,
+                generation: entry.generation,
+                watermark: tuple.watermark,
+                snapshotBase64: tuple.snapshotBase64,
+                cols: tuple.cols,
+                rows: tuple.rows,
+              },
+              (msg) => msg.type === "terminal_checkpoint_acked" && msg.terminalId === terminalId,
+            );
+            if (response !== null) entry.dirty = false;
+          } catch {
+            // Keep the tab dirty: the journal still covers these bytes.
+          } finally {
+            entry.checkpointInFlight = false;
+          }
+        }
+      } finally {
+        this._checkpointInFlight = false;
+      }
+      if ([...this.tabs.values()].some((entry) => entry.dirty)) {
+        this._schedulePeriodicCheckpoint();
+      }
+    })();
+    this._flushPromise = run
+      .catch(() => undefined)
+      .then(() => {
+        this._flushPromise = null;
+      });
+    return run;
   }
 
   /** Stop a tab after a renderer failure instead of certifying partial bytes. */

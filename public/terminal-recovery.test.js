@@ -78,6 +78,7 @@ describe("recovery keeps parsed output exactly once", () => {
       generation: 1,
       checkpoint: null,
       checkpointWatermark: 0,
+      deliveryEpoch: 1,
       historyGap: false,
       journal: [{ firstSequence: 1, lastSequence: 1, dataBase64: btoa("one") }],
     });
@@ -95,6 +96,7 @@ describe("recovery keeps parsed output exactly once", () => {
       firstSequence: 2,
       lastSequence: 2,
       dataBase64: btoa("two"),
+      deliveryEpoch: 1,
     });
     first.client.reset();
     expect(ackedSequences(first.send)).toEqual([1]);
@@ -110,6 +112,7 @@ describe("recovery keeps parsed output exactly once", () => {
           checkpointWatermark: checkpoint.watermark,
           checkpointCols: checkpoint.cols,
           checkpointRows: checkpoint.rows,
+          deliveryEpoch: 1,
           historyGap: false,
           journal: { firstSequence: 2, lastSequence: 2, dataBase64: btoa("two") },
         },
@@ -129,6 +132,7 @@ describe("recovery keeps parsed output exactly once", () => {
       generation: 1,
       checkpoint: null,
       checkpointWatermark: 0,
+      deliveryEpoch: 1,
       historyGap: false,
       journal: [{ firstSequence: 1, lastSequence: 1, dataBase64: btoa("one") }],
     });
@@ -139,6 +143,7 @@ describe("recovery keeps parsed output exactly once", () => {
       firstSequence: 2,
       lastSequence: 2,
       dataBase64: btoa("two"),
+      deliveryEpoch: 1,
     });
     const checkpoint = await capture;
     expect(checkpoint.watermark).toBe(1);
@@ -165,6 +170,7 @@ describe("checkpoint geometry", () => {
           checkpointWatermark: 0,
           checkpointCols: geometry.cols,
           checkpointRows: geometry.rows,
+          deliveryEpoch: 1,
           historyGap: false,
           journal: null,
         },
@@ -198,6 +204,7 @@ describe("checkpoint geometry", () => {
       firstSequence: 1,
       lastSequence: 1,
       dataBase64: btoa("Z"),
+      deliveryEpoch: 1,
     });
     await page.client.tabs.get("t1").renderTail;
     await write(oracle, "Z");

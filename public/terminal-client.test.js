@@ -62,6 +62,7 @@ function snapshot({
     checkpointWatermark: watermark,
     checkpointCols: 21,
     checkpointRows: 7,
+    deliveryEpoch: 1,
     journal,
   };
 }
@@ -77,6 +78,7 @@ function outputBatch(seq, data, { terminalId = "t1", generation = 1 } = {}) {
     firstSequence: seq,
     lastSequence: seq,
     dataBase64: data,
+    deliveryEpoch: 1,
   };
 }
 
@@ -207,6 +209,7 @@ describe("TerminalClient replay", () => {
       generation: 1,
       checkpoint: null,
       checkpointWatermark: 0,
+      deliveryEpoch: 1,
       historyGap: true,
       journal: [batch(4, "tail")],
     });
@@ -271,6 +274,7 @@ describe("TerminalClient replay", () => {
           checkpointWatermark: 1,
           checkpointCols: 80,
           checkpointRows: 24,
+          deliveryEpoch: 1,
           historyGap: false,
         },
       ],
@@ -347,6 +351,7 @@ describe("TerminalClient replay", () => {
           checkpointWatermark: 7,
           checkpointCols: 80,
           checkpointRows: 24,
+          deliveryEpoch: 1,
           historyGap: false,
           journal: null,
         },
@@ -381,6 +386,7 @@ describe("TerminalClient replay", () => {
           checkpointWatermark: 0,
           checkpointCols: 80,
           checkpointRows: 24,
+          deliveryEpoch: 1,
           historyGap: false,
         },
       ],
@@ -543,6 +549,7 @@ describe("TerminalClient replay", () => {
           checkpointWatermark: 5,
           checkpointCols: 80,
           checkpointRows: 24,
+          deliveryEpoch: 1,
           historyGap: false,
         },
       ],
@@ -570,6 +577,7 @@ describe("TerminalClient replay", () => {
       generation: 1,
       checkpoint: null,
       checkpointWatermark: 0,
+      deliveryEpoch: 1,
       historyGap: true,
       journal: [batch(4, "tail")],
     });
@@ -608,6 +616,7 @@ describe("TerminalClient replay", () => {
           checkpointWatermark: 2,
           checkpointCols: 80,
           checkpointRows: 24,
+          deliveryEpoch: 1,
           historyGap: false,
           journal: { firstSequence: 3, lastSequence: 3, dataBase64: "three" },
         },
@@ -781,6 +790,251 @@ describe("Recovery readiness", () => {
       { terminalId: "a", state: "ready" },
       { terminalId: "b", state: "loading" },
     ]);
+  });
+});
+
+describe("Delivery epoch, resync and periodic checkpoints", () => {
+  function hosted({ geometryReady = true, checkpoint = "" } = {}) {
+    const sent = [];
+    const states = [];
+    const tab = fakeTab();
+    tab.geometryReady = geometryReady;
+    tab.setInputEnabled = () => {};
+    const client = new TerminalClient({
+      send: (envelope) => sent.push(envelope),
+      createTab: () => tab,
+      onRecoveryState: (terminalId, state) => states.push({ terminalId, state }),
+    });
+    client.setWorkspaceGeneration(0);
+    const listed = (overrides = {}) =>
+      client.applyListed({
+        tabs: [
+          {
+            terminalId: "t1",
+            generation: 1,
+            checkpoint,
+            checkpointWatermark: 0,
+            checkpointCols: 21,
+            checkpointRows: 7,
+            historyGap: false,
+            journal: null,
+            deliveryEpoch: 3,
+            replayThroughSequence: 0,
+            ...overrides,
+          },
+        ],
+      });
+    const payloads = (type) =>
+      sent.map((envelope) => envelope.payload).filter((payload) => payload?.type === type);
+    return { client, tab, sent, states, listed, payloads };
+  }
+
+  test("output from a superseded delivery epoch is ignored", async () => {
+    const h = hosted();
+    await h.listed();
+    h.client.applyOutput({
+      terminalId: "t1",
+      generation: 1,
+      firstSequence: 1,
+      lastSequence: 1,
+      dataBase64: "one",
+      deliveryEpoch: 2,
+    });
+    await flush();
+    expect(h.tab.calls).toEqual(["write:snapshot"]);
+    expect(h.client.tabs.get("t1").lastDeliveredSequence).toBe(0);
+
+    // The current epoch is accepted and acknowledged with that epoch.
+    h.client.applyOutput({
+      terminalId: "t1",
+      generation: 1,
+      firstSequence: 1,
+      lastSequence: 1,
+      dataBase64: "one",
+      deliveryEpoch: 3,
+    });
+    await flush();
+    expect(h.tab.calls).toEqual(["write:snapshot", "write:one"]);
+    expect(h.payloads("terminal_ack")).toEqual([
+      { type: "terminal_ack", terminalId: "t1", generation: 1, sequence: 1, deliveryEpoch: 3 },
+    ]);
+  });
+
+  test("repeated resync notices coalesce into one list", async () => {
+    const h = hosted();
+    await h.listed();
+    h.sent.length = 0;
+    h.client.handleResync({});
+    h.client.handleResync({});
+    h.client.handleResync({ terminalId: "t1", deliveryEpoch: 3 });
+    await flush();
+    expect(h.payloads("terminal_list")).toHaveLength(1);
+    // A later burst is a new resync, not swallowed by the previous one.
+    h.client.handleResync({});
+    await flush();
+    expect(h.payloads("terminal_list")).toHaveLength(2);
+  });
+
+  test("an empty journal whose replay target equals the checkpoint watermark is ready", async () => {
+    const h = hosted({ checkpoint: "snap" });
+    await h.listed({ checkpointWatermark: 5, replayThroughSequence: 5 });
+    expect(h.client.tabs.get("t1").lastParsedSequence).toBe(5);
+    expect(h.states.at(-1).state).toBe("ready");
+    expect(h.payloads("terminal_list")).toEqual([]);
+  });
+
+  test("ACK keeps flowing while attaching, but user input never does", async () => {
+    const h = hosted();
+    // Attaching drops the previous projection; the attempt's own list rebuilds it.
+    h.client.beginAttach();
+    h.client.setWorkspaceGeneration(0);
+    await h.listed();
+    h.client.applyOutput({
+      terminalId: "t1",
+      generation: 1,
+      firstSequence: 1,
+      lastSequence: 1,
+      dataBase64: "one",
+      deliveryEpoch: 3,
+    });
+    await flush();
+    expect(h.payloads("terminal_ack")).toHaveLength(1);
+    expect(
+      h.client.command({ type: "terminal_input", terminalId: "t1", generation: 1, dataBase64: "" }),
+    ).toBeNull();
+    expect(h.payloads("terminal_input")).toEqual([]);
+  });
+
+  test("continuous output still yields periodic captures instead of starving the timer", async () => {
+    vi.useFakeTimers();
+    const send = vi.fn();
+    const tab = fakeTab();
+    tab.geometryReady = true;
+    tab.setInputEnabled = () => {};
+    const client = new TerminalClient({ send, createTab: () => tab });
+    client.setWorkspaceGeneration(0);
+    await client.applyListed({
+      tabs: [
+        {
+          terminalId: "t1",
+          generation: 1,
+          checkpoint: "",
+          checkpointWatermark: 0,
+          checkpointCols: 21,
+          checkpointRows: 7,
+          historyGap: false,
+          journal: null,
+          deliveryEpoch: 1,
+          replayThroughSequence: 0,
+        },
+      ],
+    });
+    send.mockClear();
+    // 60 s of output at 100 ms intervals, answered immediately by the host.
+    for (let sequence = 1; sequence <= 600; sequence += 1) {
+      client.applyOutput({
+        terminalId: "t1",
+        generation: 1,
+        firstSequence: sequence,
+        lastSequence: sequence,
+        dataBase64: btoa("x"),
+        deliveryEpoch: 1,
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      for (const envelope of [...send.mock.calls]) {
+        if (envelope[0]?.payload?.type === "terminal_checkpoint") {
+          client.resolveResponse({
+            type: "terminal_checkpoint_acked",
+            terminalId: "t1",
+            requestId: envelope[0].requestId,
+          });
+        }
+      }
+    }
+    const checkpoints = send.mock.calls.filter(
+      (call) => call[0]?.payload?.type === "terminal_checkpoint",
+    );
+    // One capture per second of dirty output, far more than one per 60 s.
+    expect(checkpoints.length).toBeGreaterThanOrEqual(20);
+    expect(checkpoints[0][0].payload.watermark).toBeGreaterThanOrEqual(0);
+    vi.useRealTimers();
+  });
+
+  test("a failed checkpoint keeps the tab dirty while an accepted one clears it", async () => {
+    vi.useFakeTimers();
+    const send = vi.fn();
+    const tab = fakeTab();
+    tab.geometryReady = true;
+    tab.setInputEnabled = () => {};
+    const client = new TerminalClient({ send, createTab: () => tab });
+    client.setWorkspaceGeneration(0);
+    await client.applyListed({
+      tabs: [
+        {
+          terminalId: "t1",
+          generation: 1,
+          checkpoint: "",
+          checkpointWatermark: 0,
+          checkpointCols: 21,
+          checkpointRows: 7,
+          historyGap: false,
+          journal: null,
+          deliveryEpoch: 1,
+          replayThroughSequence: 0,
+        },
+      ],
+    });
+    client.applyOutput({
+      terminalId: "t1",
+      generation: 1,
+      firstSequence: 1,
+      lastSequence: 1,
+      dataBase64: btoa("x"),
+      deliveryEpoch: 1,
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    const entry = client.tabs.get("t1");
+    expect(entry.dirty).toBe(true);
+    // The timed-out checkpoint leaves the journal recoverable: still dirty.
+    const firstRequest = send.mock.calls.find(
+      (call) => call[0]?.payload?.type === "terminal_checkpoint",
+    );
+    expect(firstRequest).toBeDefined();
+
+    // The unanswered request occupies its tab until the host bound expires...
+    await vi.advanceTimersByTimeAsync(6000);
+    // ...and the still-dirty tab is captured again on the next interval.
+    await vi.advanceTimersByTimeAsync(1000);
+    const retry = send.mock.calls.filter(
+      (call) => call[0]?.payload?.type === "terminal_checkpoint",
+    );
+    expect(retry.length).toBeGreaterThanOrEqual(2);
+    client.resolveResponse({
+      type: "terminal_checkpoint_acked",
+      terminalId: "t1",
+      requestId: retry.at(-1)[0].requestId,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(entry.dirty).toBe(false);
+    vi.useRealTimers();
+  });
+
+  test("an acknowledgement never asks the host to discard recovery history", async () => {
+    const h = hosted();
+    await h.listed();
+    h.client.applyOutput({
+      terminalId: "t1",
+      generation: 1,
+      firstSequence: 1,
+      lastSequence: 1,
+      dataBase64: "one",
+      deliveryEpoch: 3,
+    });
+    await flush();
+    // The only frames a parsed ACK produces are the ACK itself (which releases
+    // transport credit); trimming retained bytes needs an accepted checkpoint.
+    expect(h.payloads("terminal_ack")).toHaveLength(1);
+    expect(h.payloads("terminal_checkpoint")).toEqual([]);
   });
 });
 

@@ -117,6 +117,7 @@ pub struct TerminalOutputStore {
     /// Retained replay baseline exempt from the new-live-backlog trigger.
     delivery_baseline_bytes: usize,
     resync_required: bool,
+    resync_announced: bool,
 }
 
 impl TerminalOutputStore {
@@ -138,6 +139,7 @@ impl TerminalOutputStore {
             delivery_receipts: VecDeque::new(),
             delivery_baseline_bytes: 0,
             resync_required: false,
+            resync_announced: false,
         }
     }
 
@@ -218,7 +220,18 @@ impl TerminalOutputStore {
         self.delivery_receipts.clear();
         self.delivery_baseline_bytes = self.pending_delivery_bytes();
         self.resync_required = false;
+        self.resync_announced = false;
         self.delivery_epoch
+    }
+
+    /// One resync notification per resync condition, so a stuck viewer produces
+    /// exactly one event until the next `begin_delivery`.
+    pub fn take_resync_notification(&mut self) -> bool {
+        if !self.delivery_active || !self.resync_required || self.resync_announced {
+            return false;
+        }
+        self.resync_announced = true;
+        true
     }
 
     /// Hand out the next merged run of retained bytes within the caller's window.
@@ -604,6 +617,24 @@ mod tests {
         assert_eq!(output.checkpoint_geometry(), Some(geometry));
         assert_eq!(output.checkpoint_watermark(), 1);
         assert_eq!(output.retained_journal_bytes(), retained);
+    }
+
+    #[test]
+    fn resync_is_announced_once_per_delivery_epoch() {
+        let mut output = TerminalOutputStore::new(TerminalLimits::default());
+        output.append(b"first");
+        output.begin_delivery();
+        for _ in 0..100 {
+            output.append(&vec![b'z'; 8192]);
+        }
+        assert!(output.take_resync_notification());
+        assert!(!output.take_resync_notification());
+        // A new epoch clears the announcement so the next overflow is reported.
+        output.begin_delivery();
+        for _ in 0..100 {
+            output.append(&vec![b'w'; 8192]);
+        }
+        assert!(output.take_resync_notification());
     }
 
     #[test]
