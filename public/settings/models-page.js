@@ -233,7 +233,7 @@ export function setupModelsPage({
       card.appendChild(title);
       const loginBtn = document.createElement("button");
       loginBtn.type = "button";
-      loginBtn.className = "ui-button ui-button--primary oauth-login-cta";
+      loginBtn.className = "ui-button ui-button--secondary ui-button--sm oauth-login-cta";
       loginBtn.textContent = t("settings.models.oauth.signInWithChatGPT");
       loginBtn.addEventListener("click", () => startOAuthLogin());
       card.appendChild(loginBtn);

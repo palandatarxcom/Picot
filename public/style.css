@@ -3320,11 +3320,13 @@ html.macos-overlay .settings-drag-region {
 .quota-refresh-btn,
 .quota-reset-btn {
   padding: var(--space-1) var(--space-2);
+  min-height: var(--control-height-sm);
   border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
   background: var(--bg-glass);
   color: var(--text-primary);
   font: inherit;
+  font-size: var(--font-size-sm);
   cursor: pointer;
   transition: background var(--duration) var(--ease);
 }
@@ -3727,6 +3729,12 @@ html.macos-overlay .settings-drag-region {
   border-color: var(--accent);
 }
 
+.pkg-browse-pill.active:hover:not(:disabled) {
+  color: var(--accent-text);
+  background-color: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: var(--accent);
+}
+
 .pkg-browse-sort {
   padding: var(--space-1-5) var(--space-2);
   font-size: var(--font-size-sm);
@@ -3851,6 +3859,12 @@ html.macos-overlay .settings-drag-region {
 .pkg-browse-page-btn.is-active {
   background: var(--accent);
   border-color: var(--accent);
+  color: var(--accent-fg, #fff);
+}
+
+.pkg-browse-page-btn.is-active:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--accent) 90%, var(--bg-solid));
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--text-primary));
   color: var(--accent-fg, #fff);
 }
 
@@ -4004,13 +4018,16 @@ html.macos-overlay .settings-drag-region {
     border-color var(--duration) var(--ease);
 }
 
-.api-key-row-actions button:hover {
-  border-color: var(--accent, #4caf50);
+.api-key-row-actions button.danger {
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+  border-color: color-mix(in srgb, var(--error) 40%, transparent);
+  color: var(--error);
 }
 
-.api-key-row-actions button.danger:hover {
-  border-color: #e53935;
-  color: #e53935;
+.api-key-row-actions button.danger:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--error) 20%, transparent);
+  border-color: var(--error);
+  color: var(--error);
 }
 
 .api-model-list {
@@ -4364,6 +4381,46 @@ html.macos-overlay .settings-drag-region {
 .settings-value-btn:hover {
   background: var(--bg-glass-hover);
   border-color: var(--border-hover);
+}
+
+/* ── Unified Settings button contract (secondary tier) ────────────────
+   One visual definition for every neutral action button, applied via a
+   grouped selector instead of per-page copies. Structure (padding,
+   radius, size, layout) stays in each component rule; this block owns
+   background, border, text color and the hover contract: border
+   highlight + glass deepen. Variants are excluded and own their tiers. */
+.settings-panel .settings-value-btn:not(.is-danger):not(.is-primary),
+.settings-panel .btn-primary:not(.ui-button),
+.api-key-row-actions button:not(.danger),
+.api-model-check-visible,
+.config-editor-cancel,
+.quota-refresh-btn,
+.quota-reset-btn,
+.mcp-legacy-migrate,
+.skills-rescan,
+.pkg-browse-link,
+.pkg-browse-pill,
+.pkg-browse-page-btn {
+  background: var(--bg-glass);
+  border-color: var(--border);
+  color: var(--text-primary);
+}
+
+.settings-panel .settings-value-btn:not(.is-danger):not(.is-primary):hover:not(:disabled),
+.settings-panel .btn-primary:not(.ui-button):hover:not(:disabled),
+.api-key-row-actions button:not(.danger):hover:not(:disabled),
+.api-model-check-visible:hover:not(:disabled),
+.config-editor-cancel:hover:not(:disabled),
+.quota-refresh-btn:hover:not(:disabled),
+.quota-reset-btn:hover:not(:disabled),
+.mcp-legacy-migrate:hover:not(:disabled),
+.skills-rescan:hover:not(:disabled),
+.pkg-browse-link:hover:not(:disabled),
+.pkg-browse-pill:not(.active):hover:not(:disabled),
+.pkg-browse-page-btn:not(.is-active):hover:not(:disabled) {
+  background-color: var(--bg-glass-hover);
+  border-color: var(--border-bright);
+  color: var(--text-primary);
 }
 
 /* Thinking effort: compact Faster↔Smarter segmented slider */
@@ -7367,26 +7424,27 @@ body.hide-thinking .thinking-block {
 }
 
 /* Primary button — dialog action buttons get their own secondary/primary
-   dialect below (unified with sidebar-confirm and file-preview dialogs). */
-.btn-primary {
-  padding: var(--space-2) var(--space-5);
-  background: var(--accent);
-  color: white;
-  border: none;
+   dialect below (unified with sidebar-confirm and file-preview dialogs).
+   md tier (button-spec §2): 14px / 32px control height / 0 12px padding. */
+/* Page-level .btn-primary inside the Settings overlay is secondary (glass,
+   compact) — geometry only, since the unified secondary block owns colour and
+   hover. The config-editor dialog instance also carries .ui-button and keeps
+   the solid md contract from the design-system primitives. */
+.settings-panel .btn-primary:not(.ui-button) {
+  padding: var(--space-1) var(--space-2);
+  min-height: var(--control-height-sm);
+  border: 1px solid var(--border);
   border-radius: var(--radius-md);
+  font-size: var(--font-size-sm);
   cursor: pointer;
   transition:
     background var(--duration) var(--ease),
-    box-shadow var(--duration) var(--ease),
+    border-color var(--duration) var(--ease),
     color var(--duration) var(--ease);
-  font-size: var(--font-size-md);
 }
 
-.btn-primary:hover:not(:disabled) {
-  filter: brightness(1.1);
-}
 .btn-primary:disabled {
-  opacity: 0.35;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -7676,21 +7734,25 @@ details.sg-section > summary {
 
 .dialog-actions .dialog-cancel:hover:not(:disabled),
 .dialog-actions .dialog-no:hover:not(:disabled) {
-  background: var(--bg-glass-hover);
+  background-color: var(--bg-glass-hover);
+  border-color: var(--border-bright);
+  color: var(--text-primary);
 }
 
 .dialog-actions .dialog-yes,
 .dialog-actions .dialog-submit,
 .dialog-actions .dialog-save {
-  border: none;
+  border: 1px solid var(--accent);
   background: var(--accent);
-  color: #fff;
+  color: var(--bg-solid);
 }
 
 .dialog-actions .dialog-yes:hover:not(:disabled),
 .dialog-actions .dialog-submit:hover:not(:disabled),
 .dialog-actions .dialog-save:hover:not(:disabled) {
-  filter: brightness(1.1);
+  background-color: color-mix(in srgb, var(--accent) 90%, var(--bg-solid));
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--text-primary));
+  color: var(--bg-solid);
 }
 
 .dialog-actions button:disabled {
@@ -11763,28 +11825,68 @@ html.macos-overlay .file-preview-tabs-bar {
 /* Community browse action buttons: install is the affirmative action (solid
    accent), uninstall is the danger ghost — the same vocabulary the Installed
    tab's Remove button uses. Fill weight and hue both carry the difference, so
-   the two states stay distinguishable without color. */
-.settings-value-btn.is-primary {
-  background: var(--accent);
-  border-color: transparent;
-  color: white;
+   the two states stay distinguishable without color. Sizing follows the
+   Primary md tier (button-spec §2); min-width:48px stays from the base. */
+/* Inside the Settings overlay, .is-primary is a legacy marker only: page-level
+   saves render as secondary (glass, compact) per product call. Outside it
+   (restart-confirm and host-trust dialogs) the marker still paints solid, so
+   the decision stays scoped to the surface it was made for. */
+.settings-panel .settings-value-btn.is-primary {
+  background: var(--bg-glass);
+  border-color: var(--border);
+  color: var(--text-primary);
+  padding: var(--space-1) var(--space-2);
+  min-height: var(--control-height-sm);
+  font-size: var(--font-size-sm);
 }
 
-.settings-value-btn.is-primary:hover:not(:disabled) {
-  filter: brightness(1.1);
+.settings-panel .settings-value-btn.is-primary:hover:not(:disabled) {
+  background-color: var(--bg-glass-hover);
+  border-color: var(--border-bright);
+  color: var(--text-primary);
 }
 
 .settings-value-btn.is-primary:disabled {
-  opacity: 0.4;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
+/* The config-editor dialog lives inside the Settings overlay but is a dialog:
+   its primary keeps the solid accent. */
+.settings-panel .btn-primary.ui-button {
+  padding: 0 var(--space-3);
+  min-height: var(--control-height-md);
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  color: var(--bg-solid);
+  font-size: var(--font-size-md);
+}
+
 .settings-value-btn.is-danger {
-  color: #ef4444;
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+  border-color: color-mix(in srgb, var(--error) 40%, transparent);
+  color: var(--error);
 }
 
 .settings-value-btn.is-danger:hover:not(:disabled) {
-  border-color: #ef4444;
+  background-color: color-mix(in srgb, var(--error) 20%, transparent);
+  border-color: var(--error);
+  color: var(--error);
+}
+
+/* "Stop anyway" is the irreversible-action confirm: solid danger, not
+   primary. The ID keeps the decision local to this button; the element
+   still carries its settings-value-btn classes for layout. */
+#btn-daemon-stop-confirm {
+  background: var(--error);
+  border-color: var(--error);
+  color: var(--bg-solid);
+}
+
+#btn-daemon-stop-confirm:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--error) 90%, var(--bg-solid));
+  border-color: color-mix(in srgb, var(--error) 55%, var(--bg-solid));
+  color: var(--bg-solid);
 }
 
 /* Disabled manager buttons must look disabled: the shared settings-value-btn base
@@ -12059,7 +12161,7 @@ html.macos-overlay .file-preview-tabs-bar {
   display: flex;
   gap: var(--space-2);
   padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--warn, #e8b85d);
+  border: 1px solid var(--warning);
   border-radius: var(--radius-md);
   background: var(--accent-subtle);
   color: var(--text-primary);
@@ -12074,17 +12176,6 @@ html.macos-overlay .file-preview-tabs-bar {
   margin-block: var(--space-2);
   color: var(--text-secondary);
   font-size: var(--font-size-sm);
-}
-/* The package card's tri-state control is a tag-shaped button: same pill as
-   the discovered tab's group status, no button chrome. */
-button.skills-group-status {
-  background: transparent;
-  font: inherit;
-  cursor: pointer;
-}
-button.skills-group-status:disabled {
-  cursor: default;
-  opacity: 0.6;
 }
 .skills-scope-meta code,
 .skills-custom-rule {
@@ -12174,19 +12265,20 @@ button.skills-group-status:disabled {
   font-size: var(--font-size-sm);
   white-space: nowrap;
 }
+/* Every state reads as the same information badge: the pill reports status,
+   it is not a control, so no state gets an accent-coloured frame. */
 .skills-group-status.all-on {
-  color: var(--accent-text);
-  border-color: var(--accent);
+  color: var(--text-secondary);
 }
 .skills-group-status.all-off {
   color: var(--text-dim);
 }
 .skills-group-status.mixed {
-  color: var(--warn, #e8b85d);
+  color: var(--warning);
 }
 .skills-ambiguous-note {
   grid-column: 1 / -1;
-  color: var(--warn, #e8b85d);
+  color: var(--warning);
   font-size: var(--font-size-sm);
 }
 .skills-group-listing {
@@ -12237,6 +12329,13 @@ button.skills-group-status:disabled {
   white-space: nowrap;
 }
 /* design-token-ignore: toggle track geometry mirrors the provider-card visibility switch */
+/* The global `input:focus-visible { outline: none }` assumes every input has a
+   component-level focus style; the switch needs one to be keyboard-visible. */
+.skills-switch:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .skills-switch {
   appearance: none;
   position: relative;
@@ -12443,8 +12542,9 @@ button.skills-group-status:disabled {
 }
 
 /* Skills page: package "Enable all" affordance and shared candidate-path
-   line. The enable-all group spans the group header's trailing columns so it
-   lines up with the Discovered tab's right-aligned switch. */
+   line. The trailing header slot holds the same read-only status pill as the
+   Discovered tab plus an sm secondary action button, spanning the group
+   header's last columns so it lines up with the Discovered tab's layout. */
 .skills-group-enable-all {
   grid-column: 3 / -1;
   display: flex;

@@ -50,6 +50,7 @@
 .ui-button--sm,
 .ui-icon-button--sm {
   min-height: var(--control-height-sm);
+  font-size: var(--font-size-sm);
 }
 
 .ui-icon-button--sm {
@@ -93,6 +94,18 @@
   color: var(--error);
 }
 
+/* Irreversible confirm actions only (dialog-level). Inline danger stays on
+   the tinted variant above. Foreground follows --text-primary because no
+   theme currently ships an on-error token; do not hardcode white here. */
+.ui-button--danger-solid,
+.ui-icon-button--danger-solid {
+  background: var(--error);
+  border-color: var(--error);
+  /* The error fill is a light surface in every shipped theme, so its
+     foreground is the dark surface token (white lands at ~2.5:1). */
+  color: var(--bg-solid);
+}
+
 .ui-button:hover:not(:disabled),
 .ui-icon-button:hover:not(:disabled),
 .ui-input:hover:not(:disabled),
@@ -100,6 +113,29 @@
 .ui-select:hover:not(:disabled) {
   border-color: var(--border-hover);
   background-color: var(--bg-glass-hover);
+}
+
+/* Semantic variants keep their identity on hover (the generic glass hover
+   above would otherwise wash out the solid accent and the danger tint). */
+.ui-button--primary:hover:not(:disabled),
+.ui-icon-button--primary:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--accent) 90%, var(--bg-solid));
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--text-primary));
+  color: var(--bg-solid);
+}
+
+.ui-button--danger:hover:not(:disabled),
+.ui-icon-button--danger:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--error) 20%, transparent);
+  border-color: var(--error);
+  color: var(--error);
+}
+
+.ui-button--danger-solid:hover:not(:disabled),
+.ui-icon-button--danger-solid:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--error) 90%, var(--bg-solid));
+  border-color: color-mix(in srgb, var(--error) 55%, var(--bg-solid));
+  color: var(--bg-solid);
 }
 
 .ui-button:active:not(:disabled),

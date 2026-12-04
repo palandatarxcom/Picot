@@ -391,7 +391,6 @@
 /* OAuth CTAs keep their accent fill on hover; the generic ui-button hover
    swaps in --bg-glass-hover, which reads as a disabled state on primary
    sign-in actions. */
-.oauth-login-cta:hover:not(:disabled),
 .oauth-login-dialog [data-action="oauth-open-browser"]:hover:not(:disabled) {
   background-color: var(--accent);
   border-color: var(--accent);
@@ -596,29 +595,6 @@
   flex-shrink: 0;
 }
 
-.api-key-row-actions button {
-  padding: var(--space-1) var(--space-2);
-  background: var(--bg-glass-strong, var(--bg-glass));
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  color: var(--text-primary);
-  font-size: var(--font-size-sm);
-  cursor: pointer;
-  transition:
-    background var(--duration) var(--ease),
-    color var(--duration) var(--ease),
-    border-color var(--duration) var(--ease);
-}
-
-.api-key-row-actions button:hover {
-  border-color: var(--accent, #4caf50);
-}
-
-.api-key-row-actions button.danger:hover {
-  border-color: #e53935;
-  color: #e53935;
-}
-
 .api-model-list {
   width: 100%;
   display: flex;
@@ -639,21 +615,6 @@
   opacity: 0;
   pointer-events: none;
   border-top-color: transparent;
-}
-
-.api-model-check-visible {
-  padding: var(--space-1) var(--space-2);
-  background: var(--bg-glass-strong, var(--bg-glass));
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  color: var(--text-primary);
-  font-size: var(--font-size-sm);
-  cursor: pointer;
-}
-
-.api-model-check-visible:disabled {
-  cursor: not-allowed;
-  opacity: 0.5;
 }
 
 .api-model-row {
@@ -1038,31 +999,6 @@
   flex-shrink: 0;
 }
 
-.btn-primary,
-.dialog-actions button {
-  padding: var(--space-2) var(--space-5);
-  background: var(--accent);
-  color: white;
-  border: none;
-  border-radius: var(--radius-md);
-  cursor: pointer;
-  transition:
-    background var(--duration) var(--ease),
-    box-shadow var(--duration) var(--ease),
-    color var(--duration) var(--ease);
-  font-size: var(--font-size-md);
-}
-
-.btn-primary:hover:not(:disabled),
-.dialog-actions button:hover:not(:disabled) {
-  filter: brightness(1.1);
-}
-.btn-primary:disabled,
-.dialog-actions button:disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
-}
-
 @keyframes fadeIn {
   from {
     opacity: 0;
@@ -1104,8 +1040,9 @@
   color: var(--text-primary);
   cursor: pointer;
 }
-.mcp-legacy-migrate:hover {
-  background: var(--bg-glass-hover);
+.mcp-legacy-migrate:hover:not(:disabled) {
+  background-color: var(--bg-glass-hover);
+  border-color: var(--border-bright);
 }
 
 .mcp-group-error {
@@ -1195,29 +1132,43 @@
 }
 
 .mcp-btn {
-  padding: var(--space-1) var(--space-3);
+  padding: var(--space-1) var(--space-2);
+  min-height: var(--control-height-sm);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: transparent;
   color: inherit;
   cursor: pointer;
-  font-size: var(--font-size-md);
+  font-size: var(--font-size-sm);
   align-self: flex-start;
 }
 
-.mcp-btn:hover {
-  background: var(--bg-secondary, rgba(127, 127, 127, 0.12));
+.mcp-btn:hover:not(.mcp-btn-danger):not(:disabled) {
+  background: var(--bg-glass-hover);
+  border-color: var(--border-hover);
 }
 
 .mcp-btn-primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: white;
+  background: var(--bg-glass);
+  border-color: var(--border);
+  color: var(--text-primary);
+}
+
+.mcp-btn-primary:disabled {
+  opacity: var(--disabled-opacity);
+  cursor: not-allowed;
 }
 
 .mcp-btn-danger {
-  color: var(--danger, #c0392b);
-  margin-bottom: var(--space-3);
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+  border-color: color-mix(in srgb, var(--error) 40%, transparent);
+  color: var(--error);
+}
+
+.mcp-btn-danger:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--error) 20%, transparent);
+  border-color: var(--error);
+  color: var(--error);
 }
 
 /* Package extension settings (advisor, fff) — mounted under the package
@@ -1341,12 +1292,18 @@
 
 .pkg-ext-btn-danger {
   padding: var(--space-1) var(--space-3);
-  border: 1px solid var(--border);
+  border: 1px solid color-mix(in srgb, var(--error) 40%, transparent);
   border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--danger, #c0392b);
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+  color: var(--error);
   cursor: pointer;
   font-size: var(--font-size-md);
+}
+
+.pkg-ext-btn-danger:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--error) 20%, transparent);
+  border-color: var(--error);
+  color: var(--error);
 }
 
 .pkg-ext-advanced {

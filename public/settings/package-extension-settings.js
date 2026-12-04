@@ -723,7 +723,7 @@ async function renderPonytailSettings(detailEl, _pkg, transport) {
   }
   const clearBtn = document.createElement("button");
   clearBtn.type = "button";
-  clearBtn.className = "pkg-ext-clear-btn";
+  clearBtn.className = "pkg-ext-clear-btn ui-button ui-button--secondary";
   clearBtn.textContent = t("settings.extensionPonytail.useDefault");
   clearBtn.disabled = shadowed.has("defaultMode");
   clearBtn.addEventListener("click", async () => {
@@ -903,7 +903,7 @@ async function renderGoalSettings(detailEl, _pkg, transport) {
     error.textContent = result.invalid.reason || "invalid config";
     const resetBtn = document.createElement("button");
     resetBtn.type = "button";
-    resetBtn.className = "pkg-ext-clear-btn";
+    resetBtn.className = "pkg-ext-clear-btn ui-button ui-button--secondary";
     resetBtn.textContent = t("settings.extensionGoal.reset");
     let armed = false;
     resetBtn.addEventListener("click", async () => {
@@ -2100,7 +2100,7 @@ async function renderWebAccessSettings(detailEl, _pkg, configGateway) {
     notice.className = "pkg-ext-notice";
     const clearBtn = document.createElement("button");
     clearBtn.type = "button";
-    clearBtn.className = "pkg-ext-clear-btn";
+    clearBtn.className = "pkg-ext-clear-btn ui-button ui-button--secondary";
     clearBtn.textContent = t("settings.extensionWebAccess.clear");
     clearBtn.hidden = !field.configured;
     let armed = false;
