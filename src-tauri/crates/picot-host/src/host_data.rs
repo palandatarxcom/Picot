@@ -2076,7 +2076,12 @@ fn classify_mention_body_for_platform(
         if rest.split('/').any(|part| part == "..") {
             return Err(HostDataError::InvalidMentionQuery);
         }
-        let workspace_str = workspace_root.to_string_lossy().replace('\\', "/");
+        // The registered root may still carry the verbatim \\?\ prefix; the
+        // climb must emit a plain path the fs APIs accept (verbatim paths
+        // reject `..` and forward slashes).
+        let workspace_str =
+            crate::pi_launch::strip_verbatim_prefix(&workspace_root.to_string_lossy())
+                .replace('\\', "/");
         let mut components: Vec<&str> =
             workspace_str.split('/').filter(|c| !c.is_empty()).collect();
         let floor = if windows { 1 } else { 0 };
@@ -2085,9 +2090,19 @@ fn classify_mention_body_for_platform(
             levels -= 1;
         }
         let mut climbed = String::new();
-        if windows && components.len() == 1 && components[0].ends_with(':') {
+        if windows && components.first().is_some_and(|drive| drive.ends_with(':')) {
+            // A drive-letter first component (C:) must not gain a leading
+            // slash: "/C:/Users/..." is not valid Windows path syntax. The
+            // drive is the floor here (windows floor = 1 component), so this
+            // covers the drive-root case too.
             climbed.push_str(components[0]);
-            climbed.push('/');
+            if components.len() == 1 {
+                climbed.push('/');
+            }
+            for component in &components[1..] {
+                climbed.push('/');
+                climbed.push_str(component);
+            }
         } else {
             for component in &components {
                 climbed.push('/');
@@ -2648,12 +2663,12 @@ mod tests {
             Err(HostDataError::InvalidMentionQuery)
         ));
         // Declaration mirrors the host parse: climb from the CANONICAL
-        // registered root (macOS: /var → /private/var), forward slashes.
-        let canonical_workspace = workspace
-            .canonicalize()
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
+        // registered root (macOS: /var → /private/var), forward slashes;
+        // the host strips the Windows verbatim prefix when resolving roots.
+        let canonical_workspace = crate::pi_launch::strip_verbatim_prefix(
+            &workspace.canonicalize().unwrap().to_string_lossy(),
+        )
+        .replace('\\', "/");
         let parent_declared = canonical_workspace
             .rsplit_once('/')
             .map(|(parent, _)| parent.to_string())

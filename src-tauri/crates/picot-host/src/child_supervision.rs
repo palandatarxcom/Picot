@@ -16,6 +16,7 @@
 //    clean up after itself.
 
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
@@ -107,8 +108,7 @@ fn registry_path_for(supervisor_pid: u32) -> Option<PathBuf> {
     registry_dir().map(|dir| dir.join(format!("{supervisor_pid}.json")))
 }
 
-/// Start time of `pid` as the OS reports it, used to tell a live runtime from
-/// an unrelated process that inherited its pid.
+#[cfg(not(windows))]
 pub fn process_start_time(pid: u32) -> Option<String> {
     let output = Command::new("ps")
         .args(["-o", "lstart=", "-p", &pid.to_string()])
@@ -123,6 +123,35 @@ pub fn process_start_time(pid: u32) -> Option<String> {
     } else {
         Some(value)
     }
+}
+
+/// Start time of `pid` as Windows reports it (`GetProcessTimes`), the same
+/// identity check the unix `ps -o lstart` path provides: a pid alone cannot tell
+/// a live runtime from an unrelated process that inherited it.
+#[cfg(windows)]
+pub fn process_start_time(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::{FILETIME, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let handle: HANDLE = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    // windows-sys 0.59's FILETIME has no Default impl; the Win32 contract is a
+    // zeroed out-param struct.
+    let mut creation: FILETIME = unsafe { std::mem::zeroed() };
+    let mut exit: FILETIME = unsafe { std::mem::zeroed() };
+    let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
+    let mut user: FILETIME = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+    unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+    if ok == 0 {
+        return None;
+    }
+    let ticks = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+    Some(format!("win32:{ticks}"))
 }
 
 fn read_registry(path: &Path) -> Option<RuntimeRegistry> {

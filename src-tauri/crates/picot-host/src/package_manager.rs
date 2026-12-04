@@ -18,7 +18,10 @@ use tokio::time::{timeout, Duration};
 
 const MAX_RESOURCE_FILES: usize = 10_000;
 const UPDATE_CHECK_CONCURRENCY: usize = 4;
-const UPDATE_CHECK_TIMEOUT_SECS: u64 = 10;
+// A background check, bounded but tolerant: a cold `npm view` on a loaded host
+// regularly needs more than the original 10 s, and timing one out reads as "no
+// update available" rather than as an error.
+const UPDATE_CHECK_TIMEOUT_SECS: u64 = 30;
 
 const RESOURCE_KINDS: [(&str, &str); 4] = [
     ("extensions", "extension"),
@@ -271,7 +274,7 @@ async fn run_update_command(command: &str, args: &[String], cwd: &Path) -> Resul
     {
         return Err("offline mode".to_string());
     }
-    let mut child_command = Command::new(command);
+    let mut child_command = Command::new(resolve_spawn_executable(command));
     crate::windows_child::hide_console_tokio(&mut child_command);
     let output = timeout(
         Duration::from_secs(UPDATE_CHECK_TIMEOUT_SECS),
@@ -295,6 +298,34 @@ async fn run_update_command(command: &str, args: &[String], cwd: &Path) -> Resul
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Node tools ship as `.cmd` shims, so a bare command name must be searched
+/// through PATH with the executable extensions before spawning: Windows'
+/// `CreateProcess` appends `.exe` but never `.cmd`, so a bare `npm` fails with
+/// "program not found" and every update check silently returns false.
+#[cfg(windows)]
+fn resolve_spawn_executable(command: &str) -> String {
+    if std::path::Path::new(command).is_absolute()
+        || std::path::Path::new(command).extension().is_some()
+    {
+        return command.to_string();
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path) {
+        for ext in [".cmd", ".exe"] {
+            let candidate = dir.join(format!("{command}{ext}"));
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    command.to_string()
+}
+
+#[cfg(not(windows))]
+fn resolve_spawn_executable(command: &str) -> String {
+    command.to_string()
 }
 
 fn latest_npm_version(output: &str, range: Option<&VersionReq>) -> Option<String> {
@@ -1889,21 +1920,27 @@ mod tests {
             .installed_path
             .is_some());
 
-        let local_source = "local:foo/bar";
-        write_json(&paths.global_settings, json!({"packages": [local_source]}));
-        let local_root = paths.global_agent_dir.join(local_source);
-        fs::create_dir_all(&local_root).unwrap();
-        assert!(inspect_configured_packages(&paths).unwrap()[0]
-            .installed_path
-            .is_some());
+        // The verbatim-source layouts below use colon-bearing directory
+        // names ("local:foo", "git@github.com:owner"), which NTFS forbids;
+        // upstream pi decides the on-disk layout for these sources, so the
+        // git/npm resolver assertions above stay the Windows-checked part.
+        if cfg!(unix) {
+            let local_source = "local:foo/bar";
+            write_json(&paths.global_settings, json!({"packages": [local_source]}));
+            let local_root = paths.global_agent_dir.join(local_source);
+            fs::create_dir_all(&local_root).unwrap();
+            assert!(inspect_configured_packages(&paths).unwrap()[0]
+                .installed_path
+                .is_some());
 
-        let scp_source = "git@github.com:owner/repo";
-        write_json(&paths.global_settings, json!({"packages": [scp_source]}));
-        let scp_root = paths.global_agent_dir.join(scp_source);
-        fs::create_dir_all(&scp_root).unwrap();
-        assert!(inspect_configured_packages(&paths).unwrap()[0]
-            .installed_path
-            .is_some());
+            let scp_source = "git@github.com:owner/repo";
+            write_json(&paths.global_settings, json!({"packages": [scp_source]}));
+            let scp_root = paths.global_agent_dir.join(scp_source);
+            fs::create_dir_all(&scp_root).unwrap();
+            assert!(inspect_configured_packages(&paths).unwrap()[0]
+                .installed_path
+                .is_some());
+        }
     }
 
     #[test]

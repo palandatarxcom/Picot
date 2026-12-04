@@ -40,7 +40,7 @@ fn lock_owner_file(agent_root: &Path) -> PathBuf {
 /// Pi's `normalizeCwd`: `realpathSync` with a graceful fallback to the input
 /// path, plus the verbatim-prefix strip Picot applies before handing paths to
 /// Pi so keys match byte-for-byte on Windows too.
-fn canonical_trust_key(cwd: &Path) -> String {
+pub(crate) fn canonical_trust_key(cwd: &Path) -> String {
     let resolved = cwd
         .canonicalize()
         .map(|canonical| canonical.to_string_lossy().into_owned())
@@ -141,7 +141,9 @@ fn pid_is_dead(pid: u32) -> bool {
     }
     #[cfg(not(unix))]
     {
-        false
+        // Windows has no `kill(pid, 0)`; the process-liveness probe is the
+        // equivalent question.
+        !crate::child_supervision::pid_is_alive(pid)
     }
 }
 
@@ -380,8 +382,27 @@ mod tests {
         canonical_trust_key(path)
     }
 
+    /// A seeded store is JSON, so the key needs the same escaping Pi's writer
+    /// produces: a raw Windows path is not a valid JSON string.
+    fn quoted_key(path: &Path) -> String {
+        serde_json::to_string(&key_of(path)).expect("trust key encodes")
+    }
+
     fn backdate_mtime(path: &Path, age: Duration) {
+        // Windows: `set_times` needs FILE_WRITE_ATTRIBUTES, and opening a
+        // directory at all needs FILE_FLAG_BACKUP_SEMANTICS.
+        #[cfg(unix)]
         let file = fs::File::open(path).expect("open for set_times");
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+                .expect("open for set_times")
+        };
         let past = SystemTime::now()
             .checked_sub(age)
             .expect("backdate age within range");
@@ -401,7 +422,7 @@ mod tests {
         let ws = workspace_under(root.path(), "proj");
         fs::write(
             trust_file(root.path()),
-            format!("{{\n  \"{}\": true\n}}\n", key_of(&ws)),
+            format!("{{\n  {}: true\n}}\n", quoted_key(&ws)),
         )
         .expect("seed trusted entry");
         // A fresh leftover lock: the shape a failed release leaves behind.
@@ -454,7 +475,7 @@ mod tests {
         let ws = workspace_under(root.path(), "proj");
         trust_project(root.path(), &ws).expect("trust write");
         let text = fs::read_to_string(trust_file(root.path())).expect("read trust.json");
-        assert_eq!(text, format!("{{\n  \"{}\": true\n}}\n", key_of(&ws)));
+        assert_eq!(text, format!("{{\n  {}: true\n}}\n", quoted_key(&ws)));
         // The lock directory must be released after the write.
         assert!(!root.path().join("trust.json.lock").exists());
     }
@@ -481,9 +502,9 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "{{\n  \"{}\": true,\n  \"{}\": true,\n  \"aa\": true,\n  \"zz\": false\n}}\n",
-                key_of(&other),
-                key_of(&ws),
+                "{{\n  {}: true,\n  {}: true,\n  \"aa\": true,\n  \"zz\": false\n}}\n",
+                quoted_key(&other),
+                quoted_key(&ws),
             )
         );
         assert!(!root.path().join("trust.json.lock").exists());
@@ -500,7 +521,7 @@ mod tests {
         fs::write(trust_file(root.path()), "").expect("seed empty trust.json");
         trust_project(root.path(), &ws).expect("write past stale lock");
         let text = fs::read_to_string(trust_file(root.path())).expect("read trust.json");
-        assert_eq!(text, format!("{{\n  \"{}\": true\n}}\n", key_of(&ws)));
+        assert_eq!(text, format!("{{\n  {}: true\n}}\n", quoted_key(&ws)));
         assert!(!lock_dir.exists());
     }
 
@@ -517,9 +538,9 @@ mod tests {
         fs::write(
             trust_file(root.path()),
             format!(
-                "{{\n  \"{}\": true,\n  \"{}\": false\n}}\n",
-                key_of(&parent),
-                key_of(&child)
+                "{{\n  {}: true,\n  {}: false\n}}\n",
+                quoted_key(&parent),
+                quoted_key(&child)
             ),
         )
         .expect("seed override");
@@ -528,9 +549,9 @@ mod tests {
         fs::write(
             trust_file(root.path()),
             format!(
-                "{{\n  \"{}\": true,\n  \"{}\": null\n}}\n",
-                key_of(&parent),
-                key_of(&child)
+                "{{\n  {}: true,\n  {}: null\n}}\n",
+                quoted_key(&parent),
+                quoted_key(&child)
             ),
         )
         .expect("seed null");

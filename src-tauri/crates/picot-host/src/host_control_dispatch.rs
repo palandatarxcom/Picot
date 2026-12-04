@@ -2228,11 +2228,11 @@ fn open_in_app_core(
     {
         let mut child_command = Command::new("explorer");
         windows_child::hide_console(&mut child_command);
-        return child_command
+        child_command
             .arg(windows_native_path(trimmed_path))
             .status()
             .map(|_| ())
-            .map_err(|e| format!("Failed to reveal path: {e}"));
+            .map_err(|e| format!("Failed to reveal path: {e}"))
     }
 
     #[cfg(not(target_os = "windows"))]

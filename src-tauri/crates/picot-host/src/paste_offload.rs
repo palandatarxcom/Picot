@@ -171,6 +171,8 @@ fn set_private(path: &Path) -> Result<(), PasteError> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|_| PasteError::Io)?;
     }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
@@ -208,6 +210,7 @@ mod tests {
             ),
             Err(PasteError::TooLarge)
         );
+        #[cfg(unix)]
         let outside = tempdir().unwrap();
         fs::create_dir_all(dir.path().join(".pi")).unwrap();
         #[cfg(unix)]

@@ -39,15 +39,18 @@ log = "0.4"
 fix-path-env = { git = "https://github.com/tauri-apps/fix-path-env-rs" }
 async-trait = "0.1"
 
-[target.'cfg(target_os = "macos")'.dependencies]
-objc2-foundation = { version = "0.3.2", features = ["NSString", "NSUserDefaults"] }
+# The app-side daemon client (plan Task 4) runs on every platform: the admin
+# channel is one loopback WS, and the confirmed-exit waiter signals by pid.
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"
 tempfile = "3"
-# The app-side daemon client (plan Task 4): the admin channel is one loopback
-# WS, and the confirmed-exit waiter signals by pid.
 tokio-tungstenite = "0.24"
 futures-util = "0.3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3.2", features = ["NSString", "NSUserDefaults"] }
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]

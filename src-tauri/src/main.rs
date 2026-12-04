@@ -13,7 +13,6 @@ mod tauri_app_surface;
 // navigation mirror it feeds, the surface pump, and the blocked-instance policy.
 // Wired into startup by T5; T10 exposes it through the admin commands.
 mod daemon_client;
-#[cfg(target_os = "macos")]
 mod host_client;
 
 use daemon_client::admin_client::{AdminClient, SurfaceExecutor};
@@ -33,7 +32,6 @@ use daemon_client::restart::{
 use daemon_client::startup_failure::StartupFailure;
 use daemon_client::surface_ops::ForwardedSurfaceOps;
 use daemon_client::window_ledger::{route_for_url, LedgerRow, WindowLedger};
-#[cfg(target_os = "macos")]
 use host_client::commands::{
     host_add, host_confirm_tofu, host_grant, host_list, host_remove, host_status,
     relay_device_list, relay_revoke_device,
@@ -51,7 +49,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
-use tauri::{AppHandle, Manager, TitleBarStyle, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
@@ -373,7 +371,7 @@ fn open_native_window(
     #[cfg(target_os = "macos")]
     let builder = builder
         .decorations(true)
-        .title_bar_style(TitleBarStyle::Overlay)
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
         .hidden_title(true);
     #[cfg(not(target_os = "macos"))]
     let builder = builder.decorations(true);
@@ -783,6 +781,9 @@ mod tests {
 
         let write_session = |name: &str, cwd: &str| {
             let file = temp.join(name);
+            // A Windows path carries backslashes, which are invalid escapes
+            // inside a JSON string; escape them or the header never parses.
+            let cwd = cwd.replace('\\', "\\\\");
             // A user message is required: parse_session_header suppresses
             // trivially-short sessions with no user input at all.
             fs::write(
@@ -970,7 +971,7 @@ mod tests {
                 format!(
                     "{{\"type\":\"session\",\"version\":3,\"id\":\"{session_id}\",\"cwd\":\"{}\"}}\n\
                      {{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"hello\"}}}}\n",
-                    cwd.to_string_lossy(),
+                    cwd.to_string_lossy().replace('\\', "\\\\"),
                 ),
             )
             .unwrap();
@@ -1140,7 +1141,7 @@ mod tests {
             format!(
                 "{{\"type\":\"session\",\"version\":3,\"id\":\"session-a\",\"cwd\":\"{}\"}}\n\
                  {{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n",
-                root_a.to_string_lossy(),
+                root_a.to_string_lossy().replace('\\', "\\\\"),
             ),
         )
         .unwrap();
@@ -4015,7 +4016,6 @@ mod skill_source_scope_tests {
 mod startup_tests {
     use picot_host::temp_resources::{create_quick_chat_temp_dir_in, ensure_picot_tmp_root_in};
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -4026,13 +4026,21 @@ mod startup_tests {
         let loose = home.join(".pi").join("tmp");
         fs::create_dir_all(&loose).unwrap();
         // A previous run may have left the root world-readable; ensure must heal it.
-        fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         let root = ensure_picot_tmp_root_in(&home).expect("tmp root");
         assert!(root.is_absolute());
         assert_eq!(root.file_name().and_then(|n| n.to_str()), Some("tmp"));
-        let mode = fs::metadata(&root).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700, "root must be owner-only");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "root must be owner-only");
+        }
         let _ = fs::remove_dir_all(home);
     }
 
@@ -4045,8 +4053,12 @@ mod startup_tests {
         let (dir, token) = create_quick_chat_temp_dir_in(&root).expect("chat dir");
         assert!(dir.starts_with(&root));
         assert!(dir.to_string_lossy().contains(&token));
-        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700, "chat dir must be owner-only");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "chat dir must be owner-only");
+        }
         let _ = fs::remove_dir_all(home);
     }
 
