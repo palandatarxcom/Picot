@@ -5500,15 +5500,20 @@ mod tests {
 
     /// Windows refuses to delete a file that is still open, and a stopped
     /// server's background tasks (SQLite store included) outlive `stop()`.
-    /// Cleanup therefore reports a sharing violation instead of panicking;
-    /// Unix keeps the strict check so a real cleanup regression still fails.
+    /// Cleanup retries briefly — a sharing violation clears once the holder
+    /// exits — and then reports instead of swallowing every error class
+    /// forever (a persistent handle leak must stay visible). Unix retries
+    /// never: a failure is a real cleanup regression.
     fn remove_temp_dir(dir: &std::path::Path) {
-        if let Err(error) = std::fs::remove_dir_all(dir) {
-            // Windows keeps handles (SQLite store, background tasks) open past
-            // `stop()`, so a sharing violation there is expected. Unix has no
-            // such excuse: a failure is a real cleanup regression.
-            if cfg!(not(windows)) {
-                panic!("remove temp dir {}: {error}", dir.display());
+        let attempts = if cfg!(windows) { 20 } else { 1 };
+        for attempt in 0..attempts {
+            match std::fs::remove_dir_all(dir) {
+                Ok(()) => return,
+                Err(error) if attempt + 1 < attempts => {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    let _ = error; // retried below; only the last failure reports
+                }
+                Err(error) => panic!("remove temp dir {}: {error}", dir.display()),
             }
         }
     }

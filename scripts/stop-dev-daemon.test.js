@@ -4,7 +4,12 @@
 // ABOUTME: Proves the unix `ps` selection stays narrow: only images under src-tauri/target.
 
 import { describe, expect, it } from "vitest";
-import { escalationSignal, parsePsListing, parseWindowsListing } from "./stop-dev-daemon.js";
+import {
+  escalationSignal,
+  parsePsListing,
+  parseWindowsListing,
+  selectWindowsDaemons,
+} from "./stop-dev-daemon.js";
 
 const TARGET = "/Users/dev/picot/src-tauri/target";
 
@@ -100,5 +105,61 @@ describe("escalationSignal", () => {
   it("escalates only once the grace polls are spent", () => {
     expect(escalationSignal(4)).toBe("SIGKILL");
     expect(escalationSignal(30)).toBe("SIGKILL");
+  });
+});
+
+describe("parsePsListing: checkout paths with spaces", () => {
+  it("selects a daemon under a checkout path containing spaces", () => {
+    const spaced = "/Users/dev/my repo/src-tauri/target";
+    const listing = psListing([
+      [500, `${spaced}/debug/picot-daemon --data-dir /Users/dev/Library/x`],
+      [501, `${spaced}/release/picot-daemon`],
+    ]);
+
+    expect(parsePsListing(listing, { targetDir: spaced })).toEqual([
+      { pid: 500, path: `${spaced}/debug/picot-daemon` },
+      { pid: 501, path: `${spaced}/release/picot-daemon` },
+    ]);
+  });
+
+  it("still rejects helper binaries and argument mentions after a space", () => {
+    const listing = psListing([
+      [510, `${TARGET}/debug/picot-daemon-helper --flag`],
+      [511, `${TARGET}/debug/cargo-test picot-daemon some-arg`],
+      [512, `${TARGET}/debug/deps/relay_e2e-abc123 /tmp/picot-daemon`],
+    ]);
+
+    expect(parsePsListing(listing, { targetDir: TARGET })).toEqual([]);
+  });
+});
+
+describe("selectWindowsDaemons", () => {
+  const WIN_TARGET = "C:\\dev\\my checkout\\src-tauri\\target";
+
+  it("keeps debug and release daemons under the target, case-insensitively", () => {
+    const entries = [
+      { pid: 700, path: "c:\\dev\\my checkout\\src-tauri\\target\\debug\\picot-daemon.exe" },
+      { pid: 701, path: "C:\\DEV\\MY CHECKOUT\\Src-Tauri\\Target\\release\\picot-daemon.exe" },
+    ];
+
+    expect(selectWindowsDaemons(entries, { targetDir: WIN_TARGET })).toEqual(entries);
+  });
+
+  it("rejects a sibling directory that merely shares the target prefix", () => {
+    const entries = [
+      { pid: 710, path: "C:\\dev\\my checkout\\src-tauri\\target-backup\\debug\\picot-daemon.exe" },
+      { pid: 711, path: "C:\\dev\\other\\src-tauri\\target\\debug\\picot-daemon.exe" },
+    ];
+
+    expect(selectWindowsDaemons(entries, { targetDir: WIN_TARGET })).toEqual([]);
+  });
+
+  it("rejects executables that are not the daemon image", () => {
+    const entries = [
+      { pid: 720, path: "C:\\dev\\my checkout\\src-tauri\\target\\debug\\picot-daemon-helper.exe" },
+      { pid: 721, path: "C:\\dev\\my checkout\\src-tauri\\target\\debug\\picot.exe" },
+    ];
+
+    expect(selectWindowsDaemons(entries, { targetDir: WIN_TARGET })).toEqual([]);
   });
 });

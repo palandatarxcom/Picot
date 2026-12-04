@@ -70,8 +70,9 @@ function ps(script) {
 /**
  * Read the pid and image path out of WMI's `pid path` rows.
  *
- * The WMI query already filters by image name and target prefix, so this only
- * has to reject rows that carry no usable pid.
+ * The WMI query already filters by image name, so this only has to reject
+ * rows that carry no usable pid. The target-directory boundary lives in
+ * `selectWindowsDaemons`, where it is unit-testable on every platform.
  */
 export function parseWindowsListing(listing) {
   const found = [];
@@ -84,22 +85,58 @@ export function parseWindowsListing(listing) {
 }
 
 /**
+ * Keep only WMI rows whose image path sits *inside* `targetDir`.
+ *
+ * WMI ExecutablePath is a pure path (no argv), so the boundary is exact: the
+ * path must start with `targetDir` plus a separator — a sibling directory
+ * sharing the prefix (`target-backup\debug\picot-daemon.exe`) is not inside
+ * it — and must end with the image name. Matching is case-insensitive the
+ * way NTFS is, and the separator is a literal backslash because Windows
+ * paths are backslash paths regardless of the platform running this check.
+ */
+export function selectWindowsDaemons(
+  entries,
+  { targetDir = TARGET, imageName = DAEMON_BASENAME } = {},
+) {
+  const prefix = `${targetDir.replace(/[\\/]+$/, "")}\\`.toLowerCase();
+  const suffix = `\\${imageName}.exe`.toLowerCase();
+  return entries.filter(({ path: image }) => {
+    const lowered = image.toLowerCase();
+    return lowered.startsWith(prefix) && lowered.endsWith(suffix);
+  });
+}
+
+/**
  * Select the processes `ps -Axo pid=,command=` reported for one image name
  * inside `targetDir`.
  *
  * Selection is by image path, not by name alone: the same binary runs from a
  * packaged `.app` and from other checkouts, and neither belongs to this one.
  */
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 export function parsePsListing(listing, { targetDir = TARGET, imageName = DAEMON_BASENAME } = {}) {
   const insideTarget = `${targetDir}${path.sep}`;
   const found = [];
   for (const row of listing.split("\n")) {
-    const match = /^\s*(\d+)\s+(\S+)(?:\s|$)/.exec(row);
+    const match = /^\s*(\d+)\s+(.*)$/.exec(row);
     if (!match) continue;
-    const image = match[2];
-    if (path.basename(image) !== imageName) continue;
-    if (!image.startsWith(insideTarget)) continue;
-    found.push({ pid: Number(match[1]), path: image });
+    // The executable path may itself contain spaces (`/Users/my repo/...`),
+    // so the first whitespace token is not the image and tokenizing would
+    // truncate it. Select on the whole command instead: it must start inside
+    // this checkout's target directory and the image must appear as a path
+    // segment closed by an argument boundary, so `picot-daemon-helper` and
+    // `picot-daemon.log` never select. The span between the target prefix and
+    // the image carries no space — cargo's debug/release layout never has
+    // one — which keeps an argument merely mentioning the image from
+    // selecting a process whose own executable is unrelated.
+    const imageMatch = new RegExp(
+      `^(${escapeRegExp(insideTarget)}[^ ]*?/${escapeRegExp(imageName)})(?:\\s|$)`,
+    ).exec(match[2]);
+    if (!imageMatch) continue;
+    found.push({ pid: Number(match[1]), path: imageMatch[1] });
   }
   return found;
 }
@@ -109,12 +146,17 @@ function listFromTarget(imageName) {
   try {
     if (IS_WINDOWS) {
       const listing = ps(`
-$target = '${TARGET_PREFIX}'
 Get-CimInstance Win32_Process -Filter "Name='${imageName}.exe'" -ErrorAction SilentlyContinue |
-  Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($target, [System.StringComparison]::OrdinalIgnoreCase) } |
+  Where-Object { $_.ExecutablePath } |
   ForEach-Object { $_.ProcessId.ToString() + ' ' + $_.ExecutablePath }
 `);
-      return parseWindowsListing(listing);
+      // The boundary check runs in JS: PowerShell's prefix StartsWith also
+      // accepted a sibling directory (`target-backup\debug\...`) and every
+      // match was force-killed.
+      return selectWindowsDaemons(parseWindowsListing(listing), {
+        targetDir: TARGET,
+        imageName,
+      });
     }
     const listing = execFileSync("ps", ["-Axo", "pid=,command="], { encoding: "utf8" });
     return parsePsListing(listing, { targetDir: TARGET, imageName });
@@ -186,7 +228,8 @@ function warnIfDevAppRunning() {
 
 /**
  * Clear this checkout's dev daemon, re-killing anything the app respawns, and
- * wait until two consecutive reads show none.
+ * wait until two consecutive reads show none. Returns 0 only after a
+ * confirmed clear; anything left (or an unknown enumeration) returns 1.
  */
 export function main() {
   const deadline = Date.now() + BUDGET_MS;
@@ -220,11 +263,14 @@ export function main() {
   const remaining = listDaemons();
   if (remaining && remaining.length === 0) {
     log("no image from src-tauri/target is executing; the daemon binary is replaceable");
-    process.exit(0);
+    return 0;
   }
 
   reportRemaining(remaining);
-  process.exit(0);
+  // An unconfirmed stop fails the build step here instead of letting cargo
+  // discover the leftover holder later as a cryptic os error 5 (Windows) or
+  // leaving a stale daemon for the app to reject on build id (Unix).
+  return 1;
 }
 
 /**
@@ -252,4 +298,4 @@ Get-Process | ForEach-Object { $p = $_; try { foreach ($m in $p.Modules) { if ($
 
 // Bun sets `import.meta.main`; under plain node the stopper still runs unless a
 // test runner (VITEST) imported this module for its pure helpers.
-if (import.meta.main ?? !process.env.VITEST) main();
+if (import.meta.main ?? !process.env.VITEST) process.exit(main());
