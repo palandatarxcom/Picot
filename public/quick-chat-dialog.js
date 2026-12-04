@@ -35,6 +35,10 @@ export class QuickChatDialog {
     this._replacing = false;
     this._gesture = null;
     this._locked = false;
+    // A full-window overlay (Settings) hides the chat without tearing it down:
+    // the runtime keeps its turn, the draft and the transcript stay put.
+    this._suspended = false;
+    this._suspendDialogWasOpen = false;
     this._geometry = {
       minWidth: MIN_DIALOG_WIDTH,
       minHeight: MIN_DIALOG_HEIGHT,
@@ -70,6 +74,37 @@ export class QuickChatDialog {
       this._locked = false;
       this._creating = false;
     }
+  }
+
+  /**
+   * Settings covers the whole window on its own layer, so the chat must leave
+   * the surface: both the dialog and the chip are above it. Nothing is torn
+   * down — `resumeAfterOverlay` puts the window back as it was.
+   */
+  suspendForOverlay() {
+    if (this.destroyed) return;
+    // Idempotent: openSettings() legitimately runs again while the panel is
+    // already up (hash restore, openModelsSettings). Re-reading visibility then
+    // would see the dialog this method just hid and lose "it was open".
+    if (!this._suspended) {
+      this._suspendDialogWasOpen = !this._dialog.classList.contains("hidden");
+      this._suspended = true;
+    }
+    if (this.runtime) this.runtime.active = false;
+    this.view?.deactivate?.();
+    this._dialog.classList.add("hidden");
+    this._chip?.classList.add("hidden");
+  }
+
+  /** Undo `suspendForOverlay`: the chip returns, or the dialog if it was open. */
+  resumeAfterOverlay() {
+    if (this.destroyed || !this._suspended) return;
+    const wasOpen = this._suspendDialogWasOpen;
+    this._suspended = false;
+    this._suspendDialogWasOpen = false;
+    if (!this.descriptor) return;
+    if (wasOpen) this._show();
+    else this._chip?.classList.remove("hidden");
   }
 
   minimize() {
@@ -349,6 +384,13 @@ export class QuickChatDialog {
   }
 
   _show() {
+    if (this._suspended) {
+      // Someone asked for the chat while an overlay owns the window (open(),
+      // replace(), rebind(), chip restore): remember the intent instead of
+      // popping the window up over Settings. resumeAfterOverlay honours it.
+      this._suspendDialogWasOpen = true;
+      return;
+    }
     this._dialog.classList.remove("hidden");
     this._chip.classList.add("hidden");
     this.view?.activate?.();

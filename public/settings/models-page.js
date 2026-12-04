@@ -366,7 +366,7 @@ export function setupModelsPage({
       overflow: "auto",
       boxSizing: "border-box",
       padding: "24px",
-      background: "var(--bg-primary, #fff)",
+      background: "var(--bg-solid)",
       border: "1px solid var(--border)",
       borderRadius: "16px",
       boxShadow: "0 24px 80px rgb(0 0 0 / 30%)",

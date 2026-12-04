@@ -65,6 +65,17 @@ class FakeWebSocket extends EventTarget {
         response = { instances: [] };
       } else if (frame.operation === "list_skill_inventory") {
         response = { skills: [] };
+      } else if (frame.operation === "ephemeral_create") {
+        // Quick Chat surfaces are native-only and open through a host control
+        // op; without this reply every test that opens one would hang.
+        response = {
+          instanceId: "qc-1",
+          generation: 1,
+          kind: "quick-chat",
+          state: "ready",
+          title: null,
+          unread: false,
+        };
       }
       if (response) {
         queueMicrotask(() =>
@@ -180,6 +191,46 @@ test("initializes the application without reporting existing i18n keys as missin
 
   document.getElementById("settings-btn").click();
   expect(document.getElementById("settings-panel").classList.contains("hidden")).toBe(false);
+});
+
+test("Settings takes the window from Quick Chat without dropping the chat", async () => {
+  // A workspace page, not a restored `#/settings/...` deep link: otherwise the
+  // boot path opens Settings first and the chat starts suspended.
+  window.history.replaceState({}, "", "/");
+  await import("./app.js?quick-chat-settings-overlay");
+  const socket = FakeWebSocket.instances.at(-1);
+  socket.readyState = FakeWebSocket.OPEN;
+  socket.onmessage({ data: JSON.stringify({ type: "hello_ack", protocolVersion: 2 }) });
+
+  const dialogRoot = document.getElementById("quick-chat-dialog-root");
+  const chipRoot = document.getElementById("quick-chat-chip-root");
+  document.getElementById("quick-chat-btn").click();
+  // Mounted, not just revealed: open() shows a loading shell before the host
+  // answers ephemeral_create, and a chat without a descriptor has nothing to
+  // suspend and resume.
+  await vi.waitFor(() => {
+    if (dialogRoot.getAttribute("aria-busy") !== "false") {
+      throw new Error("quick chat did not finish creating");
+    }
+  });
+  expect(dialogRoot.classList.contains("hidden")).toBe(false);
+
+  document.getElementById("settings-btn").click();
+
+  // Settings owns the window; the chat (z-index 9000 against the panel's 260)
+  // must leave the surface instead of floating over it.
+  expect(dialogRoot.classList.contains("hidden")).toBe(true);
+  expect(chipRoot.classList.contains("hidden")).toBe(true);
+  // Suspended, not destroyed: no close round-trip.
+  expect(socket.sent.some((frame) => frame.operation === "ephemeral_close")).toBe(false);
+
+  document.getElementById("settings-close").click();
+
+  expect(dialogRoot.classList.contains("hidden")).toBe(false);
+  expect(chipRoot.classList.contains("hidden")).toBe(true);
+  // Still the same chat: one create, no close.
+  expect(socket.sent.filter((frame) => frame.operation === "ephemeral_create").length).toBe(1);
+  expect(socket.sent.some((frame) => frame.operation === "ephemeral_close")).toBe(false);
 });
 
 test("switches the shared right sidebar between Info, Files, and Git tabs", async () => {

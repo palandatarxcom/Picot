@@ -130,9 +130,8 @@ for (const rootId of ["quick-chat-dialog-root", "quick-chat-chip-root"]) {
   if (root && root.parentElement !== document.body) document.body.appendChild(root);
 }
 
-// Landing Quick Chat: no active-session model catalog dependency (there is no
-// ConfigGateway here — the catalog filter treats null as "no filtering"), no
-// workspace root, and no Side Chat.
+// Landing Quick Chat: its model list comes from the landing config runtime
+// (the bridge-backed gateway below), it has no workspace root, and no Side Chat.
 const createLandingEphemeralView = (runtime) =>
   new EphemeralChatView({
     runtime,
@@ -140,7 +139,10 @@ const createLandingEphemeralView = (runtime) =>
     toolsEnabled: runtime.kind === "side-chat",
     remoteHost,
     getWorkspaceRoot: () => null,
-    loadModelCatalog: () => Promise.resolve(null),
+    // The visibility filter fails closed on a missing catalog (selection.js),
+    // so a null here silently empties the model picker. Ask the landing config
+    // runtime — it spawns the Pi that answers `list_model_catalog` on demand.
+    loadModelCatalog: () => landingConfig.configGateway.call("list_model_catalog"),
   });
 
 function confirmEphemeralDiscard() {
@@ -164,6 +166,21 @@ const windowCloseCoordinator = new WindowCloseCoordinator({
     Promise.resolve(window.confirm(t("ephemeral.confirmCloseSummary")) ? "discard" : "cancel"),
 });
 windowCloseCoordinator.registerParticipant("quick", quickChatDialog);
+// The landing copy of app.js's ephemeral routing: without it no reply ever
+// reaches the runtime, so `get_available_models` and every other command
+// promise would stay pending forever.
+wsClient.addEventListener("ephemeralEvent", (event) => {
+  const instanceId = event.detail?.instanceId;
+  // No id means nothing to route; without this the two `undefined`s compare
+  // equal and the null runtime is dereferenced.
+  if (!instanceId) return;
+  if (quickChatDialog.runtime?.instanceId === instanceId) {
+    quickChatDialog.runtime.applySequencedEvent(event.detail);
+  }
+});
+wsClient.addEventListener("ephemeralCommandFailed", (event) => {
+  quickChatDialog.runtime?.handleCommandFailure(event.detail?.requestId);
+});
 wsClient.addEventListener("windowCloseRequest", (event) => {
   windowCloseCoordinator.handleHostCloseRequest(event.detail?.requestId);
 });
@@ -466,6 +483,8 @@ function buildLandingLanguageSelector() {
 
 function openLandingSettings(tabKey = "general") {
   document.getElementById("settings-panel")?.classList.remove("hidden");
+  // Same contract as the workspace page: Settings takes the whole surface.
+  quickChatDialog.suspendForOverlay();
   selectLandingSettingsTab(tabKey);
   buildLandingThemeGrid();
   buildLandingLanguageSelector();
@@ -579,6 +598,7 @@ function selectLandingSettingsTab(tabKey) {
 landingSubagents.leave();
 function closeLandingSettings() {
   document.getElementById("settings-panel")?.classList.add("hidden");
+  quickChatDialog.resumeAfterOverlay();
   daemonSection.leave();
   void refreshLandingCredentialCard();
 }

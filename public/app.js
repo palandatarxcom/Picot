@@ -8448,6 +8448,9 @@ async function openSettings(tabKey = "general", options = {}) {
   if (!selectSettingsTab(targetTabKey)) return;
   if (options.updateHash !== false) updateSettingsHash(targetTabKey);
   settingsPanel.classList.remove("hidden");
+  // Settings owns the whole window: the Quick Chat surface (and its chip) would
+  // otherwise float above it — both sit on z-index 9000 against the panel's 260.
+  quickChatDialog.suspendForOverlay();
   messagesContainer.style.display = "none";
   document.querySelector(".input-area").style.display = "none";
   document.querySelector(".mode-link:first-child")?.classList.remove("active");
@@ -8510,6 +8513,7 @@ function closeSettings(options = {}) {
   daemonSection.leave();
   if (options.clearHash !== false) clearSettingsHash();
   settingsPanel.classList.add("hidden");
+  quickChatDialog.resumeAfterOverlay();
   messagesContainer.style.display = "";
   document.querySelector(".input-area").style.display = "";
   document.querySelector(".mode-link:first-child")?.classList.add("active");

@@ -160,7 +160,18 @@ vi.mock("./sidebar/index.js", () => ({
   },
 }));
 
+// The temporary Pi's model list for the landing Quick Chat fixture. The
+// catalog below vets only the first entry, so a rendered list proves the
+// catalog was fetched AND applied (an empty list means "no catalog", the
+// fail-closed default in models/selection.js).
+const QUICK_CHAT_MODELS = [
+  { id: "claude-sonnet-4-20250514", provider: "anthropic", contextWindow: 200000 },
+  { id: "claude-haiku-4", provider: "anthropic", contextWindow: 100000 },
+];
+const QUICK_CHAT_VISIBLE_MODEL = "claude-sonnet-4-20250514";
+
 function makeTransportStub() {
+  let ephemeralRequests = 0;
   return {
     capabilities: { native: true },
     listSkillInventory: async () => ({ skills: [] }),
@@ -173,6 +184,42 @@ function makeTransportStub() {
     hasAnyCredentials: async () => true,
     spawnConfigRuntime: async () => ({ instanceId: "inst-1", generation: 1, kind: "config" }),
     runtimeInstances: async () => ({ instances: [] }),
+    // Landing Quick Chat: the host broker answers ephemeral commands with an
+    // `ephemeral_event` frame carrying the request id the runtime is waiting
+    // on. Landing has no chat renderer, so this is the only reply path.
+    createEphemeral: vi.fn(async () => ({
+      instanceId: "qc-1",
+      generation: 1,
+      kind: "quick-chat",
+      state: "ready",
+      title: null,
+      unread: false,
+    })),
+    closeEphemeral: vi.fn(async () => undefined),
+    sendEphemeral: (instanceId, generation, payload) => {
+      const requestId = `eph-${++ephemeralRequests}`;
+      if (payload?.type === "get_available_models") {
+        queueMicrotask(() =>
+          harness.wsClient?.dispatchEvent(
+            new CustomEvent("ephemeralEvent", {
+              detail: {
+                type: "ephemeral_event",
+                instanceId,
+                generation,
+                requestId,
+                payload: {
+                  type: "response",
+                  id: requestId,
+                  success: true,
+                  data: { models: QUICK_CHAT_MODELS },
+                },
+              },
+            }),
+          ),
+        );
+      }
+      return requestId;
+    },
     prepareWorkspaceTarget: async (targetCwd, options) => {
       harness.prepares.push({ targetCwd, options });
       const generation = 100 + harness.prepares.length;
@@ -286,8 +333,11 @@ function installDom() {
     </div>`;
 }
 
-async function bootLanding() {
+/** Some panels are wired at module init, so markup injected after boot has no
+ * listeners; pass it here to have it present before landing.js runs. */
+async function bootLanding(extraMarkup = "") {
   installDom();
+  if (extraMarkup) document.body.insertAdjacentHTML("beforeend", extraMarkup);
   harness.origin = window.location.origin;
   harness.transport = makeTransportStub();
   harness.prepares = [];
@@ -590,6 +640,134 @@ test("quick chat button unhides after host capabilities arrive", async () => {
   // cookie-cached rows stay authoritative forever and their lazy session
   // refetches carry no registryId.
   expect(harness.refreshCalls.length).toBeGreaterThanOrEqual(1);
+});
+
+// Vet only one of the two models the temporary Pi advertises, and record every
+// config op the page asks for. The landing config gateway answers asynchronously
+// over the ephemeral channel, so this rides the same reply path the host uses.
+function vetOnlySonnet() {
+  const ops = [];
+  const answer = harness.wsClient.configAnswer.bind(harness.wsClient);
+  harness.wsClient.configAnswer = (op) => {
+    ops.push(op);
+    if (op !== "list_model_catalog") return answer(op);
+    return {
+      ok: true,
+      data: {
+        providers: [
+          {
+            provider: "anthropic",
+            models: [
+              {
+                id: QUICK_CHAT_VISIBLE_MODEL,
+                provider: "anthropic",
+                available: true,
+                visible: true,
+              },
+            ],
+          },
+        ],
+      },
+    };
+  };
+  return ops;
+}
+
+test("landing quick chat reads its model list through the bridge catalog", async () => {
+  await bootLanding();
+  const configOps = vetOnlySonnet();
+
+  document.getElementById("quick-chat-btn").click();
+  const dialogRoot = document.getElementById("quick-chat-dialog-root");
+  await vi.waitFor(() => {
+    if (dialogRoot.classList.contains("hidden")) throw new Error("quick chat did not open");
+  });
+  dialogRoot.querySelector('[data-role="ephemeral-model"]').click();
+
+  const labels = () =>
+    [...dialogRoot.querySelectorAll(".model-dropdown-item")].map((item) => item.textContent);
+  await vi.waitFor(() => {
+    if (labels().length === 0) throw new Error("model menu stayed empty");
+  });
+
+  // Non-empty proves the catalog reached the visibility filter (which fails
+  // closed on the `Promise.resolve(null)` stub landing used to pass); the
+  // missing haiku proves the catalog is applied, not ignored.
+  expect(labels().join(" ")).toContain("claude-sonnet-4");
+  expect(labels().join(" ")).not.toContain("claude-haiku-4");
+  expect(configOps).toContain("list_model_catalog");
+});
+
+test("landing quick chat settles commands from ephemeral frames", async () => {
+  await bootLanding();
+  vetOnlySonnet();
+  // Before any chat exists the routes must be inert: no runtime to apply to and
+  // no instance id to match (an unguarded `undefined === undefined` comparison
+  // would dereference the null runtime).
+  expect(() => {
+    harness.wsClient.dispatchEvent(new CustomEvent("ephemeralEvent", { detail: {} }));
+    harness.wsClient.dispatchEvent(
+      new CustomEvent("ephemeralCommandFailed", { detail: { requestId: "ep-unknown" } }),
+    );
+  }).not.toThrow();
+
+  document.getElementById("quick-chat-btn").click();
+  const dialogRoot = document.getElementById("quick-chat-dialog-root");
+  // `get_available_models` is answered only through the ephemeral_event route
+  // landing wires (runtime has no timeout): a missing route hangs here.
+  await vi.waitFor(() => {
+    if (dialogRoot.classList.contains("hidden")) throw new Error("quick chat did not open");
+  });
+  dialogRoot.querySelector('[data-role="ephemeral-model"]').click();
+  await vi.waitFor(() => {
+    if (dialogRoot.querySelectorAll(".model-dropdown-item").length === 0) {
+      throw new Error("models never arrived: ephemeral reply was not routed");
+    }
+  });
+});
+
+// The settings panel markup must exist before landing.js runs: the back button
+// and overlay listeners are attached at module init.
+const LANDING_SETTINGS_PANEL_HTML = `
+<div class="settings-panel hidden" id="settings-panel">
+<div class="settings-nav">
+<button class="settings-nav-back" id="settings-close" type="button"></button>
+</div>
+<div class="settings-tab active" data-settings-panel="general"></div>
+</div>`;
+
+test("landing settings suspends Quick Chat instead of destroying it", async () => {
+  await bootLanding(LANDING_SETTINGS_PANEL_HTML);
+  const dialogRoot = document.getElementById("quick-chat-dialog-root");
+  const chipRoot = document.getElementById("quick-chat-chip-root");
+
+  document.getElementById("quick-chat-btn").click();
+  // Mounted, not merely revealed: open() paints a loading shell before the host
+  // answers ephemeral_create, and a chat with no descriptor has nothing to
+  // suspend and resume.
+  await vi.waitFor(() => {
+    if (dialogRoot.getAttribute("aria-busy") !== "false") {
+      throw new Error("quick chat did not finish creating");
+    }
+  });
+
+  document.getElementById("settings-btn").click();
+
+  expect(document.getElementById("settings-panel").classList.contains("hidden")).toBe(false);
+  // Both surfaces leave the window: they render on z-index 9000, Settings on 260.
+  expect(dialogRoot.classList.contains("hidden")).toBe(true);
+  expect(chipRoot.classList.contains("hidden")).toBe(true);
+  // Suspended, not torn down: no close round-trip and no second create.
+  expect(harness.transport.closeEphemeral).not.toHaveBeenCalled();
+  expect(harness.transport.createEphemeral).toHaveBeenCalledTimes(1);
+
+  document.getElementById("settings-close").click();
+
+  expect(document.getElementById("settings-panel").classList.contains("hidden")).toBe(true);
+  expect(dialogRoot.classList.contains("hidden")).toBe(false);
+  expect(chipRoot.classList.contains("hidden")).toBe(true);
+  expect(harness.transport.closeEphemeral).not.toHaveBeenCalled();
+  expect(harness.transport.createEphemeral).toHaveBeenCalledTimes(1);
 });
 
 test("Pi version row recovers when settings opens before hello_ack", async () => {

@@ -2841,7 +2841,7 @@ html.macos-overlay .settings-drag-region {
 .subagents-view select.subagents-override-input {
   padding: var(--space-1) var(--space-2);
   border-radius: var(--radius-md);
-  background: var(--bg-primary, transparent);
+  background: var(--bg-glass);
   font-size: var(--font-size-md);
 }
 
@@ -3642,9 +3642,9 @@ html.macos-overlay .settings-drag-region {
 
 .settings-extension-status.is-error {
   padding: var(--space-2) var(--space-2);
-  color: #991b1b;
-  background: rgba(239, 68, 68, 0.1);
-  border: 1px solid rgba(239, 68, 68, 0.35);
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--error) 35%, transparent);
   border-radius: var(--radius-sm);
   overflow: visible;
   text-overflow: clip;
@@ -3859,13 +3859,13 @@ html.macos-overlay .settings-drag-region {
 .pkg-browse-page-btn.is-active {
   background: var(--accent);
   border-color: var(--accent);
-  color: var(--accent-fg, #fff);
+  color: var(--bg-solid);
 }
 
 .pkg-browse-page-btn.is-active:hover:not(:disabled) {
   background-color: color-mix(in srgb, var(--accent) 90%, var(--bg-solid));
   border-color: color-mix(in srgb, var(--accent) 65%, var(--text-primary));
-  color: var(--accent-fg, #fff);
+  color: var(--bg-solid);
 }
 
 .pkg-browse-page-btn:disabled {
@@ -4123,11 +4123,11 @@ html.macos-overlay .settings-drag-region {
 }
 
 .api-model-health-dot.healthy {
-  background: #2fb344;
+  background: var(--success);
 }
 
 .api-model-health-dot.unhealthy {
-  background: #e53935;
+  background: var(--error);
 }
 
 .api-model-health-dot.checking {
@@ -4269,7 +4269,7 @@ html.macos-overlay .settings-drag-region {
 
 .api-key-editor input:focus {
   outline: none;
-  border-color: var(--accent, #4caf50);
+  border-color: var(--accent);
 }
 
 .api-key-editor-actions {
@@ -4280,7 +4280,7 @@ html.macos-overlay .settings-drag-region {
 
 .api-key-editor-error {
   font-size: var(--font-size-sm);
-  color: #e53935;
+  color: var(--error);
 }
 
 .settings-label {
@@ -4527,15 +4527,15 @@ html.macos-overlay .settings-drag-region {
 }
 
 .settings-static-value[data-tone="ok"] {
-  color: var(--accent-success, #4ade80);
+  color: var(--success);
 }
 
 .settings-static-value[data-tone="warn"] {
-  color: var(--accent-warning, #f59e0b);
+  color: var(--warning);
 }
 
 .settings-static-value[data-tone="error"] {
-  color: var(--accent-danger, #ef4444);
+  color: var(--error);
 }
 
 @media (max-width: 920px) {
@@ -4883,23 +4883,23 @@ html.macos-overlay .settings-drag-region {
 
 .config-editor-error {
   font-size: var(--font-size-sm);
-  color: #e05050;
+  color: var(--error);
   padding: var(--space-1-5) var(--space-2);
-  background: rgba(224, 80, 80, 0.1);
-  border: 1px solid rgba(224, 80, 80, 0.25);
+  background: color-mix(in srgb, var(--error) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--error) 25%, transparent);
   border-radius: var(--radius);
 }
 
 .config-editor-error[data-tone="ok"] {
-  color: var(--accent-success, #4caf50);
+  color: var(--success);
   background: var(--bg-glass);
   border-color: var(--border);
 }
 
 .config-editor-error[data-tone="error"] {
-  color: #e05050;
-  background: rgba(224, 80, 80, 0.1);
-  border-color: rgba(224, 80, 80, 0.25);
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 10%, transparent);
+  border-color: color-mix(in srgb, var(--error) 25%, transparent);
 }
 
 .config-editor-error.hidden {
@@ -10855,7 +10855,7 @@ html.macos-overlay .file-preview-tabs-bar {
   min-height: 0;
   border: 0;
   /* design-token-ignore: live HTML preview mimics a browser canvas */
-  background: #fff;
+  background: var(--bg-solid);
 }
 
 /* PDF preview */
@@ -11767,7 +11767,7 @@ html.macos-overlay .file-preview-tabs-bar {
   background: var(--accent);
 }
 .pkg-manager-status-dot.is-installed {
-  background: #f59e0b;
+  background: var(--warning);
 }
 .pkg-manager-status-dot.is-disabled {
   background: var(--text-dim);
@@ -11775,7 +11775,7 @@ html.macos-overlay .file-preview-tabs-bar {
 
 .pkg-manager-update-badge {
   flex: 0 0 auto;
-  color: var(--warning, #f59e0b);
+  color: var(--warning);
   font-weight: 600;
 }
 
@@ -12195,7 +12195,7 @@ html.macos-overlay .file-preview-tabs-bar {
   gap: var(--space-1);
 }
 .skills-diagnostic {
-  color: var(--danger, #e7a3a3);
+  color: var(--error);
   font-size: var(--font-size-sm);
 }
 .skills-loading,
@@ -12371,7 +12371,7 @@ html.macos-overlay .file-preview-tabs-bar {
 }
 .skills-switch:checked::after {
   left: 18px;
-  background: #fff;
+  background: var(--bg-solid);
 }
 .skills-switch:indeterminate {
   border-color: var(--border-hover);

@@ -324,6 +324,129 @@ describe("QuickChatDialog drag", () => {
   });
 });
 
+describe("QuickChatDialog overlay suspension", () => {
+  // A full-window overlay (Settings) hides the chat without destroying it: the
+  // descriptor, the runtime (and therefore the in-flight turn and the draft)
+  // survive, and no host round-trip happens.
+  it("suspend hides dialog and chip but keeps the chat alive", async () => {
+    const { dialog, transport, dialogRoot, chipRoot } = makeDialog();
+    await dialog.open();
+    const descriptor = dialog.descriptor;
+    const runtime = dialog.runtime;
+
+    dialog.suspendForOverlay();
+
+    expect(dialogRoot.classList.contains("hidden")).toBe(true);
+    expect(chipRoot.classList.contains("hidden")).toBe(true);
+    expect(transport.closeEphemeral).not.toHaveBeenCalled();
+    expect(dialog.descriptor).toBe(descriptor);
+    expect(dialog.runtime).toBe(runtime);
+    expect(runtime.destroyed).toBe(false);
+    // Suspended is "not visible", exactly like a minimized chip: replies keep
+    // arriving and land as unread instead of being acknowledged on screen.
+    expect(runtime.active).toBe(false);
+    dialog.destroy();
+  });
+
+  it("resume brings an open dialog back above the surface", async () => {
+    const { dialog, dialogRoot, chipRoot } = makeDialog();
+    await dialog.open();
+    dialog.suspendForOverlay();
+
+    dialog.resumeAfterOverlay();
+
+    expect(dialogRoot.classList.contains("hidden")).toBe(false);
+    expect(chipRoot.classList.contains("hidden")).toBe(true);
+    dialog.destroy();
+  });
+
+  it("resume brings the chip back when the chat was minimized", async () => {
+    const { dialog, dialogRoot, chipRoot } = makeDialog();
+    await dialog.open();
+    dialog.minimize();
+    dialog.suspendForOverlay();
+    expect(chipRoot.classList.contains("hidden")).toBe(true);
+
+    dialog.resumeAfterOverlay();
+
+    // Minimized before the overlay, minimized after it.
+    expect(dialogRoot.classList.contains("hidden")).toBe(true);
+    expect(chipRoot.classList.contains("hidden")).toBe(false);
+    dialog.destroy();
+  });
+
+  it("suspend/resume of a never-opened chat surfaces nothing", () => {
+    const { dialog, dialogRoot, chipRoot } = makeDialog();
+    dialog.suspendForOverlay();
+    dialog.resumeAfterOverlay();
+    expect(dialogRoot.classList.contains("hidden")).toBe(true);
+    expect(chipRoot.classList.contains("hidden")).toBe(true);
+    dialog.destroy();
+  });
+
+  it("open() during suspension creates the chat but keeps it off the surface", async () => {
+    const { dialog, transport, dialogRoot, chipRoot } = makeDialog();
+    dialog.suspendForOverlay();
+
+    await dialog.open();
+
+    // The request is honoured internally; only the presentation waits.
+    expect(transport.createEphemeral).toHaveBeenCalledTimes(1);
+    expect(dialog.descriptor?.instanceId).toBe("qc-1");
+    expect(dialogRoot.classList.contains("hidden")).toBe(true);
+    expect(chipRoot.classList.contains("hidden")).toBe(true);
+
+    dialog.resumeAfterOverlay();
+    // An explicit open outranks "was minimized": the dialog is what comes back.
+    expect(dialogRoot.classList.contains("hidden")).toBe(false);
+    expect(chipRoot.classList.contains("hidden")).toBe(true);
+    dialog.destroy();
+  });
+
+  it("rebind() during suspension does not pop the window over the overlay", () => {
+    const { dialog, dialogRoot } = makeDialog();
+    dialog.suspendForOverlay();
+
+    dialog.rebind({ instanceId: "qc-9", generation: 3, kind: "quick-chat", state: "ready" });
+
+    expect(dialog.descriptor.instanceId).toBe("qc-9");
+    expect(dialogRoot.classList.contains("hidden")).toBe(true);
+
+    dialog.resumeAfterOverlay();
+    expect(dialogRoot.classList.contains("hidden")).toBe(false);
+    dialog.destroy();
+  });
+
+  it("nested suspensions remember the state from the first one", async () => {
+    const { dialog, dialogRoot } = makeDialog();
+    await dialog.open();
+
+    dialog.suspendForOverlay();
+    // openSettings() runs again while the panel is already up (hash restore,
+    // openModelsSettings); the second call must not read the dialog it hid.
+    dialog.suspendForOverlay();
+    expect(dialogRoot.classList.contains("hidden")).toBe(true);
+
+    dialog.resumeAfterOverlay();
+    expect(dialogRoot.classList.contains("hidden")).toBe(false);
+    dialog.destroy();
+  });
+
+  it("closing the chat during suspension leaves both surfaces hidden", async () => {
+    const { dialog, transport, dialogRoot, chipRoot } = makeDialog();
+    await dialog.open();
+    dialog.suspendForOverlay();
+
+    await expect(dialog.close()).resolves.toBe(true);
+    expect(transport.closeEphemeral).toHaveBeenCalledWith("qc-1", 1);
+    dialog.resumeAfterOverlay();
+
+    expect(dialogRoot.classList.contains("hidden")).toBe(true);
+    expect(chipRoot.classList.contains("hidden")).toBe(true);
+    dialog.destroy();
+  });
+});
+
 describe("QuickChatDialog destroy", () => {
   it("destroy is idempotent and disposes the runtime/view", async () => {
     const createView = vi.fn(() => fakeView());
