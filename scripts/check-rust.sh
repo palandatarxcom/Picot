@@ -46,7 +46,7 @@ echo "==> cargo test (timing-sensitive relay suites, serial)"
 # pass is their authoritative gate.
 if ! cargo test --manifest-path "$MANIFEST" -p picot-host \
         --test relay_client_degradation --test relay_control_transport \
-        --quiet -- --ignored; then
+        --quiet -- --ignored --test-threads=1; then
     echo "    timing-sensitive relay tests failed" >&2
     exit 1
 fi
