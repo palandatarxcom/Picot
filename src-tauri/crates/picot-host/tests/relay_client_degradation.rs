@@ -753,9 +753,20 @@ async fn four_held_handshakes_queue_the_fifth_production_client() {
 }
 
 /// The other branch: every permit stays held past the server handshake budget.
-/// The fifth attempt must time out with the wait inside its budget, open no
-/// session, and release the permit so a later client still connects.
+/// A fifth handshake starves inside the permit wait, and the daemon's own
+/// handshake timeout — which covers the wait, permits included — closes its
+/// socket. The starved client stays attached and withholds its e2ee hello, so
+/// the close cannot be explained by anything the client did: if the permit
+/// wait ever escaped the timeout, this socket would stay open past the budget
+/// and `expect_close_within` below would fail instead.
 ///
+/// The starved client is a mock, like the holders, because a production
+/// client sends its e2ee_hello immediately. The holders dialed first, so
+/// their deadlines land before the fifth's: an attached production handshake
+/// would simply complete the moment the first permit frees, and the timeout
+/// could never be observed on it. The production side of permit contention —
+/// queued hellos, recovery once a permit frees — is the preceding test's
+/// contract; this one pins the timeout mechanism and permit hygiene.
 /// Timing difference from production: the server handshake budget is shrunk so
 /// the case is deterministic; the production value is 10 s. Windows dialing is
 /// slower per connection, and the case needs all four holders still inside the
@@ -782,36 +793,29 @@ async fn a_fifth_client_times_out_inside_the_permit_wait_and_the_next_one_connec
             }
             assert_eq!(relay.data_dials().len(), index + 1);
         }
-        let token = local.device_token("permit-timeout");
-        let starved = bridge(
-            relay.addr(),
-            false,
-            identity.public_key_b64.clone(),
-            &token,
-            ClientRoleSeams::default(),
-        )
-        .await;
-        let proxy = dial(&starved.origin, hello()).await;
-        for _ in 0..800 {
-            if relay.e2ee_hellos() >= 1 {
+        // The fifth handshake holds no permit: the holders pause before a
+        // valid hello, and this client withholds its own hello, so nothing
+        // can open a session while it starves.
+        let mut starved = relay.connect_client().await;
+        for _ in 0..600 {
+            if relay.data_dials().len() == E2EE_HANDSHAKE_PERMITS + 1 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        // The daemon's data socket for the fifth attempt is closed by its own
-        // handshake timeout, not by anything the client did. Wait out that same
-        // budget for the four holders too: their permits are what the fresh
-        // client below needs, and a wider budget than macOS's must widen this
-        // sleep with it (macOS: 1500 + 1000 = the original 2500).
-        // The client side is done: it delivered its hello and must not stay
-        // attached, or it would complete the handshake the moment a holder
-        // releases its permit. Dropping it makes that handshake end in an EOF
-        // instead, so no session can open whatever the permits do afterwards.
-        drop(proxy);
-        // Wait out the whole permit cycle: the four holders release only when
-        // this same budget elapses, and the assertion has to land after that to
-        // mean anything.
-        tokio::time::sleep(PERMIT_TIMEOUT_BUDGET + Duration::from_millis(1000)).await;
+        assert_eq!(
+            relay.data_dials().len(),
+            E2EE_HANDSHAKE_PERMITS + 1,
+            "the starved connection dialed its own data socket"
+        );
+
+        // The holders' deadlines land first (they dialed earlier), the
+        // starved handshake's lands at its own dial + budget. The close the
+        // client observes is therefore the daemon's timeout firing while the
+        // wait was still permit-starved.
+        starved
+            .expect_close_within(PERMIT_TIMEOUT_BUDGET * 2 + Duration::from_secs(2))
+            .await;
         assert_eq!(
             local
                 .host
@@ -819,14 +823,9 @@ async fn a_fifth_client_times_out_inside_the_permit_wait_and_the_next_one_connec
             0,
             "a permit-starved handshake never opens a session"
         );
-        let blocked_hellos = relay.e2ee_hellos();
-        println!(
-            "rust-diagnosis: permit-timeout hellos={blocked_hellos} data_dials={} \
-             sessions=0 ack_expected=none",
-            relay.data_dials().len(),
-        );
-        starved.stop().await;
-        // Permits are free again: a fresh device connects on the same chain.
+
+        // Permits are free again: a fresh production client connects on the
+        // same chain — the timed-out wait must not have leaked a permit.
         let token = local.device_token("after-timeout");
         let fresh = bridge(
             relay.addr(),

@@ -358,13 +358,12 @@ async fn a_failed_prepare_does_not_strand_the_transition() {
     let owner = fixture.live_owner("native-workspace-a");
 
     // Break the stub Pi so `runtimes.spawn` fails AFTER the transition began.
-    #[cfg(unix)]
-    {
-        let stub = fixture._temp.path().join("pi").join("pi");
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o000))
-            .expect("stub breaks");
-    }
+    // The whole test is already unix-gated; `stub` lives in the function scope
+    // so the restore below can see it (each `#[cfg(unix)]` block compiled its
+    // own scope, and the restore could not name the variable).
+    use std::os::unix::fs::PermissionsExt;
+    let stub = fixture._temp.path().join("pi").join("pi");
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o000)).expect("stub breaks");
 
     let first = fixture
         .dispatch_as(
@@ -381,12 +380,7 @@ async fn a_failed_prepare_does_not_strand_the_transition() {
 
     // Restore the stub: the immediate retry must succeed. With a stranded
     // transition it would answer "already in progress" instead.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
-            .expect("stub restored");
-    }
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("stub restored");
     let second = fixture
         .dispatch_as(
             &owner,
