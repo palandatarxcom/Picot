@@ -756,14 +756,21 @@ async fn four_held_handshakes_queue_the_fifth_production_client() {
 /// The fifth attempt must time out with the wait inside its budget, open no
 /// session, and release the permit so a later client still connects.
 ///
-/// Timing difference from production: the server handshake budget is shrunk to
-/// 1.5 s so the case is deterministic; the production value is 10 s.
+/// Timing difference from production: the server handshake budget is shrunk so
+/// the case is deterministic; the production value is 10 s. Windows dialing is
+/// slower per connection, and the case needs all four holders still inside the
+/// permit window when the fifth arrives, so its budget is wider.
+#[cfg(windows)]
+const PERMIT_TIMEOUT_BUDGET: Duration = Duration::from_millis(5000);
+#[cfg(not(windows))]
+const PERMIT_TIMEOUT_BUDGET: Duration = Duration::from_millis(1500);
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "timing-sensitive: run serially via scripts/check-rust.sh"]
 async fn a_fifth_client_times_out_inside_the_permit_wait_and_the_next_one_connects() {
     tokio::time::timeout(Duration::from_secs(120), async {
         let local = Local::start().await;
-        let (relay, transport, identity) = local.chain(Duration::from_millis(1500)).await;
+        let (relay, transport, identity) = local.chain(PERMIT_TIMEOUT_BUDGET).await;
         let mut holders = Vec::new();
         for index in 0..E2EE_HANDSHAKE_PERMITS {
             holders.push(relay.connect_client().await);
@@ -784,7 +791,7 @@ async fn a_fifth_client_times_out_inside_the_permit_wait_and_the_next_one_connec
             ClientRoleSeams::default(),
         )
         .await;
-        let _proxy = dial(&starved.origin, hello()).await;
+        let proxy = dial(&starved.origin, hello()).await;
         for _ in 0..800 {
             if relay.e2ee_hellos() >= 1 {
                 break;
@@ -792,8 +799,19 @@ async fn a_fifth_client_times_out_inside_the_permit_wait_and_the_next_one_connec
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         // The daemon's data socket for the fifth attempt is closed by its own
-        // handshake timeout, not by anything the client did.
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        // handshake timeout, not by anything the client did. Wait out that same
+        // budget for the four holders too: their permits are what the fresh
+        // client below needs, and a wider budget than macOS's must widen this
+        // sleep with it (macOS: 1500 + 1000 = the original 2500).
+        // The client side is done: it delivered its hello and must not stay
+        // attached, or it would complete the handshake the moment a holder
+        // releases its permit. Dropping it makes that handshake end in an EOF
+        // instead, so no session can open whatever the permits do afterwards.
+        drop(proxy);
+        // Wait out the whole permit cycle: the four holders release only when
+        // this same budget elapses, and the assertion has to land after that to
+        // mean anything.
+        tokio::time::sleep(PERMIT_TIMEOUT_BUDGET + Duration::from_millis(1000)).await;
         assert_eq!(
             local
                 .host

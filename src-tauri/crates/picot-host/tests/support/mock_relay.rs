@@ -527,7 +527,13 @@ impl MockClientSocket {
 
     /// Await the socket's end (Close frame, EOF, or error).
     pub async fn expect_close(&mut self) {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        self.expect_close_within(Duration::from_secs(5)).await;
+    }
+
+    /// [`Self::expect_close`] with an explicit budget: a case that moves tens of
+    /// megabytes through the socket first cannot use the 5 s default.
+    pub async fn expect_close_within(&mut self, duration: Duration) {
+        tokio::time::timeout(duration, async {
             loop {
                 match self.stream.next().await {
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))

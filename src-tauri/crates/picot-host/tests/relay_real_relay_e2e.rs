@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
+use picot_host::child_supervision;
 use picot_host::relay::client_role::{ClientRoleConfig, ClientRoleSeams};
 use picot_host::relay::host_bridge::{
     start_host_bridge_with_seams, BridgeSeams, Credential, HostBridgeHandle, HostBridgeStatus,
@@ -315,6 +316,8 @@ async fn send(socket: &mut Socket, text: &str) {
 
 /// The first business frame, with the deadline and a message carrying what did
 /// arrive instead.
+// tungstenite's `Error` is large on Windows; it is never stored here, only panicked on.
+#[allow(clippy::result_large_err)]
 async fn recv_json(socket: &mut Socket, deadline: Duration, what: &str) -> Value {
     loop {
         let message = tokio::time::timeout(deadline, socket.next())
@@ -515,7 +518,7 @@ async fn run(iso: &Path) {
     let started = Instant::now();
     loop {
         let gone = read_instance(iso).is_none();
-        let exited = unsafe { libc::kill(instance.pid as i32, 0) } != 0;
+        let exited = !child_supervision::pid_is_alive(instance.pid);
         if gone && exited {
             break;
         }

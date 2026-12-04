@@ -578,8 +578,10 @@ impl RestartCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::daemon_client::admin_client::AdminClient;
     use crate::daemon_client::exit_waiter::{ProcessHandle, SIGNAL_KILL, SIGNAL_TERM};
+    #[cfg(unix)]
     use crate::daemon_client::navigation_mirror::NavigationMirror;
     use std::sync::atomic::AtomicUsize;
 
@@ -606,12 +608,23 @@ mod tests {
         answer: Result<(), String>,
     }
 
+    /// The unix half of `RecordingStop`'s stand-in for the daemon's own
+    /// SIGTERM handler; Windows has no signal(2), and the only test that sets
+    /// `signal_pid: Some(..)` is `#[cfg(unix)]`.
+    #[cfg(unix)]
+    fn signal_terminate(pid: u32) {
+        unsafe { libc::kill(pid as i32, SIGNAL_TERM) };
+    }
+
+    #[cfg(not(unix))]
+    fn signal_terminate(_pid: u32) {}
+
     #[async_trait::async_trait]
     impl StopRequester for RecordingStop {
         async fn request_stop(&self) -> Result<(), String> {
             self.journal.push("stop");
             if let Some(pid) = self.signal_pid {
-                unsafe { libc::kill(pid as i32, SIGNAL_TERM) };
+                signal_terminate(pid);
             }
             self.answer.clone()
         }
@@ -1449,6 +1462,7 @@ mod tests {
     /// test starts (see the test), because the *app crate's* own
     /// `picot_host::BUILD_ID` is baked in at its compile time and can legitimately
     /// differ by one commit from a binary built later in the same session.
+    #[cfg(unix)]
     fn daemon_binary() -> PathBuf {
         let binary = crate::daemon_client::manager::resolve_daemon_binary();
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
@@ -1469,8 +1483,10 @@ mod tests {
 
     /// An app surface the restart test never needs: a real daemon restart over
     /// the admin channel mints owners but forwards no surface op.
+    #[cfg(unix)]
     struct NeverUsedSurface;
 
+    #[cfg(unix)]
     #[async_trait::async_trait]
     impl crate::daemon_client::admin_client::SurfaceExecutor for NeverUsedSurface {
         async fn execute(
@@ -1488,6 +1504,7 @@ mod tests {
     /// A link that really connects: the app-side seams against the real daemon
     /// (no windows, so migration only records its rows — the WebView half is the
     /// manual matrix row).
+    #[cfg(unix)]
     struct RealLink {
         mirror: Arc<NavigationMirror>,
         executor: Arc<dyn crate::daemon_client::admin_client::SurfaceExecutor>,
@@ -1495,6 +1512,7 @@ mod tests {
         migrated: Mutex<Vec<ViewMigration>>,
     }
 
+    #[cfg(unix)]
     impl RealLink {
         fn client(&self) -> Result<Arc<AdminClient>, String> {
             self.session
@@ -1505,6 +1523,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[async_trait::async_trait]
     impl RestartLink for RealLink {
         async fn attach(&self, target: &RestartTarget) -> Result<u64, String> {

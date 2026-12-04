@@ -1405,6 +1405,27 @@ pub(crate) fn wedged_input_fixture_with_barrier() -> (
 }
 
 #[cfg(test)]
+/// The profile a `terminal_create` should ask for in tests that only need a
+/// second tab: `default` resolves to Git Bash on Windows, an optional install,
+/// so fall back to a shell every Windows box has. Nothing here asserts on the
+/// shell itself.
+fn available_profile_id() -> &'static str {
+    #[cfg(windows)]
+    {
+        use crate::terminal_profiles::{resolve_windows_profile, ShellProfileId, SystemShellProbe};
+        if resolve_windows_profile(ShellProfileId::Default, &SystemShellProbe).is_ok() {
+            "default"
+        } else {
+            "command-prompt"
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        "default"
+    }
+}
+
+#[cfg(test)]
 fn wedged_fixture(writer: WedgedWriter) -> (TerminalManager, OwnerId, PathBuf, String, u64) {
     let state_dir = tempfile::tempdir().unwrap().keep();
     let manager = TerminalManager::new(
@@ -2040,7 +2061,7 @@ mod tests {
         mgr.dispatch(
             &owner,
             &root,
-            &json!({ "type": "terminal_create", "profileId": "default" }),
+            &json!({ "type": "terminal_create", "profileId": available_profile_id() }),
         )
         .expect("second terminal created");
         let listed = mgr

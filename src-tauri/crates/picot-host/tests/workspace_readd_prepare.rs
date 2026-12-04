@@ -336,6 +336,10 @@ async fn prepare_serves_a_readded_workspace_whose_old_runtime_survives() {
 /// every retry into "a workspace transition is already in progress" until
 /// something else clears it. Field symptom: the 3rd/4th workspace needing
 /// two clicks.
+// The premise (chmod 000 breaks the stub spawn) only exists on unix; on
+// Windows the unmodified stub spawns fine and the test would assert a
+// failure that cannot happen.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_prepare_does_not_strand_the_transition() {
     let fixture = Fixture::boot().await;
@@ -354,9 +358,9 @@ async fn a_failed_prepare_does_not_strand_the_transition() {
     let owner = fixture.live_owner("native-workspace-a");
 
     // Break the stub Pi so `runtimes.spawn` fails AFTER the transition began.
-    let stub = fixture._temp.path().join("pi").join("pi");
     #[cfg(unix)]
     {
+        let stub = fixture._temp.path().join("pi").join("pi");
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o000))
             .expect("stub breaks");

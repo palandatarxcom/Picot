@@ -519,6 +519,7 @@ fn locked_update_rejects_symlink_file_and_parent() {
     fs::create_dir_all(&target_dir).unwrap();
     let real = target_dir.join("settings.json");
     fs::write(&real, "{\"a\": 1}").unwrap();
+    #[cfg(unix)]
     let via_parent_symlink = dir.path().join("linked");
     #[cfg(unix)]
     std::os::unix::fs::symlink(&target_dir, &via_parent_symlink).unwrap();

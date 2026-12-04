@@ -1915,6 +1915,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn subagents_inventory_agents_symlink_scan_still_denies_writes() {
         let root = tempfile::tempdir().unwrap();
         let agent = root.path().join("agent");

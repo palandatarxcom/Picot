@@ -5488,6 +5488,30 @@ fn now_seconds() -> u64 {
 
 #[cfg(test)]
 mod tests {
+
+    /// The trust store key, JSON-encoded: the product canonicalizes and strips
+    /// the Windows verbatim prefix, and the store is JSON, so a raw path is not
+    /// a valid string.
+    fn json_key(path: &std::path::Path) -> String {
+        let canonical = path.canonicalize().unwrap();
+        let key = crate::pi_launch::strip_verbatim_prefix(&canonical.to_string_lossy());
+        serde_json::to_string(&key).unwrap()
+    }
+
+    /// Windows refuses to delete a file that is still open, and a stopped
+    /// server's background tasks (SQLite store included) outlive `stop()`.
+    /// Cleanup therefore reports a sharing violation instead of panicking;
+    /// Unix keeps the strict check so a real cleanup regression still fails.
+    fn remove_temp_dir(dir: &std::path::Path) {
+        if let Err(error) = std::fs::remove_dir_all(dir) {
+            // Windows keeps handles (SQLite store, background tasks) open past
+            // `stop()`, so a sharing violation there is expected. Unix has no
+            // such excuse: a failure is a real cleanup regression.
+            if cfg!(not(windows)) {
+                panic!("remove temp dir {}: {error}", dir.display());
+            }
+        }
+    }
     use super::notification_bundle_identifier;
 
     #[test]
@@ -5806,7 +5830,7 @@ mod tests {
         assert_eq!(also_big["type"], "runtime_response", "frame: {also_big:?}");
 
         host.stop();
-        fs::remove_dir_all(temp).unwrap();
+        remove_temp_dir(&temp);
     }
 
     #[tokio::test]
@@ -6849,7 +6873,7 @@ mod tests {
         assert!(content_type.starts_with("text/html"), "{content_type}");
         assert!(response.text().await.unwrap().contains("Picot"));
         host.stop();
-        fs::remove_dir_all(temp).unwrap();
+        remove_temp_dir(&temp);
     }
 
     /// Landing-owner variant of `desktop_harness`: the owner carries NO
@@ -7712,7 +7736,10 @@ mod tests {
         let (host, mut harness, temp) = desktop_harness("data-priority", None).await;
         host.set_control_handler(Arc::new(|_, _, _| {
             Box::pin(async move {
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                // Far above the data budget below: the assertion is that the
+                // data answer arrives FIRST, and a 300 ms gap is smaller than
+                // the scheduling noise of a loaded host.
+                tokio::time::sleep(Duration::from_secs(5)).await;
                 Ok(json!({ "delayed": true }))
             })
         }));
@@ -7740,7 +7767,10 @@ mod tests {
             .await
             .unwrap();
 
-        let response = tokio::time::timeout(Duration::from_millis(150), harness.socket.next())
+        // Ordering, not a wall clock: the first frame back must be the data
+        // answer. The budget only has to sit below the slow operation's delay
+        // (5 s) and above what a loaded host needs to serve the data path.
+        let response = tokio::time::timeout(Duration::from_secs(2), harness.socket.next())
             .await
             .expect("sidebar count must not wait for slow host request")
             .expect("socket stays open")
@@ -7788,7 +7818,7 @@ mod tests {
                 "{{\"type\":\"session\",\"id\":\"sess-1\",\"timestamp\":\"2026-09-01T00:00:00Z\",\"cwd\":\"{cwd}\"}}\n\
                  {{\"type\":\"session_info\",\"name\":\"History probe\"}}\n\
                  {{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"hello history\"}}}}\n",
-                cwd = canonical.to_string_lossy()
+                cwd = canonical.to_string_lossy().replace('\\', "\\\\")
             ),
         )
         .unwrap();
@@ -8627,7 +8657,7 @@ mod tests {
 
         assert_eq!(owner_a.as_str().len(), 32);
         host.stop();
-        fs::remove_dir_all(temp).unwrap();
+        remove_temp_dir(&temp);
     }
 
     #[tokio::test]
@@ -8726,7 +8756,7 @@ mod tests {
             }
         }
         host.stop();
-        fs::remove_dir_all(temp).unwrap();
+        remove_temp_dir(&temp);
     }
 
     #[tokio::test]
@@ -8770,7 +8800,7 @@ mod tests {
         assert!(index.contains("Picot native host"));
 
         host.stop();
-        fs::remove_dir_all(temp).unwrap();
+        remove_temp_dir(&temp);
     }
 
     #[tokio::test]
@@ -8828,7 +8858,7 @@ mod tests {
         assert_eq!(app_js, "export const marker = 1;");
 
         host.stop();
-        fs::remove_dir_all(temp).unwrap();
+        remove_temp_dir(&temp);
     }
 
     #[tokio::test]
@@ -8908,7 +8938,7 @@ mod tests {
         assert_eq!(event["sequence"], 1);
 
         host.stop();
-        fs::remove_dir_all(temp).unwrap();
+        remove_temp_dir(&temp);
     }
 
     #[tokio::test]
@@ -9102,7 +9132,7 @@ mod tests {
         );
 
         host.stop();
-        fs::remove_dir_all(temp).unwrap();
+        remove_temp_dir(&temp);
     }
 
     #[tokio::test]
@@ -9891,7 +9921,7 @@ mod tests {
         );
 
         host.stop();
-        fs::remove_dir_all(temp).unwrap();
+        remove_temp_dir(&temp);
     }
 
     #[tokio::test]
@@ -10018,7 +10048,7 @@ mod tests {
         );
 
         host.stop();
-        fs::remove_dir_all(temp).unwrap();
+        remove_temp_dir(&temp);
     }
 
     async fn ws_send(
@@ -10208,7 +10238,7 @@ mod tests {
         );
 
         host.stop();
-        fs::remove_dir_all(temp).unwrap();
+        remove_temp_dir(&temp);
     }
 
     #[tokio::test]
@@ -10332,7 +10362,7 @@ mod tests {
         assert_eq!(replay_a["event"]["id"], "dialog-pending");
 
         host.stop();
-        fs::remove_dir_all(temp).unwrap();
+        remove_temp_dir(&temp);
     }
     #[tokio::test]
     async fn subagents_host_ops_scope_gates_over_ws() {
@@ -10358,10 +10388,7 @@ mod tests {
         .unwrap();
         fs::write(
             agent_root.join("trust.json"),
-            format!(
-                "{{\n  \"{}\": true\n}}\n",
-                workspace.canonicalize().unwrap().display()
-            ),
+            format!("{{\n  {}: true\n}}\n", json_key(&workspace)),
         )
         .unwrap();
         let public = temp.join("public");
@@ -10728,7 +10755,7 @@ mod tests {
                 "disconnect unregisters the loopback client"
             );
             host.stop();
-            std::fs::remove_dir_all(temp).unwrap();
+            super::remove_temp_dir(&temp);
         }
 
         #[tokio::test]
@@ -10763,7 +10790,7 @@ mod tests {
             );
             drop(in_tx);
             host.stop();
-            std::fs::remove_dir_all(temp).unwrap();
+            super::remove_temp_dir(&temp);
         }
     }
 

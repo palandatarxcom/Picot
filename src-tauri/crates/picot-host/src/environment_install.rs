@@ -444,18 +444,42 @@ mod install_tests {
     /// snapshot of a finished job must survive the end of the run.
     #[test]
     fn a_finished_job_stays_readable_after_it_stops() {
-        use std::io::Write;
-
         // A stand-in for the embedded Pi: exits immediately, ignores argv.
-        let script = std::env::temp_dir().join(format!("picot-fake-pi-{}", std::process::id()));
-        let mut file = std::fs::File::create(&script).expect("write fake pi");
-        writeln!(file, "#!/bin/sh\necho installing\nexit 0").expect("script body");
-        drop(file);
+        // Windows cannot execute a shebang script, and Rust rejects spawning a
+        // `.bat` with the prompt's quoting, and reusing a system executable is
+        // neither exit-code-stable (conhost.exe) nor AV-friendly (dllhost.exe).
+        // Compile a real stub instead: no argv handling, exit 0, no network.
+        let script: std::path::PathBuf;
         #[cfg(unix)]
         {
+            use std::io::Write;
+
+            script = std::env::temp_dir().join(format!("picot-fake-pi-{}", std::process::id()));
+            let mut file = std::fs::File::create(&script).expect("write fake pi");
+            writeln!(file, "#!/bin/sh\necho installing\nexit 0").expect("script body");
+            drop(file);
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
                 .expect("chmod fake pi");
+        }
+        #[cfg(windows)]
+        {
+            script = std::env::temp_dir().join(format!("picot-fake-pi-{}.exe", std::process::id()));
+            let src = std::env::temp_dir().join(format!("picot-fake-pi-{}.rs", std::process::id()));
+            std::fs::write(&src, "fn main() {}\n").expect("write stub source");
+            let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+            let built = std::process::Command::new(rustc)
+                .arg(&src)
+                .arg("-o")
+                .arg(&script)
+                .output()
+                .expect("spawn rustc for fake pi stub");
+            assert!(
+                built.status.success(),
+                "compile fake pi stub: {}",
+                String::from_utf8_lossy(&built.stderr)
+            );
+            let _ = std::fs::remove_file(&src);
         }
 
         let installer = Installer::with_prober(

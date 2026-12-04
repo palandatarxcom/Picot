@@ -196,10 +196,60 @@ fn smoke_options(url: &str) -> SmokeOptions {
     }
 }
 
+/// Wait until the host's listener stops accepting, so teardown does not race a
+/// still-bound socket on Windows.
+async fn wait_listener_gone(origin: &str) {
+    let target = origin.trim_start_matches("http://").to_string();
+    for _ in 0..100 {
+        match tokio::net::TcpStream::connect(&target).await {
+            Ok(stream) => drop(stream),
+            Err(_) => return,
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("listener at {target} still accepting after the shutdown budget");
+}
+
+/// Windows keeps a just-stopped server's handles open for a short window after
+/// `stop()` returns; retry the removal across it so the race never fails a
+/// test, while a genuine handle leak still panics once the budget runs out.
+fn remove_fixture(temp: std::path::PathBuf) {
+    for attempt in 0..50u32 {
+        match std::fs::remove_dir_all(&temp) {
+            Ok(()) => return,
+            Err(error) if attempt < 49 => {
+                // ERROR_SHARING_VIOLATION surfaces as kind Uncategorized on
+                // Windows; retry any transient error until the budget runs out.
+                let _ = error;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(error) => {
+                panic!("failed to remove fixture {}: {error}", temp.display())
+            }
+        }
+    }
+}
+
 async fn teardown(stack: SmokeStack) {
-    stack.transport.stop().await;
-    stack.host.stop();
-    fs::remove_dir_all(stack.temp).unwrap();
+    // Windows cannot delete the fixture while any Arc into its metadata store
+    // is alive, and this stack holds three of them (host state, RemoteAuth,
+    // relay). Stop first, then drop every owner before the removal.
+    let SmokeStack {
+        relay,
+        host,
+        transport,
+        auth,
+        temp,
+        ..
+    } = stack;
+    let origin = host.origin().to_string();
+    transport.stop().await;
+    host.stop();
+    wait_listener_gone(&origin).await;
+    drop(auth);
+    drop(relay);
+    drop(host);
+    remove_fixture(temp);
 }
 
 /// The CLI contract against the full stack: one-scan pairing exchange over

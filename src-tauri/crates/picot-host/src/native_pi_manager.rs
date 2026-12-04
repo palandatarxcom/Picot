@@ -2409,7 +2409,7 @@ mod tests {
             std::env::temp_dir().join(format!("picot-native-child-exit-{}", std::process::id()));
         std::fs::create_dir_all(&cwd).unwrap();
         let spec = NativeLaunchSpec {
-            binary: PathBuf::from("/bin/sh"),
+            binary: exit_stub_binary(&cwd),
             cwd: cwd.clone(),
             session_path: None,
             extensions: Vec::new(),
@@ -2990,24 +2990,39 @@ mod tests {
             )
             .await;
         assert!(result.is_err());
-        let crash = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        let crash = tokio::time::timeout(Duration::from_secs(30), events.recv())
             .await
-            .expect("crash event within 5s")
+            .expect("crash event within 30s")
             .expect("event stream open");
         assert_eq!(crash.event["type"], "runtime_crashed");
-        let snapshot = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        let snapshot = tokio::time::timeout(Duration::from_secs(30), events.recv())
             .await
-            .expect("snapshot_required within 5s")
+            .expect("snapshot_required within 30s")
             .expect("event stream open");
         assert_eq!(snapshot.event["type"], "snapshot_required");
-        let states = manager
-            .inner
-            .operations
-            .lock()
-            .unwrap()
-            .states_for_instance("instance-a");
-        assert_eq!(states.len(), 1);
-        assert_eq!(states[0].1, OperationState::Indeterminate);
+        // The flip to Indeterminate is applied on the event pump's own task, so
+        // an instant after `snapshot_required` can still observe Pending under
+        // parallel test load; poll for it the way the other state-transition
+        // tests here do.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let states = manager
+                .inner
+                .operations
+                .lock()
+                .unwrap()
+                .states_for_instance("instance-a");
+            assert_eq!(states.len(), 1);
+            if states[0].1 == OperationState::Indeterminate {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "operation never became indeterminate: {:?}",
+                states[0].1
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test]
@@ -3328,12 +3343,45 @@ mod tests {
         assert!(registry.descriptors(&owner).is_empty());
     }
 
+    /// A stub the tests must actually execute: it exits immediately when
+    /// handed the native RPC flags, so the child-exit observer sees a real
+    /// process death. `/bin/sh` rejects the flags; on Windows a `.bat` stub
+    /// (spawned through `cmd /c`) ignores the flags and exits with code 1.
+    #[cfg(test)]
+    fn exit_stub_binary(cwd: &std::path::Path) -> PathBuf {
+        if cfg!(windows) {
+            let stub = cwd.join("picot-exit-stub.bat");
+            std::fs::write(
+                &stub,
+                "@echo off
+exit /b 1
+",
+            )
+            .unwrap();
+            stub
+        } else {
+            PathBuf::from("/bin/sh")
+        }
+    }
+
+    /// A stub that stays alive until killed: `/bin/cat` blocks reading stdin;
+    /// Windows `cmd.exe` without `/c` blocks on interactive input. Ephemeral
+    /// runtime tests clean it up through the registry lifecycle.
+    #[cfg(test)]
+    fn long_running_stub_binary() -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from("cmd.exe")
+        } else {
+            PathBuf::from("/bin/cat")
+        }
+    }
+
     fn cat_ephemeral_spec(
         runtime_type: NativeRuntimeType,
         secret: Option<&str>,
     ) -> NativeLaunchSpec {
         NativeLaunchSpec {
-            binary: PathBuf::from("/bin/cat"),
+            binary: long_running_stub_binary(),
             cwd: std::env::temp_dir(),
             session_path: None,
             extensions: Vec::new(),
