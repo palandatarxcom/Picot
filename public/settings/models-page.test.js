@@ -523,7 +523,7 @@ describe("models provider editor", () => {
     inputs[0].value = "gateway";
     inputs[1].value = "https://replacement.example/v1";
     inputs[3].value = "replacement-model";
-    document.querySelector(".provider-setup-actions .ui-button--primary").click();
+    document.querySelector(".provider-setup-actions .dialog-pill--primary").click();
 
     await vi.waitFor(() => expect(document.querySelector(".provider-setup-dialog")).not.toBeNull());
     expect(
@@ -562,7 +562,7 @@ describe("models provider editor", () => {
     inputs[0].value = "newprovider";
     inputs[1].value = "https://newprovider.example/v1";
     inputs[3].value = "new-model";
-    document.querySelector(".provider-setup-actions .ui-button--primary").click();
+    document.querySelector(".provider-setup-actions .dialog-pill--primary").click();
 
     await vi.waitFor(() => expect(onModelConfigurationChanged).toHaveBeenCalledOnce());
     expect(

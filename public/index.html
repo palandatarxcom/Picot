@@ -1146,14 +1146,14 @@
         <span class="settings-label-sub" id="daemon-restart-agents-label"></span>
         <div class="daemon-confirm-actions">
           <button
-            class="settings-value-btn"
+            class="dialog-pill"
             id="btn-daemon-restart-cancel"
             data-i18n="settings.daemon.restartCancel"
           >
             Cancel
           </button>
           <button
-            class="settings-value-btn is-primary"
+            class="dialog-pill dialog-pill--primary"
             id="btn-daemon-restart-confirm"
             data-i18n="settings.daemon.restartConfirmAction"
           >
@@ -2919,45 +2919,6 @@
           </div>
         </div>
       </section>
-    </div>
-
-    <!-- Config Editor Modal (agent configuration) -->
-    <div class="config-editor-overlay hidden" id="config-editor-overlay"></div>
-    <div class="config-editor-modal hidden" id="config-editor-modal">
-      <div class="config-editor-header">
-        <div class="config-editor-title-group">
-          <h3>Agent Configuration</h3>
-          <span class="config-editor-path" id="config-editor-path"></span>
-        </div>
-        <button
-          type="button"
-          class="settings-close"
-          id="config-editor-close"
-          aria-label="Close"
-        ></button>
-      </div>
-      <div class="config-editor-body">
-        <textarea
-          class="ui-textarea config-editor-textarea"
-          id="config-editor-textarea"
-          spellcheck="false"
-          autocomplete="off"
-          autocorrect="off"
-          autocapitalize="off"
-        ></textarea>
-        <div class="config-editor-error hidden" id="config-editor-error"></div>
-      </div>
-      <div class="config-editor-footer">
-        <button class="config-editor-cancel" id="config-editor-cancel">
-          Cancel
-        </button>
-        <button
-          class="ui-button ui-button--primary btn-primary"
-          id="config-editor-save"
-        >
-          Save
-        </button>
-      </div>
     </div>
 
     <!-- Command Palette (anchored popover, no modal overlay) -->

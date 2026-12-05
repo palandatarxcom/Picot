@@ -338,13 +338,13 @@ export function setupSkillsInstallTab({
         }),
         el("button", {
           type: "button",
-          class: "skills-install-confirm ui-button ui-button--primary",
+          class: "skills-install-confirm dialog-pill dialog-pill--primary",
           text: t("settings.installSkills.confirm"),
           onClick: () => void install(),
         }),
         el("button", {
           type: "button",
-          class: "skills-install-cancel ui-button ui-button--secondary",
+          class: "skills-install-cancel dialog-pill",
           text: t("settings.installSkills.cancel"),
           onClick: cancelConfirmation,
         }),

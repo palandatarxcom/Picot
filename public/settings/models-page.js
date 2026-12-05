@@ -360,17 +360,6 @@ export function setupModelsPage({
     backdrop.className = "provider-picker-backdrop";
     const dialog = document.createElement("div");
     dialog.className = "provider-setup-dialog";
-    Object.assign(dialog.style, {
-      width: "min(560px, 100%)",
-      maxHeight: "90vh",
-      overflow: "auto",
-      boxSizing: "border-box",
-      padding: "24px",
-      background: "var(--bg-solid)",
-      border: "1px solid var(--border)",
-      borderRadius: "16px",
-      boxShadow: "0 24px 80px rgb(0 0 0 / 30%)",
-    });
     const head = document.createElement("div");
     head.className = "provider-picker-head";
     const heading = document.createElement("div");
@@ -439,11 +428,11 @@ export function setupModelsPage({
     const actions = document.createElement("div");
     actions.className = "provider-setup-actions";
     const cancel = document.createElement("button");
-    cancel.className = "ui-button ui-button--secondary";
+    cancel.className = "dialog-pill";
     cancel.textContent = t("settings.providers.cancel");
     cancel.onclick = () => backdrop.remove();
     const save = document.createElement("button");
-    save.className = "ui-button ui-button--primary";
+    save.className = "dialog-pill dialog-pill--primary";
     save.textContent = t("settings.providers.saveProvider");
     actions.append(cancel, save);
     dialog.appendChild(actions);

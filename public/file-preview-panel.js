@@ -34,7 +34,6 @@ const FULL_WINDOW_OVERLAY_SELECTORS = [
   "#dialog-container",
   "#session-search-overlay",
   "#lan-qr-modal",
-  "#config-editor-overlay",
 ];
 
 const AUTO_SAVE_DELAY = 1500;

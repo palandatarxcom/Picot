@@ -50,6 +50,8 @@
   --radius-md: 10px;
   --radius: 16px;
   --radius-lg: 24px;
+  /* Dialog surfaces: 24px reads heavy on 420-560px modals. */
+  --dialog-radius: 16px;
   --radius-pill: 999px;
 
   /* Sizing */
@@ -125,6 +127,8 @@
   --shadow-sm: none;
   --shadow-md: none;
   --shadow-lg: none;
+  /* Dialog elevation survives the flat dark surfaces. */
+  --dialog-shadow: 0 24px 80px rgb(0 0 0 / 30%);
   --shadow-inset: none;
 }
 
@@ -174,6 +178,8 @@
   --shadow-sm: none;
   --shadow-md: none;
   --shadow-lg: none;
+  /* Dialog elevation survives the flat dark surfaces. */
+  --dialog-shadow: 0 24px 80px rgb(0 0 0 / 30%);
   --shadow-inset: none;
 }
 
@@ -223,6 +229,8 @@
   --shadow-sm: none;
   --shadow-md: none;
   --shadow-lg: none;
+  /* Dialog elevation survives the flat dark surfaces. */
+  --dialog-shadow: 0 24px 80px rgb(0 0 0 / 30%);
   --shadow-inset: none;
 
   --success: #34d399;
@@ -270,6 +278,8 @@
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.06);
   --shadow-md: 0 2px 8px rgba(0, 0, 0, 0.06);
   --shadow-lg: 0 4px 16px rgba(0, 0, 0, 0.08);
+  /* Dialog elevation: the light themes' soft 4/16 shadow is too subtle under a modal. */
+  --dialog-shadow: 0 24px 80px rgba(0, 0, 0, 0.18);
   --shadow-inset: none;
 
   --success: #34c759;
@@ -317,6 +327,8 @@
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.06);
   --shadow-md: 0 2px 8px rgba(0, 0, 0, 0.06);
   --shadow-lg: 0 4px 16px rgba(0, 0, 0, 0.08);
+  /* Dialog elevation: the light themes' soft 4/16 shadow is too subtle under a modal. */
+  --dialog-shadow: 0 24px 80px rgba(0, 0, 0, 0.18);
   --shadow-inset: none;
 
   --success: #1a8a5a;
@@ -364,6 +376,8 @@
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.06);
   --shadow-md: 0 2px 8px rgba(0, 0, 0, 0.06);
   --shadow-lg: 0 4px 16px rgba(0, 0, 0, 0.08);
+  /* Dialog elevation: the light themes' soft 4/16 shadow is too subtle under a modal. */
+  --dialog-shadow: 0 24px 80px rgba(0, 0, 0, 0.18);
   --shadow-inset: none;
 
   --success: #2a8a52;

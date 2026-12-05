@@ -4788,77 +4788,25 @@ html.macos-overlay .settings-drag-region {
   }
 }
 
-/* ═══════════════════════════════════════════════════════
-   Config Editor Modal
-   ═══════════════════════════════════════════════════════ */
-
-.config-editor-overlay {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.4);
-  z-index: 1100;
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-}
-
-.config-editor-overlay.hidden {
-  display: none;
-}
-
-.config-editor-modal {
-  position: fixed;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  background: var(--bg-frosted);
-  backdrop-filter: blur(var(--blur-heavy)) saturate(1.6);
-  -webkit-backdrop-filter: blur(var(--blur-heavy)) saturate(1.6);
-  border: 1px solid var(--border-hover);
-  border-radius: var(--radius-lg);
-  z-index: 1101;
-  width: min(680px, 92vw);
-  max-height: 80vh;
-  display: flex;
-  flex-direction: column;
-  box-shadow: var(--shadow-lg), var(--shadow-inset);
-  animation: sheetIn 0.25s var(--ease);
-}
-
-.config-editor-modal.hidden {
-  display: none;
-}
-
-.config-editor-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  padding: var(--space-5) var(--space-5) 0;
-  flex-shrink: 0;
-}
-
-.config-editor-title-group {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-}
-
-.config-editor-title-group h3 {
+/* Config editor primitives, reused by the inline configuration editors.
+   The standalone config-editor modal was removed: nothing opened it after
+   configuration moved inline. */
+.config-editor-cancel {
+  padding: var(--space-2) var(--space-4);
+  background: var(--bg-glass);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
   font-size: var(--font-size-md);
+  cursor: pointer;
+  transition:
+    background var(--duration) var(--ease),
+    color var(--duration) var(--ease),
+    border-color var(--duration) var(--ease);
 }
 
-.config-editor-path {
-  font-size: var(--font-size-sm);
-  color: var(--text-dim);
-  word-break: break-all;
-}
-
-.config-editor-body {
-  flex: 1;
-  min-height: 0;
-  padding: var(--space-3) var(--space-5);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
+.config-editor-cancel:hover {
+  background: var(--bg-glass-hover);
+  color: var(--text-primary);
 }
 
 .config-editor-textarea {
@@ -4878,10 +4826,6 @@ html.macos-overlay .settings-drag-region {
   transition: border-color var(--duration) var(--ease);
 }
 
-.config-editor-textarea:focus {
-  border-color: var(--accent);
-}
-
 .config-editor-error {
   font-size: var(--font-size-sm);
   color: var(--error);
@@ -4891,46 +4835,8 @@ html.macos-overlay .settings-drag-region {
   border-radius: var(--radius);
 }
 
-.config-editor-error[data-tone="ok"] {
-  color: var(--success);
-  background: var(--bg-glass);
-  border-color: var(--border);
-}
-
-.config-editor-error[data-tone="error"] {
-  color: var(--error);
-  background: color-mix(in srgb, var(--error) 10%, transparent);
-  border-color: color-mix(in srgb, var(--error) 25%, transparent);
-}
-
-.config-editor-error.hidden {
-  display: none;
-}
-
-.config-editor-footer {
-  display: flex;
-  justify-content: flex-end;
-  gap: var(--space-2);
-  padding: 0 var(--space-5) var(--space-5);
-  flex-shrink: 0;
-}
-
-.config-editor-cancel {
-  padding: var(--space-2) var(--space-4);
-  background: var(--bg-glass);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  font-size: var(--font-size-md);
-  cursor: pointer;
-  transition:
-    background var(--duration) var(--ease),
-    color var(--duration) var(--ease),
-    border-color var(--duration) var(--ease);
-}
-
-.config-editor-cancel:hover {
-  background: var(--bg-glass-hover);
-  color: var(--text-primary);
+.config-editor-textarea:focus {
+  border-color: var(--accent);
 }
 
 /* Theme grid */
@@ -8948,9 +8854,9 @@ details.sg-section > summary {
   width: min(420px, 100%);
   padding: var(--space-4);
   border: 1px solid var(--border-hover);
-  border-radius: var(--radius-lg);
+  border-radius: var(--dialog-radius);
   background: var(--bg-solid);
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--dialog-shadow);
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
@@ -8968,10 +8874,14 @@ details.sg-section > summary {
 .daemon-restart-dialog-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.5);
+  /* Dialog reference backdrop (quota reset). */
+  background: rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
   display: flex;
   align-items: center;
   justify-content: center;
+  padding: var(--space-4);
   z-index: 10000;
 }
 /* display: flex overrides the UA [hidden] rule; keep attribute hiding working. */
@@ -8979,26 +8889,28 @@ details.sg-section > summary {
   display: none;
 }
 .daemon-restart-dialog {
-  background: var(--bg-frosted, #1e1e2e);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  padding: 1.5rem;
-  width: min(90vw, 420px);
+  width: min(420px, 100%);
+  padding: var(--space-4);
+  border: 1px solid var(--border-hover);
+  border-radius: var(--dialog-radius);
+  background: var(--bg-solid);
+  box-shadow: var(--dialog-shadow);
   display: flex;
   flex-direction: column;
-  gap: 1rem;
+  gap: var(--space-3);
 }
 .daemon-restart-dialog h3 {
   margin: 0;
-  font-size: 1rem;
+  font-size: var(--font-size-lg);
+  color: var(--text-primary);
 }
 .git-commit-dialog {
   width: min(560px, 100%);
   padding: var(--space-4);
   border: 1px solid var(--border-hover);
-  border-radius: var(--radius-lg);
+  border-radius: var(--dialog-radius);
   background: var(--bg-solid);
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--dialog-shadow);
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
@@ -11898,9 +11810,9 @@ html.macos-overlay .file-preview-tabs-bar {
    the two states stay distinguishable without color. Sizing follows the
    Primary md tier (button-spec §2); min-width:48px stays from the base. */
 /* Inside the Settings overlay, .is-primary is a legacy marker only: page-level
-   saves render as secondary (glass, compact) per product call. Outside it
-   (restart-confirm and host-trust dialogs) the marker still paints solid, so
-   the decision stays scoped to the surface it was made for. */
+   saves render as secondary (glass, compact) per product call. It carries no
+   solid rule anywhere else either; dialogs that need a filled action use the
+   .dialog-pill tiers. */
 .settings-panel .settings-value-btn.is-primary {
   background: var(--bg-glass);
   border-color: var(--border);
@@ -12152,6 +12064,25 @@ html.macos-overlay .file-preview-tabs-bar {
 
 .skills-install-children {
   margin-left: 1rem;
+}
+
+/* Confirm step of the Skills install flow: an in-flow block with modal
+   semantics (focus trap + inert body), so it wears the dialog surface. */
+.skills-install-confirmation {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--border-hover);
+  border-radius: var(--dialog-radius);
+  background: var(--bg-solid);
+  box-shadow: var(--dialog-shadow);
+}
+.skills-install-confirmation-title {
+  margin: 0;
+  font-size: var(--font-size-lg);
+  color: var(--text-primary);
 }
 
 .skills-install-confirm {
