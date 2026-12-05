@@ -1069,6 +1069,7 @@
     "appearance": "外观",
     "agent": "智能体",
     "subagents": {
+      "discardConfirm": "放弃对此项目子代理的未保存修改？",
       "title": "子代理",
       "scopes": {
         "global": "全局",

@@ -81,7 +81,7 @@ export function setupSubagentsTab({
   getWorkspaceIdentity,
   configGateway,
   landingOnly = false,
-  confirmDiscard = () => globalThis.confirm?.("Discard unsaved subagent changes?") ?? false,
+  confirmDiscard = null,
 }) {
   if (!container) throw new Error("Subagents settings container is required");
   // An injected model catalog ({id}) turns the model control into a picker of
@@ -845,15 +845,28 @@ export function setupSubagentsTab({
         .catch(() => {});
       await load();
     },
+    /** True while a project-scope draft would be lost by leaving. */
+    hasProjectDrafts() {
+      return [...drafts].some(
+        ([key, value]) => key.includes(":project:") && Object.values(value).some(Boolean),
+      );
+    },
+    /**
+     * Ask before dropping project drafts, for callers that can await. The
+     * synchronous `leave()` keeps its contract; a declined confirm leaves the
+     * drafts and the page in place.
+     */
+    async confirmLeave() {
+      if (!this.hasProjectDrafts()) return true;
+      if (!(await confirmDiscard?.(t("settings.subagents.discardConfirm")))) return false;
+      this.discardProjectDrafts();
+      return true;
+    },
+    discardProjectDrafts() {
+      for (const key of drafts.keys()) if (key.includes(":project:")) drafts.delete(key);
+    },
     leave() {
-      if (
-        [...drafts].some(
-          ([key, value]) => key.includes(":project:") && Object.values(value).some(Boolean),
-        )
-      ) {
-        if (!confirmDiscard()) return false;
-        for (const key of drafts.keys()) if (key.includes(":project:")) drafts.delete(key);
-      }
+      if (this.hasProjectDrafts()) return false;
       visible = false;
       ++token;
       return true;

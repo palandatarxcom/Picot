@@ -24,7 +24,6 @@ describe("models provider editor", () => {
     `);
     globalThis.window = dom.window;
     globalThis.document = dom.window.document;
-    globalThis.confirm = vi.fn(() => true);
     call = vi.fn(async (operation) => {
       if (operation === "read_models_config") {
         return {
@@ -111,7 +110,6 @@ describe("models provider editor", () => {
     dom.window.close();
     delete globalThis.window;
     delete globalThis.document;
-    delete globalThis.confirm;
   });
 
   test("activation loads both the provider catalog and models.json", async () => {

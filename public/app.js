@@ -7790,6 +7790,7 @@ const subagentsPage = setupSubagentsTab({
   container: document.getElementById("settings-subagents"),
   transport,
   configGateway,
+  confirmDiscard: (message) => showDomConfirm(message, { danger: true }),
   getWorkspaceIdentity: () => {
     const workspaceId = wsClient.getRuntimeTarget()?.workspaceId;
     return workspaceId && gitClient.generation != null
@@ -7807,7 +7808,15 @@ const environmentPage = setupEnvironmentPage({
 
 function selectSettingsTab(tabKey = "general") {
   const targetTabKey = tabKey === "auth" ? "configuration" : tabKey;
-  if (targetTabKey !== "subagents" && !subagentsPage.leave()) return false;
+  if (targetTabKey !== "subagents" && !subagentsPage.leave()) {
+    // A project-scope Subagents draft is in the way: ask asynchronously and
+    // re-enter on confirm. Callers see `false` as "not switched (yet)", so the
+    // hash only updates once the switch really happened.
+    void subagentsPage.confirmLeave().then((ok) => {
+      if (ok) selectSettingsTab(tabKey);
+    });
+    return false;
+  }
   if (targetTabKey !== "environment") environmentPage.leave();
   // The daemon section polls only while it is the visible page (T10): the
   // status can change under us (a crash, a restart from another window), so the
@@ -8509,7 +8518,12 @@ async function openSettings(tabKey = "general", options = {}) {
 }
 
 function closeSettings(options = {}) {
-  if (!subagentsPage.leave()) return;
+  if (!subagentsPage.leave()) {
+    void subagentsPage.confirmLeave().then((ok) => {
+      if (ok) closeSettings(options);
+    });
+    return;
+  }
   daemonSection.leave();
   if (options.clearHash !== false) clearSettingsHash();
   settingsPanel.classList.add("hidden");

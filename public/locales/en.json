@@ -1069,6 +1069,7 @@
     "appearance": "Appearance",
     "agent": "Agent",
     "subagents": {
+      "discardConfirm": "Discard unsaved changes to this project's subagents?",
       "title": "Subagents",
       "scopes": {
         "global": "Global",

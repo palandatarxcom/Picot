@@ -1069,6 +1069,7 @@
     "appearance": "外観",
     "agent": "エージェント",
     "subagents": {
+      "discardConfirm": "このプロジェクトのサブエージェントへの未保存の変更を破棄しますか？",
       "title": "サブエージェント",
       "scopes": {
         "global": "グローバル",

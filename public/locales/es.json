@@ -1069,6 +1069,7 @@
     "appearance": "Apariencia",
     "agent": "Agente",
     "subagents": {
+      "discardConfirm": "¿Descartar los cambios sin guardar de los subagentes de este proyecto?",
       "title": "Subagentes",
       "scopes": {
         "global": "Global",

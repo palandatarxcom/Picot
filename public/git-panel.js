@@ -156,7 +156,7 @@ export class GitPanel {
       actions.className = "dialog-actions";
       const cancel = document.createElement("button");
       cancel.type = "button";
-      cancel.className = "dialog-cancel";
+      cancel.className = "dialog-pill";
       cancel.textContent = t("git.cancel");
       cancel.addEventListener("click", () => {
         overlay.remove();
@@ -165,7 +165,7 @@ export class GitPanel {
       const confirm = document.createElement("button");
       confirm.type = "button";
       confirm.textContent = t("git.discard");
-      confirm.className = "dialog-submit git-confirm-discard";
+      confirm.className = "dialog-pill dialog-pill--danger git-confirm-discard";
       confirm.addEventListener("click", () => {
         overlay.remove();
         resolve(true);
@@ -269,15 +269,14 @@ export class GitPanel {
     actions.className = "dialog-actions";
     const cancel = document.createElement("button");
     cancel.type = "button";
-    cancel.className = "dialog-cancel";
+    cancel.className = "dialog-pill";
     cancel.textContent = t("git.cancel");
     cancel.addEventListener("click", () => this.closeCommitDialog());
     const submit = document.createElement("button");
     submit.type = "button";
     submit.textContent = t("git.commit");
-    // The dedicated class keeps the test selector unique: the confirm-discard
-    // button also carries the shared dialog-submit styling class.
-    submit.className = "dialog-submit git-commit-submit";
+    // The dedicated class keeps the test selector unique.
+    submit.className = "dialog-pill dialog-pill--primary git-commit-submit";
     submit.addEventListener("click", () => {
       this.commitMessage = textarea.value;
       this.commit();

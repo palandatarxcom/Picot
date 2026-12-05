@@ -14,6 +14,7 @@ function mountedPanel(opts = {}) {
     client,
     subscribeLocale: opts.subscribeLocale,
     getAvailableHeight: opts.getAvailableHeight || (() => opts.availableHeight || 800),
+    confirm: opts.confirm,
   });
   panel.mount({ toggleContainer: document.body, panelContainer: document.body });
   return { panel, client };
@@ -105,11 +106,13 @@ test("running tabs clear a previous start error", () => {
   expect(panel.bodyEl.querySelector("[data-terminal-start-error]")).toBeNull();
 });
 
-test("a failed tab shows the banner while other tabs stay interactive", () => {
+test("a failed tab shows the banner while other tabs stay interactive", async () => {
   const restart = vi.fn();
   const close = vi.fn();
-  const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
-  const { panel } = mountedPanel({ client: { restart, close } });
+  const { panel } = mountedPanel({
+    client: { restart, close },
+    confirm: () => Promise.resolve(true),
+  });
   panel.setTabs([
     {
       terminalId: "t-fail",
@@ -130,12 +133,12 @@ test("a failed tab shows the banner while other tabs stay interactive", () => {
   okItem.querySelector(".terminal-tab-restart").click();
   expect(restart).toHaveBeenCalledWith("t-ok", 1);
   okItem.querySelector(".terminal-tab-close").click();
+  await Promise.resolve();
   expect(close).toHaveBeenCalledWith("t-ok", 1);
 
   // The error exists only as the body banner, never inside tab-bar DOM.
   expect(panel.bodyEl.querySelectorAll("[data-terminal-start-error]")).toHaveLength(1);
   expect(panel.tabBarEl.querySelector("[data-terminal-start-error]")).toBeNull();
-  confirm.mockRestore();
 });
 
 test("retrying a failed tab drives client.restart and success clears the banner", () => {
@@ -298,22 +301,47 @@ test("enlarged panel reserves the header offset and controls remain interactive"
   expect(panel.root.classList.contains("hidden")).toBe(true);
 });
 
-test("closing a running tab requires confirmation", () => {
+test("closing a running tab requires confirmation", async () => {
   const close = vi.fn();
-  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  // No `confirm` injected: this exercises the production default — the DOM
+  // confirm, since window.confirm is silently false inside the Tauri WebView.
   const { panel } = mountedPanel({ client: { close } });
   panel.setTabs([
     { terminalId: "t1", generation: 1, label: "zsh", profileId: "default", status: "running" },
   ]);
 
-  panel.tabButtons.get("t1").parentElement.querySelector(".terminal-tab-close").click();
+  const closeBtn = () =>
+    panel.tabButtons.get("t1").parentElement.querySelector(".terminal-tab-close");
+  closeBtn().click();
+  const overlay = document.querySelector(".dom-confirm-overlay");
+  expect(overlay).not.toBeNull();
+  expect(overlay.querySelector(".sidebar-confirm-message").textContent).toBe(
+    "terminal.closeConfirmBody",
+  );
 
-  expect(confirm).toHaveBeenCalledTimes(1);
+  // Decline: the tab stays.
+  overlay.querySelector(".sidebar-confirm-no").click();
+  await Promise.resolve();
   expect(close).not.toHaveBeenCalled();
-  confirm.mockReturnValue(true);
-  panel.tabButtons.get("t1").parentElement.querySelector(".terminal-tab-close").click();
+  expect(document.querySelector(".dom-confirm-overlay")).toBeNull();
+
+  // Confirm: the host is asked to close.
+  closeBtn().click();
+  document.querySelector(".dom-confirm-overlay .sidebar-confirm-yes").click();
+  await Promise.resolve();
   expect(close).toHaveBeenCalledWith("t1", 1);
-  confirm.mockRestore();
+});
+
+test("an exited tab closes without any confirmation", () => {
+  const close = vi.fn();
+  const confirm = vi.fn();
+  const { panel } = mountedPanel({ client: { close }, confirm });
+  panel.setTabs([
+    { terminalId: "t1", generation: 1, label: "zsh", profileId: "default", status: "exited" },
+  ]);
+  panel.tabButtons.get("t1").parentElement.querySelector(".terminal-tab-close").click();
+  expect(confirm).not.toHaveBeenCalled();
+  expect(close).toHaveBeenCalledWith("t1", 1);
 });
 
 test("getCloseRisk reports only live terminals with stable labels", async () => {

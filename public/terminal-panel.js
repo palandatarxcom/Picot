@@ -5,6 +5,7 @@
 import { t } from "./i18n.js";
 import { createIcon, setButtonIcon } from "./icons.js";
 import { toExitCode } from "./terminal-client.js";
+import { showDomConfirm } from "./ui/dom-confirm.js";
 
 const MIN_HEIGHT_PX = 160;
 const DEFAULT_HEIGHT_RATIO = 0.3;
@@ -26,9 +27,13 @@ export function formatTerminalStartError(message) {
  * probe. It never holds owner/root/port/capability — those stay host-owned.
  */
 export class TerminalPanel {
-  constructor({ native, client, subscribeLocale, getAvailableHeight } = {}) {
+  constructor({ native, client, subscribeLocale, getAvailableHeight, confirm = null } = {}) {
     this.native = Boolean(native);
     this.client = client;
+    // Injected for tests; production falls back to the DOM confirm, because
+    // window.confirm is silently false inside the Tauri WebView and would make
+    // a running tab impossible to close.
+    this.confirm = confirm ?? ((message) => showDomConfirm(message, { danger: true }));
     this.getAvailableHeight = getAvailableHeight || (() => 800);
     this.expanded = false;
     this.heightPx = null;
@@ -564,12 +569,17 @@ export class TerminalPanel {
       close.type = "button";
       close.className = "terminal-tab-close";
       setButtonIcon(close, "x", { size: 12 });
-      close.setAttribute("aria-label", "Close terminal tab");
+      close.setAttribute("aria-label", t("terminal.closeTab"));
       close.addEventListener("click", (event) => {
         event.stopPropagation();
         const live = tab.status === "running" || tab.status === "creating";
-        if (live && !window.confirm(`Close ${tab.label || "terminal"}?`)) return;
-        this.client?.close?.(tab.terminalId, tab.generation);
+        if (!live) {
+          this.client?.close?.(tab.terminalId, tab.generation);
+          return;
+        }
+        void this.confirm(t("terminal.closeConfirmBody")).then((ok) => {
+          if (ok) this.client?.close?.(tab.terminalId, tab.generation);
+        });
       });
       const restart = document.createElement("button");
       restart.type = "button";

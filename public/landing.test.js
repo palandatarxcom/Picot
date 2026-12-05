@@ -196,6 +196,8 @@ function makeTransportStub() {
       unread: false,
     })),
     closeEphemeral: vi.fn(async () => undefined),
+    approveWindowClose: vi.fn(async () => undefined),
+    cancelWindowClose: vi.fn(async () => undefined),
     sendEphemeral: (instanceId, generation, payload) => {
       const requestId = `eph-${++ephemeralRequests}`;
       if (payload?.type === "get_available_models") {
@@ -768,6 +770,51 @@ test("landing settings suspends Quick Chat instead of destroying it", async () =
   expect(chipRoot.classList.contains("hidden")).toBe(true);
   expect(harness.transport.closeEphemeral).not.toHaveBeenCalled();
   expect(harness.transport.createEphemeral).toHaveBeenCalledTimes(1);
+});
+
+test("a landing Quick Chat with messages can still be closed: the DOM confirm replaces window.confirm", async () => {
+  await bootLanding(LANDING_SETTINGS_PANEL_HTML);
+  document.getElementById("quick-chat-btn").click();
+  await vi.waitFor(() => {
+    if (document.getElementById("quick-chat-dialog-root").getAttribute("aria-busy") !== "false") {
+      throw new Error("quick chat did not finish creating");
+    }
+  });
+  // One message is enough to make the close risky, which is what used to call
+  // window.confirm — silently false in the Tauri WebView, so the host's close
+  // request was always answered "cancel" and the window could never close.
+  // Deliver the message the way the host does: an ephemeral snapshot through
+  // the landing frame router (which is what makes the runtime reachable here).
+  harness.wsClient.dispatchEvent(
+    new CustomEvent("ephemeralEvent", {
+      detail: {
+        type: "ephemeral_snapshot",
+        instanceId: "qc-1",
+        generation: 1,
+        messages: [{ role: "user", content: "hello", timestamp: 1 }],
+      },
+    }),
+  );
+  harness.wsClient.dispatchEvent(
+    new CustomEvent("windowCloseRequest", { detail: { requestId: "close-1" } }),
+  );
+
+  await vi.waitFor(() => expect(document.querySelector(".dom-confirm-overlay")).not.toBeNull());
+  // Decline keeps the window; confirm lets the host close it.
+  document.querySelector(".dom-confirm-overlay .sidebar-confirm-no").click();
+  await vi.waitFor(() =>
+    expect(harness.transport.cancelWindowClose).toHaveBeenCalledWith("close-1"),
+  );
+  expect(harness.transport.approveWindowClose).not.toHaveBeenCalled();
+
+  harness.wsClient.dispatchEvent(
+    new CustomEvent("windowCloseRequest", { detail: { requestId: "close-2" } }),
+  );
+  await vi.waitFor(() => expect(document.querySelector(".dom-confirm-overlay")).not.toBeNull());
+  document.querySelector(".dom-confirm-overlay .sidebar-confirm-yes").click();
+  await vi.waitFor(() =>
+    expect(harness.transport.approveWindowClose).toHaveBeenCalledWith("close-2"),
+  );
 });
 
 test("Pi version row recovers when settings opens before hello_ack", async () => {

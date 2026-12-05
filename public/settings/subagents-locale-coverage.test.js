@@ -410,6 +410,23 @@ async function renderAllBranches() {
   expect(page).toBeTruthy();
 }
 
+// Leaving with a project draft asks through confirmLeave(); the discard copy
+// only renders on that path, so walk it.
+async function renderDiscardConfirm() {
+  container = document.createElement("div");
+  const transport = makeTransport();
+  transport.listSubagents.mockResolvedValue(inventory([]));
+  const page = setup(transport);
+  await page.activate();
+  container.querySelector('[data-subagents-scope="project"]').click();
+  await flush();
+  container.querySelector(".subagents-new")?.click();
+  const prompt = container.querySelector('[name="prompt"]');
+  prompt.value = "unsaved";
+  prompt.dispatchEvent(new Event("input", { bubbles: true }));
+  expect(await page.confirmLeave()).toBe(true);
+}
+
 // Landing has no workspace identity: one scope tab and no project copy.
 async function renderLandingScope() {
   container = document.createElement("div");
@@ -429,6 +446,7 @@ describe("subagents locale coverage", () => {
   beforeAll(async () => {
     await renderAllBranches();
     await renderLandingScope();
+    await renderDiscardConfirm();
   });
 
   it("walks the whole namespace from the render path", () => {

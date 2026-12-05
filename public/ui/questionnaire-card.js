@@ -2,6 +2,7 @@
 // ABOUTME: Drains the extension's sequential dialog requests after the user submits.
 
 import { onLocaleChange, t } from "../i18n.js";
+import { showDomConfirm } from "./dom-confirm.js";
 import { renderMarkdown } from "./markdown.js";
 
 const TOOL_NAME = "ask_user_question";
@@ -199,9 +200,7 @@ export class QuestionnaireCard {
               title: t("questionnaire.abandonConfirmTitle"),
               message: t("questionnaire.abandonConfirmBody"),
             })
-          : typeof window.confirm === "function"
-            ? window.confirm(t("questionnaire.abandonConfirmBody"))
-            : false;
+          : await showDomConfirm(t("questionnaire.abandonConfirmBody"));
       confirmed = result === true;
     } finally {
       this.confirming = false;

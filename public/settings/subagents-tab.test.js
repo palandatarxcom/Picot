@@ -646,8 +646,31 @@ describe("subagents draft actions", () => {
     prompt.value = "keep me";
     prompt.dispatchEvent(new Event("input", { bubbles: true }));
     setIdentity({ workspaceId: "w2", workspaceGeneration: 4 });
+    // leave() stays synchronous and refuses while a project draft exists; the
+    // async confirmLeave() is where the question is asked.
     expect(page.leave()).toBe(false);
+    expect(confirmDiscard).not.toHaveBeenCalled();
+    expect(await page.confirmLeave()).toBe(false);
     expect(confirmDiscard).toHaveBeenCalled();
+    expect(page.hasProjectDrafts()).toBe(true);
+  });
+
+  it("drops project drafts and lets the page go once the discard is confirmed", async () => {
+    const transport = makeTransport();
+    transport.listSubagents.mockResolvedValue(inventory([]));
+    const confirmDiscard = vi.fn(() => Promise.resolve(true));
+    const { page } = setup(transport, { confirmDiscard });
+    await page.activate();
+    container.querySelector('[data-subagents-scope="project"]').click();
+    await flush();
+    container.querySelector(".subagents-new").click();
+    const prompt = container.querySelector('[name="prompt"]');
+    prompt.value = "drop me";
+    prompt.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(page.leave()).toBe(false);
+    expect(await page.confirmLeave()).toBe(true);
+    expect(page.hasProjectDrafts()).toBe(false);
+    expect(page.leave()).toBe(true);
   });
 
   it("retains a new-agent prompt across scope switches and refuses unqualified writes", async () => {

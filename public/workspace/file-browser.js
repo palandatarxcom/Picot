@@ -4,6 +4,7 @@
 import { createFileTypeIcon } from "../file-type-icons.js";
 import { onLocaleChange, t } from "../i18n.js";
 import { createIcon } from "../icons.js";
+import { showDomConfirm } from "../ui/dom-confirm.js";
 import { closeContextMenu, showContextMenu } from "./file-context-menu.js";
 import {
   depthOf,
@@ -693,7 +694,7 @@ export class FileBrowser {
   async deletePath(relativePath, isDirectory) {
     if (!this.canMutate()) return;
     const name = basenameOf(relativePath);
-    if (!globalThis.confirm(t("files.deleteConfirm", { name }))) return;
+    if (!(await showDomConfirm(t("files.deleteConfirm", { name }), { danger: true }))) return;
     this.setMutationInFlight(true);
     try {
       await this.deleteEntry(relativePath);

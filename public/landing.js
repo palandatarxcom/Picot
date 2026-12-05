@@ -81,6 +81,7 @@ import { FOCUS_WORKSPACE_PARAM } from "./sidebar/focus-state.js";
 import { SessionSidebar } from "./sidebar/index.js";
 import { createMainSidebarResizer } from "./sidebar-resizer.js";
 import { applyTheme, getCurrentTheme, themes } from "./themes.js";
+import { showDomConfirm } from "./ui/dom-confirm.js";
 import { WindowCloseCoordinator } from "./window-close-coordinator.js";
 import {
   consumeNavState,
@@ -146,7 +147,10 @@ const createLandingEphemeralView = (runtime) =>
   });
 
 function confirmEphemeralDiscard() {
-  return Promise.resolve(window.confirm(t("ephemeral.confirmDiscard")) ? "discard" : "cancel");
+  // window.confirm is silently false in the Tauri WebView: with a native confirm
+  // here a landing Quick Chat could never be closed or replaced once it had
+  // messages.
+  return showDomConfirm(t("ephemeral.confirmDiscard")).then((ok) => (ok ? "discard" : "cancel"));
 }
 
 const quickChatDialog = new QuickChatDialog({
@@ -163,7 +167,7 @@ const quickChatDialog = new QuickChatDialog({
 const windowCloseCoordinator = new WindowCloseCoordinator({
   transport,
   showSummaryDialog: () =>
-    Promise.resolve(window.confirm(t("ephemeral.confirmCloseSummary")) ? "discard" : "cancel"),
+    showDomConfirm(t("ephemeral.confirmCloseSummary")).then((ok) => (ok ? "discard" : "cancel")),
 });
 windowCloseCoordinator.registerParticipant("quick", quickChatDialog);
 // The landing copy of app.js's ephemeral routing: without it no reply ever
@@ -535,6 +539,7 @@ const daemonSection = setupDaemonSection({
 const landingSubagents = setupSubagentsTab({
   container: document.getElementById("settings-subagents"),
   transport,
+  confirmDiscard: (message) => showDomConfirm(message, { danger: true }),
   getWorkspaceIdentity: () => null,
   landingOnly: true,
   configGateway: landingConfig.configGateway,
