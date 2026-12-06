@@ -30,7 +30,12 @@ export function createSessionTabController({
   getCwd = () => null,
 }) {
   let current = null; // { workspaceId, cwd, doc, unavailable:Set<string> }
+  let activationGeneration = 0;
   let titles = new Map();
+  let titleRevision = 0;
+  const rememberTitle = (sessionId, title) => {
+    titles.set(sessionId, { value: title, revision: ++titleRevision });
+  };
   // Entries reach `current.doc` only through `apply`, so this flag means
   // exactly "the stored document is behind the screen". Entering writes nothing.
   let dirty = false;
@@ -47,7 +52,7 @@ export function createSessionTabController({
     tabs: (current?.doc.tabs ?? []).map((tab) => ({
       sessionId: tab.sessionId,
       sessionFile: tab.sessionFile ?? "",
-      title: titles.get(tab.sessionId) ?? tab.title ?? "",
+      title: titles.get(tab.sessionId)?.value ?? tab.title ?? "",
       unavailable: current?.unavailable.has(tab.sessionId) ?? false,
     })),
     activeSessionId: current?.doc.activeSessionId ?? null,
@@ -203,10 +208,18 @@ export function createSessionTabController({
           ...(sessionFile ? { sessionFile } : {}),
         };
       }
-      if (titles.has(oldSessionId)) {
-        titles.set(sessionId, titles.get(oldSessionId));
-        titles.delete(oldSessionId);
+      const previousTitle = titles.get(oldSessionId);
+      const reboundTitle = titles.get(sessionId);
+      const latestTitle =
+        (previousTitle?.revision ?? 0) > (reboundTitle?.revision ?? 0)
+          ? previousTitle
+          : reboundTitle;
+      if (latestTitle) {
+        titles.set(sessionId, latestTitle);
+        const reboundIndex = tabs.findIndex((tab) => tab.sessionId === sessionId);
+        tabs[reboundIndex] = { ...tabs[reboundIndex], title: latestTitle.value };
       }
+      titles.delete(oldSessionId);
       apply({
         tabs,
         activeSessionId: wasActive ? sessionId : current.doc.activeSessionId,
@@ -237,7 +250,7 @@ export function createSessionTabController({
     noteTitle(sessionId, title) {
       const named = typeof title === "string" ? title.trim() : "";
       if (!sessionId || !named) return;
-      titles.set(sessionId, named);
+      rememberTitle(sessionId, named);
       const tab = current ? findTab(current.doc, sessionId) : null;
       if (!tab || tab.title === named) return;
       apply({
@@ -273,11 +286,12 @@ export function createSessionTabController({
       if (!current || !sessionId) return view();
       const tab = findTab(current.doc, sessionId);
       if (!tab) return view();
+      const project = current;
+      const generation = ++activationGeneration;
+      const previousSessionId = current.doc.activeSessionId;
       apply(activateTab(current.doc, sessionId));
-      // This call owns one document: another window can close the project
-      // while the activation runs, so the reply may only be applied to the
-      // document this call started on.
-      const doc = current.doc;
+      // A later selection or project entry supersedes this activation, but a
+      // title update in the same project does not.
       if (start) {
         try {
           await activateSession({
@@ -286,10 +300,15 @@ export function createSessionTabController({
             workspaceId: current.workspaceId,
             cwd: current.cwd ?? getCwd(),
           });
-          if (current?.doc === doc) current.unavailable.delete(sessionId);
+          if (current === project && generation === activationGeneration) {
+            current.unavailable.delete(sessionId);
+          }
         } catch (error) {
-          if (current?.doc === doc) {
+          if (current === project && generation === activationGeneration) {
             current.unavailable.add(sessionId);
+            if (previousSessionId && previousSessionId !== sessionId) {
+              apply(activateTab(current.doc, previousSessionId));
+            }
             notify(`tabs.notice.activateFailed:${String(error?.message || error)}`, {
               tone: "error",
             });
@@ -312,7 +331,7 @@ export function createSessionTabController({
       if (!current || !sessionId) return view();
       // A known title rides into the record: entry no longer reads history.
       apply(openTab(current.doc, { sessionId, sessionFile, title }));
-      if (title) titles.set(sessionId, title);
+      if (title) rememberTitle(sessionId, title);
       await persist();
       return view();
     },
@@ -320,9 +339,12 @@ export function createSessionTabController({
     /** The user picked a history entry (Open). */
     async openSession({ sessionId, sessionFile, title }) {
       if (!current || !sessionId) return view();
-      apply(openTab(current.doc, { sessionId, sessionFile, title }));
-      if (title) titles.set(sessionId, title);
-      return controller.activate(sessionId);
+      const previousSessionId = current.doc.activeSessionId;
+      const opened = openTab(current.doc, { sessionId, sessionFile, title });
+      const openedSessionId = opened.activeSessionId;
+      apply({ ...opened, activeSessionId: previousSessionId || openedSessionId });
+      if (title) rememberTitle(openedSessionId, title);
+      return controller.activate(openedSessionId);
     },
 
     /**

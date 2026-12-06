@@ -68,6 +68,43 @@ beforeEach(async () => {
 });
 
 describe("session-row streaming/unread dots", () => {
+  test("a session name update changes only the matching classic row and survives a render", () => {
+    const sidebar = new SessionSidebar(document.getElementById("sessions"), vi.fn(), vi.fn(), {});
+    const project = registryProject();
+    project.sessions.push({ filePath: "/sessions/b.jsonl", name: "B", mtime: 0 });
+    sidebar.projects = [project];
+    sidebar.render();
+    sidebar.noteSessionName("/sessions/a.jsonl", "Generated title");
+    expect(() => sidebar.noteSessionName(null, "Unattributed title")).not.toThrow();
+    expect(
+      document.querySelector('.session-item[data-file-path="/sessions/a.jsonl"] .session-title')
+        ?.textContent,
+    ).toBe("Generated title");
+    expect(
+      document.querySelector('.session-item[data-file-path="/sessions/b.jsonl"] .session-title')
+        ?.textContent,
+    ).toBe("B");
+    sidebar.render();
+    expect(
+      document.querySelector('.session-item[data-file-path="/sessions/a.jsonl"] .session-title')
+        ?.textContent,
+    ).toBe("Generated title");
+  });
+
+  test("a named provisional session updates by runtime identity before its file is known", () => {
+    const sidebar = new SessionSidebar(document.getElementById("sessions"), vi.fn(), vi.fn(), {});
+    sidebar.projects = [registryProject()];
+    sidebar.setProvisionalSession({ workspaceId: "uuid-1", sessionId: "temporary" });
+    sidebar.noteSessionName(null, "Generated title", {
+      workspaceId: "uuid-1",
+      sessionId: "temporary",
+    });
+    expect(
+      document.querySelector('.session-item[data-file-path="temporary"] .session-title')
+        ?.textContent,
+    ).toBe("Generated title");
+  });
+
   test("agent activity drives the row classes upstream-style", () => {
     const sidebar = new SessionSidebar(document.getElementById("sessions"), vi.fn(), vi.fn(), {});
     sidebar.projects = [registryProject()];
@@ -167,13 +204,23 @@ describe("session-row streaming/unread dots", () => {
     };
     // A tab without a task state paints nothing at all.
     expect(rule(".chat-tab-status {")).toContain("background: transparent");
-    // The tab light states the same task fact as the classic row: running is
-    // green, finished-but-unread is blue. Dr. Lin 2026-12-03: a waiting user
-    // request is ORANGE, not the old warning yellow.
-    expect(rule('.chat-tab-status[data-state="working"]')).toContain("var(--success");
-    expect(rule('.chat-tab-status[data-state="unread"]')).toContain("#3b82f6");
+    // Dr. Lin 2026-12-06: running is BLUE, finished-but-unread is GREEN,
+    // failed is red and a waiting user request is ORANGE — the same four
+    // colours on the tab, the project row and the toolbar tag.
+    expect(rule('.chat-tab-status[data-state="working"]')).toContain("#3b82f6");
+    expect(rule('.chat-tab-status[data-state="unread"]')).toContain("var(--success");
     expect(rule('.chat-tab-status[data-state="failed"]')).toContain("var(--error");
     expect(rule('.chat-tab-status[data-state="waiting"]')).toContain("#fb923c");
+    // The left project row uses the very same mapping …
+    expect(rule('.project-task-dot[data-state="working"]')).toContain("#3b82f6");
+    expect(rule('.project-task-dot[data-state="unread"]')).toContain("var(--success");
+    expect(rule('.project-task-dot[data-state="failed"]')).toContain("var(--error");
+    expect(rule('.project-task-dot[data-state="waiting"]')).toContain("#fb923c");
+    // … and the toolbar is a coloured TEXT TAG, not a dot.
+    expect(css).not.toContain(".header-task-dot");
+    for (const state of ["waiting", "failed", "working", "unread"]) {
+      expect(rule(`.header-task-tag[data-state="${state}"]`)).toContain("color:");
+    }
     // Unknown is a light of its own, never "no light".
     expect(rule('.chat-tab-status[data-state="unknown"]')).toContain("dashed");
     // Project rows and the toolbar never draw a grey placeholder ring for an

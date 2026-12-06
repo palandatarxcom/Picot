@@ -993,3 +993,11 @@ Dr. Lin 裁决：停止为跨窗口严格并发做过度设计，复用现有 st
 - 该路径只发**有界的单次**存在性查询（`filePaths` 上限沿用 host 既有常量），不列举历史；§12.7 的“切换不读历史”仍成立（`workspace_sessions` 零调用测试保留，`session_files_status` 由“零调用”改为“≤1 次、不关任何 present 页签”）。
 
 测试（先红后绿，使用**非空但不存在**的路径，不再用空路径夹具）：同项目切换关闭、跨项目切换关闭并写入不含该页签的集合、host 报 `present` 保留、host 报 `unknown` 保留、存在性读取失败保留、运行中保留、切换失败保留、检查后出现历史保留（`absent→present`）、草稿无提示丢弃。验证：`bun run check` 0 error；聚焦 19 文件 / 467 通过；`bun run test` 257 文件 / 3598 通过。未改 Rust；真实 GUI 未验证。
+
+### 12.26 状态配色更正与工具条文字 tag（2026-12-06，Dr. Lin 委派）
+
+- **页签与左侧项目行**：等待橙、失败红、**执行中蓝**、**完成未读绿**；语义优先级不变（等待 > 失败 > 执行 > 未读），当前激活会话即已读。classic 的会话行配色保持原样（运行绿/未读蓝），不因本需求改变。
+- **主工具条**：不再有圆点，改为与任务状态同色的**纯文字 tag**（等待答复/失败/执行中/完成），复用会话过程中工具执行状态 tag（`.tool-status`）的 pill 视觉（浅色底 + 同色文字 + 细边），无新增字形或依赖；与当前项目汇总同源同色，空闲/不完整时既定隐藏规则不变（不显示文字，容器 `title`/`aria-label` 保留说明）；连接状态独立、无灯；tag 位置沿用原 `#header-task-summary` 处，未移动。
+- 无障碍：可见文字即 tag 文本；隐藏时由汇总容器 `title`/`aria-label` 说明，未新增可见占位文案；四语言沿用既有 `tabs.taskStatus.*` 键。
+
+测试（先红后绿）：CSS 契约（页签/项目行四色、无 `.header-task-dot`、四色 tag 规则）、工具条 tag 四词与优先级（waiting 遮 running、未查看 failed 遮 finished、viewed 后转 unread、idle 隐藏）、项目行与工具条同源、incomplete 隐藏文字、classic 行配色不回归、四语言键完整性（既有用例）。验证：`bun run check` 0 error；聚焦 30 文件 / 565 通过；`bun run test` 257 文件 / 3599 通过。未改 Rust；真实 GUI 未验证。

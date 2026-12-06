@@ -39,6 +39,7 @@ const harness = {
   bindGate: null,
   targetCwd: W1,
   projectDocs: {},
+  projectDocReadGates: [],
   // The Git status answer the host pushes for the probed workspace (null = not
   // a repository / never probed).
   gitStatus: null,
@@ -383,6 +384,18 @@ class FakeWebSocket extends EventTarget {
           }
           if (String(envelope.args?.key || "").startsWith("ui.sessionTabs.project.")) {
             // A project's own document, exactly as the daemon stores it.
+            const gate =
+              envelope.args.key === `ui.sessionTabs.project.${W2_ID}`
+                ? harness.projectDocReadGates.shift()
+                : null;
+            if (gate) {
+              gate.then(() =>
+                respond({
+                  value: harness.projectDocs[String(envelope.args.key)] ?? harness.tabsDoc,
+                }),
+              );
+              return;
+            }
             respond({ value: harness.projectDocs[String(envelope.args.key)] ?? harness.tabsDoc });
             return;
           }
@@ -675,6 +688,7 @@ beforeEach(async () => {
     { workspaceId: W1_ID, canonicalPath: W1, displayName: "w1", pinned: false },
   ];
   harness.projectDocs = {};
+  harness.projectDocReadGates = [];
   window.history.pushState(null, "", `/workspaces/${W1_ID}/sessions/s1`);
   document.documentElement.innerHTML = readFileSync(
     join(process.cwd(), "public/index.html"),
@@ -858,6 +872,217 @@ test("activating a tab keeps that tab's session name", async () => {
   expect(label("s2")).toBe("Second session");
 });
 
+test("a foreground session name event updates and saves the matching tab", async () => {
+  await import("./app.js?tabs-desktop-foreground-session-name");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  socket.event(FG_TARGET, { type: "session_info_changed", name: "New title" });
+  await vi.waitFor(() => {
+    expect(
+      document.querySelector('.chat-tab-item[data-session-id="s1"] .chat-tab-label')?.textContent,
+    ).toBe("New title");
+  });
+  await vi.waitFor(() =>
+    expect(
+      harness.tabsPuts.some((put) =>
+        put.tabs?.some((tab) => tab.sessionId === "s1" && tab.title === "New title"),
+      ),
+    ).toBe(true),
+  );
+});
+
+test("a background session name event updates its own tab without renaming the foreground", async () => {
+  await import("./app.js?tabs-desktop-background-session-name");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  socket.event(S2_TARGET, { type: "session_info_changed", name: "Generated title" });
+  await vi.waitFor(() => {
+    expect(
+      document.querySelector('.chat-tab-item[data-session-id="s2"] .chat-tab-label')?.textContent,
+    ).toBe("Generated title");
+  });
+  expect(
+    document.querySelector('.chat-tab-item[data-session-id="s1"] .chat-tab-label')?.textContent,
+  ).toBe("First session");
+  await vi.waitFor(() =>
+    expect(
+      harness.tabsPuts.some((put) =>
+        put.tabs?.some((tab) => tab.sessionId === "s2" && tab.title === "Generated title"),
+      ),
+    ).toBe(true),
+  );
+});
+
+test("a late name event from an old instance does not rename its replacement", async () => {
+  await import("./app.js?tabs-desktop-stale-session-name");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  socket.event(
+    { workspaceId: W1_ID, sessionId: "s2", instanceId: "retired-instance" },
+    { type: "session_info_changed", name: "Stale title" },
+  );
+  await idle(250);
+  expect(
+    document.querySelector('.chat-tab-item[data-session-id="s2"] .chat-tab-label')?.textContent,
+  ).toBe("Second session");
+});
+
+test("a new instance's name is retained when the cached runtime list is stale", async () => {
+  await import("./app.js?tabs-desktop-new-instance-session-name");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  harness.instances = harness.instances.map((instance) =>
+    instance.sessionId === "s2" ? { ...instance, instanceId: "inst-new" } : instance,
+  );
+  socket.event(
+    { workspaceId: W1_ID, sessionId: "s2", instanceId: "inst-new" },
+    { type: "session_info_changed", name: "New instance title" },
+  );
+  await vi.waitFor(() => {
+    expect(
+      document.querySelector('.chat-tab-item[data-session-id="s2"] .chat-tab-label')?.textContent,
+    ).toBe("New instance title");
+  });
+});
+
+test("a delayed instance verification cannot replace a newer name", async () => {
+  await import("./app.js?tabs-desktop-delayed-session-name");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  harness.runtimeInstancesGate = [];
+  socket.event(
+    { workspaceId: W1_ID, sessionId: "s2", instanceId: "retired-instance" },
+    { type: "session_info_changed", name: "Old title" },
+  );
+  await vi.waitFor(() => expect(harness.runtimeInstancesGate.length).toBeGreaterThan(0));
+  socket.event(S2_TARGET, { type: "session_info_changed", name: "Latest title" });
+  await vi.waitFor(() =>
+    expect(
+      document.querySelector('.chat-tab-item[data-session-id="s2"] .chat-tab-label')?.textContent,
+    ).toBe("Latest title"),
+  );
+  harness.instances = harness.instances.map((instance) =>
+    instance.sessionId === "s2" ? { ...instance, instanceId: "retired-instance" } : instance,
+  );
+  for (const request of harness.runtimeInstancesGate) request.ok();
+  harness.runtimeInstancesGate = null;
+  await idle(200);
+  expect(
+    document.querySelector('.chat-tab-item[data-session-id="s2"] .chat-tab-label')?.textContent,
+  ).toBe("Latest title");
+});
+
+test("a name event for another project saves that project's tab title", async () => {
+  harness.workspaces = [
+    { workspaceId: W1_ID, canonicalPath: W1, displayName: "w1", pinned: false },
+    { workspaceId: W2_ID, canonicalPath: W2, displayName: "w2", pinned: false },
+  ];
+  harness.projectDocs = {
+    [`ui.sessionTabs.project.${W2_ID}`]: {
+      revision: 1,
+      tabs: [{ sessionId: "b1", sessionFile: "/sessions/w2-b1.jsonl" }],
+      activeSessionId: "b1",
+    },
+  };
+  await import("./app.js?tabs-desktop-other-project-session-name");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  socket.event(
+    { workspaceId: W2_ID, sessionId: "b1", instanceId: "inst-b1" },
+    { type: "session_info_changed", name: "Other project title" },
+  );
+  await vi.waitFor(() => {
+    expect(
+      harness.tabsPuts.some(
+        (put) =>
+          put.workspaceId === W2_ID &&
+          put.tabs?.some((tab) => tab.sessionId === "b1" && tab.title === "Other project title"),
+      ),
+    ).toBe(true);
+  });
+  expect(
+    document.querySelector('.chat-tab-item[data-session-id="s1"] .chat-tab-label')?.textContent,
+  ).toBe("First session");
+});
+
+test("a new background runtime maps its title to the saved tab by session file", async () => {
+  harness.workspaces = [
+    { workspaceId: W1_ID, canonicalPath: W1, displayName: "w1", pinned: false },
+    { workspaceId: W2_ID, canonicalPath: W2, displayName: "w2", pinned: false },
+  ];
+  harness.projectDocs = {
+    [`ui.sessionTabs.project.${W2_ID}`]: {
+      revision: 1,
+      tabs: [{ sessionId: "header-b", sessionFile: "/sessions/w2-b1.jsonl" }],
+      activeSessionId: "header-b",
+    },
+  };
+  await import("./app.js?tabs-desktop-name-new-background-runtime");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  harness.instances.push({
+    workspaceId: W2_ID,
+    sessionId: "temporary-b",
+    instanceId: "inst-new-b",
+    sessionFile: "/sessions/w2-b1.jsonl",
+    cwd: W2,
+    streaming: true,
+  });
+  socket.event(
+    { workspaceId: W2_ID, sessionId: "temporary-b", instanceId: "inst-new-b" },
+    { type: "session_info_changed", name: "Background name" },
+  );
+  await vi.waitFor(() =>
+    expect(
+      harness.tabsPuts.some(
+        (put) =>
+          put.workspaceId === W2_ID &&
+          put.tabs?.some((tab) => tab.sessionId === "header-b" && tab.title === "Background name"),
+      ),
+    ).toBe(true),
+  );
+});
+
+test("a delayed name read cannot overwrite a newer background project name", async () => {
+  harness.workspaces = [
+    { workspaceId: W1_ID, canonicalPath: W1, displayName: "w1", pinned: false },
+    { workspaceId: W2_ID, canonicalPath: W2, displayName: "w2", pinned: false },
+  ];
+  harness.projectDocs = {
+    [`ui.sessionTabs.project.${W2_ID}`]: {
+      revision: 1,
+      tabs: [{ sessionId: "b1", sessionFile: "/sessions/w2-b1.jsonl" }],
+      activeSessionId: "b1",
+    },
+  };
+  await import("./app.js?tabs-desktop-name-read-race");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  let releaseOld;
+  harness.projectDocReadGates.push(
+    new Promise((resolve) => {
+      releaseOld = resolve;
+    }),
+  );
+  const target = { workspaceId: W2_ID, sessionId: "b1", instanceId: "inst-b1" };
+  const before = socket.frames("preference.get").length;
+  socket.event(target, { type: "session_info_changed", name: "Older title" });
+  await vi.waitFor(() => expect(socket.frames("preference.get").length).toBeGreaterThan(before));
+  socket.event(target, { type: "session_info_changed", name: "Newer title" });
+  await vi.waitFor(() =>
+    expect(
+      harness.tabsPuts.some(
+        (put) => put.workspaceId === W2_ID && put.tabs?.some((tab) => tab.title === "Newer title"),
+      ),
+    ).toBe(true),
+  );
+  releaseOld();
+  await idle(250);
+  expect(harness.tabsPuts.filter((put) => put.workspaceId === W2_ID).at(-1)?.tabs[0]?.title).toBe(
+    "Newer title",
+  );
+});
+
 test("the static empty state yields to the session the user opened", async () => {
   // A project with no open tab shows the static surface …
   harness.tabsDoc = { revision: 1, tabs: [], activeSessionId: null };
@@ -1028,6 +1253,98 @@ test("switching projects never reads the project's session history", async () =>
   expect(label("b1")).toBe("Beta session");
   // A record without a title stays unnamed instead of borrowing another one.
   expect(label("b2")).toBe("Untitled session");
+});
+
+test("opening a tab whose session id was rebound adopts the matching file", async () => {
+  harness.tabsDoc = {
+    revision: 1,
+    tabs: [
+      { sessionId: "s1", sessionFile: S1, title: "First session" },
+      { sessionId: "provisional-s2", sessionFile: S2, title: "Second session" },
+    ],
+    activeSessionId: "s1",
+  };
+  harness.snapshotMessages = {
+    s1: [{ role: "user", content: [{ type: "text", text: "Only session one" }] }],
+    s2: [{ role: "user", content: [{ type: "text", text: "Only session two" }] }],
+  };
+  await import("./app.js?tabs-desktop-rebound-activation");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  socket.event(S2_TARGET, { type: "agent_start" });
+  document.querySelector('.chat-tab-item[data-session-id="provisional-s2"] .chat-tab').click();
+  const errors = [];
+  const observer = new MutationObserver((records) => {
+    for (const record of records) {
+      for (const node of record.addedNodes) {
+        if (node.textContent?.includes("This session could not be opened"))
+          errors.push(node.textContent);
+      }
+    }
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+  await vi.waitFor(
+    () => {
+      const tab = document.querySelector('.chat-tab-item[data-session-id="s2"] .chat-tab');
+      expect(tab?.getAttribute("aria-selected")).toBe("true");
+      expect(tab?.dataset.unavailable).toBeUndefined();
+    },
+    { timeout: 3000 },
+  );
+  await vi.waitFor(() => {
+    expect(document.getElementById("messages")?.textContent).toContain("Only session two");
+    expect(document.getElementById("messages")?.textContent).not.toContain("Only session one");
+  });
+  document.querySelector('.chat-tab-item[data-session-id="s1"] .chat-tab').click();
+  await vi.waitFor(() => {
+    expect(document.getElementById("messages")?.textContent).toContain("Only session one");
+    expect(document.getElementById("messages")?.textContent).not.toContain("Only session two");
+  });
+  document.querySelector('.chat-tab-item[data-session-id="s2"] .chat-tab').click();
+  await vi.waitFor(() => {
+    expect(document.getElementById("messages")?.textContent).toContain("Only session two");
+    expect(document.getElementById("messages")?.textContent).not.toContain("Only session one");
+  });
+  await idle(300);
+  observer.disconnect();
+  expect(errors).toEqual([]);
+  expect(document.body.textContent).not.toContain("This session could not be opened");
+});
+
+test("a failed project session activation keeps the source project and its chat", async () => {
+  harness.workspaces = [
+    { workspaceId: W1_ID, canonicalPath: W1, displayName: "w1", pinned: false },
+    { workspaceId: W2_ID, canonicalPath: W2, displayName: "w2", pinned: false },
+  ];
+  harness.projectDocs = {
+    [`ui.sessionTabs.project.${W2_ID}`]: {
+      revision: 1,
+      tabs: [{ sessionId: "b1", sessionFile: "/sessions/w2-b1.jsonl", title: "B session" }],
+      activeSessionId: "b1",
+    },
+  };
+  harness.failPreparePaths = ["/sessions/w2-b1.jsonl"];
+  await import("./app.js?tabs-desktop-failed-project-session");
+  await afterBoot();
+  await expectTabsMounted();
+  const header = [...document.querySelectorAll(".workspace-header")].find((node) =>
+    node.parentElement.dataset.workspaceId.includes(W2_ID),
+  );
+  header.click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Failed to switch session"), {
+    timeout: 3000,
+  });
+  await vi.waitFor(
+    () => {
+      expect(
+        document
+          .querySelector('.chat-tab-item[data-session-id="s1"]')
+          ?.classList.contains("active"),
+      ).toBe(true);
+      expect(document.querySelector('.chat-tab-item[data-session-id="b1"]')).toBeNull();
+    },
+    { timeout: 3000 },
+  );
 });
 
 test("a restored tab whose file is gone is kept until the user closes it", async () => {
@@ -1299,8 +1616,8 @@ const projectDot = (name) =>
   [...document.querySelectorAll(".workspace-group")]
     .find((group) => group.querySelector(".workspace-name")?.textContent === name)
     ?.querySelector(".project-task-dot")?.dataset.state;
-const toolbarDot = () => document.getElementById("header-task-dot")?.dataset.state;
-const toolbarText = () => document.getElementById("header-task-text")?.textContent;
+const toolbarDot = () => document.getElementById("header-task-tag")?.dataset.state;
+const toolbarText = () => document.getElementById("header-task-tag")?.textContent;
 
 test("a waiting request outlives a look at the tab and ends when it is answered", async () => {
   await import("./app.js?tabs-desktop-waiting-answer");
@@ -1384,6 +1701,118 @@ test("the toolbar carries the four task words and nothing when idle", async () =
   });
   await vi.waitFor(() => expect(toolbarDot()).toBe("waiting"));
   expect(toolbarText()).toBe("Waiting for reply");
+});
+
+test("the toolbar tag uses the task colour words and nothing else", async () => {
+  await import("./app.js?tabs-desktop-toolbar-tag-words");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  const tag = () => document.getElementById("header-task-tag");
+
+  // Running: blue tag with the running word.
+  socket.reply({
+    type: "session_task_fact",
+    incarnation: "daemon-a",
+    workspaceId: W1_ID,
+    sessionId: "s2",
+    instanceId: "inst-two",
+    pendingRequests: 0,
+    running: true,
+    outcome: null,
+    resultEpoch: 0,
+    viewedEpoch: 0,
+    failedEpoch: 0,
+    sequence: 30,
+  });
+  await vi.waitFor(() => expect(tag().dataset.state).toBe("working"));
+  expect(tag().textContent).toBe("Running");
+  expect(tag().hidden).toBe(false);
+
+  // Waiting outranks the run.
+  socket.reply({
+    type: "session_task_fact",
+    incarnation: "daemon-a",
+    workspaceId: W1_ID,
+    sessionId: "s2",
+    instanceId: "inst-two",
+    pendingRequests: 1,
+    running: true,
+    outcome: null,
+    resultEpoch: 0,
+    viewedEpoch: 0,
+    failedEpoch: 0,
+    sequence: 31,
+  });
+  await vi.waitFor(() => expect(tag().textContent).toBe("Waiting for reply"));
+
+  // A failure waiting to be reviewed.
+  socket.reply({
+    type: "session_task_fact",
+    incarnation: "daemon-a",
+    workspaceId: W1_ID,
+    sessionId: "s2",
+    instanceId: "inst-two",
+    pendingRequests: 0,
+    running: false,
+    outcome: "failed",
+    resultEpoch: 1,
+    viewedEpoch: 0,
+    failedEpoch: 1,
+    sequence: 32,
+  });
+  await vi.waitFor(() => expect(tag().textContent).toBe("Failed"));
+
+  // A finished, unread result.
+  socket.reply({
+    type: "session_task_fact",
+    incarnation: "daemon-a",
+    workspaceId: W1_ID,
+    sessionId: "s2",
+    instanceId: "inst-two",
+    pendingRequests: 0,
+    running: false,
+    outcome: "finished",
+    resultEpoch: 3,
+    viewedEpoch: 2,
+    failedEpoch: 1,
+    sequence: 33,
+  });
+  // The unviewed failure still outranks the finish (priority).
+  await vi.waitFor(() => expect(tag().textContent).toBe("Failed"));
+  socket.reply({
+    type: "session_task_fact",
+    incarnation: "daemon-a",
+    workspaceId: W1_ID,
+    sessionId: "s2",
+    instanceId: "inst-two",
+    pendingRequests: 0,
+    running: false,
+    outcome: "finished",
+    resultEpoch: 3,
+    viewedEpoch: 2,
+    failedEpoch: 0,
+    sequence: 34,
+  });
+  await vi.waitFor(() => expect(tag().textContent).toBe("Finished"));
+  expect(tag().dataset.state).toBe("unread");
+
+  // Idle: the tag is gone (no light, no words).
+  socket.reply({
+    type: "session_task_fact",
+    incarnation: "daemon-a",
+    workspaceId: W1_ID,
+    sessionId: "s2",
+    instanceId: "inst-two",
+    pendingRequests: 0,
+    running: false,
+    outcome: "finished",
+    resultEpoch: 3,
+    viewedEpoch: 3,
+    failedEpoch: 0,
+    sequence: 35,
+  });
+  await vi.waitFor(() => expect(tag().hidden).toBe(true));
+  expect(tag().textContent).toBe("");
 });
 
 test("the toolbar light is the current project row's light, never another project's", async () => {
@@ -1733,6 +2162,12 @@ test("a failed switch keeps the session that is actually still adopted", async (
     failedEpoch: 0,
     sequence: 50,
   });
+  expect(
+    document.querySelector('.chat-tab-item[data-session-id="s1"]')?.classList.contains("active"),
+  ).toBe(true);
+  expect(
+    document.querySelector('.chat-tab-item[data-session-id="s2"] .chat-tab')?.dataset.unavailable,
+  ).toBe("true");
   await vi.waitFor(
     () =>
       expect(
@@ -1771,12 +2206,12 @@ test("a stale read failure never marks the recovered state incomplete", async ()
   // The current read recovers the facts …
   newer.ok();
   await vi.waitFor(() =>
-    expect(document.getElementById("header-task-dot").title).not.toContain("unconfirmed"),
+    expect(document.getElementById("header-task-summary").title).not.toContain("unconfirmed"),
   );
   // … and the superseded one fails afterwards: it must not undo that.
   older.fail();
   await idle(150);
-  expect(document.getElementById("header-task-dot").title).not.toContain("unconfirmed");
+  expect(document.getElementById("header-task-summary").title).not.toContain("unconfirmed");
   expect(dotState("s2")).toBe("working");
 });
 
@@ -2104,13 +2539,13 @@ test("a live-list answer from before an invalidation never lands", async () => {
   // must be dropped even though it arrives last.
   parked[0].ok();
   await idle(120);
-  expect(document.getElementById("header-task-dot").title).toContain("unconfirmed");
+  expect(document.getElementById("header-task-summary").title).toContain("unconfirmed");
 
   // A later, current read still reconciles: the guard is not a permanent gate.
   harness.runtimeInstancesGate = null;
   socket.reply({ type: "task_facts_stale", reason: "lagged" });
   await vi.waitFor(
-    () => expect(document.getElementById("header-task-dot").title).not.toContain("unconfirmed"),
+    () => expect(document.getElementById("header-task-summary").title).not.toContain("unconfirmed"),
     { timeout: 4000 },
   );
 });
@@ -2141,7 +2576,7 @@ test("an incomplete rollup keeps its known colour, hides the words and says so i
   socket.reply({ type: "task_facts_stale", reason: "lagged" });
   await vi.waitFor(() => expect(toolbarText()).toBe(""));
   expect(toolbarDot()).toBe("working");
-  expect(document.getElementById("header-task-dot").title).toContain("unconfirmed");
+  expect(document.getElementById("header-task-summary").title).toContain("unconfirmed");
   expect(projectDot("w1")).toBe("working");
 });
 
@@ -2212,7 +2647,7 @@ test("an unconfirmed rollup explains itself on the summary container, not a hidd
     ),
   );
   // The dot itself stays decorative.
-  expect(document.getElementById("header-task-dot").getAttribute("aria-hidden")).toBe("true");
+  expect(document.getElementById("header-task-dot")).toBeNull();
 });
 
 test("an unreadable runtime list marks the rollup incomplete instead of idle", async () => {
@@ -2225,7 +2660,7 @@ test("an unreadable runtime list marks the rollup incomplete instead of idle", a
   // instead of showing a light that would read as "nothing is happening".
   await vi.waitFor(() => expect(toolbarDot()).toBe("none"), { timeout: 3000 });
   expect(toolbarText()).toBe("");
-  expect(document.getElementById("header-task-dot").title).toContain("unconfirmed");
+  expect(document.getElementById("header-task-summary").title).toContain("unconfirmed");
   expect(dotState("s1")).not.toBe("idle");
 });
 

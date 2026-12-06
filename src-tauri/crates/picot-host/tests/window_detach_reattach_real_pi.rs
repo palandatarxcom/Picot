@@ -464,3 +464,177 @@ async fn real_pi_survives_window_close_reattaches_and_dies_on_sidebar_stop() {
 
     chain.teardown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-Pi session naming integration; run explicitly with --ignored"]
+async fn real_pi_name_change_reaches_the_runtime_event_stream() {
+    let chain = Chain::boot().await;
+    let mut socket = chain.attach().await;
+    let owner = chain.create_owner(&mut socket, "name-owner").await;
+    let prepared = chain.prepare(&owner).await;
+    let session_id = prepared["targetSessionId"]
+        .as_str()
+        .expect("target session id")
+        .to_string();
+    let target = chain.target(&session_id);
+    let mut events = chain.state.runtimes.subscribe();
+
+    let result = async {
+        let response = chain
+            .state
+            .runtimes
+            .request(
+                &target,
+                json!({ "type": "set_session_name", "name": "Real Pi name" }),
+                Some("real-pi-name"),
+                Duration::from_secs(10),
+            )
+            .await?;
+        if response["success"] != true {
+            return Err(format!("set_session_name failed: {response}"));
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let event = events.recv().await.map_err(|error| error.to_string())?;
+                if event.target.workspace_id == target.workspace_id
+                    && event.target.session_id == target.session_id
+                    && event.target.instance_id == target.instance_id
+                    && event.event["type"] == "session_info_changed"
+                    && event.event["name"] == "Real Pi name"
+                {
+                    return Ok::<(), String>(());
+                }
+            }
+        })
+        .await
+        .map_err(|_| "session_info_changed was not received".to_string())??;
+        let saved =
+            std::fs::read_to_string(&chain.session_file).map_err(|error| error.to_string())?;
+        if !saved.lines().any(|line| {
+            serde_json::from_str::<Value>(line).is_ok_and(|entry| {
+                entry["type"] == "session_info" && entry["name"] == "Real Pi name"
+            })
+        }) {
+            return Err("the name was not saved to the session file".to_string());
+        }
+        Ok::<(), String>(())
+    }
+    .await;
+    chain.teardown().await;
+    result.expect("the real Pi name event reaches the matching runtime");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "real-Pi session switching integration; run explicitly with --ignored"]
+async fn real_pi_switching_reuses_the_requested_session_without_crossing_contents() {
+    let chain = Chain::boot().await;
+    let mut socket = chain.attach().await;
+    let owner = chain.create_owner(&mut socket, "switch-owner").await;
+    let second_file = chain
+        ._temp
+        .path()
+        .join("2026-10-15T00-00-01-000Z_second.jsonl");
+    std::fs::write(
+        &second_file,
+        format!(
+            "{}\n{}\n",
+            json!({ "type": "session", "id": "second", "cwd": chain.workspace_dir.to_string_lossy() }),
+            json!({ "type": "message", "message": { "role": "user", "content": "second fixture" } })
+        ),
+    )
+    .expect("write isolated second session");
+    let handler = host_control_dispatch(Arc::clone(&chain.state));
+    let call = |command: &'static str, args: Value| {
+        let handler = handler.clone();
+        let ctx = VerifiedClientContext {
+            client_id: 1,
+            class: ClientClass::Native,
+            owner_id: Some(owner.clone()),
+            device_id: None,
+        };
+        async move {
+            handler(
+                ctx,
+                json!({ "type": "runtime_request", "command": { "type": command }, "args": args }),
+                Arc::new(|_| {}),
+            )
+            .await
+        }
+    };
+    let result = async {
+        let prepare = |path: &std::path::Path| {
+            call(
+                "workspace_target_prepare",
+                json!({
+                    "targetCwd": chain.workspace_dir.to_string_lossy(),
+                    "sessionPath": path.to_string_lossy(),
+                }),
+            )
+        };
+        let first = prepare(&chain.session_file).await?;
+        let first_id = first["targetSessionId"]
+            .as_str()
+            .ok_or("missing first session")?;
+        let first_instance = first["targetInstanceId"]
+            .as_str()
+            .ok_or("missing first instance")?;
+        call(
+            "workspace_transition_commit",
+            json!({ "transitionGeneration": first["transitionGeneration"] }),
+        )
+        .await?;
+
+        let second = prepare(&second_file).await?;
+        if second["targetSessionId"] == first_id {
+            return Err("different files selected the same session".to_string());
+        }
+        call(
+            "workspace_transition_commit",
+            json!({ "transitionGeneration": second["transitionGeneration"] }),
+        )
+        .await?;
+
+        let again = prepare(&chain.session_file).await?;
+        if again["targetSessionId"] != first_id || again["targetInstanceId"] != first_instance {
+            return Err(format!(
+                "return did not select the original runtime: {again}"
+            ));
+        }
+        call(
+            "workspace_transition_commit",
+            json!({ "transitionGeneration": again["transitionGeneration"] }),
+        )
+        .await?;
+        let target = chain
+            .state
+            .runtimes
+            .target_for_session_id(first_id)
+            .ok_or("first runtime disappeared")?;
+        let state = chain
+            .state
+            .runtimes
+            .request(
+                &target,
+                json!({ "type": "get_state" }),
+                None,
+                Duration::from_secs(10),
+            )
+            .await?;
+        let actual = state["data"]["sessionFile"]
+            .as_str()
+            .ok_or("missing session file")?;
+        let actual = std::fs::canonicalize(actual).map_err(|error| error.to_string())?;
+        if actual
+            != chain
+                .session_file
+                .canonicalize()
+                .map_err(|error| error.to_string())?
+        {
+            return Err("returned runtime points at the wrong session file".to_string());
+        }
+        Ok::<(), String>(())
+    }
+    .await;
+    chain.teardown().await;
+    result.expect("real Pi switching preserves the selected session identity");
+}

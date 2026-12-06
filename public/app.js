@@ -3359,6 +3359,8 @@ function sendRuntimeMessage(message) {
   wsClient.send(message);
 }
 
+const latestSessionNameEvents = new Map();
+
 function handleRPCEvent(event) {
   const eventTarget = event?.__target || null;
   const currentTarget = wsClient.getRuntimeTarget();
@@ -3377,6 +3379,78 @@ function handleRPCEvent(event) {
       ? eventSessionFile
       : event?.sessionFile || backgroundSessionFiles.resolve(eventTarget),
   );
+  if (
+    event.type === "session_info_changed" &&
+    typeof event.name === "string" &&
+    event.name.trim()
+  ) {
+    const knownSessionInstance =
+      currentTarget?.workspaceId === eventTarget?.workspaceId &&
+      currentTarget?.sessionId === eventTarget?.sessionId
+        ? currentTarget
+        : sidebar.liveInstancesSnapshot.find(
+            (instance) =>
+              instance.workspaceId === eventTarget?.workspaceId &&
+              instance.sessionId === eventTarget?.sessionId,
+          );
+    const key = `${eventTarget?.workspaceId || ""}\0${eventTarget?.sessionId || ""}`;
+    const ticket = Symbol();
+    latestSessionNameEvents.set(key, ticket);
+    const applyName = (instance) => {
+      if (latestSessionNameEvents.get(key) !== ticket) return;
+      const file =
+        (eventBelongsToCurrentRuntime
+          ? eventSessionFile
+          : event?.sessionFile || backgroundSessionFiles.resolve(eventTarget)) ||
+        instance?.sessionFile;
+      sidebar.noteSessionName(file, event.name, eventTarget);
+      if (eventTarget?.workspaceId && eventTarget?.sessionId) {
+        const update = sessionTabsUi?.setSessionTitle(
+          eventTarget.workspaceId,
+          eventTarget.sessionId,
+          file,
+          event.name,
+          () => latestSessionNameEvents.get(key) === ticket,
+        );
+        if (update) {
+          void update.finally(() => {
+            if (latestSessionNameEvents.get(key) === ticket) latestSessionNameEvents.delete(key);
+          });
+          return;
+        }
+      }
+      latestSessionNameEvents.delete(key);
+    };
+    const mismatchedInstance = Boolean(
+      knownSessionInstance?.instanceId &&
+        eventTarget?.instanceId &&
+        knownSessionInstance.instanceId !== eventTarget.instanceId,
+    );
+    if (
+      mismatchedInstance ||
+      (!knownSessionInstance && !eventBelongsToCurrentRuntime && eventTarget?.instanceId)
+    ) {
+      void transport
+        .runtimeInstances()
+        .then((result) => {
+          const actual = result?.instances?.find(
+            (instance) =>
+              instance.workspaceId === eventTarget.workspaceId &&
+              instance.sessionId === eventTarget.sessionId &&
+              instance.instanceId === eventTarget.instanceId,
+          );
+          if (actual || !mismatchedInstance) applyName(actual);
+          else if (latestSessionNameEvents.get(key) === ticket) latestSessionNameEvents.delete(key);
+        })
+        .catch((error) => {
+          if (latestSessionNameEvents.get(key) === ticket) latestSessionNameEvents.delete(key);
+          console.warn("[tabs] session name verification failed:", error);
+        });
+    } else {
+      applyName(knownSessionInstance);
+    }
+  }
+
   // Every frame feeds the task projection exactly once, before dispatch: the
   // foreground switch below would otherwise double-count or skip it.
   if (!eventBelongsToCurrentRuntime) {
@@ -6451,14 +6525,14 @@ async function handleSessionSelectImpl(session, project) {
       await beginTerminalTransition();
       commitTerminalTransition();
       const committed = await transport.commitWorkspaceTransition(prepared.transitionGeneration);
-      await adoptPreparedRuntimeInDocument(prepared, {
+      const adopted = await adoptPreparedRuntimeInDocument(prepared, {
         sessionFile: session.filePath,
         selectedWorkspacePath,
         workspaceGeneration: committed?.workspaceGeneration,
       });
       void settleEphemeralForAdoptedWorkspace();
       sidebar.refresh({ workspacePath: selectedWorkspacePath });
-      return;
+      return adopted;
     } catch (error) {
       console.error("[Session route] workspace transition failed:", error);
       cancelTerminalTransition();
@@ -6515,7 +6589,7 @@ async function handleSessionSelectImpl(session, project) {
       await beginTerminalTransition();
       commitTerminalTransition();
       await transport.commitWorkspaceTransition(prepared.transitionGeneration);
-      await adoptPreparedRuntimeInDocument(prepared, {
+      return await adoptPreparedRuntimeInDocument(prepared, {
         sessionFile: session.filePath,
         selectedWorkspacePath,
       });
@@ -6599,6 +6673,7 @@ async function adoptPreparedRuntimeInDocument(
   // chooses between the two sources.
   if (sessionFile) void fetchDiskHistory(target, sessionFile);
   finishTerminalTransition({ reattach: true });
+  return target;
 }
 
 // Release the ephemeral interaction locks raised for a cross-workspace commit
@@ -8441,27 +8516,25 @@ let sessionTabsUi = null;
  */
 function renderTaskToolbar(workspaceId) {
   const root = document.getElementById("header-task-summary");
-  const dot = document.getElementById("header-task-dot");
-  const text = document.getElementById("header-task-text");
-  if (!root || !dot || !text) return;
+  const tag = document.getElementById("header-task-tag");
+  if (!root || !tag) return;
   const summary = taskStatus.toolbarSummary(workspaceId);
-  // Same source and colour as the current project's sidebar row: a KNOWN state
-  // paints the light, an unconfirmed one keeps its last known colour, and an
-  // unknown one paints nothing (never a grey placeholder). Task WORDS are only
-  // shown while the rollup is complete (spec §2.2.2/§2.2.4).
+  // Same source and colour as the current project's sidebar row. The toolbar
+  // shows a coloured TEXT TAG (no dot): the four task words while the rollup is
+  // complete, nothing at all when idle, unconfirmed or without a project
+  // (spec §2.2.2/§2.2.4).
   const state = summary.state ?? null;
-  dot.dataset.state = state ?? "none";
   const words = state ? t(`tabs.taskStatus.${state}`) : "";
-  text.textContent = summary.incomplete ? "" : words;
+  const visible = Boolean(state) && !summary.incomplete;
+  tag.dataset.state = state ?? "none";
+  tag.textContent = visible ? words : "";
+  tag.hidden = !visible;
   const described = summary.incomplete
     ? state
       ? `${words} — ${t("tabs.taskStatus.incomplete")}`
       : t("tabs.taskStatus.incomplete")
     : words || (summary.hasProject ? t("tabs.taskStatus.idle") : t("tabs.taskStatus.noProject"));
-  // The ROLLUP CONTAINER carries the meaning: the dot is decorative
-  // (`aria-hidden`), so with no visible words this is the only accessible
-  // description (spec §2.2.4).
-  dot.title = described;
+  // The ROLLUP CONTAINER carries the meaning when nothing is visible.
   root.title = described;
   root.setAttribute("aria-label", described);
   // `.hidden { display: none !important }` — the class must go, not just the
@@ -8585,7 +8658,9 @@ function enterTabsProject(workspace, { restoreSource = true } = {}) {
         startActive: true,
       });
     })
-    .then(async () => {
+    .then(async (view) => {
+      const activeTab = view?.tabs?.find((tab) => tab.sessionId === view.activeSessionId);
+      if (activeTab?.unavailable) return failEntry(new Error("Session activation failed"));
       // The tab document really is this project's now, so this is the current
       // project — but only a proven binding (or an adopted session) makes the
       // window actually be on it.
@@ -9169,7 +9244,7 @@ async function initSessionTabs() {
 
   const controller = createSessionTabController({
     store,
-    activateSession: async ({ sessionId, sessionFile, cwd }) => {
+    activateSession: async ({ workspaceId, sessionId, sessionFile, cwd }) => {
       // Already the foreground runtime and healthy: nothing to adopt. A tab
       // marked unavailable is retried instead, so a stopped runtime can be
       // revived by selecting its tab.
@@ -9179,11 +9254,24 @@ async function initSessionTabs() {
         .tabs.some((tab) => tab.sessionId === sessionId && tab.unavailable);
       if (!retrying && currentTarget?.sessionId === sessionId) return;
       if (!sessionFile) throw new Error(t("tabs.notice.stateUnknown"));
-      await handleSessionSelect({ filePath: sessionFile, cwd }, project);
+      const adopted = await handleSessionSelect({ filePath: sessionFile, cwd }, project);
       // The legacy entry points return quietly on focus-elsewhere, a cancelled
       // leave guard or a failed adopt; the tab must not be recorded as active
       // unless the routing target really moved.
-      if (!activationReached(wsClient.getRuntimeTarget(), sessionId)) {
+      const current = wsClient.getRuntimeTarget();
+      if (
+        adopted &&
+        adopted.workspaceId === workspaceId &&
+        current?.workspaceId === adopted.workspaceId &&
+        current?.sessionId === adopted.sessionId &&
+        current?.instanceId === adopted.instanceId &&
+        controller.currentWorkspaceId() === workspaceId &&
+        adopted.sessionId !== sessionId
+      ) {
+        await controller.rebindSession(sessionId, { sessionId: adopted.sessionId, sessionFile });
+        return;
+      }
+      if (!activationReached(current, sessionId)) {
         throw new Error(t("tabs.notice.activateFailedReason.notAdopted"));
       }
     },
@@ -9632,6 +9720,43 @@ async function initSessionTabs() {
             tab.sessionFile && tab.sessionFile === sessionFile && tab.sessionId !== sessionId,
         );
       if (stale) await controller.rebindSession(stale.sessionId, { sessionId, sessionFile });
+    },
+    setSessionTitle: async (workspaceId, sessionId, sessionFile, title, isCurrent = () => true) => {
+      try {
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (!isCurrent()) return;
+          if (controller.currentWorkspaceId() === workspaceId) {
+            const tab = controller
+              .view()
+              .tabs.find(
+                (item) =>
+                  item.sessionId === sessionId || (sessionFile && item.sessionFile === sessionFile),
+              );
+            if (tab) {
+              await controller.noteTitle(tab.sessionId, title);
+              render();
+            }
+            return;
+          }
+          const doc = await store.loadProject(workspaceId);
+          if (!isCurrent()) return;
+          if (controller.currentWorkspaceId() === workspaceId) continue;
+          const tab = doc.tabs.find(
+            (item) =>
+              item.sessionId === sessionId || (sessionFile && item.sessionFile === sessionFile),
+          );
+          if (!tab || tab.title === title) return;
+          const result = await store.saveProject(workspaceId, {
+            ...doc,
+            tabs: doc.tabs.map((item) => (item === tab ? { ...item, title } : item)),
+          });
+          if (result.ok) return;
+          if (result.reason !== "revision_conflict") throw new Error(result.reason);
+        }
+        throw new Error("session title changed concurrently");
+      } catch (error) {
+        console.error("[tabs] session title persistence failed:", error);
+      }
     },
     noteTitle: (sessionId, sessionFile) => {
       // Titles come from the sidebar's cached history when it already has the

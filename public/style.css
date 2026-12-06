@@ -12404,16 +12404,15 @@ body.chat-interface-tabs .sidebar-actions {
   background: transparent;
 }
 /* The four task states, one scheme for the tab, the project row and the
-   toolbar (Dr. Lin 2026-12-03): orange waits for the user, red is a failure
-   still to review, green is a run in progress, blue is a finished result
-   nobody has read. Priority is waiting > failed > running > unread, and the
-   text next to the toolbar light says the same thing the colour does. */
+   toolbar tag (Dr. Lin 2026-12-06): orange waits for the user, red is a
+   failure still to review, BLUE is a run in progress, GREEN is a finished
+   result nobody has read. Priority is waiting > failed > running > unread. */
 .chat-tab-status[data-state="working"] {
-  background: var(--success, #34d399);
+  background: #3b82f6;
   animation: pulse 2s infinite;
 }
 .chat-tab-status[data-state="unread"] {
-  background: #3b82f6;
+  background: var(--success, #34d399);
   animation: pulse 2s infinite;
 }
 .chat-tab-status[data-state="failed"] {
@@ -12480,10 +12479,10 @@ body.chat-interface-tabs .sidebar-actions {
   background: transparent;
 }
 .project-task-dot[data-state="working"] {
-  background: var(--success, #34d399);
+  background: #3b82f6;
 }
 .project-task-dot[data-state="unread"] {
-  background: #3b82f6;
+  background: var(--success, #34d399);
 }
 .project-task-dot[data-state="failed"] {
   background: var(--error, #f87171);
@@ -12505,29 +12504,43 @@ body.chat-interface-tabs .sidebar-actions {
 .header-task-summary[hidden] {
   display: none;
 }
-.header-task-dot {
+/* The toolbar rollup is a TEXT TAG in the task colour, not a dot. Same pill
+   language as the tool-execution status tag (`.tool-status`): tinted background,
+   coloured text, hairline border, no extra glyph. */
+.header-task-tag {
   flex: 0 0 auto;
-  width: 8px;
-  height: 8px;
+  max-width: 100%;
+  padding: var(--space-0-5) var(--space-2);
   border-radius: var(--radius-pill);
-  background: transparent;
-}
-.header-task-dot[data-state="working"] {
-  background: var(--success, #34d399);
-}
-.header-task-dot[data-state="unread"] {
-  background: #3b82f6;
-}
-.header-task-dot[data-state="failed"] {
-  background: var(--error, #f87171);
-}
-.header-task-dot[data-state="waiting"] {
-  background: var(--task-waiting, #fb923c);
-}
-.header-task-text {
-  overflow: hidden;
+  border: 1px solid transparent;
+  font-size: var(--font-size-sm);
+  line-height: 1.4;
   white-space: nowrap;
+  overflow: hidden;
   text-overflow: ellipsis;
+}
+.header-task-tag[hidden] {
+  display: none;
+}
+.header-task-tag[data-state="waiting"] {
+  background: rgba(251, 146, 60, 0.12);
+  border-color: rgba(251, 146, 60, 0.28);
+  color: var(--task-waiting, #fb923c);
+}
+.header-task-tag[data-state="failed"] {
+  background: rgba(248, 113, 113, 0.12);
+  border-color: rgba(248, 113, 113, 0.28);
+  color: var(--error, #f87171);
+}
+.header-task-tag[data-state="working"] {
+  background: rgba(59, 130, 246, 0.12);
+  border-color: rgba(59, 130, 246, 0.28);
+  color: #3b82f6;
+}
+.header-task-tag[data-state="unread"] {
+  background: rgba(52, 211, 153, 0.12);
+  border-color: rgba(52, 211, 153, 0.28);
+  color: var(--success, #34d399);
 }
 
 .chat-tab-actions {

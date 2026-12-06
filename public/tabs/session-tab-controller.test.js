@@ -147,6 +147,69 @@ describe("openSession", () => {
     expect(deps.activateSession).not.toHaveBeenCalled();
   });
 
+  test("a failed activation keeps the previously active session selected", async () => {
+    const { controller, deps } = setup({
+      doc: {
+        revision: 1,
+        tabs: [
+          { sessionId: "a", sessionFile: "/s/a.jsonl" },
+          { sessionId: "b", sessionFile: "/s/b.jsonl" },
+        ],
+        activeSessionId: "a",
+      },
+    });
+    await controller.enterWorkspace({ workspaceId: "ws-1", cwd: "/w" });
+    deps.activateSession.mockRejectedValueOnce(new Error("spawn failed"));
+    await controller.activate("b");
+    expect(controller.view().activeSessionId).toBe("a");
+    expect(controller.view().tabs.find((tab) => tab.sessionId === "b")?.unavailable).toBe(true);
+  });
+
+  test("a failed activation restores the previous tab even if a title arrives meanwhile", async () => {
+    const { controller, deps } = setup({
+      doc: {
+        revision: 1,
+        tabs: [
+          { sessionId: "a", sessionFile: "/s/a.jsonl" },
+          { sessionId: "b", sessionFile: "/s/b.jsonl" },
+        ],
+        activeSessionId: "a",
+      },
+    });
+    await controller.enterWorkspace({ workspaceId: "ws-1", cwd: "/w" });
+    let rejectActivation;
+    deps.activateSession.mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          rejectActivation = reject;
+        }),
+    );
+    const activating = controller.activate("b");
+    await controller.noteTitle("a", "Generated name");
+    rejectActivation(new Error("spawn failed"));
+    await activating;
+    expect(controller.view().activeSessionId).toBe("a");
+    expect(controller.view().tabs.find((tab) => tab.sessionId === "a")?.title).toBe(
+      "Generated name",
+    );
+    expect(controller.view().tabs.find((tab) => tab.sessionId === "b")?.unavailable).toBe(true);
+  });
+
+  test("opening a session that fails keeps the previously adopted tab selected", async () => {
+    const { controller, deps } = setup({
+      doc: {
+        revision: 1,
+        tabs: [{ sessionId: "a", sessionFile: "/s/a.jsonl" }],
+        activeSessionId: "a",
+      },
+    });
+    await controller.enterWorkspace({ workspaceId: "ws-1", cwd: "/w" });
+    deps.activateSession.mockRejectedValueOnce(new Error("spawn failed"));
+    await controller.openSession({ sessionId: "b", sessionFile: "/s/b.jsonl" });
+    expect(controller.view().activeSessionId).toBe("a");
+    expect(controller.view().tabs.find((tab) => tab.sessionId === "b")?.unavailable).toBe(true);
+  });
+
   test("a failed activation keeps the tab and reports it", async () => {
     const { controller, deps } = setup();
     await controller.enterWorkspace({ workspaceId: "ws-1", cwd: "/w" });
@@ -663,6 +726,43 @@ describe("persistent identity replaces a provisional one (F1)", () => {
     await controller.enterWorkspace({ workspaceId: "ws-1", cwd: "/w" });
     expect(controller.view().tabs.map((tab) => tab.sessionId)).toEqual(["provisional"]);
     expect(store.saveProject).not.toHaveBeenCalled();
+  });
+
+  test("rebinding preserves the newer title already learned for the persistent id", async () => {
+    const { controller, store } = setup({
+      doc: {
+        revision: 0,
+        tabs: [{ sessionId: "provisional", sessionFile: "/s/a.jsonl", title: "Earlier name" }],
+        activeSessionId: "provisional",
+      },
+    });
+    await controller.enterWorkspace({ workspaceId: "ws-1", cwd: "/w" });
+    await controller.noteTitle("provisional", "Earlier name");
+    controller.noteTitle("header-a", "Generated name");
+    await controller.rebindSession("provisional", {
+      sessionId: "header-a",
+      sessionFile: "/s/a.jsonl",
+    });
+    expect(controller.view().tabs[0].title).toBe("Generated name");
+    expect(store.saveProject.mock.calls.at(-1)[1].tabs[0].title).toBe("Generated name");
+  });
+
+  test("rebinding preserves a later title learned for the provisional id", async () => {
+    const { controller } = setup({
+      doc: {
+        revision: 0,
+        tabs: [{ sessionId: "provisional", sessionFile: "/s/a.jsonl" }],
+        activeSessionId: "provisional",
+      },
+    });
+    await controller.enterWorkspace({ workspaceId: "ws-1", cwd: "/w" });
+    controller.noteTitle("header-a", "Earlier name");
+    await controller.noteTitle("provisional", "Later name");
+    await controller.rebindSession("provisional", {
+      sessionId: "header-a",
+      sessionFile: "/s/a.jsonl",
+    });
+    expect(controller.view().tabs[0].title).toBe("Later name");
   });
 
   test("rebinding carries the cached title to the persistent id", async () => {

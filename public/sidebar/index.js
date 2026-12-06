@@ -213,6 +213,35 @@ export class SessionSidebar {
     localStorage.setItem("pi-studio-unread", JSON.stringify(Array.from(this.unread)));
   }
 
+  noteSessionName(filePath, name, target = null) {
+    if (
+      !filePath &&
+      this.provisionalSession &&
+      target &&
+      this.provisionalSession.workspaceId === target.workspaceId &&
+      this.provisionalSession?.sessionId === target?.sessionId
+    ) {
+      filePath = this.provisionalSession.filePath;
+    }
+    if (!filePath || typeof name !== "string" || !name.trim()) return;
+    const title = name.trim();
+    if (this.provisionalSession?.filePath === filePath) this.provisionalSession.name = title;
+    for (const project of this.projects) {
+      for (const session of project.sessions || []) {
+        if (session.filePath === filePath) session.name = title;
+      }
+    }
+    this.container.querySelectorAll(".session-item").forEach((row) => {
+      if (row.dataset.filePath !== filePath) return;
+      row.dataset.name = title.toLowerCase();
+      const label = row.querySelector(".session-title");
+      if (label) {
+        label.textContent = title;
+        label.title = title;
+      }
+    });
+  }
+
   isUnread(filePath) {
     return this.unread.has(filePath);
   }

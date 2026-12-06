@@ -199,19 +199,17 @@ describe("session tab bar", () => {
       rule(selector)
         .match(/background:\s*([^;]+);/)?.[1]
         .trim();
-    // Dr. Lin 2026-11-30 (revised): green = the agent is running, blue = it
-    // finished and the result waits to be read. The tab bar must not invent its
-    // own mapping: each state reads the same colour as its classic row, and the
-    // two states never share one.
-    expect(colour('.chat-tab-status[data-state="working"]')).toBe(
-      colour(".session-item.streaming .session-title::before"),
-    );
-    expect(colour('.chat-tab-status[data-state="unread"]')).toBe(
-      colour(".session-item.unread .session-title::before"),
-    );
+    // Dr. Lin 2026-12-06: on the TAB, blue = the agent is running and green =
+    // it finished and the result waits to be read. This is the tab's own
+    // mapping now; the classic session rows keep their existing colours
+    // (green running / blue unread) and must not regress.
+    expect(colour('.chat-tab-status[data-state="working"]')).toBe("#3b82f6");
+    expect(colour('.chat-tab-status[data-state="unread"]')).toContain("var(--success");
     expect(colour('.chat-tab-status[data-state="working"]')).not.toBe(
       colour('.chat-tab-status[data-state="unread"]'),
     );
+    expect(colour(".session-item.streaming .session-title::before")).toContain("var(--success");
+    expect(colour(".session-item.unread .session-title::before")).toBe("#3b82f6");
   });
 
   test("activating another tab never rewrites the other tabs' lights", () => {
