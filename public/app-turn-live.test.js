@@ -221,8 +221,13 @@ test("a scripted live turn renders rail + answer + settled status in one section
   expect(duration.textContent).toContain("Worked for");
   expect(duration.parentElement.lastElementChild).toBe(duration);
   expect(section.querySelector(".turn-rail").classList.contains("expanded")).toBe(false);
-  expect(section.querySelector(".process-details-label").textContent).toContain("2");
-  expect(section.querySelector(".process-details-label").textContent).toContain("1");
+  const label = section.querySelector(".process-details-label").textContent;
+  expect(label).toContain("2");
+  expect(label).toContain("1");
+  // The settled label carries this turn's duration, and the rail is no longer
+  // flagged live (no pulsing dot on a finished turn).
+  expect(label).toMatch(/· \d+s$/);
+  expect(railBody.classList.contains("rail-live")).toBe(false);
 });
 
 test("a second assistant segment's thinking renders as its own rail block", async () => {

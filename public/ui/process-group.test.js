@@ -54,6 +54,55 @@ describe("process-group", () => {
     expect(summarizeProcessGroup(5, 0)).toBe("Process details · 5 steps");
   });
 
+  it("summarizeProcessGroup appends a duration only when it resolves", () => {
+    // 12.5s rounds to whole seconds (formatTurnDuration's contract).
+    expect(summarizeProcessGroup(3, 2, 12500)).toBe(
+      "Process details · 3 steps · 2 tool calls · 13s",
+    );
+    expect(summarizeProcessGroup(3, 2, null)).toBe("Process details · 3 steps · 2 tool calls");
+  });
+
+  it("keeps a user's disclosure choice when the turn settles", () => {
+    const group = createProcessDetailsGroup();
+    document.body.appendChild(group.wrapper);
+
+    // Opened by the reader mid-turn: settling must not fold it.
+    group.wrapper.querySelector(".process-details-toggle").click();
+    group.setDisclosure(false);
+    expect(group.wrapper.classList.contains("expanded")).toBe(true);
+
+    // Closed by the reader on a rail that started open.
+    const other = createProcessDetailsGroup();
+    document.body.appendChild(other.wrapper);
+    other.setDisclosure(true);
+    other.wrapper.querySelector(".process-details-toggle").click();
+    other.setDisclosure(true);
+    expect(other.wrapper.classList.contains("expanded")).toBe(false);
+    expect(
+      other.wrapper.querySelector(".process-details-toggle").getAttribute("aria-expanded"),
+    ).toBe("false");
+  });
+
+  it("folds on settle when the reader never touched the rail", () => {
+    const group = createProcessDetailsGroup();
+    document.body.appendChild(group.wrapper);
+    group.setDisclosure(true);
+    expect(group.wrapper.classList.contains("expanded")).toBe(true);
+    group.setDisclosure(false);
+    expect(group.wrapper.classList.contains("expanded")).toBe(false);
+    expect(
+      group.wrapper.querySelector(".process-details-toggle").getAttribute("aria-expanded"),
+    ).toBe("false");
+  });
+
+  it("marks the rail live and back", () => {
+    const group = createProcessDetailsGroup();
+    group.setLive(true);
+    expect(group.body.classList.contains("rail-live")).toBe(true);
+    group.setLive(false);
+    expect(group.body.classList.contains("rail-live")).toBe(false);
+  });
+
   it("toggle exposes a chevron glyph for affordance", () => {
     const group = createProcessDetailsGroup();
     document.body.appendChild(group.wrapper);

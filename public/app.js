@@ -3547,8 +3547,15 @@ function closeLiveTurn({ settled = false } = {}) {
     // with no duration rather than leaving a live spinner behind.
     activeTurn.status.setSettled(null);
   }
-  activeTurn.rail.setLabel(summarizeTurnRail(turnRailSteps, turnRailToolCalls));
+  activeTurn.rail.setLabel(
+    summarizeTurnRail(
+      turnRailSteps,
+      turnRailToolCalls,
+      resolveTurnDurationMs({ startedAt: activeTurnStartedAt, completedAt: Date.now() }),
+    ),
+  );
   activeTurn.rail.setDisclosure(false);
+  activeTurn.rail.setLive(false);
   activeTurn.status.destroy();
   activeTurn = null;
   activeTurnStartedAt = null;
@@ -3593,6 +3600,7 @@ function openLiveTurn(event = null, { deferElapsed = false } = {}) {
   pendingUserKey = null;
   messagesElement.appendChild(activeTurn.element);
   activeTurn.status.setLive();
+  activeTurn.rail.setLive(true);
   turnRailSteps = 0;
   turnRailToolCalls = 0;
   registerTurn({

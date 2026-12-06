@@ -38,11 +38,55 @@
 .process-details-body {
   display: none;
   margin-top: var(--space-1);
+  /* Timeline spine: the group's steps hang off one vertical line. */
   padding-left: var(--space-2);
+  border-left: 1px solid var(--border);
 }
 
 .process-details-group.expanded .process-details-body {
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
+}
+
+/* One dot per step, on the step's own leading edge. The dots live inside their
+   row instead of the spine's gutter: thinking blocks and tool cards clip their
+   own overflow (rounded hover fills), so a dot outside them would be cut in
+   half. */
+.process-details-body > * {
+  position: relative;
+}
+
+.process-details-body > *::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: var(--space-2);
+  width: var(--space-1-5);
+  height: var(--space-1-5);
+  border-radius: var(--radius-pill);
+  background: var(--text-dim);
+}
+
+/* The newest step of a live turn is the one still running. */
+.process-details-body.rail-live > :last-child::before {
+  background: var(--accent-text);
+  animation: rail-dot-pulse 1.6s var(--ease) infinite;
+}
+
+@keyframes rail-dot-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.3;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .process-details-body.rail-live > :last-child::before {
+    animation: none;
+  }
 }
