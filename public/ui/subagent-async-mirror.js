@@ -136,12 +136,12 @@ export class SubagentAsyncMirrorPanel {
     item.dataset.state = run.state;
     const main = document.createElement("div");
     main.className = "subagent-async-panel__jobMain";
-    main.append(
-      this.#renderGlyph(run.state),
-      this.#renderName(run.label),
-      this.#renderState(run.state),
-    );
+    main.append(this.#renderGlyph(run.state), this.#renderName(run.label));
+    const meta = this.#renderMeta(run, nowMs);
+    if (meta) main.append(meta);
+    // Badge hugs the state word, which keeps the far right edge of the row.
     if (run.needsAttention) main.append(renderAttentionBadge());
+    main.append(this.#renderState(run.state));
     item.append(main);
     const detail = this.#renderDetail(run, nowMs);
     if (detail.childNodes.length > 0) item.append(detail);
@@ -172,6 +172,21 @@ export class SubagentAsyncMirrorPanel {
     return text;
   }
 
+  /** Turns and total runtime sit next to the name; `null` when neither exists. */
+  #renderMeta(run, nowMs) {
+    const parts = [];
+    if (run.turnCount !== null) parts.push(t("subagentAsync.turns", { count: run.turnCount }));
+    const elapsedMs = rowElapsedMs(run, nowMs);
+    if (elapsedMs !== null) {
+      parts.push(t("subagentAsync.elapsed", { duration: formatDuration(elapsedMs) }));
+    }
+    if (parts.length === 0) return null;
+    const meta = document.createElement("span");
+    meta.className = "subagent-async-panel__meta";
+    meta.textContent = parts.join(" · ");
+    return meta;
+  }
+
   #renderDetail(run, nowMs) {
     const detail = document.createElement("div");
     detail.className = "subagent-async-panel__detail";
@@ -183,12 +198,7 @@ export class SubagentAsyncMirrorPanel {
     if (toolMs !== null) {
       parts.push(t("subagentAsync.toolElapsed", { duration: formatDuration(toolMs) }));
     }
-    if (run.turnCount !== null) parts.push(t("subagentAsync.turns", { count: run.turnCount }));
     if (run.toolCount !== null) parts.push(t("subagentAsync.toolCalls", { count: run.toolCount }));
-    const elapsedMs = rowElapsedMs(run, nowMs);
-    if (elapsedMs !== null) {
-      parts.push(t("subagentAsync.elapsed", { duration: formatDuration(elapsedMs) }));
-    }
     for (const text of parts) {
       const span = document.createElement("span");
       span.textContent = text;
