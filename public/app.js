@@ -3805,6 +3805,12 @@ async function appendTurnFilesCard() {
 
 let currentStreamingThinking = "";
 
+// Rail thinking rows whose segment is still streaming. A key leaves the set
+// when its segment ends (first non-thinking event of the message, or
+// message_end) and the row collapses to a summary; clearing the set keeps a row
+// the reader re-opened open.
+const openThinkingKeys = new Set();
+
 function handleMessageStart(message) {
   startAdoptedTurnClock();
   if (message.role === "assistant") {
@@ -3936,16 +3942,27 @@ function handleMessageUpdate(event) {
     currentStreamingThinking = thinkingBlocks.text();
     if (activeTurn) {
       for (const row of thinkingRows) {
+        openThinkingKeys.add(row.key);
         messageRenderer.renderStreamingThinkingInto(activeTurn.rail.host, row.text, row.key);
       }
     } else if (currentStreamingElement) {
       messageRenderer.updateStreamingThinking(currentStreamingElement, currentStreamingThinking);
     }
-  } else if (assistantMessageEvent.type === "text_delta") {
-    currentStreamingText =
-      getAssistantText(message) || currentStreamingText + assistantMessageEvent.delta;
-    if (currentStreamingElement) {
-      messageRenderer.updateStreamingMessage(currentStreamingElement, currentStreamingText);
+  } else {
+    // Any other event of this message ends the streaming reasoning segment: its
+    // rail row collapses to a summary (the reader can re-open it). The keys are
+    // forgotten here, so a re-opened row is not collapsed again by the next
+    // text delta.
+    if (openThinkingKeys.size > 0) {
+      messageRenderer.collapseRailThinking(activeTurn?.rail.host ?? null, openThinkingKeys);
+      openThinkingKeys.clear();
+    }
+    if (assistantMessageEvent.type === "text_delta") {
+      currentStreamingText =
+        getAssistantText(message) || currentStreamingText + assistantMessageEvent.delta;
+      if (currentStreamingElement) {
+        messageRenderer.updateStreamingMessage(currentStreamingElement, currentStreamingText);
+      }
     }
   }
 }
@@ -3988,6 +4005,10 @@ function handleMessageEnd(message, eventSessionFile = null, entryId = null) {
     for (const row of thinkingBlocks.apply({ message })) {
       messageRenderer.renderStreamingThinkingInto(activeTurn.rail.host, row.text, row.key);
     }
+    // The message is finished: every reasoning segment of it is a summary row
+    // now, whatever event ordering brought the turn here.
+    messageRenderer.collapseRailThinking(activeTurn.rail.host);
+    openThinkingKeys.clear();
   }
   if (currentStreamingElement) {
     // Pass usage info for cost display
@@ -7005,6 +7026,23 @@ function historyTurnWrites(messages, start, end, toolResults, workspaceRoot) {
   return writes;
 }
 
+/** History rail rows: thinking renders as its own .thinking-block directly on
+ *  the rail, the same DOM shape the live stream mounts — never nested in a
+ *  demoted .message wrapper. */
+function renderHistoryThinkingBlocks(blocks, targetContainer, keyPrefix) {
+  let count = 0;
+  for (const [index, block] of blocks.entries()) {
+    if (block?.type !== "thinking") continue;
+    messageRenderer.renderHistoryThinkingInto(
+      targetContainer,
+      block.thinking ?? "",
+      `${keyPrefix}-${index}`,
+    );
+    count += 1;
+  }
+  return count;
+}
+
 function renderHistoryToolCallBlocks(blocks, toolResults, targetContainer) {
   let count = 0;
   for (const block of blocks) {
@@ -7250,15 +7288,23 @@ function renderSessionHistory(entries, { searchQuery = "", leafId = null } = {})
 
       if (i === finalAssistantIdx) {
         const { processBlocks, answerBlocks } = splitFinalAssistantBlocks(msg.content);
-        if (processBlocks.some((b) => b.type === "text" || b.type === "thinking")) {
-          const el = messageRenderer.renderAssistantMessage(
-            { content: processBlocks, usage: msg.usage },
-            false,
-            true,
-            ensureGroup().host,
-            /* suppressToolbar */ true,
-          );
-          if (el) stepCount += 1;
+        // Thinking is its own rail row now: only the text blocks go through the
+        // demoted .message wrapper. The rail is still created lazily — a turn
+        // with no process steps keeps its (empty, hidden) rail wrapper.
+        const processText = processBlocks.filter((b) => b?.type === "text");
+        if (processText.length > 0 || processBlocks.some((b) => b?.type === "thinking")) {
+          const railHost = ensureGroup().host;
+          stepCount += renderHistoryThinkingBlocks(processBlocks, railHost, `hist-${i}`);
+          if (processText.length > 0) {
+            const el = messageRenderer.renderAssistantMessage(
+              { content: processText, usage: msg.usage },
+              false,
+              true,
+              railHost,
+              /* suppressToolbar */ true,
+            );
+            if (el) stepCount += 1;
+          }
         }
         if (processBlocks.some((b) => b.type === "toolCall")) {
           toolCallCount += renderHistoryToolCallBlocks(
@@ -7304,19 +7350,23 @@ function renderSessionHistory(entries, { searchQuery = "", leafId = null } = {})
           lastUsage = msg.usage;
         }
       } else {
-        const el = messageRenderer.renderAssistantMessage(
-          msg,
-          false,
-          true,
-          ensureGroup().host,
-          /* suppressToolbar */ true,
-        );
-        if (el) stepCount += 1;
-        toolCallCount += renderHistoryToolCallBlocks(
-          msg.content ?? [],
-          toolResults,
-          group?.host ?? ensureGroup().host,
-        );
+        const railHost = ensureGroup().host;
+        const blocks = Array.isArray(msg.content) ? msg.content : null;
+        if (blocks) stepCount += renderHistoryThinkingBlocks(blocks, railHost, `hist-${i}`);
+        const textBlocks = blocks ? blocks.filter((b) => b?.type !== "thinking") : null;
+        // A message without text (thinking-only or tool-call-only) adds no row
+        // of its own now: its thinking is already a rail row above.
+        if (!textBlocks || textBlocks.some((b) => b?.type === "text")) {
+          const el = messageRenderer.renderAssistantMessage(
+            blocks ? { ...msg, content: textBlocks } : msg,
+            false,
+            true,
+            railHost,
+            /* suppressToolbar */ true,
+          );
+          if (el) stepCount += 1;
+        }
+        toolCallCount += renderHistoryToolCallBlocks(blocks ?? [], toolResults, railHost);
       }
     }
 

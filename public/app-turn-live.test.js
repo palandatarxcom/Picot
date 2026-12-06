@@ -580,3 +580,79 @@ test("a live successful subagent fan-out lists its changedFiles and queries thei
   expect(gitTurnStatsRequests).toEqual([files]);
   expect(rows.map((row) => row.dataset.path)).toEqual(files);
 });
+
+test("a live thinking row collapses when its segment ends, and re-opens on click", async () => {
+  await import("./app.js?turn-live-thinking-collapse");
+
+  const ws = wsInstances.at(-1);
+  let sequence = 0;
+  const target = { workspaceId: "w1", sessionId: "s1", instanceId: "primary" };
+  const send = (event) =>
+    ws.onmessage({
+      data: JSON.stringify({
+        type: "runtime_event",
+        protocolVersion: 2,
+        sequence: ++sequence,
+        target,
+        event,
+      }),
+    });
+  const railRow = () =>
+    document
+      .getElementById("messages")
+      .querySelector(".turn-rail .process-details-body > .thinking-block");
+  const isExpanded = (row) =>
+    row.querySelector(".thinking-toggle").classList.contains("expanded") &&
+    row.querySelector(".thinking-content").classList.contains("expanded");
+
+  send({ type: "agent_start" });
+  send({ type: "message_start", message: { role: "assistant", content: [] } });
+  send({
+    type: "message_update",
+    assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "pondering" },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  // Streaming: the reasoning segment is readable while it arrives.
+  expect(isExpanded(railRow())).toBe(true);
+
+  // The first non-thinking event ends the segment: the row stays on the rail as
+  // a summary.
+  send({
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "step one" },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(isExpanded(railRow())).toBe(false);
+
+  // A reader who re-opens the summary keeps it open for the rest of the segment.
+  railRow().querySelector(".thinking-toggle").click();
+  expect(isExpanded(railRow())).toBe(true);
+  send({
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: " (more)" },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(isExpanded(railRow())).toBe(true);
+
+  // message_end reconciles the message's rows and leaves every one collapsed.
+  send({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "pondering" },
+        { type: "text", text: "step one (more)" },
+      ],
+    },
+    entryId: "e1",
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const rows = [
+    ...document
+      .getElementById("messages")
+      .querySelectorAll(".turn-rail .process-details-body > .thinking-block"),
+  ];
+  expect(rows).toHaveLength(1);
+  for (const row of rows) expect(isExpanded(row)).toBe(false);
+});

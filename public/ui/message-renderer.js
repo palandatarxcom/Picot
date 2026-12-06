@@ -379,29 +379,31 @@ export class MessageRenderer {
   }
 
   /**
-   * P1 rail-hosted streaming thinking: one .thinking-block element per
-   * thinking content block, kept in `host` (the turn rail) and updated in
-   * place. `blockKey` identifies the block (message ordinal + content
-   * index), so the separate reasoning segments of one turn stay separate
-   * blocks instead of collapsing into the first one. Unlike the legacy
-   * in-content variant, the element is standalone and never prefixes
-   * .message-content.
+   * P1 rail thinking row: one standalone .thinking-block element per thinking
+   * content block, kept in `host` (the turn rail) and updated in place.
+   * `blockKey` identifies the block, so the separate reasoning segments of one
+   * turn stay separate rows instead of collapsing into the first one. A
+   * streaming row carries .streaming-thinking and starts expanded (its deltas
+   * are arriving); a history row is the same element, collapsed. Unlike the
+   * legacy in-content variant, the element never prefixes .message-content.
    */
-  renderStreamingThinkingInto(host, thinking, blockKey = "0") {
+  renderStreamingThinkingInto(host, thinking, blockKey = "0", { streaming = true } = {}) {
     if (!host) return;
-    let thinkingDiv = host.querySelector(
-      `:scope > .thinking-block.streaming-thinking[data-thinking-key="${blockKey}"]`,
-    );
+    const selector = streaming
+      ? `:scope > .thinking-block.streaming-thinking[data-thinking-key="${blockKey}"]`
+      : `:scope > .thinking-block[data-thinking-key="${blockKey}"]`;
+    let thinkingDiv = host.querySelector(selector);
     if (!thinkingDiv) {
+      const expanded = streaming ? " expanded" : "";
       thinkingDiv = document.createElement("div");
-      thinkingDiv.className = "thinking-block streaming-thinking";
+      thinkingDiv.className = streaming ? "thinking-block streaming-thinking" : "thinking-block";
       thinkingDiv.dataset.thinkingKey = blockKey;
       const markup = `
-        <div class="thinking-toggle expanded" data-thinking-toggle="true" role="button" tabindex="0">
+        <div class="thinking-toggle${expanded}" data-thinking-toggle="true" role="button" tabindex="0">
           <span class="chevron"><svg width="8" height="8" viewBox="0 0 8 8" fill="currentColor"><path d="M2 1l4 3-4 3z"/></svg></span>
           <span class="thinking-label"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M12 5v13"/><path d="M6.5 9h11"/><path d="M7 13h10"/></svg> <span class="thinking-label-text"></span></span>
         </div>
-        <div class="thinking-content expanded"></div>`;
+        <div class="thinking-content${expanded}"></div>`;
       this._appendMarkup(thinkingDiv, markup);
       host.appendChild(thinkingDiv);
       this._setupThinkingToggles(thinkingDiv);
@@ -410,6 +412,25 @@ export class MessageRenderer {
     if (contentEl) {
       contentEl.textContent = thinking;
       this.scrollToBottom();
+    }
+  }
+
+  /** History rail row: same standalone element as the live rail, collapsed. */
+  renderHistoryThinkingInto(host, thinking, blockKey) {
+    this.renderStreamingThinkingInto(host, thinking, blockKey, { streaming: false });
+  }
+
+  /**
+   * Auto-close rail thinking rows whose segment ended: the row stays as a
+   * summary and the reader can re-open it. `keys` limits the collapse to those
+   * rows (a Set / array of data-thinking-key); omit it to collapse every row.
+   */
+  collapseRailThinking(host, keys = null) {
+    if (!host) return;
+    for (const block of host.querySelectorAll(":scope > .thinking-block")) {
+      if (keys && !keys.has(block.dataset.thinkingKey)) continue;
+      block.querySelector(".thinking-toggle")?.classList.remove("expanded");
+      block.querySelector(".thinking-content")?.classList.remove("expanded");
     }
   }
 
