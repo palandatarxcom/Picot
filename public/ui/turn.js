@@ -176,10 +176,6 @@ export function createTurnSection({
       setDisclosure(expanded) {
         group.setDisclosure(expanded);
       },
-      /** Live-only marker for the rail's in-progress dot. */
-      setLive(live) {
-        group.setLive(live);
-      },
     },
     answer: {
       host: answer,

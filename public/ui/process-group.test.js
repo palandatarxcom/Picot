@@ -95,14 +95,6 @@ describe("process-group", () => {
     ).toBe("false");
   });
 
-  it("marks the rail live and back", () => {
-    const group = createProcessDetailsGroup();
-    group.setLive(true);
-    expect(group.body.classList.contains("rail-live")).toBe(true);
-    group.setLive(false);
-    expect(group.body.classList.contains("rail-live")).toBe(false);
-  });
-
   it("toggle exposes a chevron glyph for affordance", () => {
     const group = createProcessDetailsGroup();
     document.body.appendChild(group.wrapper);

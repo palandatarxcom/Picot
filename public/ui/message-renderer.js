@@ -14,6 +14,17 @@ import { sanitizeMarkup } from "./sanitize-markup.js";
 const USER_MESSAGE_COLLAPSE_CHAR_THRESHOLD = 400;
 const USER_MESSAGE_COLLAPSE_NEWLINE_THRESHOLD = 8;
 
+/**
+ * A reasoning trace's paragraphs are its steps: blank-line separated, trimmed,
+ * empty ones dropped.
+ */
+function splitThinkingParagraphs(text) {
+  return String(text ?? "")
+    .split(/\n\s*\n/)
+    .map((paragraph) => paragraph.trim())
+    .filter(Boolean);
+}
+
 export function shouldCollapseUserMessage(text) {
   if (typeof text !== "string" || text.length === 0) return false;
   return (
@@ -348,13 +359,37 @@ export class MessageRenderer {
   }
 
   renderThinkingBlock(thinking) {
+    const steps = splitThinkingParagraphs(thinking)
+      .map((paragraph) => `<div class="thinking-rail-step">${this.escapeHtml(paragraph)}</div>`)
+      .join("");
     return `<div class="thinking-block">
 <div class="thinking-toggle" data-thinking-toggle="true" role="button" tabindex="0">
 <span class="chevron"><svg width="8" height="8" viewBox="0 0 8 8" fill="currentColor"><path d="M2 1l4 3-4 3z"/></svg></span>
 <span class="thinking-label"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M12 5v13"/><path d="M6.5 9h11"/><path d="M7 13h10"/></svg> <span class="thinking-label-text">${this.escapeHtml(t("messages.thinkingSummary"))}</span></span>
 </div>
-<div class="thinking-content">${this.escapeHtml(thinking)}</div>
+<div class="thinking-content thinking-rail">${steps}</div>
 </div>`;
+  }
+
+  /**
+   * A thinking summary's body is a timeline: one step per paragraph, its dot
+   * drawn by CSS. Steps are diffed in place, so a delta that only grows the
+   * newest paragraph leaves the finished ones untouched (O(delta) per update).
+   */
+  _renderThinkingRail(contentEl, thinking) {
+    contentEl.classList.add("thinking-rail");
+    const paragraphs = splitThinkingParagraphs(thinking);
+    const steps = contentEl.children;
+    paragraphs.forEach((paragraph, index) => {
+      let step = steps[index];
+      if (!step) {
+        step = document.createElement("div");
+        step.className = "thinking-rail-step";
+        contentEl.appendChild(step);
+      }
+      if (step.textContent !== paragraph) step.textContent = paragraph;
+    });
+    while (steps.length > paragraphs.length) steps[steps.length - 1].remove();
   }
 
   /**
@@ -422,7 +457,7 @@ export class MessageRenderer {
     }
     const contentEl = thinkingDiv.querySelector(".thinking-content");
     if (contentEl) {
-      contentEl.textContent = thinking;
+      this._renderThinkingRail(contentEl, thinking);
       this.scrollToBottom();
     }
   }
@@ -468,7 +503,7 @@ export class MessageRenderer {
     }
     const contentEl = thinkingDiv.querySelector(".thinking-content");
     if (contentEl) {
-      contentEl.textContent = thinking;
+      this._renderThinkingRail(contentEl, thinking);
       this.scrollToBottom();
     }
   }

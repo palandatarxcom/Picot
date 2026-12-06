@@ -67,10 +67,6 @@ export function createProcessDetailsGroup() {
       if (userToggled) return;
       applyExpanded(Boolean(expanded));
     },
-    /** Marks the rail's newest row as in-progress (dot styling is CSS-only). */
-    setLive(live) {
-      body.classList.toggle("rail-live", Boolean(live));
-    },
   };
 }
 

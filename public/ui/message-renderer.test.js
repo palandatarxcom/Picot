@@ -373,6 +373,68 @@ describe("MessageRenderer locale change", () => {
     });
   });
 
+  describe("thinking paragraph rail", () => {
+    let railContainer;
+    let railRenderer;
+    const steps = () => [...railContainer.querySelectorAll(".thinking-rail-step")];
+
+    beforeEach(() => {
+      railContainer = document.createElement("div");
+      railRenderer = new MessageRenderer(railContainer);
+    });
+
+    it("splits the trace into one step per blank-line separated paragraph", () => {
+      railRenderer.renderStreamingThinkingInto(railContainer, "first\n\nsecond", "0");
+
+      expect(railContainer.querySelector(".thinking-content").classList).toContain("thinking-rail");
+      expect(steps().map((el) => el.textContent)).toEqual(["first", "second"]);
+    });
+
+    it("keeps a single paragraph as one step and drops empty ones", () => {
+      railRenderer.renderStreamingThinkingInto(railContainer, "\n\n  one line  \n\n", "0");
+      expect(steps().map((el) => el.textContent)).toEqual(["one line"]);
+    });
+
+    it("appends new steps instead of rebuilding the earlier ones", () => {
+      railRenderer.renderStreamingThinkingInto(railContainer, "first", "0");
+      const firstStep = steps()[0];
+
+      railRenderer.renderStreamingThinkingInto(railContainer, "first\n\nsecond", "0");
+      railRenderer.renderStreamingThinkingInto(railContainer, "first\n\nsecond grows", "0");
+
+      expect(steps()).toHaveLength(2);
+      // Same node: a finished paragraph is never rebuilt per delta.
+      expect(steps()[0]).toBe(firstStep);
+      expect(steps()[1].textContent).toBe("second grows");
+    });
+
+    it("keeps the newest step last until the segment ends", () => {
+      railRenderer.renderStreamingThinkingInto(railContainer, "first\n\nsecond", "0");
+      const block = railContainer.querySelector(".thinking-block");
+      const content = block.querySelector(".thinking-content");
+      // The rail's running dot is the last step's, gated on a still-live block.
+      expect(steps().at(-1)).toBe(content.lastElementChild);
+      expect(block.classList.contains("streaming-thinking")).toBe(true);
+      expect(block.dataset.thinkingDone).toBeUndefined();
+
+      railRenderer.collapseRailThinking(railContainer);
+
+      // Collapsed: every dot reads as done because the block is marked done.
+      expect(block.dataset.thinkingDone).toBe("true");
+    });
+
+    it("renders an in-content thinking summary as a paragraph rail too", () => {
+      const el = railRenderer.renderAssistantMessage({
+        content: [{ type: "thinking", thinking: "step one\n\nstep two" }],
+      });
+
+      const rendered = [...el.querySelectorAll(".thinking-rail-step")].map(
+        (node) => node.textContent,
+      );
+      expect(rendered).toEqual(["step one", "step two"]);
+    });
+  });
+
   it("re-renders welcome on locale change when .welcome exists", async () => {
     renderer.renderWelcome({ workspacePath: "/home/user/project" });
     expect(container.querySelector(".welcome")).not.toBeNull();

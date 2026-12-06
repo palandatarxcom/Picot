@@ -77,14 +77,60 @@
 }
 
 /* One dot per step, centred on the spine: the row's content starts 20px in, the
-   dot is 14px wide, the spine's centre sits 7px from the body's left edge.
-   A finished step and a history step read as done; only the newest step of a
-   LIVE turn is still running, and only it reads as active. */
+   dot is 8px wide, so its left edge sits at -17px to put the dot's centre on the
+   spine's centre (7px in). Grey and contentless on purpose — a step's state is
+   told by its own text (tool card pill, thinking label), never by the dot. */
 .process-details-body > *::before {
+  content: "";
+  position: absolute;
+  left: -17px;
+  top: var(--space-1);
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-pill);
+  background: var(--border);
+}
+
+/* Thinking summary rail — the paragraphs of one reasoning trace hang off their
+   own short spine inside the process rail's row, each paragraph a step with a
+   dot on the line. This inner rail is a second, nested timeline: its dots carry
+   state (done green ✓, running accent ring), unlike the process rail's flat grey
+   step markers. Mirrors beautiful-chat's reasoning-trace body. */
+
+.thinking-content.thinking-rail {
+  position: relative;
+  padding-left: var(--space-5);
+}
+
+.thinking-content.thinking-rail::before {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: var(--space-2);
+  bottom: var(--space-2);
+  width: 2px;
+  background: var(--border);
+}
+
+.thinking-rail-step {
+  position: relative;
+  margin-bottom: var(--space-2);
+}
+
+.thinking-rail-step:last-child {
+  margin-bottom: 0;
+}
+
+/* Dot hangs back into the 20px gutter, centred on the spine: the step's text
+   starts 20px in, the dot is 14px wide, the spine's centre sits 7px in. */
+.thinking-rail-step::before {
   content: "✓";
   position: absolute;
-  left: -20px;
-  top: var(--space-1);
+  /* Pseudo-elements are outside the global border-box reset: without this the
+     running dot's 2px ring would grow it past 14px and off the spine. */
+  box-sizing: border-box;
+  left: calc(var(--space-5) * -1);
+  top: 3px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -98,7 +144,11 @@
   line-height: 1;
 }
 
-.process-details-body.rail-live > :last-child::before {
+/* Only the newest paragraph of a trace that is still arriving is running. Every
+   other case — history rows, a collapsed row, a row the reader re-opened —
+   carries data-thinking-done, so its dots read as done with no extra DOM. */
+.thinking-block.streaming-thinking:not([data-thinking-done])
+.thinking-rail-step:last-child::before {
   content: "";
   background: transparent;
   border: 2px solid var(--accent-text);
@@ -118,7 +168,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .process-details-body.rail-live > :last-child::before {
+  .thinking-block.streaming-thinking:not([data-thinking-done])
+    .thinking-rail-step:last-child::before {
     animation: none;
   }
 }
