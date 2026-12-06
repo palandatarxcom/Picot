@@ -1,7 +1,7 @@
 // ABOUTME: Legacy /api/cost-dashboard payload compatibility for the native host (P4).
 // ABOUTME: Ports parseRangeParams/buildCostDashboardPayload semantics field-by-field from cost-dashboard-data.ts.
 
-use chrono::{DateTime, Datelike, Utc};
+use chrono::{DateTime, Datelike, Local, TimeZone, Utc};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -42,6 +42,10 @@ impl SessionMetricsCache {
 pub struct CostRangeParams {
     pub from: DateTime<Utc>,
     pub to: DateTime<Utc>,
+    /// Local calendar-day keys of the window (session-breakdown口径):
+    /// membership compares the session START day against these.
+    pub from_day: String,
+    pub to_day: String,
     pub range: String,
     pub granularity: String,
     pub scope: String,
@@ -86,6 +90,47 @@ pub fn parse_js_date(value: &str) -> Option<DateTime<Utc>> {
     None
 }
 
+/// session-breakdown day keys are machine-local calendar days, not UTC.
+fn local_day_key(date: DateTime<Utc>) -> String {
+    date.with_timezone(&Local).format("%Y-%m-%d").to_string()
+}
+
+fn local_midnight_utc(day: chrono::NaiveDate) -> DateTime<Utc> {
+    let naive = day.and_hms_opt(0, 0, 0).expect("midnight is a valid time");
+    Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .map(|value| value.with_timezone(&Utc))
+        .unwrap_or_else(|| naive.and_utc())
+}
+
+/// Session files whose name carries the start timestamp
+/// ("2026-02-02T21-52-28-774Z_<uuid>.jsonl") expose their start instant
+/// without opening the file (session-breakdown's walk pre-filter).
+fn parse_session_start_from_filename(path: &Path) -> Option<DateTime<Utc>> {
+    let name = path.file_name()?.to_str()?;
+    let bytes = name.as_bytes();
+    if bytes.len() < 24
+        || bytes[8] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b'-'
+        || bytes[16] != b'-'
+        || bytes[19] != b'-'
+        || bytes[23] != b'Z'
+    {
+        return None;
+    }
+    let date = chrono::NaiveDate::parse_from_str(name.get(0..10)?, "%Y-%m-%d").ok()?;
+    let hour: u32 = name.get(11..13)?.parse().ok()?;
+    let minute: u32 = name.get(14..16)?.parse().ok()?;
+    let second: u32 = name.get(17..19)?.parse().ok()?;
+    let millis: u32 = name.get(20..23)?.parse().ok()?;
+    Some(
+        date.and_hms_opt(hour, minute, second)?.and_utc()
+            + chrono::Duration::milliseconds(millis as i64),
+    )
+}
+
 /// Port of `parseRangeParams`.
 pub fn parse_cost_range_params(query: &[(String, String)]) -> Option<CostRangeParams> {
     let range = query_value(query, "range")
@@ -109,13 +154,27 @@ pub fn parse_cost_range_params(query: &[(String, String)]) -> Option<CostRangePa
         .collect();
 
     let now = Utc::now();
-    let mut from = now - chrono::Duration::days(30);
-    let mut to = now;
-    if range == "7d" {
-        from = now - chrono::Duration::days(7);
-    } else if range == "90d" {
-        from = now - chrono::Duration::days(90);
-    } else if range == "custom" {
+    // session-breakdown windows: whole local calendar days ending today, so
+    // the 7d/30d/90d chips match the TUI's day buckets instead of rolling
+    // UTC instants.
+    let (mut from, mut to) = match range.as_str() {
+        "7d" | "30d" | "90d" => {
+            let days: i64 = if range == "7d" {
+                7
+            } else if range == "90d" {
+                90
+            } else {
+                30
+            };
+            let today = Local::now().date_naive();
+            (
+                local_midnight_utc(today - chrono::Duration::days(days - 1)),
+                local_midnight_utc(today) + chrono::Duration::days(1),
+            )
+        }
+        _ => (now - chrono::Duration::days(30), now),
+    };
+    if range == "custom" {
         if let Some(value) = query_value(query, "from").and_then(parse_js_date) {
             from = value;
         }
@@ -123,13 +182,16 @@ pub fn parse_cost_range_params(query: &[(String, String)]) -> Option<CostRangePa
             to = value;
         }
     }
-    if to < from {
-        std::mem::swap(&mut from, &mut to);
-    }
 
     Some(CostRangeParams {
         from,
         to,
+        from_day: local_day_key(from),
+        to_day: if range == "custom" {
+            local_day_key(to)
+        } else {
+            local_day_key(now)
+        },
         range,
         granularity: if granularity == "week" || granularity == "month" {
             granularity
@@ -141,20 +203,22 @@ pub fn parse_cost_range_params(query: &[(String, String)]) -> Option<CostRangePa
     })
 }
 
-fn day_key(date: DateTime<Utc>) -> String {
-    date.format("%Y-%m-%d").to_string()
-}
-
-/// Port of `bucketForDate`: UTC day / ISO week / month bucket keys.
+/// Port of `bucketForDate` on the LOCAL calendar day (session-breakdown
+/// 口径): day / ISO week / month bucket keys.
 fn bucket_for_date(date: DateTime<Utc>, granularity: &str) -> String {
+    let local = date.with_timezone(&Local);
     if granularity == "month" {
-        return date.format("%Y-%m").to_string();
+        return local.format("%Y-%m").to_string();
     }
     if granularity == "day" {
-        return date.format("%Y-%m-%d").to_string();
+        return local.format("%Y-%m-%d").to_string();
     }
     // ISO 8601 week numbering — identical to the JS manual algorithm.
-    format!("{}-W{:02}", date.iso_week().year(), date.iso_week().week())
+    format!(
+        "{}-W{:02}",
+        local.iso_week().year(),
+        local.iso_week().week()
+    )
 }
 
 fn project_name(workspace: &str) -> String {
@@ -187,14 +251,19 @@ pub struct LegacyCostSession {
     pub tool_calls: u64,
     pub user_messages: u64,
     pub assistant_messages: u64,
+    pub messages: u64,
+    pub models_used: Vec<String>,
+    pub cost_by_model: Vec<(String, f64)>,
+    pub tokens_by_model: Vec<(String, u64)>,
+    pub messages_by_model: Vec<(String, u64)>,
     pub cost_per_user_message: f64,
     pub tool_cost_by_name: BTreeMap<String, f64>,
 }
 
-/// Apply the `serveCostDashboard` admission filters to parsed session
-/// metrics: scope=current restricts sessions to the current workspace root,
-/// the models allowlist restricts by model, and the session time
-/// (lastActive, falling back to timestamp) must fall inside the window.
+/// Apply the session-breakdown admission filters to parsed session metrics:
+/// scope=current restricts sessions to the current workspace root, the
+/// models allowlist matches any model the session used, and the session
+/// START day must fall inside the local calendar-day window.
 pub fn legacy_cost_session(
     metrics: &SessionMetrics,
     current_root: &Path,
@@ -209,16 +278,21 @@ pub fn legacy_cost_session(
             return None;
         }
     }
-    if !params.models.is_empty() && !params.models.contains(&metrics.model) {
+    if !params.models.is_empty()
+        && !metrics
+            .models_used
+            .keys()
+            .any(|mk| params.models.contains(mk))
+        && !params.models.contains(&metrics.model)
+    {
         return None;
     }
-    let time = metrics.last_active.or_else(|| {
-        (!metrics.timestamp.is_empty())
-            .then(|| parse_js_date(&metrics.timestamp))
-            .flatten()
-    });
+    let time = (!metrics.timestamp.is_empty())
+        .then(|| parse_js_date(&metrics.timestamp))
+        .flatten();
     let time = time?;
-    if time < params.from || time > params.to {
+    let session_day = local_day_key(time);
+    if session_day < params.from_day || session_day > params.to_day {
         return None;
     }
     let workspace = metrics
@@ -249,6 +323,28 @@ pub fn legacy_cost_session(
         tool_calls: metrics.tool_calls,
         user_messages: metrics.user_messages,
         assistant_messages: metrics.assistant_messages,
+        messages: metrics.messages_total,
+        models_used: metrics.models_used.keys().cloned().collect(),
+        // Per-model maps mirror the TS oracle's Map semantics: zero entries
+        // (e.g. a model_change with no billable message yet) stay absent.
+        cost_by_model: metrics
+            .models_used
+            .iter()
+            .filter(|(_, tally)| tally.cost > 0.0)
+            .map(|(name, tally)| (name.clone(), tally.cost))
+            .collect(),
+        tokens_by_model: metrics
+            .models_used
+            .iter()
+            .filter(|(_, tally)| tally.tokens > 0)
+            .map(|(name, tally)| (name.clone(), tally.tokens))
+            .collect(),
+        messages_by_model: metrics
+            .models_used
+            .iter()
+            .filter(|(_, tally)| tally.messages > 0)
+            .map(|(name, tally)| (name.clone(), tally.messages))
+            .collect(),
         cost_per_user_message: if metrics.user_messages > 0 {
             metrics.total_cost / metrics.user_messages as f64
         } else {
@@ -323,6 +419,29 @@ fn session_json(session: &LegacyCostSession) -> Value {
         "toolCalls": session.tool_calls,
         "userMessages": session.user_messages,
         "assistantMessages": session.assistant_messages,
+        "messages": session.messages,
+        "modelsUsed": session.models_used,
+        "costByModel": Value::Object(
+            session
+                .cost_by_model
+                .iter()
+                .map(|(name, cost)| (name.clone(), json!(js_value_number(*cost))))
+                .collect(),
+        ),
+        "tokensByModel": Value::Object(
+            session
+                .tokens_by_model
+                .iter()
+                .map(|(name, tokens)| (name.clone(), json!(tokens)))
+                .collect(),
+        ),
+        "messagesByModel": Value::Object(
+            session
+                .messages_by_model
+                .iter()
+                .map(|(name, messages)| (name.clone(), json!(messages)))
+                .collect(),
+        ),
         "costPerUserMessage": js_value_number(session.cost_per_user_message),
         "toolCostByName": session.tool_cost_by_name,
     })
@@ -355,7 +474,7 @@ pub fn build_cost_payload(
     let mut by_project: Vec<(String, String, String, f64, u64)> = Vec::new();
     let mut infobar_tools: Vec<(String, f64, u64)> = Vec::new();
     let mut active_days: HashSet<String> = HashSet::new();
-    let today_key = day_key(now);
+    let today_key = local_day_key(now);
 
     for session in &sorted {
         let total_cost = js_number(session.total_cost);
@@ -369,18 +488,24 @@ pub fn build_cost_payload(
             payload["summary"]["userMessageCount"].as_u64().unwrap_or(0) + session.user_messages,
         );
 
-        let model_key = if session.model.is_empty() {
-            "unknown"
-        } else {
-            &session.model
-        };
-        match by_model.iter_mut().find(|(name, _, _)| name == model_key) {
-            Some((_, cost, count)) => {
-                *cost += total_cost;
-                *count += 1;
+        // Per-message attribution (session-breakdown口径): each model the
+        // session touched shares its own cost; a model's session count is
+        // how many sessions used it at all.
+        for model_key in &session.models_used {
+            let model_cost = session
+                .cost_by_model
+                .iter()
+                .find(|(name, _)| name == model_key)
+                .map(|(_, cost)| js_number(*cost))
+                .unwrap_or(0.0);
+            match by_model.iter_mut().find(|(name, _, _)| name == model_key) {
+                Some((_, cost, count)) => {
+                    *cost += model_cost;
+                    *count += 1;
+                }
+                None => by_model.push((model_key.clone(), model_cost, 1)),
             }
-            None => by_model.push((model_key.to_string(), total_cost, 1)),
-        };
+        }
 
         let bucket = bucket_for_date(session.time, &params.granularity);
         match by_bucket.iter_mut().find(|(key, _, _)| *key == bucket) {
@@ -391,7 +516,7 @@ pub fn build_cost_payload(
             None => by_bucket.push((bucket, total_cost, total_tokens)),
         }
 
-        let session_day = day_key(session.time);
+        let session_day = local_day_key(session.time);
         active_days.insert(session_day.clone());
         if session_day == today_key {
             let today = payload["infobar"]["overview"]["todayCost"]
@@ -469,11 +594,9 @@ pub fn build_cost_payload(
             overview["totalCost"].as_f64().unwrap_or(0.0) + total_cost
         ));
         overview["sessionCount"] = Value::from(overview["sessionCount"].as_u64().unwrap_or(0) + 1);
-        overview["messageCount"] = Value::from(
-            overview["messageCount"].as_u64().unwrap_or(0)
-                + session.user_messages
-                + session.assistant_messages,
-        );
+        // All message entries (any role), matching session-breakdown.
+        overview["messageCount"] =
+            Value::from(overview["messageCount"].as_u64().unwrap_or(0) + session.messages);
         let usage = &mut payload["infobar"]["usage"];
         usage["totalTokens"] =
             Value::from(usage["totalTokens"].as_u64().unwrap_or(0) + total_tokens);
@@ -516,14 +639,16 @@ pub fn build_cost_payload(
             .collect(),
     );
 
-    by_model.sort_by(|a, b| b.1.total_cmp(&a.1));
+    // Deterministic tie-break: cost desc then name asc (HashMap/BTreeMap
+    // iteration order differs between the implementations).
+    by_model.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     payload["breakdown"]["byModel"] = Value::Array(
         by_model
             .iter()
             .map(|(name, cost, _)| json!({ "name": name, "cost": js_value_number(*cost) }))
             .collect(),
     );
-    by_tool.sort_by(|a, b| b.1.total_cmp(&a.1));
+    by_tool.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     payload["breakdown"]["byTool"] = Value::Array(
         by_tool
             .iter()
@@ -547,7 +672,7 @@ pub fn build_cost_payload(
                 / active_days.len() as f64
         }));
 
-    by_model.sort_by(|a, b| b.1.total_cmp(&a.1));
+    by_model.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     let max_model_cost = by_model.first().map(|(_, cost, _)| *cost).unwrap_or(0.0);
     payload["infobar"]["models"] = Value::Array(
         by_model
@@ -618,35 +743,49 @@ pub fn scan_compat_cost_dashboard(
     if !session_root.is_dir() {
         return Ok(empty_payload(params));
     }
-    // Collect candidates first with a cheap mtime pre-filter: a session file
-    // is append-only, so its last modification bounds the newest entry —
-    // files untouched since before `from` cannot contribute to this range
-    // and are skipped without reading (298MB of history scans as metadata).
-    // Files carry their (mtime, len) so the parse cache can validate entries.
+    // session-breakdown walk: recursive over the whole tree (subagent runs
+    // nest below `<project>/<session>/<run>/`), skipping subagent-artifacts
+    // transcript copies (duplicates of their run session), pre-filtered by
+    // the filename start day (mtime fallback). Files still carry their
+    // (mtime, len) so the parse cache can validate entries.
     let mut candidates = Vec::new();
-    for project in std::fs::read_dir(session_root)
-        .map_err(|error| error.to_string())?
-        .filter_map(Result::ok)
-    {
-        if !project.path().is_dir() {
+    let mut stack = vec![session_root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
-        }
-        for file in std::fs::read_dir(project.path())
-            .map_err(|error| error.to_string())?
-            .filter_map(Result::ok)
-        {
-            let path = file.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
                 continue;
+            };
+            if file_type.is_dir() {
+                if entry.file_name() == "subagent-artifacts" {
+                    continue;
+                }
+                stack.push(path);
+                continue;
+            }
+            if !file_type.is_file()
+                || path.extension().and_then(|value| value.to_str()) != Some("jsonl")
+            {
+                continue;
+            }
+            let start_instant = parse_session_start_from_filename(&path).or_else(|| {
+                std::fs::metadata(&path)
+                    .ok()
+                    .and_then(|meta| meta.modified().ok())
+                    .map(DateTime::<Utc>::from)
+            });
+            if let Some(started) = start_instant {
+                if local_day_key(started) < params.from_day {
+                    continue;
+                }
             }
             let stat = std::fs::metadata(&path)
                 .ok()
                 .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
             match stat {
-                // Entries can never be newer than the file's last write.
-                Some((modified, _)) if DateTime::<Utc>::from(modified) < params.from => {
-                    continue;
-                }
                 Some((modified, len)) => candidates.push((path, modified, len)),
                 None => candidates.push((path, std::time::SystemTime::UNIX_EPOCH, 0)),
             }
@@ -744,24 +883,75 @@ mod tests {
         std::fs::create_dir_all(&project_b).unwrap();
         let cwd_a = serde_json::to_string(&workspace.to_string_lossy()).unwrap();
         let cwd_b = serde_json::to_string(&root.join("other").to_string_lossy()).unwrap();
+        // Current session format: model_change carries provider+modelId,
+        // messages carry provider+model on the message wrapper.
         std::fs::write(
             project_a.join("a1.jsonl"),
             format!(
-                "{{\"type\":\"session\",\"id\":\"a1\",\"cwd\":{cwd_a}}}\n{{\"type\":\"session_info\",\"name\":\"Alpha\"}}\n{{\"type\":\"model_change\",\"model\":\"model-x\"}}\n{{\"type\":\"message\",\"message\":{{\"role\":\"user\"}},\"timestamp\":\"2026-08-10T09:00:00.000Z\"}}\n{{\"type\":\"message\",\"message\":{{\"role\":\"assistant\",\"model\":\"model-x\",\"usage\":{{\"cost\":{{\"total\":3.5}},\"input\":100,\"output\":50,\"cacheRead\":10,\"cacheWrite\":5}},\"content\":[{{\"type\":\"toolCall\",\"name\":\"bash\"}},{{\"type\":\"toolCall\",\"name\":\"read\"}}]}},\"timestamp\":\"2026-08-10T09:05:00.000Z\"}}\n"
+                "{{\"type\":\"session\",\"id\":\"a1\",\"cwd\":{cwd_a},\"timestamp\":\"2026-08-10T08:00:00.000Z\"}}\n{{\"type\":\"session_info\",\"name\":\"Alpha\"}}\n{{\"type\":\"model_change\",\"provider\":\"ZHIPU\",\"modelId\":\"GLM-5.2\"}}\n{{\"type\":\"message\",\"message\":{{\"role\":\"user\"}},\"timestamp\":\"2026-08-10T09:00:00.000Z\"}}\n{{\"type\":\"message\",\"message\":{{\"role\":\"system\",\"content\":\"hi\"}},\"timestamp\":\"2026-08-10T09:01:00.000Z\"}}\n{{\"type\":\"message\",\"message\":{{\"role\":\"assistant\",\"provider\":\"ZHIPU\",\"model\":\"GLM-5.2\",\"usage\":{{\"cost\":{{\"total\":3.5}},\"input\":100,\"output\":50,\"cacheRead\":10,\"cacheWrite\":5}},\"content\":[{{\"type\":\"toolCall\",\"name\":\"bash\"}},{{\"type\":\"toolCall\",\"name\":\"read\"}}]}},\"timestamp\":\"2026-08-10T09:05:00.000Z\"}}\n"
             ),
         )
         .unwrap();
         std::fs::write(
             project_a.join("a2.jsonl"),
             format!(
-                "{{\"type\":\"session\",\"id\":\"a2\",\"cwd\":{cwd_a}}}\n{{\"type\":\"message\",\"message\":{{\"role\":\"assistant\",\"model\":\"model-y\",\"usage\":{{\"cost\":{{\"total\":1.25}},\"input\":40,\"output\":20}}}},\"content\":[{{\"type\":\"toolCall\",\"name\":\"bash\"}}]}},\"timestamp\":\"2026-08-11T08:00:00.000Z\"}}\n"
+                "{{\"type\":\"session\",\"id\":\"a2\",\"cwd\":{cwd_a},\"timestamp\":\"2026-08-11T07:00:00.000Z\"}}\n{{\"type\":\"message\",\"message\":{{\"role\":\"assistant\",\"provider\":\"openai-codex\",\"model\":\"model-y\",\"usage\":{{\"cost\":{{\"total\":1.25}},\"input\":40,\"output\":20}},\"content\":[{{\"type\":\"toolCall\",\"name\":\"bash\"}}]}},\"timestamp\":\"2026-08-11T08:00:00.000Z\"}}\n"
             ),
         )
         .unwrap();
         std::fs::write(
             project_b.join("b1.jsonl"),
             format!(
-                "{{\"type\":\"session\",\"id\":\"b1\",\"cwd\":{cwd_b}}}\n{{\"type\":\"message\",\"message\":{{\"role\":\"assistant\",\"model\":\"model-x\",\"usage\":{{\"cost\":{{\"total\":99.0}}}}}}}}\n"
+                "{{\"type\":\"session\",\"id\":\"b1\",\"cwd\":{cwd_b},\"timestamp\":\"2026-08-20T06:00:00.000Z\"}}\n{{\"type\":\"message\",\"message\":{{\"role\":\"assistant\",\"provider\":\"other\",\"model\":\"model-x\",\"usage\":{{\"cost\":{{\"total\":99.0}}}}}}}}\n"
+            ),
+        )
+        .unwrap();
+        // Faux (test/mock provider) session: synthetic usage must not count.
+        std::fs::write(
+            project_a.join("c1-faux.jsonl"),
+            format!(
+                "{{\"type\":\"session\",\"id\":\"c1\",\"cwd\":{cwd_a},\"timestamp\":\"2026-08-12T06:00:00.000Z\"}}\n{{\"type\":\"model_change\",\"api\":\"faux:abc\",\"provider\":\"faux\",\"modelId\":\"faux-1\"}}\n{{\"type\":\"message\",\"message\":{{\"role\":\"assistant\",\"api\":\"faux:abc\",\"provider\":\"faux\",\"model\":\"faux-1\",\"usage\":{{\"cost\":{{\"total\":7.0}},\"input\":10,\"output\":10}}}}}}\n"
+            ),
+        )
+        .unwrap();
+        // Multi-model session: cost splits per message model.
+        std::fs::write(
+            project_a.join("h1-multi.jsonl"),
+            format!(
+                "{{\"type\":\"session\",\"id\":\"h1\",\"cwd\":{cwd_a},\"timestamp\":\"2026-08-12T06:00:00.000Z\"}}\n{{\"type\":\"message\",\"message\":{{\"role\":\"assistant\",\"provider\":\"ZHIPU\",\"model\":\"GLM-5.2\",\"usage\":{{\"cost\":{{\"total\":2.0}},\"input\":10,\"output\":10}}}}}}\n{{\"type\":\"message\",\"message\":{{\"role\":\"assistant\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.6\",\"usage\":{{\"cost\":{{\"total\":4.0}},\"input\":10,\"output\":10}}}}}}\n"
+            ),
+        )
+        .unwrap();
+        // Session started before the window but active inside it: the
+        // session-breakdown口径 buckets by start day, so it is excluded.
+        std::fs::write(
+            project_a.join("2026-07-15T10-00-00-000Z_f1.jsonl"),
+            format!(
+                "{{\"type\":\"session\",\"id\":\"f1\",\"cwd\":{cwd_a},\"timestamp\":\"2026-07-15T10:00:00.000Z\"}}\n{{\"type\":\"message\",\"message\":{{\"role\":\"assistant\",\"provider\":\"ZHIPU\",\"model\":\"GLM-5.2\",\"usage\":{{\"cost\":{{\"total\":50.0}},\"input\":10,\"output\":10}}}},\"timestamp\":\"2026-08-20T10:00:00.000Z\"}}\n"
+            ),
+        )
+        .unwrap();
+        // Nested subagent run session (deeper than two levels): must count.
+        let nested_dir = project_a
+            .join("2026-08-13T09-00-00-000Z_parent1")
+            .join("child1")
+            .join("run-0");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::write(
+            nested_dir.join("session.jsonl"),
+            format!(
+                "{{\"type\":\"session\",\"id\":\"d1\",\"cwd\":{cwd_a},\"timestamp\":\"2026-08-13T09:00:00.000Z\"}}\n{{\"type\":\"message\",\"message\":{{\"role\":\"assistant\",\"provider\":\"ZHIPU\",\"model\":\"GLM-5.2\",\"usage\":{{\"cost\":{{\"total\":5.0}},\"input\":10,\"output\":10}}}}}}\n"
+            ),
+        )
+        .unwrap();
+        // subagent-artifacts transcript copy of the nested run: duplicate
+        // usage, must be excluded from the walk.
+        let artifacts_dir = project_a.join("subagent-artifacts");
+        std::fs::create_dir_all(&artifacts_dir).unwrap();
+        std::fs::write(
+            artifacts_dir.join("d1_____transcript.jsonl"),
+            format!(
+                "{{\"type\":\"session\",\"id\":\"d1\",\"cwd\":{cwd_a},\"timestamp\":\"2026-08-13T09:00:00.000Z\"}}\n{{\"type\":\"message\",\"message\":{{\"role\":\"assistant\",\"provider\":\"ZHIPU\",\"model\":\"GLM-5.2\",\"usage\":{{\"cost\":{{\"total\":5.0}},\"input\":10,\"output\":10}}}}}}\n"
             ),
         )
         .unwrap();
@@ -769,6 +959,8 @@ mod tests {
         let params = CostRangeParams {
             from: parse_js_date("2026-08-01T00:00:00Z").unwrap(),
             to: parse_js_date("2026-09-01T00:00:00Z").unwrap(),
+            from_day: local_day_key(parse_js_date("2026-08-01T00:00:00Z").unwrap()),
+            to_day: local_day_key(parse_js_date("2026-09-01T00:00:00Z").unwrap()),
             range: "custom".into(),
             granularity: "day".into(),
             scope: "all".into(),
@@ -818,6 +1010,40 @@ mod tests {
             "Rust and legacy TS payloads must match field-by-field"
         );
 
+        // session-breakdown口径 assertions: faux sessions excluded, artifacts
+        // copies not double counted, pre-window-start sessions excluded even
+        // when active inside the window, provider-prefixed model keys, and
+        // system messages counted (a1=3, a2/b1/d1=1, h1=2).
+        let all_rows = rust_payload["sessions"].as_array().unwrap();
+        let ids: Vec<&str> = all_rows
+            .iter()
+            .filter_map(|row| row["id"].as_str())
+            .collect();
+        assert!(!ids.contains(&"c1"), "faux session must be excluded");
+        assert!(
+            !ids.contains(&"f1"),
+            "session starting before the window must be excluded"
+        );
+        assert_eq!(
+            ids.iter().filter(|id| **id == "d1").count(),
+            1,
+            "nested run counts once; artifacts transcript copy excluded"
+        );
+        assert_eq!(
+            rust_payload["infobar"]["overview"]["messageCount"], 8,
+            "messageCount includes system messages"
+        );
+        let model_names: Vec<&str> = rust_payload["breakdown"]["byModel"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["name"].as_str())
+            .collect();
+        assert!(
+            model_names.contains(&"ZHIPU/GLM-5.2"),
+            "model keys carry the provider prefix"
+        );
+
         // scope=current keeps only the workspace-scoped project.
         let current_params = CostRangeParams {
             scope: "current".into(),
@@ -857,6 +1083,11 @@ mod tests {
             tool_calls: 2,
             user_messages: 3,
             assistant_messages: 4,
+            messages: 7,
+            models_used: vec![model.to_string()],
+            cost_by_model: vec![(model.to_string(), cost)],
+            tokens_by_model: vec![(model.to_string(), 35)],
+            messages_by_model: vec![(model.to_string(), 7)],
             cost_per_user_message: if cost != 0.0 { cost / 3.0 } else { cost },
             tool_cost_by_name: BTreeMap::from([("bash".into(), cost / 2.0)]),
         }
@@ -906,6 +1137,8 @@ mod tests {
         let params = CostRangeParams {
             from: parse_js_date("2026-08-01T00:00:00Z").unwrap(),
             to: parse_js_date("2026-09-01T00:00:00Z").unwrap(),
+            from_day: local_day_key(parse_js_date("2026-08-01T00:00:00Z").unwrap()),
+            to_day: local_day_key(parse_js_date("2026-09-01T00:00:00Z").unwrap()),
             range: "custom".into(),
             granularity: "day".into(),
             scope: "all".into(),
@@ -914,9 +1147,10 @@ mod tests {
         let sessions = vec![
             session("model-a", "2026-08-10T10:00:00Z", 30.0),
             session("model-b", "2026-08-11T10:00:00Z", 10.0),
-            session("model-a", "2026-08-12T10:00:00Z", 20.0),
+            session("model-a", "2026-08-12T02:00:00Z", 20.0),
         ];
-        let now = parse_js_date("2026-08-12T23:00:00Z").unwrap();
+        // Same local calendar day as the last session in every timezone.
+        let now = parse_js_date("2026-08-12T06:00:00Z").unwrap();
         let payload = build_cost_payload(sessions, &params, now);
 
         assert_eq!(payload["summary"]["sessionCount"], 3);
@@ -925,7 +1159,7 @@ mod tests {
         assert_eq!(payload["breakdown"]["byModel"][0]["name"], "model-a");
         // Sessions are sorted newest first.
         assert_eq!(payload["sessions"][0]["model"], "model-a");
-        assert_eq!(payload["sessions"][0]["time"], "2026-08-12T10:00:00.000Z");
+        assert_eq!(payload["sessions"][0]["time"], "2026-08-12T02:00:00.000Z");
         // todayCost counts only sessions on the `now` day key.
         assert_eq!(payload["infobar"]["overview"]["todayCost"], 20.0);
         assert_eq!(payload["infobar"]["overview"]["daysActive"], 3);

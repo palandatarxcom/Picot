@@ -1,7 +1,7 @@
 // ABOUTME: Host data-plane reads for registry-authorized workspaces.
 // ABOUTME: Resolves workspace roots through shared MetadataStore authority.
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
 
@@ -73,6 +73,15 @@ pub struct SessionSearchResult {
     pub matches: Vec<SessionSearchMatch>,
 }
 
+/// Per-model usage attribution (session-breakdown口径): every model a
+/// session touched carries its own cost/token/message share.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ModelTally {
+    pub(crate) cost: f64,
+    pub(crate) tokens: u64,
+    pub(crate) messages: u64,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct SessionMetrics {
     pub(crate) id: String,
@@ -81,7 +90,6 @@ pub struct SessionMetrics {
     pub(crate) cwd_canonical: Option<PathBuf>,
     pub(crate) model: String,
     pub(crate) timestamp: String,
-    pub(crate) last_active: Option<chrono::DateTime<chrono::Utc>>,
     pub(crate) total_cost: f64,
     pub(crate) input_tokens: u64,
     pub(crate) output_tokens: u64,
@@ -91,6 +99,8 @@ pub struct SessionMetrics {
     pub(crate) tool_calls: u64,
     pub(crate) user_messages: u64,
     pub(crate) tool_cost_by_name: HashMap<String, f64>,
+    pub(crate) messages_total: u64,
+    pub(crate) models_used: BTreeMap<String, ModelTally>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1529,12 +1539,92 @@ fn session_activity_time(entry: &serde_json::Value) -> f64 {
         .unwrap_or(0.0)
 }
 
+// session-breakdown口径 helpers, mirroring datarx-essential
+// extensions/session-breakdown.ts (provider/model keys, faux test-provider
+// filtering, tolerant usage.cost shapes).
+fn normalized_lower(value: Option<&str>) -> String {
+    value.map(str::trim).unwrap_or("").to_ascii_lowercase()
+}
+
+fn is_faux_model_reference(
+    api: Option<&str>,
+    provider: Option<&str>,
+    model: Option<&str>,
+    model_id: Option<&str>,
+) -> bool {
+    let api = normalized_lower(api);
+    if api == "faux" || api.starts_with("faux:") {
+        return true;
+    }
+    if normalized_lower(provider) == "faux" {
+        return true;
+    }
+    let model = normalized_lower(model.or(model_id));
+    model == "faux" || model.starts_with("faux-")
+}
+
+fn model_key_from_parts(provider: Option<&str>, model: Option<&str>) -> Option<String> {
+    let provider = provider.map(str::trim).unwrap_or("");
+    let model = model.map(str::trim).unwrap_or("");
+    match (provider.is_empty(), model.is_empty()) {
+        (true, true) => None,
+        (true, false) => Some(model.to_owned()),
+        (false, true) => Some(provider.to_owned()),
+        (false, false) => Some(format!("{provider}/{model}")),
+    }
+}
+
+fn extract_cost_total(usage: Option<&serde_json::Value>) -> f64 {
+    let Some(usage) = usage else {
+        return 0.0;
+    };
+    match usage.get("cost") {
+        Some(serde_json::Value::Number(value)) => value
+            .as_f64()
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.0),
+        Some(serde_json::Value::String(value)) => value
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.0),
+        Some(cost) => match cost.get("total") {
+            Some(serde_json::Value::Number(value)) => value.as_f64().unwrap_or(0.0),
+            Some(serde_json::Value::String(value)) => value.parse::<f64>().ok().unwrap_or(0.0),
+            _ => 0.0,
+        },
+        None => 0.0,
+    }
+}
+
+fn extract_tokens_total(usage: Option<&serde_json::Value>) -> u64 {
+    let Some(usage) = usage else {
+        return 0;
+    };
+    if let Some(value) = usage.get("totalTokens").and_then(serde_json::Value::as_f64) {
+        if value.is_finite() {
+            return value.max(0.0) as u64;
+        }
+    }
+    let field = |name: &str| {
+        usage
+            .get(name)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    };
+    field("input") + field("output") + field("cacheRead")
+}
+
 pub(crate) fn parse_session_metrics(path: &Path) -> Result<Option<SessionMetrics>, HostDataError> {
     let file = std::fs::File::open(path).map_err(|error| HostDataError::Io(error.to_string()))?;
     let mut metrics = SessionMetrics {
         model: "unknown".to_owned(),
         ..SessionMetrics::default()
     };
+    // Trailing model/faux state across lines (session-breakdown口径): a faux
+    // switch demotes every later model-less message to skipped.
+    let mut current_model: Option<String> = None;
+    let mut current_model_is_faux = false;
     for line in BufReader::new(file).lines() {
         let Ok(line) = line else { continue };
         if line.trim().is_empty() {
@@ -1543,11 +1633,8 @@ pub(crate) fn parse_session_metrics(path: &Path) -> Result<Option<SessionMetrics
         let Ok(entry) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
-        if let Some(timestamp) = entry.get("timestamp").and_then(serde_json::Value::as_str) {
-            if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(timestamp) {
-                metrics.last_active = Some(parsed.with_timezone(&chrono::Utc));
-            }
-        }
+        // session-breakdown buckets by session START day; last-active is no
+        // longer tracked (the legacy payload never echoed it).
         match entry.get("type").and_then(serde_json::Value::as_str) {
             Some("session") => {
                 metrics.id = entry
@@ -1571,36 +1658,71 @@ pub(crate) fn parse_session_metrics(path: &Path) -> Result<Option<SessionMetrics
                 }
             }
             Some("model_change") => {
-                if let Some(model) = entry.get("model").and_then(serde_json::Value::as_str) {
-                    metrics.model = model.to_owned();
+                let api = entry.get("api").and_then(serde_json::Value::as_str);
+                let provider = entry.get("provider").and_then(serde_json::Value::as_str);
+                let model_id = entry.get("modelId").and_then(serde_json::Value::as_str);
+                if is_faux_model_reference(api, provider, None, model_id) {
+                    current_model = None;
+                    current_model_is_faux = true;
+                    continue;
+                }
+                let model_key = model_key_from_parts(provider, model_id);
+                current_model = model_key.clone();
+                current_model_is_faux = false;
+                if let Some(model_key) = model_key {
+                    metrics.models_used.entry(model_key).or_default();
                 }
             }
             Some("message") => {
-                let Some(role) = entry
-                    .pointer("/message/role")
-                    .and_then(serde_json::Value::as_str)
-                else {
-                    continue;
+                let msg = entry.get("message");
+                let field = |name: &str| -> Option<&str> {
+                    entry
+                        .get(name)
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| {
+                            msg.and_then(|m| m.get(name))
+                                .and_then(serde_json::Value::as_str)
+                        })
                 };
-                if role == "user" {
-                    metrics.user_messages += 1;
+                let (api, provider) = (field("api"), field("provider"));
+                let (model, model_id) = (field("model"), field("modelId"));
+                let explicit_model = model_key_from_parts(provider, model)
+                    .or_else(|| model_key_from_parts(provider, model_id));
+                if is_faux_model_reference(api, provider, model, model_id) {
+                    current_model = None;
+                    current_model_is_faux = true;
                     continue;
                 }
-                if role != "assistant" {
+                if explicit_model.is_none() && current_model_is_faux {
                     continue;
                 }
-                if let Some(model) = entry
-                    .pointer("/message/model")
+                let model_key = explicit_model
+                    .clone()
+                    .or_else(|| current_model.clone())
+                    .unwrap_or_else(|| "unknown".to_owned());
+                if explicit_model.is_some() {
+                    current_model = explicit_model;
+                }
+                metrics.model = model_key.clone();
+                let tally = metrics.models_used.entry(model_key.clone()).or_default();
+                tally.messages += 1;
+                metrics.messages_total += 1;
+                match msg
+                    .and_then(|m| m.get("role"))
                     .and_then(serde_json::Value::as_str)
                 {
-                    metrics.model = model.to_owned();
+                    Some("user") => metrics.user_messages += 1,
+                    Some("assistant") => metrics.assistant_messages += 1,
+                    _ => {}
                 }
-                let usage = entry.pointer("/message/usage");
-                let cost = usage
-                    .and_then(|usage| usage.pointer("/cost/total"))
-                    .and_then(serde_json::Value::as_f64)
-                    .unwrap_or(0.0);
-                metrics.total_cost += cost;
+                let usage = entry
+                    .get("usage")
+                    .or_else(|| msg.and_then(|m| m.get("usage")));
+                let cost = extract_cost_total(usage);
+                if cost > 0.0 {
+                    metrics.total_cost += cost;
+                    tally.cost += cost;
+                }
                 metrics.input_tokens += usage
                     .and_then(|usage| usage.get("input"))
                     .and_then(serde_json::Value::as_u64)
@@ -1613,6 +1735,21 @@ pub(crate) fn parse_session_metrics(path: &Path) -> Result<Option<SessionMetrics
                     .and_then(|usage| usage.get("cacheRead"))
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0);
+                let tokens = extract_tokens_total(usage);
+                if tokens > 0 {
+                    metrics.models_used.get_mut(&model_key).unwrap().tokens += tokens;
+                }
+                if msg
+                    .and_then(|m| m.get("role"))
+                    .and_then(serde_json::Value::as_str)
+                    != Some("assistant")
+                {
+                    metrics.cache_write += usage
+                        .and_then(|usage| usage.get("cacheWrite"))
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    continue;
+                }
                 let tool_calls: Vec<&str> = entry
                     .pointer("/message/content")
                     .and_then(serde_json::Value::as_array)
@@ -1638,17 +1775,25 @@ pub(crate) fn parse_session_metrics(path: &Path) -> Result<Option<SessionMetrics
                             .or_insert(0.0) += per_tool_cost;
                     }
                 }
-                metrics.tool_calls += tool_calls.len() as u64;
-                metrics.assistant_messages += 1;
                 metrics.cache_write += usage
                     .and_then(|usage| usage.get("cacheWrite"))
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0);
+                metrics.tool_calls += tool_calls.len() as u64;
             }
             _ => {}
         }
     }
-    if metrics.id.is_empty() {
+    if metrics.id.is_empty() || metrics.timestamp.is_empty() {
+        return Ok(None);
+    }
+    // session-breakdown admission: a start time plus at least one real
+    // signal (faux-only sessions carry none of these).
+    let has_signal = metrics.messages_total > 0
+        || !metrics.models_used.is_empty()
+        || metrics.total_cost > 0.0
+        || metrics.input_tokens + metrics.output_tokens + metrics.cache_read > 0;
+    if !has_signal {
         return Ok(None);
     }
     // Keep the recorded cwd verbatim (the legacy payload echoes it) and add

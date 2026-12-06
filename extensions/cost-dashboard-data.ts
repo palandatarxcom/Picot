@@ -1,3 +1,8 @@
+// ABOUTME: Legacy /api/cost-dashboard payload builder shared with the P4 parity harness.
+// ABOUTME: Aggregation口径 mirrors datarx-essential extensions/session-breakdown.ts:
+// local calendar-day keys, per-message model attribution (costByModel maps on
+// each session), and deterministic cost-desc/name-asc tie-breaks.
+
 import * as path from "node:path";
 
 export interface CostSession {
@@ -6,6 +11,7 @@ export interface CostSession {
   workspace?: string;
   totalCost?: number;
   totalTokens?: number;
+  messages?: number;
   userMessages?: number;
   assistantMessages?: number;
   inputTokens?: number;
@@ -14,6 +20,10 @@ export interface CostSession {
   cacheWrite?: number;
   toolCalls?: number;
   toolCostByName?: Record<string, number>;
+  modelsUsed?: string[];
+  costByModel?: Record<string, number>;
+  messagesByModel?: Record<string, number>;
+  tokensByModel?: Record<string, number>;
   [key: string]: unknown;
 }
 
@@ -25,13 +35,15 @@ export interface CostParams {
   range?: string;
 }
 
+// Local calendar-day parts throughout: session-breakdown buckets by the
+// machine-local day, not UTC.
 function bucketForDate(date: Date, granularity: string): string {
-  const year = date.getUTCFullYear();
-  const month = String(date.getUTCMonth() + 1).padStart(2, "0");
-  const day = String(date.getUTCDate()).padStart(2, "0");
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
   if (granularity === "day") return `${year}-${month}-${day}`;
   if (granularity === "month") return `${year}-${month}`;
-  const tmp = new Date(Date.UTC(year, date.getUTCMonth(), date.getUTCDate()));
+  const tmp = new Date(Date.UTC(year, date.getMonth(), date.getDate()));
   const dayNum = tmp.getUTCDay() || 7;
   tmp.setUTCDate(tmp.getUTCDate() + 4 - dayNum);
   const weekYear = tmp.getUTCFullYear();
@@ -41,7 +53,10 @@ function bucketForDate(date: Date, granularity: string): string {
 }
 
 function dayKey(date: Date): string {
-  return date.toISOString().slice(0, 10);
+  const yyyy = date.getFullYear();
+  const mm = String(date.getMonth() + 1).padStart(2, "0");
+  const dd = String(date.getDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
 }
 
 function getProjectName(workspace: string): string {
@@ -49,6 +64,10 @@ function getProjectName(workspace: string): string {
   if (!trimmed) return "Unknown Project";
   const base = path.basename(trimmed);
   return base || trimmed;
+}
+
+function byCostThenName(a: { name: string; cost: number }, b: { name: string; cost: number }) {
+  return b.cost - a.cost || a.name.localeCompare(b.name);
 }
 
 export function buildEmptyCostDashboardPayload(params: CostParams = {}) {
@@ -105,7 +124,7 @@ export function buildCostDashboardPayload(
   payload.sessions = [...sessions].sort((a, b) => Date.parse(b.time) - Date.parse(a.time));
   payload.summary.sessionCount = payload.sessions.length;
 
-  const byModel = new Map<string, { cost: number; count: number }>();
+  const byModel = new Map<string, { cost: number; sessions: number }>();
   const byTool = new Map<string, number>();
   const byBucket = new Map<string, { cost: number; tokens: number }>();
   const byProject = new Map<
@@ -121,11 +140,19 @@ export function buildCostDashboardPayload(
     payload.summary.totalTokens += Number(s.totalTokens || 0);
     payload.summary.userMessageCount += Number(s.userMessages || 0);
 
-    const modelKey = s.model || "unknown";
-    const modelStats = byModel.get(modelKey) || { cost: 0, count: 0 };
-    modelStats.cost += Number(s.totalCost || 0);
-    modelStats.count += 1;
-    byModel.set(modelKey, modelStats);
+    // Per-message attribution: every model the session touched shares in its
+    // cost; a model's session count is how many sessions used it at all.
+    const usedModels = new Set<string>([
+      ...(s.modelsUsed || []),
+      ...Object.keys(s.costByModel || {}),
+      ...(s.model ? [s.model] : []),
+    ]);
+    for (const name of usedModels) {
+      const stats = byModel.get(name) || { cost: 0, sessions: 0 };
+      stats.cost += Number(s.costByModel?.[name] || 0);
+      stats.sessions += 1;
+      byModel.set(name, stats);
+    }
 
     const time = new Date(s.time);
     const bucket = bucketForDate(time, params.granularity || "day");
@@ -163,8 +190,9 @@ export function buildCostDashboardPayload(
 
     payload.infobar.overview.totalCost += Number(s.totalCost || 0);
     payload.infobar.overview.sessionCount += 1;
+    // All message entries (any role), matching session-breakdown's count.
     payload.infobar.overview.messageCount +=
-      Number(s.userMessages || 0) + Number(s.assistantMessages || 0);
+      s.messages ?? Number(s.userMessages || 0) + Number(s.assistantMessages || 0);
     payload.infobar.usage.totalTokens += Number(s.totalTokens || 0);
     payload.infobar.usage.inputTokens += Number(s.inputTokens || 0);
     payload.infobar.usage.outputTokens += Number(s.outputTokens || 0);
@@ -186,10 +214,10 @@ export function buildCostDashboardPayload(
 
   payload.breakdown.byModel = Array.from(byModel.entries())
     .map(([name, value]) => ({ name, cost: value.cost }))
-    .sort((a, b) => b.cost - a.cost);
+    .sort(byCostThenName);
   payload.breakdown.byTool = Array.from(byTool.entries())
     .map(([name, cost]) => ({ name, cost }))
-    .sort((a, b) => b.cost - a.cost);
+    .sort(byCostThenName);
   payload.topSessions = [...payload.sessions]
     .sort((a, b) => b.totalCost - a.totalCost)
     .slice(0, 20);
@@ -203,10 +231,10 @@ export function buildCostDashboardPayload(
     .map(([name, value]) => ({
       name,
       cost: value.cost,
-      count: value.count,
+      count: value.sessions,
       fraction: maxModelCost > 0 ? value.cost / maxModelCost : 0,
     }))
-    .sort((a, b) => b.cost - a.cost);
+    .sort(byCostThenName);
 
   const projects = Array.from(byProject.values()).sort((a, b) => b.cost - a.cost);
   const maxProjectCost = Math.max(...projects.map((row) => row.cost), 0);
@@ -217,7 +245,7 @@ export function buildCostDashboardPayload(
 
   const tools = Array.from(infobarTools.entries())
     .map(([name, value]) => ({ name, cost: value.cost, count: value.count }))
-    .sort((a, b) => b.cost - a.cost);
+    .sort(byCostThenName);
   const maxToolCost = Math.max(...tools.map((row) => row.cost), 0);
   payload.infobar.usage.tools = tools.map((tool) => ({
     ...tool,

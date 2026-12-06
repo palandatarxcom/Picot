@@ -667,6 +667,16 @@ agent 的 exit code 与自然语言都不是成功依据：进程退出后 host 
 - **不打包字体，颜色不写死**：所有主题的字体栈都是系统字体 + `Picot CJK` 兜底（serif 用 `Charter, Georgia, "Noto Serif CJK SC", "Songti SC"`），颜色全部复用 Picot token（`--border`、`--bg-glass*`、`--accent-text`、`--error`），light/dark 因此自动跟随，没有 `html[data-theme=…]` 分叉，也没有新 hex。
 - **notion 的数值来自 Apache-2.0 主题**：数值与颜色意图取自 Typora 的 `notion-style-light.css` / `notion-style-dark.css`（Copyright (C) 2024-2025 cayxc，s1m4ne 2025 年修改，Apache License 2.0）。保留原声明于 `style.css` 该主题块与 `public/vendor/MARKDOWN-VENDOR.md`，Apache-2.0 全文副本随分发放在 `public/vendor/notion-style-theme.LICENSE`（文件头写明上游文件、版权与 Picot 的修改说明），满足 §4(a) 要副本、不只是一个 URL。改动是三处：选择器换成 `data-markdown-theme` 作用域、颜色映射到 Picot token、不使用原主题引用的任何字体文件；未搬运其 `#write` 规则文本。其余参考主题（github / night / newsprint / whitey / han / turing 等）无许可声明，只取数值观感，不复制 CSS 文本：`han` / `whitey` / `turing` 三块是照着上游 `han.css` / `whitey.css` / `turing.css` 的布局、字号与装饰思想用 Picot token 重写的，没有抄它们的任何选择器、属性组合或注释文本（`markdown-themes.test.js` 里那组指纹断言只能证明常见指纹缺席，不能证明没抄）。
 
+## 使用量 → 成本统计（session-breakdown 口径）
+
+「使用量」页的成本子页签由 host 的 Rust 聚合器（`cost_compat.rs` + `host_data.rs::parse_session_metrics`）产出：扫描 `~/.pi/agent/sessions` 下的 session jsonl（`(mtime,len)` 解析缓存 + 启动 prewarm），经 data op `cost_dashboard` 下发 payload，前端 `<cost-dashboard>` shadow DOM 渲染。统计口径与 datarx-essential 扩展包的 TUI `/session-breakdown`（上游 mitsuhiko/agent-stuff 的移植）对齐：
+
+- **窗口与归日**：7d/30d/90d 为本地日历日（含今天）；会话按**开始日**（文件名时间戳，回退 session 头 timestamp）落入窗口，不按末次活跃。
+- **模型**：键为 `provider/model`（`model_change` 读 `provider`+`modelId`）；成本/消息/令牌**按消息归因**到会话用过的每个模型（`SessionMetrics.models_used`），infobar 的模型 count 为使用该模型的会话数。
+- **准入与过滤**：faux 测试模型（api/provider 为 `faux*`、模型 `faux-1` 等）不计；准入要求 session 头时间戳 + 任一真实信号（消息/模型/令牌/费用非零）；消息数含 system。
+- **枚举**：递归全树（子代理会话嵌套在 `<project>/<session>/<run>/` 下），跳过 `subagent-artifacts/`（transcript 副本与原始会话内容相同，收录即双计）。
+- **parity 契约**：Rust payload 与 TS oracle（`scripts/p4-cost-parity.mjs` + `extensions/cost-dashboard-data.ts`，同口径）在相同 fixtures 上逐字段相等（`cost_payload_matches_legacy_ts_on_identical_fixtures`）；改动任一侧必须同步另一侧。工具成本拆分（assistant 消息 cost 均分到其 toolCall）两侧同规则。
+
 ## Provider 配额探针（Settings → 使用量 → 配额）
 
 `extensions/provider-quota.ts` 在 pi 进程内对已配置 provider 的用量端点做只读探针（spec 2026-09-22，端点语义照抄 opencodex 生产实现）。边界：
