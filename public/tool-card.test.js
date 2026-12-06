@@ -233,6 +233,13 @@ describe("ToolCardRenderer file references", () => {
     const ref = container.querySelector(".tool-file-ref");
     expect(ref).not.toBeNull();
     expect(ref.dataset.path).toBe("docs/index.html");
+    // The path rides behind the shared 16px file-type glyph (same icon set as
+    // the Files panel), and the glyph stays out of the accessible name.
+    const icon = ref.querySelector("svg.file-type-icon");
+    expect(icon).not.toBeNull();
+    expect(icon.getAttribute("width")).toBe("16");
+    expect(icon.getAttribute("aria-hidden")).toBe("true");
+    expect(ref.textContent).toBe("docs/index.html");
     expect(ref.getAttribute("aria-label")).toContain("docs/index.html");
     ref.click();
     expect(seen).toEqual(["docs/index.html"]);
@@ -276,5 +283,27 @@ describe("ToolCardRenderer file references", () => {
 
     expect(container.querySelector(".tool-file-ref")).toBeNull();
     expect(container.querySelector(".tool-args-preview")?.textContent).toBe("ls -la");
+  });
+
+  it("gives rebuilt history cards the same icon on their file reference", async () => {
+    vi.stubGlobal("fetch", makeFetchMock());
+    const { initI18n } = await importFreshI18n();
+    await initI18n();
+    const { ToolCardRenderer } = await import("./ui/tool-card.js");
+
+    const container = document.createElement("div");
+    const renderer = new ToolCardRenderer(container, { enableFileRefs: true });
+    renderer.createHistoryCard({
+      toolCallId: "write-3",
+      toolName: "write",
+      args: { path: "src/app.ts" },
+    });
+
+    const ref = container.querySelector(".tool-file-ref");
+    expect(ref).not.toBeNull();
+    const icon = ref.querySelector("svg.file-type-icon");
+    expect(icon).not.toBeNull();
+    expect(icon.getAttribute("width")).toBe("16");
+    expect(ref.textContent).toBe("src/app.ts");
   });
 });

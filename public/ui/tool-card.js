@@ -4,6 +4,7 @@
 // ABOUTME: Renders tool-call cards (bash, edit, etc.) with collapsible args/output.
 // ABOUTME: Copy output uses the shared action-icon registry.
 
+import { createFileTypeIcon } from "../file-type-icons.js";
 import { setButtonIcon } from "../icons.js";
 import { createScrollOwner } from "../session/scroll-ownership.js";
 
@@ -418,7 +419,9 @@ export class ToolCardRenderer {
       button.type = "button";
       button.className = "tool-args-preview tool-file-ref";
       button.dataset.path = filePath;
-      button.textContent = previewText;
+      // Type icon in front of the path, same 16px glyph as the Files panel;
+      // inline so the path keeps its ellipsis truncation.
+      button.append(createFileTypeIcon({ name: filePath }, { size: 16 }), previewText);
       const label = t("tools.openInPreview");
       button.title = label;
       button.setAttribute("aria-label", `${label}: ${filePath}`);

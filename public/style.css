@@ -6323,6 +6323,12 @@ body.hide-thinking .thinking-block {
   text-align: left;
 }
 
+/* Inline so the path keeps .tool-args-preview's ellipsis truncation. */
+.tool-file-ref > .file-type-icon {
+  margin-right: var(--space-1);
+  vertical-align: middle;
+}
+
 /* Per-turn written-file chips under the final assistant message. */
 /* ── Turn files card (2026-09-19 spec): thinking-block shell, one row per
    written file with frozen git badges and +N -M stats ── */
@@ -6456,6 +6462,10 @@ body.hide-thinking .thinking-block {
   white-space: nowrap;
   direction: rtl; /* long paths keep their tail (filename) visible */
   text-align: left;
+}
+
+.turn-files-row > .file-type-icon {
+  flex: none;
 }
 
 .turn-files-stats {

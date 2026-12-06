@@ -1,5 +1,6 @@
 // ABOUTME: Collapsible per-turn files card — one row per written file with
 // ABOUTME: frozen git status badges and +N -M stats (2026-09-19 spec).
+import { createFileTypeIcon } from "../file-type-icons.js";
 import { t } from "../i18n.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -113,6 +114,8 @@ export function renderTurnFilesCard({
     const name = fileNameOf(filePath);
     el.title = filePath;
     const openLabel = t("tools.openInPreview");
+    // Same 16px type glyph as the Files panel, ahead of the status badge.
+    el.appendChild(createFileTypeIcon({ name }, { size: 16 }));
 
     const parts = statParts(stat);
     const accessible = [`${openLabel}: ${name}`];

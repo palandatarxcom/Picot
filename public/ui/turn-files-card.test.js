@@ -100,6 +100,15 @@ describe("renderTurnFilesCard", () => {
     ]);
 
     expect(rows[0].querySelector(".turn-files-badge--modified").textContent).toBe("Modified");
+    // Each row leads with the shared 16px file-type glyph, hidden from AT so
+    // the aria-label keeps carrying the meaning.
+    for (const row of rows) {
+      const icon = row.querySelector("svg.file-type-icon");
+      expect(icon).not.toBeNull();
+      expect(icon.getAttribute("width")).toBe("16");
+      expect(icon.getAttribute("aria-hidden")).toBe("true");
+      expect(row.firstElementChild).toBe(icon);
+    }
     expect(rows[0].querySelector(".turn-files-stat--add").textContent).toBe("+12");
     expect(rows[0].querySelector(".turn-files-stat--del").textContent).toBe("-3");
     expect(rows[0].getAttribute("aria-label")).toContain("Modified");
