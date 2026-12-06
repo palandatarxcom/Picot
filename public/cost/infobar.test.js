@@ -32,6 +32,8 @@ function buildInfobarSection() {
     "infobar-overview-grid",
     "infobar-activity-panel",
     "infobar-overview-note",
+    "infobar-dow-panel",
+    "infobar-tod-panel",
     "infobar-models-list",
     "infobar-tool-cost-panel",
     "infobar-projects-list",
@@ -317,7 +319,7 @@ describe("cost infobar renderers", () => {
           title: "Session 1",
           workspace: "/work/pi-alpha",
           model: "gpt-4.1",
-          time: isoDaysAgo(2),
+          time: new Date(new Date().setHours(10, 0, 0, 0)).toISOString(),
           totalCost: 1.2,
           totalTokens: 900,
           toolCalls: 1,
@@ -328,7 +330,7 @@ describe("cost infobar renderers", () => {
           title: "Session 2",
           workspace: "/work/pi-alpha",
           model: "gpt-4.1",
-          time: "2026-06-06T10:00:00.000Z",
+          time: new Date(new Date().setHours(15, 0, 0, 0)).toISOString(),
           totalCost: 4.2,
           totalTokens: 3200,
           toolCalls: 6,
@@ -339,7 +341,7 @@ describe("cost infobar renderers", () => {
           title: "Session 3",
           workspace: "/work/pi-beta",
           model: "gpt-4.1-mini",
-          time: "2026-06-05T08:30:00.000Z",
+          time: new Date(new Date().setHours(20, 0, 0, 0)).toISOString(),
           totalCost: 2.4,
           totalTokens: 1400,
           toolCalls: 3,
@@ -392,8 +394,48 @@ describe("cost infobar renderers", () => {
     ).toContain("More");
     expect(section.querySelector("#infobar-overview-note").textContent).toContain("War and Peace");
     expect(section.querySelector("#infobar-models-list").textContent).toContain("gpt-4.1");
+    expect(section.querySelector("#infobar-models-list").textContent).toContain("gpt-4.1");
+    // session-breakdown 风格的模型明细表：sessions / cost / cost-per-session / share
+    const modelTable = section.querySelector("#infobar-models-list .infobar-table");
+    expect(modelTable).toBeTruthy();
+    expect(modelTable.textContent).toContain("gpt-4.1");
+    expect(modelTable.textContent).toContain("$7.50");
+    expect(modelTable.textContent).toContain("$3.75");
+    expect(modelTable.textContent).toContain("100%");
+
+    // 星期/时段分布：7 行星期 + 5 行时段，成本落本地今天对应桶
+    const dowTable = section.querySelector("#infobar-dow-panel .infobar-table");
+    const todTable = section.querySelector("#infobar-tod-panel .infobar-table");
+    expect(dowTable).toBeTruthy();
+    expect(todTable).toBeTruthy();
+    expect(dowTable.querySelectorAll("tbody tr")).toHaveLength(7);
+    expect(todTable.querySelectorAll("tbody tr")).toHaveLength(5);
+    const todayDow = new Date().toLocaleDateString(undefined, { weekday: "short" });
+    expect(dowTable.textContent).toContain(todayDow);
+    expect(dowTable.textContent).toContain("$7.80");
+    expect(todTable.textContent).toContain("$1.20");
+    expect(todTable.textContent).toContain("$4.20");
+    expect(todTable.textContent).toContain("$2.40");
     expect(section.querySelector("#infobar-tool-cost-panel").textContent).toContain("read_file");
     expect(section.querySelector("#infobar-sessions-panel").textContent).toContain("Session 1");
+    expect(section.querySelector("#infobar-sessions-panel").textContent).toContain("Session 1");
+  });
+
+  it("hides model rows below 1% share", () => {
+    const div = document.createElement("div");
+    renderInfobarModels(
+      div,
+      [
+        { name: "gpt-4.1", cost: 7.5, count: 2, fraction: 1 },
+        { name: "tiny-model", cost: 0.05, count: 1, fraction: 0.01 },
+      ],
+      {},
+    );
+    const table = div.querySelector(".infobar-table");
+    expect(table).toBeTruthy();
+    expect(table.textContent).toContain("gpt-4.1");
+    expect(table.textContent).not.toContain("tiny-model");
+    expect(table.querySelectorAll("tbody tr")).toHaveLength(1);
   });
 
   it("renders translated Chinese cost labels after locale switch", async () => {

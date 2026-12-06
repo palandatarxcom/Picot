@@ -60,6 +60,26 @@ function renderShell(target) {
           </div>
 
           <div class="infobar-section-row">
+            <div class="infobar-panel is-active" id="usage-dow">
+              <div class="infobar-cost-block">
+                <div class="infobar-subsection-head">
+                  <h3>${escapeHtml(t("cost.timing.dowTitle"))}</h3>
+                </div>
+                <div id="infobar-dow-panel"></div>
+              </div>
+            </div>
+
+            <div class="infobar-panel is-active" id="usage-timing">
+              <div class="infobar-cost-block">
+                <div class="infobar-subsection-head">
+                  <h3>${escapeHtml(t("cost.timing.todTitle"))}</h3>
+                </div>
+                <div id="infobar-tod-panel"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="infobar-section-row">
             <div class="infobar-panel is-active" id="usage-models">
               <div class="infobar-cost-block">
                 <div class="infobar-subsection-head">

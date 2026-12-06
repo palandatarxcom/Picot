@@ -96,12 +96,132 @@ export function renderInfobarOverview(target, overview = {}, usage = {}) {
     .join("");
 }
 
+// session-breakdown 口径：周一为首的星期桶（getDay 0=周日 → 周一索引）
+const DOW_KEYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const DOW_REF_DATES = [3, 4, 5, 6, 7, 1, 2].map((day) => new Date(2024, 0, day));
+const TOD_BUCKETS = [
+  { key: "afterMidnight", from: 0, to: 5 },
+  { key: "morning", from: 6, to: 11 },
+  { key: "afternoon", from: 12, to: 16 },
+  { key: "evening", from: 17, to: 21 },
+  { key: "night", from: 22, to: 23 },
+];
+
+function dowKeyOf(date) {
+  return DOW_KEYS[(date.getDay() + 6) % 7];
+}
+
+function todKeyOf(date) {
+  const hour = date.getHours();
+  return (
+    TOD_BUCKETS.find((bucket) => hour >= bucket.from && hour <= bucket.to)?.key ?? "afterMidnight"
+  );
+}
+
+function buildTimingTable(sessions, classify) {
+  const buckets = new Map();
+  for (const session of sessions) {
+    const time = new Date(session.time);
+    if (!Number.isFinite(time.getTime())) continue;
+    const key = classify(time);
+    const bucket = buckets.get(key) || { sessions: 0, cost: 0 };
+    bucket.sessions += 1;
+    bucket.cost += Number(session.totalCost || 0);
+    buckets.set(key, bucket);
+  }
+  const totalCost = [...buckets.values()].reduce((sum, b) => sum + b.cost, 0);
+  return { buckets, totalCost };
+}
+
+function renderTimingTable(target, keys, labelOf, aggregated, emptyKey) {
+  if (aggregated.totalCost <= 0) {
+    renderEmpty(target);
+    return;
+  }
+  const { buckets, totalCost } = aggregated;
+  // pi-lens-ignore: no-inner-html-js
+  target.innerHTML = `
+    <table class="infobar-table">
+      <thead>
+        <tr>
+          <th scope="col">${escapeHtml(labelOf(emptyKey))}</th>
+          <th scope="col" class="num">${escapeHtml(t("cost.modelTable.sessions"))}</th>
+          <th scope="col" class="num">${escapeHtml(t("cost.modelTable.cost"))}</th>
+          <th scope="col" class="num">${escapeHtml(t("cost.modelTable.costPerSession"))}</th>
+          <th scope="col" class="num">${escapeHtml(t("cost.modelTable.share"))}</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${keys
+          .map((key) => {
+            const bucket = buckets.get(key);
+            if (!bucket) {
+              return `
+                <tr>
+                  <td>${escapeHtml(labelOf(key))}</td>
+                  <td class="num">0</td>
+                  <td class="num">-</td>
+                  <td class="num">-</td>
+                  <td class="num">0%</td>
+                </tr>
+              `;
+            }
+            const perSession = bucket.sessions > 0 ? bucket.cost / bucket.sessions : 0;
+            const share = totalCost > 0 ? Math.round((bucket.cost / totalCost) * 100) : 0;
+            return `
+              <tr>
+                <td>${escapeHtml(labelOf(key))}</td>
+                <td class="num">${bucket.sessions}</td>
+                <td class="num">${formatUsd(bucket.cost)}</td>
+                <td class="num">${formatUsd(perSession)}</td>
+                <td class="num">${share}%</td>
+              </tr>
+            `;
+          })
+          .join("")}
+      </tbody>
+    </table>
+  `;
+}
+
+export function renderInfobarDow(target, sessions = []) {
+  const list = Array.isArray(sessions) ? sessions : [];
+  renderTimingTable(
+    target,
+    DOW_KEYS,
+    (key) => {
+      const ref = DOW_REF_DATES[DOW_KEYS.indexOf(key)];
+      return ref.toLocaleDateString(undefined, { weekday: "short" });
+    },
+    buildTimingTable(list, dowKeyOf),
+    "Mon",
+  );
+}
+
+export function renderInfobarTod(target, sessions = []) {
+  const list = Array.isArray(sessions) ? sessions : [];
+  renderTimingTable(
+    target,
+    TOD_BUCKETS.map((bucket) => bucket.key),
+    (key) => t(`cost.timing.${key}`),
+    buildTimingTable(list, todKeyOf),
+    "morning",
+  );
+}
+
 export function renderInfobarModels(target, rows = [], payload = {}) {
   if (!Array.isArray(rows) || rows.length === 0) {
     renderEmpty(target);
     return;
   }
   const modelSummary = buildModelSummary(rows, payload);
+  // session-breakdown 口径的模型明细表：全量模型 × sessions/cost/cost-per-session/share
+  const totalModelCost = rows.reduce((sum, row) => sum + Number(row.cost || 0), 0);
+  // share < 1% 的长尾模型不进明细表（分母恒为全量总成本，显示行合计可 < 100%）
+  const tableRows =
+    totalModelCost > 0
+      ? rows.filter((row) => Number(row.cost || 0) / totalModelCost >= 0.01)
+      : rows;
   // pi-lens-ignore: no-inner-html-js
   target.innerHTML = `
     <div class="infobar-models-card">
@@ -128,6 +248,37 @@ export function renderInfobarModels(target, rows = [], payload = {}) {
           .join("")}
       </div>
     </div>
+    <table class="infobar-table">
+      <thead>
+        <tr>
+          <th scope="col">${escapeHtml(t("cost.modelTable.model"))}</th>
+          <th scope="col" class="num">${escapeHtml(t("cost.modelTable.sessions"))}</th>
+          <th scope="col" class="num">${escapeHtml(t("cost.modelTable.cost"))}</th>
+          <th scope="col" class="num">${escapeHtml(t("cost.modelTable.costPerSession"))}</th>
+          <th scope="col" class="num">${escapeHtml(t("cost.modelTable.share"))}</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${tableRows
+          .map((row) => {
+            const count = Number(row.count || 0);
+            const cost = Number(row.cost || 0);
+            const perSession = count > 0 ? cost / count : 0;
+            const share = totalModelCost > 0 ? Math.round((cost / totalModelCost) * 100) : 0;
+            return `
+              <tr>
+                <td>${escapeHtml(row.name || t("cost.unknown"))}</td>
+                <td class="num">${count}</td>
+                <td class="num">${formatUsd(cost)}</td>
+                <td class="num">${count > 0 ? formatUsd(perSession) : "-"}</td>
+                <td class="num">${share}%</td>
+              </tr>
+            `;
+          })
+          .join("")}
+        ${tableRows.length === 0 ? `<tr><td colspan="5">${escapeHtml(t("cost.noData"))}</td></tr>` : ""}
+      </tbody>
+    </table>
   `;
   renderModelsChart(target.querySelector(".infobar-models-chart"), modelSummary);
 }
@@ -356,36 +507,6 @@ function deriveOverviewMetrics(payload, overview) {
   };
 }
 
-function _buildActivityDays(payload) {
-  const from = payload.range?.from ? new Date(payload.range.from) : null;
-  const to = payload.range?.to ? new Date(payload.range.to) : null;
-  const sessions = Array.isArray(payload.sessions) ? payload.sessions : [];
-  const intensityByDay = new Map();
-
-  for (const session of sessions) {
-    const time = new Date(session.time);
-    if (!Number.isFinite(time.getTime())) continue;
-    const key = time.toISOString().slice(0, 10);
-    intensityByDay.set(key, (intensityByDay.get(key) || 0) + Number(session.totalTokens || 0));
-  }
-
-  if (!from || !to || !Number.isFinite(from.getTime()) || !Number.isFinite(to.getTime())) {
-    return [];
-  }
-
-  const days = [];
-  const cursor = new Date(from);
-  cursor.setHours(0, 0, 0, 0);
-  const end = new Date(to);
-  end.setHours(0, 0, 0, 0);
-  while (cursor <= end) {
-    const key = cursor.toISOString().slice(0, 10);
-    days.push({ key, value: intensityByDay.get(key) || 0 });
-    cursor.setDate(cursor.getDate() + 1);
-  }
-  return days;
-}
-
 function renderActivityPanel(target, payload) {
   const sessions = Array.isArray(payload.sessions) ? payload.sessions : [];
   const intensityByDay = new Map();
@@ -536,21 +657,6 @@ function buildModelSummary(rows, payload) {
       data: labels.map((label) => Number(byDay.get(label)?.[model.name] || 0)),
     })),
   };
-}
-
-function hexToRgba(hex, alpha) {
-  const r = parseInt(hex.slice(1, 3), 16);
-  const g = parseInt(hex.slice(3, 5), 16);
-  const b = parseInt(hex.slice(5, 7), 16);
-  return `rgba(${r},${g},${b},${alpha})`;
-}
-
-function _makeBarGradient(ctx, chartArea, color) {
-  if (!chartArea) return color;
-  const gradient = ctx.createLinearGradient(0, chartArea.top, 0, chartArea.bottom);
-  gradient.addColorStop(0, color);
-  gradient.addColorStop(1, hexToRgba(color, 0.5));
-  return gradient;
 }
 
 function getModelChartPalette() {
@@ -864,6 +970,8 @@ export function renderCostInfobar(section, payload = {}) {
   const activityEl = section.querySelector("#infobar-activity-panel");
   const overviewNoteEl = section.querySelector("#infobar-overview-note");
   const modelsEl = section.querySelector("#infobar-models-list");
+  const dowEl = section.querySelector("#infobar-dow-panel");
+  const todEl = section.querySelector("#infobar-tod-panel");
   const toolCostEl = section.querySelector("#infobar-tool-cost-panel");
   const projectsEl = section.querySelector("#infobar-projects-list");
   const sessionsEl = section.querySelector("#infobar-sessions-panel");
@@ -874,6 +982,8 @@ export function renderCostInfobar(section, payload = {}) {
     !activityEl ||
     !overviewNoteEl ||
     !modelsEl ||
+    !dowEl ||
+    !todEl ||
     !toolCostEl ||
     !projectsEl ||
     !sessionsEl
@@ -892,6 +1002,8 @@ export function renderCostInfobar(section, payload = {}) {
     renderEmpty(activityEl);
     overviewNoteEl.textContent = "";
     renderEmpty(modelsEl);
+    renderEmpty(dowEl);
+    renderEmpty(todEl);
     renderEmpty(toolCostEl);
     renderEmpty(projectsEl);
     renderEmpty(sessionsEl);
@@ -903,6 +1015,8 @@ export function renderCostInfobar(section, payload = {}) {
   renderActivityPanel(activityEl, payload);
   renderOverviewNote(overviewNoteEl, overviewMetrics.totalTokens);
   renderInfobarModels(modelsEl, infobar.models || [], payload);
+  renderInfobarDow(dowEl, payload.sessions || []);
+  renderInfobarTod(todEl, payload.sessions || []);
   renderInfobarToolCost(toolCostEl, infobar.usage || {});
   renderInfobarProjects(projectsEl, infobar.projects || []);
   renderSessionsPanel(sessionsEl, payload.sessions || payload.topSessions || []);
