@@ -717,3 +717,78 @@ describe("subagent-async app.js wiring", () => {
     expect(document.querySelector(".subagent-async-panel")).toBeNull();
   });
 });
+
+describe("subagent-async activity detail", () => {
+  beforeEach(() => {
+    setMessages(en);
+    document.body.innerHTML = '<div class="input-area"><form></form></div>';
+    host = document.querySelector(".input-area");
+  });
+
+  function activityLines() {
+    return [...(jobs()[0]?.querySelectorAll(".subagent-async-panel__activityLine") ?? [])].map(
+      (element) => element.textContent,
+    );
+  }
+
+  it("renders the newest two activity lines under the row", () => {
+    const panel = mount();
+    panel.setActivityProvider(() => ["newest", "older", "hidden third"]);
+    panel.applyWidgetLines(
+      linesFor(snapshot({ runs: [run({ activity: { currentTool: "Bash" } })] })),
+      NOW,
+    );
+
+    expect(activityLines()).toEqual(["newest", "older"]);
+    expect(jobs()[0].lastElementChild.className).toBe("subagent-async-panel__activity");
+    // A layer detail stays: activity is additive, not a replacement.
+    expect(jobs()[0].querySelector(".subagent-async-panel__detail")).not.toBeNull();
+  });
+
+  it("drops empty provider lines and keeps a single line with no filler", () => {
+    const panel = mount();
+    panel.setActivityProvider(() => ["", "only line", null, 42]);
+    panel.applyWidgetLines(linesFor(snapshot({ runs: [run()] })), NOW);
+    expect(activityLines()).toEqual(["only line"]);
+  });
+
+  it("falls back to the A-layer row when the provider has nothing", () => {
+    const panel = mount();
+    panel.setActivityProvider(() => null);
+    panel.applyWidgetLines(linesFor(snapshot({ runs: [run()] })), NOW);
+    expect(document.querySelector(".subagent-async-panel__activity")).toBeNull();
+    expect(jobs()).toHaveLength(1);
+
+    panel.setActivityProvider(() => ["newest"]);
+    expect(activityLines()).toEqual(["newest"]);
+    // Activity disappears again: the row repaints back to the A layer.
+    panel.setActivityProvider(() => []);
+    expect(document.querySelector(".subagent-async-panel__activity")).toBeNull();
+  });
+
+  it("only polls what it can see: running rows and a live snapshot", () => {
+    const panel = mount();
+    expect(panel.hasRunningRows()).toBe(false);
+    panel.applyWidgetLines(linesFor(snapshot({ runs: [run()] })), NOW);
+    expect(panel.hasRunningRows()).toBe(true);
+    expect(panel.runs().map((item) => item.label)).toEqual(["worker"]);
+    panel.applyWidgetLines(
+      linesFor(snapshot({ runs: [run({ state: "complete", endedAt: NOW })] })),
+      NOW,
+    );
+    expect(panel.hasRunningRows()).toBe(false);
+  });
+
+  it("styles the activity lines like the detail row, one ellipsized line each", () => {
+    const activity = ruleBody(".subagent-async-panel__activity");
+    expect(activity).toContain("font-size: var(--font-size-sm)");
+    expect(activity).toContain("color: var(--text-secondary)");
+    expect(activity).toContain("line-height: 1.5");
+    expect(activity).toContain("margin: var(--space-0-5) 0 0");
+    expect(activity).toContain("calc(var(--space-4) + var(--space-2))");
+    const line = ruleBody(".subagent-async-panel__activityLine");
+    expect(line).toContain("white-space: nowrap");
+    expect(line).toContain("text-overflow: ellipsis");
+    expect(line).toContain("overflow: hidden");
+  });
+});

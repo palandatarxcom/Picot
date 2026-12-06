@@ -171,6 +171,21 @@
   content: "·";
 }
 
+/* Child activity tail under a row: newest line first, at most two lines. */
+.subagent-async-panel__activity {
+  margin: var(--space-0-5) 0 0 calc(var(--space-4) + var(--space-2));
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+  user-select: text;
+}
+
+.subagent-async-panel__activityLine {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .subagent-async-panel__more {
   margin-top: var(--space-1);
   border-top: 1px solid var(--border);

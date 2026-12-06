@@ -11,6 +11,8 @@ import {
   toolElapsedMs,
 } from "./subagent-async-snapshot.js";
 
+const MAX_ACTIVITY_LINES = 2;
+
 const GLYPHS = {
   queued: "○",
   running: "◐",
@@ -32,6 +34,8 @@ export class SubagentAsyncMirrorPanel {
   #snapshot = null;
   #nowMs = 0;
   #unsubscribeLocaleChange = null;
+  /** Injected by the poller: `(run) => string[] | null`, newest line first. */
+  #activityProvider = null;
 
   constructor({ container, widgetPlacement = "aboveEditor" } = {}) {
     this.#element = document.createElement("section");
@@ -74,6 +78,27 @@ export class SubagentAsyncMirrorPanel {
     this.#nowMs = nowMs;
     this.#renderSnapshot();
     return true;
+  }
+
+  /** Activity is pulled per row at render time; the panel never requests it. */
+  setActivityProvider(provider) {
+    this.#activityProvider = typeof provider === "function" ? provider : null;
+    this.#renderSnapshot();
+  }
+
+  /** Repaints the last snapshot in place when the provided activity changes. */
+  refreshActivity() {
+    this.#renderSnapshot();
+  }
+
+  /** True while any row is still running: the poller's gate. */
+  hasRunningRows() {
+    return Boolean(this.#snapshot?.runs.some((run) => run.state === "running"));
+  }
+
+  /** Rendered rows, in display order, for callers that map data onto them. */
+  runs() {
+    return this.#snapshot?.runs ?? [];
   }
 
   clear() {
@@ -145,6 +170,8 @@ export class SubagentAsyncMirrorPanel {
     item.append(main);
     const detail = this.#renderDetail(run, nowMs);
     if (detail.childNodes.length > 0) item.append(detail);
+    const activity = this.#activityLines(run);
+    if (activity.length > 0) item.append(renderActivity(activity));
     return item;
   }
 
@@ -207,12 +234,33 @@ export class SubagentAsyncMirrorPanel {
     return detail;
   }
 
+  /** At most two lines, newest first; no placeholder row when the provider has none. */
+  #activityLines(run) {
+    const provided = this.#activityProvider?.(run);
+    if (!Array.isArray(provided)) return [];
+    return provided
+      .filter((line) => typeof line === "string" && line.trim().length > 0)
+      .slice(0, MAX_ACTIVITY_LINES);
+  }
+
   #insert(container, placement) {
     const form = container?.querySelector("form");
     if (!container || !form) return;
     if (placement === "belowEditor") form.insertAdjacentElement("afterend", this.#element);
     else form.insertAdjacentElement("beforebegin", this.#element);
   }
+}
+
+function renderActivity(lines) {
+  const block = document.createElement("div");
+  block.className = "subagent-async-panel__activity";
+  for (const line of lines) {
+    const row = document.createElement("div");
+    row.className = "subagent-async-panel__activityLine";
+    row.textContent = line;
+    block.append(row);
+  }
+  return block;
 }
 
 function renderAttentionBadge() {

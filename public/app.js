@@ -184,6 +184,7 @@ import { setupScrollbarAutoHide } from "./ui/scrollbar-auto-hide.js";
 import { insertSelectionAtCaret, setupSelectionActions } from "./ui/selection-actions.js";
 import { setupSessionSearchDialog } from "./ui/session-search-dialog.js";
 import { setupSkillSlashCommand } from "./ui/skill-slash-command.js";
+import { SubagentActivityPoller } from "./ui/subagent-activity-poller.js";
 import { SubagentAsyncMirrorPanel } from "./ui/subagent-async-mirror.js";
 import { createThinkingBlockTracker } from "./ui/thinking-blocks.js";
 import { ToolCardRenderer } from "./ui/tool-card.js";
@@ -626,6 +627,12 @@ const configGateway = new ConfigGateway({
   runtime: settingsRuntime,
   getTarget: getSettingsRuntimeTarget,
   waitUntilReady: configReadiness.waitUntilReady,
+});
+// Background task rows borrow the same runtime adapter: `picot-subagent-activity`
+// is an extension command, so this poll costs no model turn and no history write.
+const subagentActivityPoller = new SubagentActivityPoller({
+  runtime: settingsRuntime,
+  getTarget: getSettingsRuntimeTarget,
 });
 // OAuth login flows share the config transport; their __picotOauth frames
 // must be consumed before the config gateway sees them (design §5 M3).
@@ -1071,8 +1078,11 @@ widgetMirrorRegistry.registerRenderer({
 widgetMirrorRegistry.registerRenderer({
   widgetKey: "subagent-async",
   toolNames: [],
-  createPanel: ({ container, widgetPlacement }) =>
-    new SubagentAsyncMirrorPanel({ container, widgetPlacement }),
+  createPanel: ({ container, widgetPlacement }) => {
+    const panel = new SubagentAsyncMirrorPanel({ container, widgetPlacement });
+    subagentActivityPoller.attach(panel);
+    return panel;
+  },
 });
 
 async function requestTodoClear() {
@@ -3105,6 +3115,7 @@ wsClient.addEventListener("runtimeEvent", (e) => {
   // the config gateway or chat rendering; config responses follow.
   if (oauthGateway.consumeFrame(frame)) return;
   if (consumeConfigResponseFrame(configGateway, frame)) return;
+  if (subagentActivityPoller.consumeFrame(frame)) return;
   // Fired for foreground AND background runtimes: a task that finishes while
   // its window is not focused is exactly the case an OS notification covers.
   // Runs after the consume gates so OAuth/config envelopes never pair here.

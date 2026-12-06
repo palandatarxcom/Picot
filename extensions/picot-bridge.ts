@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { startOrphanWatchdog } from "./orphan-watchdog";
 import { handlePicotConfig } from "./picot-config";
+import { handleSubagentActivity } from "./picot-subagent-activity";
 import projectTrust from "./project-trust";
 import { registerAutomaticSessionTitle } from "./session-title-auto";
 
@@ -102,6 +103,32 @@ export default function picotBridge(pi: ExtensionAPI) {
         respond(result as unknown as Record<string, unknown>);
       } catch (error) {
         respond({ ok: false, error: error instanceof Error ? error.message : String(error) });
+      }
+    },
+  });
+
+  // Background task panel data plane: child activity lines for the
+  // pi-subagents async rows. Same native-RPC prompt path as `picot-config`
+  // (extension commands run immediately — no model turn, no session history),
+  // so the WebView may poll it on a timer.
+  pi.registerCommand("picot-subagent-activity", {
+    description: "Picot background panel child activity over the pi-subagents RPC bridge",
+    handler: async (rawArguments: string, ctx) => {
+      let request: { id?: unknown; lines?: unknown };
+      try {
+        request = JSON.parse(rawArguments) as { id?: unknown; lines?: unknown };
+      } catch {
+        return;
+      }
+      const id = typeof request?.id === "string" ? request.id : "";
+      if (!id) return;
+      const respond = (payload: Record<string, unknown>) => {
+        ctx.ui.notify(JSON.stringify({ __picotSubagentActivity: id, ...payload }), "info");
+      };
+      try {
+        respond(await handleSubagentActivity(request, { events: pi.events }));
+      } catch (error) {
+        respond({ runs: [], error: error instanceof Error ? error.message : String(error) });
       }
     },
   });
