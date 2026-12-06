@@ -9,6 +9,9 @@ const STATUS_STATE = {
   // are their own lights, not another shade of "finished".
   failed: "failed",
   waiting: "waiting",
+  // `unknown`: the state could not be confirmed. It is a light of its own so a
+  // tab never reads as idle just because nothing could be proven (spec §2.2.4).
+  unknown: "unknown",
 };
 
 /**

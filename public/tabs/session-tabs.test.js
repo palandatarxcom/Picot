@@ -8,7 +8,6 @@ import {
   findTab,
   normalizeTabState,
   openTab,
-  tabStatuses,
 } from "./session-tabs.js";
 
 const state = (ids, active = ids[0] ?? null) => ({
@@ -152,93 +151,5 @@ describe("activationReached", () => {
     expect(activationReached({ sessionId: "s0" }, "s1")).toBe(false);
     expect(activationReached(null, "s1")).toBe(false);
     expect(activationReached({ sessionId: "s1" }, "")).toBe(false);
-  });
-});
-
-describe("tab status lights", () => {
-  const tabs = [
-    { sessionId: "a", sessionFile: "/s/a.jsonl" },
-    { sessionId: "b", sessionFile: "/s/b.jsonl" },
-    { sessionId: "c" },
-  ];
-
-  test("running wins; an idle live session stays its own state", () => {
-    const statuses = tabStatuses(tabs, {
-      runtimeBySessionId: { a: "idle", b: "working" },
-      isUnread: (file) => file === "/s/b.jsonl",
-    });
-    // `b` is running, so its unread marker never downgrades the light.
-    expect(statuses).toEqual({ a: "idle", b: "working" });
-  });
-
-  test("an unread background session keeps its unread state", () => {
-    const statuses = tabStatuses(tabs, {
-      runtimeBySessionId: { a: "idle" },
-      isUnread: (file) => file === "/s/b.jsonl",
-    });
-    expect(statuses).toEqual({ a: "idle", b: "unread" });
-  });
-
-  test("a restored session nobody started gets no light at all", () => {
-    expect(tabStatuses(tabs, { runtimeBySessionId: {} })).toEqual({});
-  });
-
-  test("a session without a file cannot claim an unread state", () => {
-    // `c` has no session file yet, so no unread fact can be attributed to it.
-    expect(tabStatuses(tabs, { runtimeBySessionId: {}, isUnread: () => true })).toEqual({
-      a: "unread",
-      b: "unread",
-    });
-  });
-
-  // Dr. Lin 2026-11-30 state scheme (revised): running is green, a
-  // finished-but-unseen run is blue, a final failure is red, a blocking request
-  // for the user is yellow. A waiting request outranks everything (the user
-  // must act), a failure outranks a run that is still going (its output is
-  // already wrong), and running outranks unread.
-  test("running, finished-unread and read-idle stay three distinct states", () => {
-    const statuses = tabStatuses(tabs, {
-      runtimeBySessionId: { b: "working", c: "idle" },
-      // `a` finished and was already read; `b` is running and also unseen.
-      isUnread: (file) => file === "/s/b.jsonl",
-    });
-    expect(statuses).toEqual({ b: "working", c: "idle" });
-  });
-
-  test("a run that settled and was read falls from unread to idle", () => {
-    const finished = tabStatuses(tabs, {
-      runtimeBySessionId: { a: "idle" },
-      isUnread: () => true,
-    });
-    const read = tabStatuses(tabs, {
-      runtimeBySessionId: { a: "idle" },
-      isUnread: () => false,
-    });
-    expect(finished.a).toBe("unread");
-    expect(read.a).toBe("idle");
-  });
-  test("a blocking request outranks running and unread", () => {
-    const statuses = tabStatuses(tabs, {
-      runtimeBySessionId: { a: "working", b: "working" },
-      isUnread: () => true,
-      attentionFor: (file) => (file === "/s/b.jsonl" ? "waiting" : null),
-    });
-    expect(statuses).toEqual({ a: "working", b: "waiting" });
-  });
-
-  test("a final failure outranks its own unread marker", () => {
-    const statuses = tabStatuses(tabs, {
-      runtimeBySessionId: { a: "idle" },
-      isUnread: () => true,
-      attentionFor: (file) => (file === "/s/b.jsonl" ? "failed" : null),
-    });
-    expect(statuses).toEqual({ a: "unread", b: "failed" });
-  });
-
-  test("a failure never invents a light for a tab without a session file", () => {
-    expect(tabStatuses(tabs, { runtimeBySessionId: {}, attentionFor: () => "failed" })).toEqual({
-      a: "failed",
-      b: "failed",
-    });
   });
 });

@@ -213,7 +213,9 @@ test("runtime_stopped mid-stream clears streaming UI, banners the chat, disables
 
   runtimeEvent(ws, { type: "agent_start" });
   await settle();
-  expect(document.getElementById("status-text").textContent).toBe(enMessages.status.working);
+  // The connection slot keeps the connection words (spec A37): streaming is a
+  // task fact, not a connection fact.
+  expect(document.getElementById("status-text").textContent).toBe(enMessages.status.connected);
 
   runtimeEvent(ws, { type: "runtime_stopped" });
   await settle();

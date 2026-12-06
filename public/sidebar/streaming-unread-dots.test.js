@@ -165,13 +165,20 @@ describe("session-row streaming/unread dots", () => {
       expect(at).toBeGreaterThan(-1);
       return css.slice(at, css.indexOf("}", at));
     };
-    // Starting, idle and unknown runtimes show no icon at all.
+    // A tab without a task state paints nothing at all.
     expect(rule(".chat-tab-status {")).toContain("background: transparent");
-    // The tab light must state the same thing as the classic row: running is
-    // green, finished-but-unread is blue.
+    // The tab light states the same task fact as the classic row: running is
+    // green, finished-but-unread is blue. Dr. Lin 2026-12-03: a waiting user
+    // request is ORANGE, not the old warning yellow.
     expect(rule('.chat-tab-status[data-state="working"]')).toContain("var(--success");
     expect(rule('.chat-tab-status[data-state="unread"]')).toContain("#3b82f6");
     expect(rule('.chat-tab-status[data-state="failed"]')).toContain("var(--error");
-    expect(rule('.chat-tab-status[data-state="waiting"]')).toContain("var(--warning");
+    expect(rule('.chat-tab-status[data-state="waiting"]')).toContain("#fb923c");
+    // Unknown is a light of its own, never "no light".
+    expect(rule('.chat-tab-status[data-state="unknown"]')).toContain("dashed");
+    // Project rows and the toolbar never draw a grey placeholder ring for an
+    // unconfirmed rollup (spec §2.2.4/A40): they simply show no task light.
+    expect(css).not.toContain('.project-task-dot[data-state="unknown"]');
+    expect(css).not.toContain('.header-task-dot[data-state="unknown"]');
   });
 });

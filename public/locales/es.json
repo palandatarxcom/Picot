@@ -1435,7 +1435,9 @@
       "interfaceModeClassic": "Clásica (lista de sesiones)",
       "interfaceModeTabs": "Pestañas (por proyecto)",
       "interfaceModeNextLaunch": "Se aplica en el próximo inicio de la aplicación.",
-      "interfaceModeSaveFailed": "No se pudo guardar la elección de interfaz: {reason}"
+      "interfaceModeSaveFailed": "No se pudo guardar la elección de interfaz: {reason}",
+      "interfaceModeUnknown": "Desconocido",
+      "interfaceModeReadFailed": "No se pudo leer la opción de interfaz guardada. Vuelve a abrir Ajustes para reintentar."
     },
     "fontLevel": {
       "small": "Pequeño",
@@ -1983,11 +1985,22 @@
     "closeAction": "Cerrar {name}",
     "status": {
       "working": "En ejecución",
-      "idle": "Inactiva (viva)",
-      "unread": "Finalizada en segundo plano",
+      "idle": "Inactiva — pestaña actual",
+      "unread": "Finalizada, sin leer",
       "failed": "Falló: abre para ver el error",
-      "waiting": "Esperando tu respuesta",
-      "none": "Detenida"
+      "waiting": "Esperando tu respuesta o aprobación",
+      "none": "Inactiva",
+      "unknown": "Estado de la tarea desconocido"
+    },
+    "taskStatus": {
+      "waiting": "Esperando respuesta",
+      "failed": "Fallo",
+      "working": "En ejecución",
+      "unread": "Finalizada",
+      "idle": "Inactiva",
+      "noProject": "Ningún proyecto seleccionado",
+      "incomplete": "estado de la tarea sin confirmar",
+      "projectLabel": "{name}: {status}"
     },
     "openTitle": "Abrir sesión",
     "openClose": "Cerrar",

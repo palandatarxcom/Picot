@@ -1435,7 +1435,9 @@
       "interfaceModeClassic": "Classic (session list)",
       "interfaceModeTabs": "Tabs (per project)",
       "interfaceModeNextLaunch": "Applies on the next app launch.",
-      "interfaceModeSaveFailed": "Could not save the interface choice: {reason}"
+      "interfaceModeSaveFailed": "Could not save the interface choice: {reason}",
+      "interfaceModeUnknown": "Unknown",
+      "interfaceModeReadFailed": "Could not read the saved interface choice. Reopen Settings to retry."
     },
     "fontLevel": {
       "small": "Small",
@@ -1983,11 +1985,22 @@
     "closeAction": "Close {name}",
     "status": {
       "working": "Running",
-      "idle": "Idle (live)",
-      "unread": "Finished in the background",
+      "idle": "Idle — current tab",
+      "unread": "Finished, unread",
       "failed": "Failed — open to see the error",
-      "waiting": "Waiting for your input",
-      "none": "Not running"
+      "waiting": "Waiting for your reply or approval",
+      "none": "Idle",
+      "unknown": "Task state unknown"
+    },
+    "taskStatus": {
+      "waiting": "Waiting for reply",
+      "failed": "Failed",
+      "working": "Running",
+      "unread": "Finished",
+      "idle": "Idle",
+      "noProject": "No project selected",
+      "incomplete": "task state unconfirmed",
+      "projectLabel": "{name}: {status}"
     },
     "openTitle": "Open session",
     "openClose": "Close",

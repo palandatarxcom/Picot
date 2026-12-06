@@ -52,6 +52,7 @@ import {
 } from "./preferences-client.js";
 import { renderPreviewThemeOptions } from "./preview-themes.js";
 import { QuickChatDialog } from "./quick-chat-dialog.js";
+import { setupChatInterfaceModeSelect } from "./settings/chat-interface-mode-select.js";
 import { setupConfigRuntime } from "./settings/config-runtime.js";
 import { setupDaemonSection } from "./settings/daemon-section.js";
 import { setupEnvironmentPage } from "./settings/environment-page.js";
@@ -478,6 +479,17 @@ async function openLandingHistory() {
     openSessionFiles: new Set(),
   });
 }
+/**
+ * The project row's menu "Open session" at the tabbed landing: the clicked row
+ * IS the explicit selection, then this page's own history dialog opens for it.
+ * It reads history only — no binding, no session, exactly like the tab bar's
+ * Open at landing.
+ */
+function openLandingRowHistory(workspace) {
+  if (!workspace?.workspaceId) return;
+  selectLandingProject(workspace);
+  void openLandingHistory();
+}
 
 async function startLandingSession() {
   if (!landingSelectedProject?.path) {
@@ -571,6 +583,11 @@ const sidebar = new SessionSidebar(
     // Tabbed landing: a project row is the project entry (bind-only when the
     // project has no recorded active tab).
     onTabProjectEnter: (workspace) => void enterLandingProject(workspace),
+    // The row menu carries the same two entries the tab bar offers. New is the
+    // path-addressed spawn this page's row "+" already uses; Open selects the
+    // row's project for the landing history dialog and creates nothing.
+    onOpenProjectSession: (workspace) => openLandingRowHistory(workspace),
+    onNewProjectSession: (workspace) => void handleWorkspaceNewChat(workspace),
   },
 );
 
@@ -735,9 +752,20 @@ function openLandingSettings(tabKey = "general") {
   buildLandingThemeGrid();
   buildLandingLanguageSelector();
   buildLandingAppearanceSelectors();
+  void chatInterfaceModeSelect.refresh();
   void loadLandingPiVersion();
   void piPathToggle.refresh();
 }
+// Launch-mode choice, same controller as the workspace shell: the select only
+// writes the preference, and this page keeps the mode it sampled at launch. The
+// read at setup time runs before the host handshake (no DB yet), so
+// openLandingSettings re-reads the saved value.
+const chatInterfaceModeSelect = setupChatInterfaceModeSelect({
+  select: document.getElementById("settings-chat-interface-mode"),
+  note: document.getElementById("settings-chat-interface-mode-note"),
+  client: preferencesClient,
+  t,
+});
 
 // Pi version rides a host control op (no runtime needed); the value is the
 // embedded binary's locked version.

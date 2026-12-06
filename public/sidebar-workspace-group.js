@@ -179,6 +179,7 @@ export function buildSidebarWorkspaceGroup({
   entryOnly = false,
   current = false,
   metaPath = "",
+  taskState = null,
   onToggle = null,
   onNewChat = null,
   onContextMenu = null,
@@ -237,6 +238,35 @@ export function buildSidebarWorkspaceGroup({
 
   const countEl = document.createElement("span");
   countEl.className = "project-count workspace-count";
+  // Tabbed interface: the row's own task rollup over every session of the
+  // project. Only a KNOWN state draws a light; an unconfirmed rollup keeps the
+  // last known colour and marks it in its label, and an unknown one draws
+  // nothing at all — never a grey placeholder ring (spec §2.2.2/§2.2.4).
+  const taskLight = taskState?.state ?? null;
+  if (taskLight) {
+    const state = taskLight;
+    const dot = document.createElement("span");
+    dot.className = "project-task-dot";
+    dot.dataset.state = state ?? "none";
+    dot.setAttribute("role", "img");
+    const words = t(`tabs.taskStatus.${state ?? "idle"}`);
+    const label = taskState.incomplete ? `${words} — ${t("tabs.taskStatus.incomplete")}` : words;
+    dot.title = label;
+    dot.setAttribute(
+      "aria-label",
+      t("tabs.taskStatus.projectLabel", {
+        name: folderName,
+        status: label,
+      }),
+    );
+    header.appendChild(dot);
+  } else if (taskState?.incomplete) {
+    // No known state, so no light: the row itself says the rollup is
+    // unconfirmed in its existing tooltip, with no new visible text
+    // (spec §2.2.4).
+    const note = t("tabs.taskStatus.incomplete");
+    header.title = header.title ? `${header.title}\n${note}` : note;
+  }
   const countKnown = typeof sessionCount === "number";
   countEl.textContent = countKnown ? String(sessionCount) : "—";
   if (!countKnown) countEl.setAttribute("aria-label", t("sidebar.sessionCountPending"));

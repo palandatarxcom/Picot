@@ -339,7 +339,11 @@ impl HostDataPlane {
                 None => outcome.complete = false,
             }
         }
-        if outcome.complete {
+        // Verified directories are recorded even when the scan did not finish:
+        // ownership was proven per file and the read path re-verifies every
+        // header. An empty result still writes NOTHING unless the scan
+        // completed, so an unfinished scan can never latch "no history".
+        if !outcome.dir_names.is_empty() || outcome.complete {
             self.record_discovered_session_dirs(workspace_id, &outcome.dir_names)?;
         }
         Ok(outcome)
@@ -501,7 +505,7 @@ impl HostDataPlane {
                         }
                     }
                     // Gone between readdir and read: a race, not hidden history.
-                    HeaderProbe::Vanished => {}
+                    HeaderProbe::Vanished | HeaderProbe::Invalid => {}
                     HeaderProbe::Unreadable => incomplete = true,
                 }
             }
@@ -517,6 +521,14 @@ impl HostDataPlane {
                 incomplete,
             });
         }
+        jsonl_files.retain(|path| match probe_session_header(path) {
+            HeaderProbe::Found { .. } => true,
+            HeaderProbe::Vanished | HeaderProbe::Invalid => false,
+            HeaderProbe::Unreadable => {
+                incomplete = true;
+                false
+            }
+        });
         if jsonl_files.is_empty() {
             return Ok(WorkspaceSessionBucket {
                 dir_name: dir_names.first().cloned(),
@@ -575,6 +587,13 @@ impl HostDataPlane {
                     continue;
                 }
                 if !classification.is_sidebar_visible {
+                    // Another project's session parses and is simply not ours —
+                    // a complete answer. A file whose header did not parse
+                    // proves nothing: it may be this project's history, so the
+                    // answer is incomplete rather than a confident count.
+                    if classification.header.is_none() {
+                        incomplete = true;
+                    }
                     continue;
                 }
                 let Some(header) = classification.header else {
@@ -619,13 +638,15 @@ impl HostDataPlane {
             return Some(SidebarFileClassification {
                 is_sidebar_visible,
                 resolved: false,
-                header: is_sidebar_visible.then_some(header).flatten(),
+                // Kept raw: the read path must tell "another project's
+                // session" (parsed, not ours) from "unparseable" (unproven).
+                header,
             });
         }
         Some(SidebarFileClassification {
             is_sidebar_visible,
             resolved: true,
-            header: is_sidebar_visible.then_some(header).flatten(),
+            header,
         })
     }
 
@@ -776,6 +797,39 @@ impl HostDataPlane {
     /// looking at — and reports the cut so the caller can prefer the
     /// runtime snapshot instead of painting a partial history as if it were
     /// the whole session.
+    pub fn read_saved_session_title(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        session_path: &str,
+    ) -> Result<Option<String>, HostDataError> {
+        let path = self
+            .session_file_path_by_path(workspace_id, session_id, session_path)
+            .ok_or_else(|| HostDataError::Io("Session is unavailable".to_string()))?;
+        let workspace = self.workspace_root(workspace_id)?;
+        let classification = self
+            .classify_sidebar_file(&path, &workspace)
+            .ok_or_else(|| HostDataError::Io("Session could not be read".to_string()))?;
+        if !classification.resolved || !classification.is_sidebar_visible {
+            return Err(HostDataError::Io("Session could not be read".to_string()));
+        }
+        let header = classification
+            .header
+            .ok_or_else(|| HostDataError::Io("Session could not be read".to_string()))?;
+        let name = header
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        let first = header
+            .first_message
+            .as_deref()
+            .and_then(|message| message.lines().next())
+            .map(str::trim)
+            .filter(|line| !line.is_empty());
+        Ok(name.or(first).map(str::to_string))
+    }
+
     pub fn read_session_messages_bounded(
         &self,
         workspace_id: &str,
@@ -1889,11 +1943,20 @@ impl SessionDirDiscovery {
 /// directory/entry, cap hit). A first-N sample is never used: it would silently
 /// miss a project's own file that sorts behind another project's files in a
 /// colliding directory (Dr. Lin 2026-12-02).
+/// Proof beats an unfinished read: once a header names this workspace the
+/// directory IS this project's, so a later unreadable file keeps the claim
+/// (the read path re-verifies every header) and only makes the scan
+/// incomplete. Without that, one bad file in a project directory hid history
+/// Picot had already proven it owned (Dr. Lin field re-test 2026-12-04).
 fn directory_holds_workspace_sessions(
     directory: &Path,
     workspace: &Path,
     outcome: &mut SessionDirDiscovery,
 ) -> Option<bool> {
+    let mut ours = false;
+    // One unreadable file anywhere in here means "not ours" cannot be claimed,
+    // no matter where it sorts relative to a header that names this workspace.
+    let mut unproven = false;
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
         // The directory itself vanished between readdir and use: it holds
@@ -1901,14 +1964,17 @@ fn directory_holds_workspace_sessions(
         Err(error) if entry_error_is_race(&error) => return Some(false),
         Err(_) => return None,
     };
-    let mut ours = false;
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) if entry_error_is_race(&error) => continue,
             // Never swallow a readdir error: it means this directory's answer
             // is unproven, so the scan is incomplete.
-            Err(_) => return None,
+            Err(_) => {
+                outcome.complete = false;
+                unproven = true;
+                continue;
+            }
         };
         let path = entry.path();
         if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
@@ -1916,7 +1982,8 @@ fn directory_holds_workspace_sessions(
         }
         if outcome.scanned_files >= DISCOVERY_FILE_CAP {
             outcome.complete = false;
-            return None;
+            unproven = true;
+            break;
         }
         // A `.jsonl` that is a symlink out of the directory is not Pi history
         // we may read: skip it (the header check would reject it anyway).
@@ -1927,7 +1994,11 @@ fn directory_holds_workspace_sessions(
                 }
             }
             Err(error) if entry_error_is_race(&error) => continue,
-            Err(_) => return None,
+            Err(_) => {
+                outcome.complete = false;
+                unproven = true;
+                continue;
+            }
         }
         outcome.scanned_files += 1;
         match probe_session_header(&path) {
@@ -1938,11 +2009,22 @@ fn directory_holds_workspace_sessions(
                     ours = true;
                 }
             }
-            HeaderProbe::Vanished => {}
-            HeaderProbe::Unreadable => return None,
+            HeaderProbe::Vanished | HeaderProbe::Invalid => {}
+            HeaderProbe::Unreadable => {
+                outcome.complete = false;
+                unproven = true;
+            }
         }
     }
-    Some(ours)
+    // Proven ownership wins over an unfinished read; "not ours" needs EVERY
+    // file read; anything else proves nothing.
+    if ours {
+        Some(true)
+    } else if unproven {
+        None
+    } else {
+        Some(false)
+    }
 }
 
 /// First JSONL line only — deliberately not `parse_session_header`, which
@@ -1951,6 +2033,7 @@ fn directory_holds_workspace_sessions(
 /// `Unreadable` is the difference between a race and a failed scan.
 #[derive(Debug)]
 enum HeaderProbe {
+    Invalid,
     Found {
         id: String,
         cwd: PathBuf,
@@ -1980,19 +2063,19 @@ fn probe_session_header(path: &Path) -> HeaderProbe {
         return HeaderProbe::Unreadable;
     }
     let Ok(entry) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
-        return HeaderProbe::Unreadable;
+        return HeaderProbe::Invalid;
     };
     if entry.get("type").and_then(serde_json::Value::as_str) != Some("session") {
-        return HeaderProbe::Unreadable;
+        return HeaderProbe::Invalid;
     }
     let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) else {
-        return HeaderProbe::Unreadable;
+        return HeaderProbe::Invalid;
     };
     let Some(cwd) = entry.get("cwd").and_then(serde_json::Value::as_str) else {
-        return HeaderProbe::Unreadable;
+        return HeaderProbe::Invalid;
     };
     if id.is_empty() {
-        return HeaderProbe::Unreadable;
+        return HeaderProbe::Invalid;
     }
     HeaderProbe::Found {
         id: id.to_string(),
@@ -4385,6 +4468,34 @@ mod tests {
     /// reads (it is non-recursive): a successful read therefore proves the
     /// validated hint — not the scan — resolved the file.
     #[test]
+    fn saved_session_title_reads_only_the_verified_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let sessions = temp.path().join("sessions");
+        fs::create_dir_all(&workspace).unwrap();
+        let (data, workspace_id) = test_data(&workspace);
+        let root = workspace.canonicalize().unwrap();
+        let bucket = sessions.join("--test-bucket--");
+        fs::create_dir_all(&bucket).unwrap();
+        let file = bucket.join("saved.jsonl");
+        fs::write(&file, format!(
+            "{{\"type\":\"session\",\"id\":\"saved\",\"cwd\":{}}}\n{{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"hello\"}}}}\n{{\"type\":\"session_info\",\"name\":\"Saved title\"}}\n",
+            serde_json::to_string(&root.to_string_lossy()).unwrap()
+        )).unwrap();
+        let data = data.with_session_root(sessions);
+        assert_eq!(data.session_dirs_for_workspace(&workspace_id).len(), 1);
+        assert!(super::parse_session_header(&file).is_some());
+        assert_eq!(
+            data.read_saved_session_title(&workspace_id, "saved", &file.to_string_lossy())
+                .unwrap(),
+            Some("Saved title".to_string())
+        );
+        assert!(data
+            .read_saved_session_title(&workspace_id, "other", &file.to_string_lossy())
+            .is_err());
+    }
+
+    #[test]
     fn read_session_messages_prefers_verified_path_hint_over_bucket_rescan() {
         let temp = tempfile::tempdir().unwrap();
         let workspace = temp.path().join("workspace");
@@ -4843,10 +4954,9 @@ mod tests {
         assert_eq!(hidden, Some(0));
     }
 
-    /// An unreadable session file proves nothing: the scan reports incomplete
-    /// and records NOTHING (the UI must warn instead of showing "no history").
+    /// Invalid session files are skipped and do not prevent an empty result.
     #[test]
-    fn an_unreadable_file_makes_discovery_incomplete_and_records_nothing() {
+    fn an_invalid_file_is_skipped_and_empty_history_is_reported() {
         let temp = tempfile::tempdir().unwrap();
         let fixture = detection_fixture(temp.path());
         let bucket = fixture
@@ -4859,17 +4969,139 @@ mod tests {
             .data
             .discover_workspace_session_dirs(&fixture.workspace_id)
             .unwrap();
-        assert!(!discovery.complete, "a header-less file proves nothing");
+        assert!(discovery.complete, "invalid session files are skipped");
         assert_eq!(
             fixture
                 .data
                 .session_dir_names_for_workspace(&fixture.workspace_id),
-            Vec::<String>::new(),
-            "an incomplete scan must not claim any history state"
+            vec![super::encode_session_dir_name(&fixture.workspace)],
+            "an empty result records the workspace's default bucket"
         );
         let (dir_name, _, count, _) = bucket_parts(&fixture.data, &fixture.workspace_id, false);
-        assert_eq!(dir_name, None);
-        assert_eq!(count, None);
+        assert_eq!(
+            dir_name,
+            Some(super::encode_session_dir_name(&fixture.workspace))
+        );
+        assert_eq!(count, Some(0));
+    }
+
+    /// Invalid headers do not hide verified history or mark the scan incomplete.
+    #[test]
+    fn a_broken_header_beside_a_verified_session_keeps_that_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = detection_fixture(temp.path());
+        let bucket_name = super::encode_session_dir_name(&fixture.workspace);
+        let bucket = fixture.sessions.join(&bucket_name);
+        fs::create_dir_all(&bucket).unwrap();
+        write_history_session(&bucket, "sess-1", &fixture.workspace);
+        fs::write(bucket.join("broken.jsonl"), "not json\n").unwrap();
+
+        let discovery = fixture
+            .data
+            .discover_workspace_session_dirs(&fixture.workspace_id)
+            .unwrap();
+        assert!(
+            discovery.complete,
+            "invalid session files do not make the scan incomplete"
+        );
+        assert_eq!(
+            discovery.dir_names,
+            vec![bucket_name.clone()],
+            "file-by-file proof of ownership survives a bad neighbour"
+        );
+        assert_eq!(
+            fixture
+                .data
+                .session_dir_names_for_workspace(&fixture.workspace_id),
+            vec![bucket_name.clone()],
+            "the verified directory must be registered, not dropped"
+        );
+
+        // Open shows the known history and skips the invalid session file.
+        let bucket_read = fixture
+            .data
+            .read_workspace_session_bucket(&fixture.workspace_id, false)
+            .unwrap();
+        assert_eq!(bucket_read.sessions.len(), 1);
+        assert_eq!(bucket_read.sessions[0]["id"], "sess-1");
+        assert!(
+            !bucket_read.incomplete,
+            "the invalid neighbour must not mark the result incomplete"
+        );
+
+        // Opening the proven session works without a probe runtime.
+        assert!(fixture
+            .data
+            .session_file_path(&fixture.workspace_id, "sess-1")
+            .is_some());
+    }
+
+    /// A foreign directory is not claimed even when it contains invalid files.
+    #[test]
+    fn a_broken_header_never_turns_a_foreign_directory_into_ours() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = detection_fixture(temp.path());
+        let other = temp.path().join("other");
+        fs::create_dir_all(&other).unwrap();
+        let other = other.canonicalize().unwrap();
+        let bucket = fixture
+            .sessions
+            .join(super::encode_session_dir_name(&fixture.workspace));
+        fs::create_dir_all(&bucket).unwrap();
+        write_history_session(&bucket, "foreign", &other);
+        fs::write(bucket.join("broken.jsonl"), "not json\n").unwrap();
+
+        let discovery = fixture
+            .data
+            .discover_workspace_session_dirs(&fixture.workspace_id)
+            .unwrap();
+        assert!(discovery.complete, "invalid files are skipped");
+        assert!(discovery.dir_names.is_empty(), "foreign dir is not ours");
+        assert_eq!(
+            fixture
+                .data
+                .session_dir_names_for_workspace(&fixture.workspace_id),
+            vec![super::encode_session_dir_name(&fixture.workspace)],
+            "empty history records only the default bucket"
+        );
+        let (dir_name, _, count, _) = bucket_parts(&fixture.data, &fixture.workspace_id, false);
+        assert_eq!(
+            dir_name,
+            Some(super::encode_session_dir_name(&fixture.workspace))
+        );
+        assert_eq!(count, Some(0));
+        assert_eq!(
+            fixture
+                .data
+                .session_file_path(&fixture.workspace_id, "foreign"),
+            None
+        );
+    }
+
+    /// Invalid headers in other directories do not affect verified history.
+    #[test]
+    fn an_unproven_sibling_directory_keeps_the_scan_incomplete() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = detection_fixture(temp.path());
+        let bucket_name = super::encode_session_dir_name(&fixture.workspace);
+        let bucket = fixture.sessions.join(&bucket_name);
+        fs::create_dir_all(&bucket).unwrap();
+        write_history_session(&bucket, "sess-1", &fixture.workspace);
+        let unproven = fixture.sessions.join("--unproven--");
+        fs::create_dir_all(&unproven).unwrap();
+        fs::write(unproven.join("broken.jsonl"), "not json\n").unwrap();
+
+        let discovery = fixture
+            .data
+            .discover_workspace_session_dirs(&fixture.workspace_id)
+            .unwrap();
+        assert!(discovery.complete, "invalid sibling files are skipped");
+        assert_eq!(discovery.dir_names, vec![bucket_name]);
+        assert_eq!(
+            bucket_parts(&fixture.data, &fixture.workspace_id, false).2,
+            Some(1),
+            "the registered set is counted exactly"
+        );
     }
 
     /// A brand-new install has NO session root at all. That is "no history",

@@ -664,25 +664,24 @@ describe("history discovery and partial reads", () => {
     const { dialog, order, root } = setupWithDiscovery();
     await dialog.open({ workspaceId: "ws-a" });
     expect(order).toEqual(["discover", "list"]);
-    expect(root.querySelector("[data-warning='incomplete']").hidden).toBe(true);
+    expect(root.querySelector("[data-warning='incomplete']")).toBeNull();
   });
 
-  test("an incomplete scan warns even when rows did load", async () => {
+  test("an incomplete scan does not display the removed warning above rows", async () => {
     const { dialog, root } = setupWithDiscovery({
       sessions: [session(1, { name: "kept" })],
       discovery: { complete: false },
     });
     await dialog.open({ workspaceId: "ws-a" });
     expect(rows()).toHaveLength(1);
-    const warning = root.querySelector("[data-warning='incomplete']");
-    expect(warning.hidden).toBe(false);
-    expect(warning.textContent).toBe("tabs.openIncomplete");
+    expect(root.querySelector("[data-warning='incomplete']")).toBeNull();
   });
 
-  test("a partial read reported by the host also warns", async () => {
+  test("a partial empty read retains its incomplete state", async () => {
     const { dialog, root } = setupWithDiscovery({ historyIncomplete: true });
     await dialog.open({ workspaceId: "ws-a" });
-    expect(root.querySelector("[data-warning='incomplete']").hidden).toBe(false);
+    expect(root.querySelector(".tabs-open-empty").dataset.reason).toBe("incomplete");
+    expect(root.querySelector(".tabs-open-empty").textContent).toBe("");
   });
 
   test("the remote shell never scans and never claims an empty history", async () => {
@@ -694,6 +693,6 @@ describe("history discovery and partial reads", () => {
     expect(discoverHistory).toBeNull();
     const empty = root.querySelector(".tabs-open-empty");
     expect(empty.dataset.reason).toBe("incomplete");
-    expect(root.querySelector("[data-warning='incomplete']").hidden).toBe(false);
+    expect(root.querySelector("[data-warning='incomplete']")).toBeNull();
   });
 });

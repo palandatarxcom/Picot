@@ -3,7 +3,7 @@
 
 const TOOL_NAME = "ask_user_question";
 
-const BLOCKING_UI_METHODS = new Set(["select", "input", "confirm", "editor"]);
+export const BLOCKING_UI_METHODS = new Set(["select", "input", "confirm", "editor"]);
 
 function keyFor(sessionFile, runtimeId) {
   return sessionFile || runtimeId || "unknown";

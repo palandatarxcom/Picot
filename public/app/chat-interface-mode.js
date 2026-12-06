@@ -53,13 +53,17 @@ function writeLocal(storage, key, value) {
 }
 
 /**
- * @returns {Promise<unknown>} the stored value, or null when nothing is stored.
+ * The stored preference together with the read outcome: Settings must tell
+ * "nothing stored" (a real tabs default) from "the database refused to answer"
+ * (unknown — never render the default as the saved value).
  *
- * A native DB read failure returns null WITHOUT falling back to shell storage:
- * a stale local copy must never turn into an automatic "tabs" restore decision
- * on a host whose database refused to answer.
+ * A native DB read failure never falls back to shell storage: a stale local
+ * copy must never turn into an automatic "tabs" restore decision on a host
+ * whose database refused to answer.
+ *
+ * @returns {Promise<{status: "ok"|"missing"|"error", value: unknown, reason?: string}>}
  */
-export async function readChatInterfacePreference({
+export async function readChatInterfacePreferenceState({
   client = null,
   storage = globalThis.localStorage,
   canPersist = defaultCanPersist,
@@ -67,13 +71,24 @@ export async function readChatInterfacePreference({
   if (canPersist(client)) {
     try {
       const stored = await client.get(CHAT_INTERFACE_PREF_KEY);
-      return stored === undefined ? null : stored;
+      return stored == null ? { status: "missing", value: null } : { status: "ok", value: stored };
     } catch (error) {
       console.error("[tabs] chat interface preference read failed:", error);
-      return null;
+      return { status: "error", value: null, reason: String(error?.message || error) };
     }
   }
-  return readLocal(storage, CHAT_INTERFACE_PREF_KEY);
+  const local = readLocal(storage, CHAT_INTERFACE_PREF_KEY);
+  return local == null ? { status: "missing", value: null } : { status: "ok", value: local };
+}
+
+/**
+ * @returns {Promise<unknown>} the stored value, or null when nothing is stored
+ * or the read failed. The launch mode keeps its "unreadable starts tabbed"
+ * default; only Settings needs the distinction above.
+ */
+export async function readChatInterfacePreference(options = {}) {
+  const state = await readChatInterfacePreferenceState(options);
+  return state.status === "ok" ? state.value : null;
 }
 
 /** @returns {Promise<{ok: boolean, reason?: string}>} */

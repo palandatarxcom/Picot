@@ -104,30 +104,3 @@ export function activationReached(target, sessionId) {
   if (!target || typeof sessionId !== "string" || !sessionId) return false;
   return target.sessionId === sessionId;
 }
-
-/**
- * Status light per tab, from the SAME facts the sidebar uses: a running
- * session is streaming, an unread background session stays unread. Neither
- * depends on which tab is selected, and a restored-but-unstarted tab (no
- * runtime, no file) has no light at all.
- *
- * Dr. Lin 2026-11-30 scheme: a blocking request for the user (yellow) outranks
- * everything, a final failure (red) outranks its own unread marker, and a run
- * in progress (blue) outranks a finished-but-unseen turn (green).
- */
-export function tabStatuses(
-  tabs,
-  { runtimeBySessionId = {}, isUnread = () => false, attentionFor = () => null } = {},
-) {
-  const statuses = {};
-  for (const tab of tabs ?? []) {
-    const runtime = runtimeBySessionId[tab.sessionId];
-    const attention = tab.sessionFile ? attentionFor(tab.sessionFile) : null;
-    if (attention === "waiting") statuses[tab.sessionId] = "waiting";
-    else if (attention === "failed") statuses[tab.sessionId] = "failed";
-    else if (runtime === "working") statuses[tab.sessionId] = "working";
-    else if (tab.sessionFile && isUnread(tab.sessionFile)) statuses[tab.sessionId] = "unread";
-    else if (runtime === "idle") statuses[tab.sessionId] = "idle";
-  }
-  return statuses;
-}

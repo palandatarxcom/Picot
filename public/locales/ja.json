@@ -1435,7 +1435,9 @@
       "interfaceModeClassic": "クラシック（セッション一覧）",
       "interfaceModeTabs": "タブ（プロジェクト別）",
       "interfaceModeNextLaunch": "次回の起動時に反映されます。",
-      "interfaceModeSaveFailed": "画面の選択を保存できませんでした: {reason}"
+      "interfaceModeSaveFailed": "画面の選択を保存できませんでした: {reason}",
+      "interfaceModeUnknown": "不明",
+      "interfaceModeReadFailed": "保存済みの画面の選択を読み取れませんでした。設定を開き直すと再試行します。"
     },
     "fontLevel": {
       "small": "小",
@@ -1983,11 +1985,22 @@
     "closeAction": "{name} を閉じる",
     "status": {
       "working": "実行中",
-      "idle": "待機中（起動）",
-      "unread": "バックグラウンドで完了",
+      "idle": "待機中（現在のタブ）",
+      "unread": "完了・未読",
       "failed": "失敗（開いて確認してください）",
-      "waiting": "あなたの操作待ち",
-      "none": "未起動"
+      "waiting": "回答または承認待ち",
+      "none": "待機中",
+      "unknown": "タスク状態は不明"
+    },
+    "taskStatus": {
+      "waiting": "回答待ち",
+      "failed": "失敗",
+      "working": "実行中",
+      "unread": "完了",
+      "idle": "待機中",
+      "noProject": "プロジェクト未選択",
+      "incomplete": "タスク状態は未確認",
+      "projectLabel": "{name}：{status}"
     },
     "openTitle": "セッションを開く",
     "openClose": "閉じる",

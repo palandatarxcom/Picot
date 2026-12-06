@@ -443,13 +443,28 @@
               data-i18n-aria-label="nav.showMobileQR"
             ></button>
             <div class="status">
-              <span class="status-indicator" id="status-indicator"></span>
               <span
                 class="status-text"
                 id="status-text"
                 data-i18n="status.connecting"
                 >Connecting...</span
               >
+            </div>
+            <!-- Task rollup of the current project (tabbed interface only).
+                 Separate from the connection status above: a dropped
+                 connection never hides a known task state, it labels it. -->
+            <div class="header-task-summary hidden" id="header-task-summary">
+              <span
+                class="header-task-dot"
+                id="header-task-dot"
+                data-state="none"
+                aria-hidden="true"
+              ></span>
+              <span
+                class="header-task-text"
+                id="header-task-text"
+                aria-live="polite"
+              ></span>
             </div>
           </div>
           <div class="header-right">
@@ -1795,6 +1810,7 @@
                   <select
                     id="settings-chat-interface-mode"
                     aria-label="Chat interface"
+                    aria-describedby="settings-chat-interface-mode-note"
                     data-i18n-aria-label="settings.chat.interfaceMode"
                   >
                     <option value="classic" data-i18n="settings.chat.interfaceModeClassic">
@@ -1807,6 +1823,8 @@
                   <span
                     class="settings-label-sub"
                     id="settings-chat-interface-mode-note"
+                    role="status"
+                    aria-live="polite"
                     ></span
                   >
                 </span>

@@ -100,6 +100,83 @@ describe("setupChatInterfaceModeSelect", () => {
     expect(note.textContent).toBe("");
   });
 
+  test("an unreadable preference is shown as unknown, never as the tabs default", async () => {
+    document.body.innerHTML = `<select id="mode"><option value="classic">c</option><option value="tabs">t</option></select><span id="note"></span>`;
+    const select = document.getElementById("mode");
+    const note = document.getElementById("note");
+    const client = {
+      available: () => true,
+      get: vi.fn(async () => {
+        throw new Error("db busy");
+      }),
+      set: vi.fn(),
+    };
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    setupChatInterfaceModeSelect({ select, note, client, t });
+    await flush();
+    // No saved value is known, so no value is displayed: "tabs" would claim the
+    // database answered with it.
+    expect(select.value).not.toBe("tabs");
+    expect(select.value).not.toBe("classic");
+    expect(select.selectedOptions[0]?.textContent).toBe("settings.chat.interfaceModeUnknown");
+    // Writing a value would overwrite a preference nobody could read.
+    expect(select.disabled).toBe(true);
+    expect(note.textContent).toBe("settings.chat.interfaceModeReadFailed");
+  });
+
+  test("a change on the unreadable control writes nothing", async () => {
+    document.body.innerHTML = `<select id="mode"><option value="classic">c</option><option value="tabs">t</option></select><span id="note"></span>`;
+    const select = document.getElementById("mode");
+    const client = {
+      available: () => true,
+      get: vi.fn(async () => {
+        throw new Error("db busy");
+      }),
+      set: vi.fn(),
+    };
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    setupChatInterfaceModeSelect({ select, note: document.getElementById("note"), client, t });
+    await flush();
+    select.value = "tabs";
+    select.dispatchEvent(new Event("change"));
+    await flush();
+    expect(client.set).not.toHaveBeenCalled();
+  });
+
+  test("a successful re-read clears the error and re-enables the control", async () => {
+    document.body.innerHTML = `<select id="mode"><option value="classic">c</option><option value="tabs">t</option></select><span id="note"></span>`;
+    const select = document.getElementById("mode");
+    const note = document.getElementById("note");
+    const client = {
+      available: () => true,
+      get: vi.fn().mockRejectedValueOnce(new Error("db busy")).mockResolvedValueOnce("classic"),
+      set: vi.fn(),
+    };
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const controller = setupChatInterfaceModeSelect({ select, note, client, t });
+    await flush();
+    expect(select.disabled).toBe(true);
+
+    await controller.refresh();
+    // Next open retries: the saved value replaces the unknown state.
+    expect(select.value).toBe("classic");
+    expect(select.disabled).toBe(false);
+    expect(note.textContent).toBe("");
+    expect(select.querySelector("[data-chat-interface-unknown]")).toBeNull();
+  });
+
+  test("no stored preference is a real tabs default, not an error", async () => {
+    document.body.innerHTML = `<select id="mode"><option value="classic">c</option><option value="tabs">t</option></select><span id="note"></span>`;
+    const select = document.getElementById("mode");
+    const note = document.getElementById("note");
+    const client = { available: () => true, get: vi.fn(async () => null), set: vi.fn() };
+    setupChatInterfaceModeSelect({ select, note, client, t });
+    await flush();
+    expect(select.value).toBe("tabs");
+    expect(select.disabled).toBe(false);
+    expect(note.textContent).toBe("");
+  });
+
   test("a shell without preference controls keeps the stored default", async () => {
     document.body.innerHTML = `<select id="mode"><option value="classic">c</option><option value="tabs">t</option></select><span id="note"></span>`;
     const select = document.getElementById("mode");

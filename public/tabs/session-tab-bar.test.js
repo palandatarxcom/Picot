@@ -144,7 +144,21 @@ describe("session tab bar", () => {
     expect(document.querySelector(".chat-tab-status").dataset.state).toBe("none");
   });
 
-  test("only the active idle tab carries the still ring, never an inactive one", () => {
+  test("an unconfirmed state renders as its own light, never as no light", () => {
+    const { bar } = mount();
+    bar.render({
+      tabs: [{ sessionId: "s1", title: "A" }],
+      activeSessionId: "s1",
+      statusBySessionId: { s1: "unknown" },
+    });
+    // "No light" would read as idle to the user and to a screen reader.
+    const dot = document.querySelector('.chat-tab-item[data-session-id="s1"] .chat-tab-status');
+    expect(dot.dataset.state).toBe("unknown");
+    expect(dot.getAttribute("aria-label")).toBe("tabs.status.unknown");
+    expect(dot.title).toBe("tabs.status.unknown");
+  });
+
+  test("the current idle tab carries one grey light, an inactive idle tab none", () => {
     const { bar } = mount();
     bar.render({
       tabs: [
@@ -166,8 +180,11 @@ describe("session tab bar", () => {
       css.match(
         /\.chat-tab-item\.active\s+\.chat-tab-status\[data-state="idle"\]\s*\{[^}]*\}/,
       )?.[0] ?? "";
-    // Same graphic as the running agent turn's spinner, held still.
-    expect(rule).toContain("border-top-color: var(--accent)");
+    // Dr. Lin 2026-12-03: the still ring is gone. The current tab is a solid
+    // grey light with no motion; every other idle tab stays unlit, and a light
+    // can never be confused with a task state.
+    expect(rule).toContain("background:");
+    expect(rule).not.toContain("border-top-color");
     expect(rule).not.toContain("animation");
   });
 

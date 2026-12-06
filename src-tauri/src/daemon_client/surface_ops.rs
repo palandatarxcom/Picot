@@ -16,24 +16,75 @@
 //! decoder is unit-testable with a recording surface (no app process, no
 //! `AppHandle`).
 
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use picot_host::daemon::app_surface::{AppSurface, PaneOp};
 use picot_host::daemon::surface_forward::wire;
 use picot_host::host_control::ProgressSink;
 use picot_host::runtime_coordinator::RuntimeTarget;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::admin_client::SurfaceExecutor;
+
+/// How often a native dialog that waits for a human renews the daemon's
+/// forwarding deadline.
+///
+/// That deadline is an **idle** 5s (`picot_host::daemon::admin::
+/// SURFACE_FORWARD_TIMEOUT`): it exists so a forwarding call cannot hang, and
+/// silence means the app is gone. A modal picker emits no frames of its own, so
+/// an unhurried user used to look exactly like a dead app — the op failed with
+/// `app_surface_unavailable` and the confirmed folder was thrown away (Dr. Lin
+/// 2026-12-04 field report: the FIRST "add project" fails, a quick retry
+/// succeeds). Renewing beats raising the deadline: every other op keeps its 5s
+/// silence rule, and at this interval one missed renewal still lands inside the
+/// deadline (pinned by `one_missed_keepalive_still_lands_inside_the_daemon_deadline`).
+pub const SURFACE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Decodes forwarded ops and runs them on the app surface.
 pub struct ForwardedSurfaceOps {
     surface: Arc<dyn AppSurface>,
+    /// [`SURFACE_KEEPALIVE_INTERVAL`]; injectable so tests need not wait 2s.
+    keepalive_interval: Duration,
 }
 
 impl ForwardedSurfaceOps {
     pub fn new(surface: Arc<dyn AppSurface>) -> Self {
-        Self { surface }
+        Self {
+            surface,
+            keepalive_interval: SURFACE_KEEPALIVE_INTERVAL,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_keepalive_interval(mut self, interval: Duration) -> Self {
+        self.keepalive_interval = interval;
+        self
+    }
+}
+
+/// Runs one forwarded op while telling the daemon it is still alive.
+///
+/// The ticker lives only as long as `op`: the picker answering, the user
+/// cancelling (`Ok(None)`), a surface error, or the window closing all drop it,
+/// so no progress frame outlives the request it belongs to.
+async fn keepalive<T>(
+    interval: Duration,
+    progress: ProgressSink,
+    op: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // `interval`'s first tick is immediate; the request itself is the opening
+    // word, so the first renewal waits one interval.
+    ticker.tick().await;
+    let mut op = Box::pin(op);
+    loop {
+        tokio::select! {
+            answer = &mut op => return answer,
+            _ = ticker.tick() => progress(json!({"waiting": true})),
+        }
     }
 }
 
@@ -128,24 +179,43 @@ impl SurfaceExecutor for ForwardedSurfaceOps {
                     .map_err(|error| format!("the forwarded pane op is malformed: {error}"))?;
                 self.surface.pane(pane_op).await
             }
-            wire::OP_PICK_FOLDER => Ok(match self.surface.pick_folder().await? {
-                Some(path) => Value::from(path),
-                None => Value::Null,
-            }),
+            // A native dialog answers when the HUMAN is done, which can take
+            // minutes: these three renew the daemon's idle deadline while they
+            // wait (see SURFACE_KEEPALIVE_INTERVAL). Every other op keeps its
+            // plain 5s silence rule.
+            wire::OP_PICK_FOLDER => {
+                let picked = keepalive(
+                    self.keepalive_interval,
+                    progress,
+                    self.surface.pick_folder(),
+                )
+                .await?;
+                Ok(match picked {
+                    Some(path) => Value::from(path),
+                    None => Value::Null,
+                })
+            }
             wire::OP_PICK_IMAGE_FILES => {
-                self.surface
-                    .pick_image_files(arg_opt_str(&args, wire::ARG_INITIAL_DIR))
-                    .await
+                keepalive(
+                    self.keepalive_interval,
+                    progress,
+                    self.surface
+                        .pick_image_files(arg_opt_str(&args, wire::ARG_INITIAL_DIR)),
+                )
+                .await
             }
             wire::OP_SAVE_SESSION_EXPORT => {
-                self.surface
-                    .save_session_export(
+                keepalive(
+                    self.keepalive_interval,
+                    progress,
+                    self.surface.save_session_export(
                         &arg_str(&args, wire::ARG_HOST_ORIGIN)?,
                         &arg_str(&args, wire::ARG_EXPORT_URL)?,
                         &arg_str(&args, wire::ARG_FILE_NAME)?,
                         arg_opt_str(&args, wire::ARG_INITIAL_DIR),
-                    )
-                    .await
+                    ),
+                )
+                .await
             }
             wire::OP_CHECK_FOR_UPDATE => self.surface.check_for_update().await,
             wire::OP_DOWNLOAD_AND_INSTALL_UPDATE => {
@@ -168,6 +238,16 @@ mod tests {
     #[derive(Default)]
     struct RecordingSurface {
         calls: Mutex<Vec<(String, Value)>>,
+        /// What the human at a native dialog does: how long they browse before
+        /// answering, and what the picker then returns. `None` = an immediate
+        /// answer, which is what every other test wants.
+        dialog: Mutex<Option<DialogAnswer>>,
+    }
+
+    /// One human at one native dialog.
+    struct DialogAnswer {
+        delay: Duration,
+        pick: Result<Option<String>, String>,
     }
 
     impl RecordingSurface {
@@ -177,6 +257,27 @@ mod tests {
 
         fn calls(&self) -> Vec<(String, Value)> {
             self.calls.lock().unwrap().clone()
+        }
+
+        fn set_dialog(&self, delay: Duration, pick: Result<Option<String>, String>) {
+            *self.dialog.lock().unwrap() = Some(DialogAnswer { delay, pick });
+        }
+
+        /// Sleeps for as long as the configured human takes, then hands back
+        /// their answer (clone: `String` and `Option` are both cheap here).
+        async fn wait_for_human(&self) {
+            let dialog = self.dialog.lock().unwrap().take();
+            if let Some(dialog) = dialog {
+                tokio::time::sleep(dialog.delay).await;
+                *self.dialog.lock().unwrap() = Some(dialog);
+            }
+        }
+
+        fn human_answer(&self, fallback: Option<String>) -> Result<Option<String>, String> {
+            match self.dialog.lock().unwrap().as_ref() {
+                Some(dialog) => dialog.pick.clone(),
+                None => Ok(fallback),
+            }
         }
     }
 
@@ -245,12 +346,20 @@ mod tests {
 
         async fn pick_folder(&self) -> Result<Option<String>, String> {
             self.record("pick_folder", Value::Null);
-            Ok(Some("/tmp/picked".to_string()))
+            self.wait_for_human().await;
+            self.human_answer(Some("/tmp/picked".to_string()))
         }
 
         async fn pick_image_files(&self, initial_dir: Option<String>) -> Result<Value, String> {
             self.record("pick_image_files", json!(initial_dir));
-            Ok(json!([{"name": "a.png"}]))
+            self.wait_for_human().await;
+            match self.dialog.lock().unwrap().as_ref() {
+                Some(dialog) => match &dialog.pick {
+                    Ok(_) => Ok(json!([{"name": "a.png"}])),
+                    Err(error) => Err(error.clone()),
+                },
+                None => Ok(json!([{"name": "a.png"}])),
+            }
         }
 
         async fn save_session_export(
@@ -264,7 +373,14 @@ mod tests {
                 "save_session_export",
                 json!([host_origin, export_url, file_name, initial_dir]),
             );
-            Ok(Value::from("/tmp/session.md"))
+            self.wait_for_human().await;
+            match self.dialog.lock().unwrap().as_ref() {
+                Some(dialog) => match &dialog.pick {
+                    Ok(_) => Ok(Value::from("/tmp/session.md")),
+                    Err(error) => Err(error.clone()),
+                },
+                None => Ok(Value::from("/tmp/session.md")),
+            }
         }
 
         async fn check_for_update(&self) -> Result<Value, String> {
@@ -290,6 +406,176 @@ mod tests {
         ForwardedSurfaceOps::new(surface)
             .execute(op, args, no_progress())
             .await
+    }
+
+    /// A sink that keeps every progress event, exactly what the admin client
+    /// forwards to the daemon as a `surface_progress` frame.
+    fn progress_log() -> (ProgressSink, Arc<Mutex<Vec<Value>>>) {
+        let events: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        (
+            Arc::new(move |event: Value| recorded.lock().unwrap().push(event)),
+            events,
+        )
+    }
+
+    async fn run_with_progress(
+        surface: Arc<RecordingSurface>,
+        op: &str,
+        args: Value,
+        progress: ProgressSink,
+        interval: Duration,
+    ) -> Result<Value, String> {
+        ForwardedSurfaceOps::new(surface)
+            .with_keepalive_interval(interval)
+            .execute(op, args, progress)
+            .await
+    }
+
+    // Dr. Lin 2026-12-04 field report: adding a project failed on the FIRST try
+    // when the folder dialog stayed open longer than the daemon's idle
+    // forwarding deadline, and a quick retry worked. The dialog itself is not
+    // the problem: silence is. This is the isolated reproduction — a picker held
+    // open past the deadline must still deliver the confirmed folder, because
+    // the app now renews the deadline while it waits.
+    #[tokio::test]
+    async fn a_pick_longer_than_the_daemon_idle_deadline_still_delivers_the_folder() {
+        let surface = Arc::new(RecordingSurface::default());
+        surface.set_dialog(
+            Duration::from_millis(5_500),
+            Ok(Some("/tmp/slow-browse".to_string())),
+        );
+        let (progress, events) = progress_log();
+
+        let picked = run_with_progress(
+            Arc::clone(&surface),
+            wire::OP_PICK_FOLDER,
+            json!({}),
+            progress,
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("a slow pick must succeed");
+
+        assert_eq!(picked, Value::from("/tmp/slow-browse"));
+        let frames = events.lock().unwrap().clone();
+        // One renewal per second, none of them later than the deadline: the
+        // daemon's idle clock is renewed, never raised.
+        // Five renewals fit in 5.5s at one per second; one may slip under
+        // scheduling jitter, so four is the honest floor.
+        assert!(
+            frames.len() >= 4,
+            "a 5.5s pick must renew the deadline repeatedly, got {frames:?}"
+        );
+    }
+
+    // The renewal must not outlive the request: the ticker dies with the op, so
+    // a cancelled or failed dialog leaves no frames behind (and no timer).
+    #[tokio::test]
+    async fn a_cancelled_pick_answers_empty_and_stops_its_keepalive() {
+        let surface = Arc::new(RecordingSurface::default());
+        surface.set_dialog(Duration::from_millis(260), Ok(None));
+        let (progress, events) = progress_log();
+
+        let picked = run_with_progress(
+            Arc::clone(&surface),
+            wire::OP_PICK_FOLDER,
+            json!({}),
+            Arc::clone(&progress),
+            Duration::from_millis(60),
+        )
+        .await
+        .expect("cancelling is not an error");
+
+        assert_eq!(picked, Value::Null);
+        let after_answer = events.lock().unwrap().len();
+        assert!(after_answer >= 1, "the wait itself must be reported");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            events.lock().unwrap().len(),
+            after_answer,
+            "no progress frame may outlive the request it belongs to"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_dialog_reports_the_error_and_stops_its_keepalive() {
+        let surface = Arc::new(RecordingSurface::default());
+        surface.set_dialog(
+            Duration::from_millis(260),
+            Err("the folder dialog is unavailable".to_string()),
+        );
+        let (progress, events) = progress_log();
+
+        let error = run_with_progress(
+            Arc::clone(&surface),
+            wire::OP_PICK_IMAGE_FILES,
+            json!({}),
+            progress,
+            Duration::from_millis(60),
+        )
+        .await
+        .expect_err("a picker failure is an error, not a cancel");
+
+        assert!(error.contains("folder dialog is unavailable"), "{error}");
+        let after_error = events.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(events.lock().unwrap().len(), after_error);
+    }
+
+    // The other dialog ops wait for a human too, so they renew as well.
+    #[tokio::test]
+    async fn the_save_dialog_renews_the_deadline_while_it_waits() {
+        let surface = Arc::new(RecordingSurface::default());
+        surface.set_dialog(
+            Duration::from_millis(260),
+            Ok(Some("/tmp/ignored".to_string())),
+        );
+        let (progress, events) = progress_log();
+
+        let saved = run_with_progress(
+            Arc::clone(&surface),
+            wire::OP_SAVE_SESSION_EXPORT,
+            json!({"hostOrigin": "http://127.0.0.1:51000", "exportUrl": "/export/1", "fileName": "a.md"}),
+            progress,
+            Duration::from_millis(60),
+        )
+        .await
+        .expect("the save dialog answers");
+
+        assert_eq!(saved, Value::from("/tmp/session.md"));
+        assert!(!events.lock().unwrap().is_empty());
+    }
+
+    // Nothing else changes: an op that does not wait for a human keeps its plain
+    // silence rule, so the daemon's 5s deadline still catches a dead app.
+    #[tokio::test]
+    async fn ops_that_do_not_wait_for_a_human_emit_no_progress() {
+        let (progress, events) = progress_log();
+        run_with_progress(
+            Arc::new(RecordingSurface::default()),
+            wire::OP_OPEN_DEVTOOLS,
+            json!({"label": "native-landing"}),
+            progress,
+            Duration::from_millis(1),
+        )
+        .await
+        .expect("open_devtools");
+        assert!(events.lock().unwrap().is_empty());
+    }
+
+    // The renewal interval is only safe while one MISSED frame still fits inside
+    // the daemon's idle deadline. This pins the two constants to each other
+    // across the crate boundary, so raising either one alone is a test failure
+    // instead of a field report.
+    #[test]
+    fn one_missed_keepalive_still_lands_inside_the_daemon_deadline() {
+        assert!(
+            SURFACE_KEEPALIVE_INTERVAL * 2 <= picot_host::daemon::admin::SURFACE_FORWARD_TIMEOUT,
+            "keepalive {:?} must survive one missed frame inside the daemon deadline {:?}",
+            SURFACE_KEEPALIVE_INTERVAL,
+            picot_host::daemon::admin::SURFACE_FORWARD_TIMEOUT
+        );
     }
 
     #[tokio::test]

@@ -900,6 +900,21 @@ export class WebSocketClient extends EventTarget {
       return;
     }
 
+    // Host-published task facts for the tabbed interface (spec §2.2.3): the
+    // blocking-dialog COUNT, the running flag, the newest result version and
+    // whether anyone viewed it. No dialog body ever rides these frames, and a
+    // view confirmation arrives as one of them (there is no separate push).
+    if (message.type === "session_task_fact") {
+      this.dispatchEvent(new CustomEvent("taskFact", { detail: message }));
+      return;
+    }
+    // The host dropped a fact for this client (owner/global stream overflow):
+    // the facts it holds are no longer provable and must be re-read.
+    if (message.type === "task_facts_stale") {
+      this.dispatchEvent(new CustomEvent("taskFactsStale", { detail: message }));
+      return;
+    }
+
     // A task-completion OS notification was clicked: route the UI to it.
     if (message.type === "notification_activated") {
       this.dispatchEvent(new CustomEvent("notificationActivated", { detail: message }));

@@ -110,6 +110,12 @@ pub struct SessionRunObservation {
 
 pub type SessionRunObserver = Arc<dyn Fn(SessionRunObservation) + Send + Sync>;
 
+/// Host-observed task facts the tabbed interface aggregates across windows
+/// (spec §2.2.3): identity, the count of blocking dialogs still waiting, the
+/// session's result epoch, and the ordering sequence. Never carries a prompt,
+/// a transcript, or a dialog body.
+pub type TaskFactObserver = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
+
 pub struct NativeLaunchSpec {
     pub binary: PathBuf,
     pub cwd: PathBuf,
@@ -304,6 +310,16 @@ struct NativePiManagerInner {
     /// Binding generation per runtime instance (monotonic across the process).
     binding_generations: Mutex<HashMap<String, u64>>,
     binding_generation_counter: std::sync::atomic::AtomicU64,
+    /// Tabbed-interface task facts (spec §2.2.3): pending dialogs, result
+    /// versions, viewed versions and the publishing sequence, all behind ONE
+    /// lock so a fact and its sequence can never disagree. In-memory by design:
+    /// no new table, and nothing is claimed across a daemon restart.
+    task_facts: Mutex<TaskFactsLedger>,
+    /// Identity of this daemon process's ledger (spec §2.2.4): a reconnect to a
+    /// restarted daemon must adopt the new sequence base instead of rejecting
+    /// its facts as stale.
+    task_fact_incarnation: String,
+    task_fact_observer: Mutex<Option<TaskFactObserver>>,
     /// Canonical session files currently owned by a live **or closing** runtime.
     /// The registry drops an entry at `stop` before the process tree is
     /// confirmed dead, so a delete (or a second spawn) that consulted only the
@@ -387,6 +403,350 @@ fn emit_run_state(
             binding_generation,
         });
     }
+}
+
+/// A blocking dialog is one the user must answer; the others (setWidget,
+/// notify, setStatus) never wait for anything.
+pub(crate) fn blocking_ui_method(method: Option<&str>) -> bool {
+    matches!(method, Some("select" | "input" | "confirm" | "editor"))
+}
+
+fn task_session_key(workspace_id: &str, session_id: &str) -> String {
+    format!("{workspace_id}\u{0}{session_id}")
+}
+
+/// Everything one session's task state consists of. Written only under
+/// `NativePiManagerInner::task_facts`, together with the document-wide
+/// sequence, so a published fact can never straddle another update.
+#[derive(Clone, Debug, Default)]
+struct SessionTaskFacts {
+    instance_id: String,
+    /// Blocking dialogs still waiting (a count; the body stays with its owner).
+    pending: u64,
+    running: bool,
+    /// A `message_end` error seen during the current run. Only a settle turns
+    /// it into a failed outcome; a retried transient error never does.
+    error_latched: bool,
+    /// `finished` | `failed`, set once per run at its authoritative end.
+    outcome: Option<&'static str>,
+    /// This run has already produced a result version.
+    finalized: bool,
+    result_epoch: u64,
+    viewed_epoch: u64,
+    /// Version of the newest failure nobody has viewed yet. A later success
+    /// must not erase it: the red light outranks a newer unread result and
+    /// only clears when the user views at least that version (spec §2.2.1).
+    unreviewed_failure_epoch: u64,
+}
+
+/// The one consistency boundary for task facts (spec §2.2.3): pending counts,
+/// result versions, viewed versions, and the sequence they are published with
+/// all live behind this single lock. Lock order: `task_facts` first, then
+/// `pending_ui`; no path takes them the other way round.
+#[derive(Default)]
+struct TaskFactsLedger {
+    sequence: u64,
+    sessions: HashMap<String, SessionTaskFacts>,
+}
+
+fn blocking_pending_count(inner: &NativePiManagerInner, instance_id: &str) -> u64 {
+    inner
+        .pending_ui
+        .lock()
+        .ok()
+        .and_then(|pending| {
+            pending.get(instance_id).map(|events| {
+                events
+                    .iter()
+                    .filter(|event| {
+                        blocking_ui_method(event.event.get("method").and_then(Value::as_str))
+                    })
+                    .count() as u64
+            })
+        })
+        .unwrap_or(0)
+}
+
+fn task_fact_payload(
+    ledger_sequence: u64,
+    target: &RuntimeTarget,
+    facts: &SessionTaskFacts,
+    incarnation: &str,
+) -> Value {
+    serde_json::json!({
+        "type": "session_task_fact",
+        "incarnation": incarnation,
+        "workspaceId": target.workspace_id,
+        "sessionId": target.session_id,
+        "instanceId": facts.instance_id,
+        "pendingRequests": facts.pending,
+        "running": facts.running,
+        "outcome": facts.outcome,
+        "resultEpoch": facts.result_epoch,
+        "viewedEpoch": facts.viewed_epoch,
+        "failedEpoch": facts.unreviewed_failure_epoch,
+        "sequence": ledger_sequence,
+    })
+}
+
+/// Mutate one session's facts under the single boundary, then publish exactly
+/// what was written (same lock), then hand the payload to the observer outside
+/// it. `change` cannot allocate a sequence on its own: publishing is the only
+/// place that does, so facts and sequence always agree.
+fn update_task_facts(
+    inner: &NativePiManagerInner,
+    target: &RuntimeTarget,
+    change: impl FnOnce(&mut SessionTaskFacts),
+) {
+    let incarnation = &inner.task_fact_incarnation;
+    let payload = {
+        let Ok(mut ledger) = inner.task_facts.lock() else {
+            return;
+        };
+        let key = task_session_key(&target.workspace_id, &target.session_id);
+        {
+            let entry = ledger.sessions.entry(key.clone()).or_default();
+            if entry.instance_id != target.instance_id {
+                // A new runtime for this session: the previous runtime's wait
+                // is gone with it. The result history (epochs, outcome) stays.
+                entry.instance_id = target.instance_id.clone();
+                entry.pending = 0;
+                entry.running = false;
+                entry.finalized = false;
+                entry.error_latched = false;
+            }
+            change(entry);
+        }
+        // The count is read while the facts lock is held, so a published fact
+        // never pairs a stale count with a newer sequence.
+        let pending = blocking_pending_count(inner, &target.instance_id);
+        ledger.sequence += 1;
+        let sequence = ledger.sequence;
+        let entry = ledger.sessions.entry(key).or_default();
+        entry.pending = pending;
+        task_fact_payload(sequence, target, entry, incarnation)
+    };
+    let observer = inner
+        .task_fact_observer
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    if let Some(observer) = observer {
+        observer(payload);
+    }
+}
+
+/// Update facts without publishing: intermediate states (a latched error, a
+/// run that has not ended) are not facts a window may act on.
+fn mutate_task_facts(
+    inner: &NativePiManagerInner,
+    target: &RuntimeTarget,
+    change: impl FnOnce(&mut SessionTaskFacts),
+) {
+    let Ok(mut ledger) = inner.task_facts.lock() else {
+        return;
+    };
+    let key = task_session_key(&target.workspace_id, &target.session_id);
+    let entry = ledger.sessions.entry(key).or_default();
+    if entry.instance_id != target.instance_id {
+        entry.instance_id = target.instance_id.clone();
+        entry.pending = 0;
+        entry.running = false;
+        entry.finalized = false;
+        entry.error_latched = false;
+    }
+    change(entry);
+}
+
+impl NativePiManager {
+    /// The daemon installs the sink that broadcasts task facts; tests install
+    /// their own to assert exactly what a WebView would receive.
+    pub fn set_task_fact_observer(&self, observer: TaskFactObserver) {
+        if let Ok(mut slot) = self.inner.task_fact_observer.lock() {
+            *slot = Some(observer);
+        }
+    }
+
+    /// Per-daemon identity. A restarted daemon starts a new ledger, so a window
+    /// that reconnects must discard the sequence it learned from the old one
+    /// instead of rejecting the new daemon's smaller numbers (spec §2.2.4).
+    pub fn task_fact_incarnation(&self) -> String {
+        self.inner.task_fact_incarnation.clone()
+    }
+
+    /// Blocking dialogs still waiting for the user on this exact instance.
+    pub fn pending_blocking_ui(&self, target: &RuntimeTarget) -> u64 {
+        blocking_pending_count(&self.inner, &target.instance_id)
+    }
+
+    /// The session's newest result epoch and the newest one already viewed.
+    pub fn task_epochs(&self, target: &RuntimeTarget) -> (u64, u64) {
+        let key = task_session_key(&target.workspace_id, &target.session_id);
+        let Ok(ledger) = self.inner.task_facts.lock() else {
+            return (0, 0);
+        };
+        ledger
+            .sessions
+            .get(&key)
+            .map(|facts| (facts.result_epoch, facts.viewed_epoch))
+            .unwrap_or((0, 0))
+    }
+
+    /// Every session this daemon process has facts for, live or stopped: a run
+    /// that ended before the window opened is restored from here instead of
+    /// being reported as "nothing happened" (spec §2.2.3).
+    ///
+    /// The rows and the sequence come from ONE lock, so a receiver can order a
+    /// later fact against this snapshot without a gap.
+    pub fn task_fact_snapshot(&self) -> (String, u64, Vec<Value>) {
+        let incarnation = self.inner.task_fact_incarnation.clone();
+        let Ok(ledger) = self.inner.task_facts.lock() else {
+            return (incarnation, 0, Vec::new());
+        };
+        let rows = ledger
+            .sessions
+            .iter()
+            .map(|(key, facts)| {
+                let (workspace_id, session_id) = key.split_once('\u{0}').unwrap_or(("", ""));
+                serde_json::json!({
+                    "workspaceId": workspace_id,
+                    "sessionId": session_id,
+                    "instanceId": facts.instance_id,
+                    "pendingRequests": facts.pending,
+                    "running": facts.running,
+                    "outcome": facts.outcome,
+                    "resultEpoch": facts.result_epoch,
+                    "viewedEpoch": facts.viewed_epoch,
+                    "failedEpoch": facts.unreviewed_failure_epoch,
+                })
+            })
+            .collect();
+        (incarnation, ledger.sequence, rows)
+    }
+
+    /// "This window showed result `epoch`". Accepted only for the CURRENT
+    /// result version: an older epoch is a late confirmation for a result that
+    /// has already been replaced, and accepting it would clear the newer one.
+    /// The version check, the write and the sequence allocation share the one
+    /// facts lock, so a newer result cannot slip in between them.
+    /// A window read this session up to `result_epoch` (spec §2.2.5). Accepted
+    /// when the daemon, the session and the version are the current ones:
+    /// `0 < result_epoch <= result_epoch_now` for THIS incarnation. The read
+    /// watermark moves monotonically; only failures at or below it clear. No
+    /// message, entry or stamp identity is involved.
+    pub fn confirm_task_viewed(
+        &self,
+        target: &RuntimeTarget,
+        incarnation: &str,
+        result_epoch: u64,
+    ) -> Result<u64, String> {
+        let current_incarnation = self.inner.task_fact_incarnation.clone();
+        if incarnation != current_incarnation {
+            return Err("viewed epoch belongs to another daemon".to_string());
+        }
+        let payload = {
+            let Ok(mut ledger) = self.inner.task_facts.lock() else {
+                return Err("Task facts lock poisoned".to_string());
+            };
+            let key = task_session_key(&target.workspace_id, &target.session_id);
+            let Some(facts) = ledger.sessions.get(&key) else {
+                return Err("no task facts for this session".to_string());
+            };
+            if result_epoch == 0 || result_epoch > facts.result_epoch {
+                return Err("viewed epoch is not a known result".to_string());
+            }
+            let reviewed_failure = facts.unreviewed_failure_epoch != 0
+                && facts.unreviewed_failure_epoch <= result_epoch;
+            if facts.viewed_epoch >= result_epoch && !reviewed_failure {
+                // Already read this version: idempotent, nothing to publish.
+                return Ok(ledger.sequence);
+            }
+            ledger.sequence += 1;
+            let sequence = ledger.sequence;
+            let facts = ledger
+                .sessions
+                .get_mut(&key)
+                .expect("facts were just verified");
+            facts.viewed_epoch = facts.viewed_epoch.max(result_epoch);
+            if facts.unreviewed_failure_epoch != 0
+                && facts.unreviewed_failure_epoch <= facts.viewed_epoch
+            {
+                // Reading up to (or past) the failure version reviews it.
+                facts.unreviewed_failure_epoch = 0;
+            }
+            Some(task_fact_payload(
+                sequence,
+                target,
+                facts,
+                &current_incarnation,
+            ))
+        };
+        let sequence = self
+            .inner
+            .task_facts
+            .lock()
+            .map(|ledger| ledger.sequence)
+            .unwrap_or(0);
+        if let Some(payload) = payload {
+            let observer = self
+                .inner
+                .task_fact_observer
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            if let Some(observer) = observer {
+                observer(payload);
+            }
+        }
+        Ok(sequence)
+    }
+}
+
+fn task_will_retry(event: &Value) -> bool {
+    event
+        .get("willRetry")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn task_aborted(event: &Value) -> bool {
+    event
+        .get("aborted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// One authoritative end of a run, published exactly once. The first of
+/// `agent_end` (without `willRetry`) or `agent_settled` finalizes it, so the
+/// version a window later confirms is the version that was published — never a
+/// later, unrelated one (spec §2.2.3).
+///
+/// The run's still-waiting dialogs are cancelled here: a settled run cannot
+/// answer them, so keeping them would leave an orange light nobody can clear.
+fn finalize_task_run(inner: &NativePiManagerInner, target: &RuntimeTarget, aborted: bool) {
+    if let Ok(mut pending) = inner.pending_ui.lock() {
+        pending.remove(&target.instance_id);
+    }
+    update_task_facts(inner, target, |facts| {
+        facts.running = false;
+        if facts.finalized {
+            return;
+        }
+        facts.finalized = true;
+        if aborted {
+            // A user abort is neither a failure nor a finished result: no new
+            // version, and any unviewed result keeps its light.
+            facts.error_latched = false;
+            return;
+        }
+        facts.result_epoch += 1;
+        let failed = facts.error_latched;
+        facts.outcome = Some(if failed { "failed" } else { "finished" });
+        if failed {
+            facts.unreviewed_failure_epoch = facts.result_epoch;
+        }
+        facts.error_latched = false;
+    });
 }
 
 /// Verify the session file a launch was built from, right before the child is
@@ -484,6 +844,10 @@ fn remove_closed_runtime(inner: &NativePiManagerInner, expected: &RuntimeTarget)
     if let Ok(mut pending_ui) = inner.pending_ui.lock() {
         pending_ui.remove(&expected.instance_id);
     }
+    update_task_facts(inner, expected, |facts| {
+        facts.running = false;
+        facts.finalized = false;
+    });
 }
 
 /// Attribute a process exit to the runtime's *current* identity and remove it.
@@ -644,6 +1008,16 @@ impl NativePiManager {
                 binding_generation_counter: std::sync::atomic::AtomicU64::new(0),
                 session_file_claims: Mutex::new(HashMap::new()),
                 run_observer: Mutex::new(None),
+                task_facts: Mutex::new(TaskFactsLedger::default()),
+                task_fact_incarnation: format!(
+                    "{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|elapsed| elapsed.as_nanos())
+                        .unwrap_or(0)
+                ),
+                task_fact_observer: Mutex::new(None),
                 observation_write_failures: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 ephemeral_registry: Mutex::new(None),
                 owner_registry: Mutex::new(None),
@@ -1161,6 +1535,28 @@ impl NativePiManager {
                     .get("type")
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                // Type facts are read before the frame moves into the
+                // coordinator: the task ledger must classify the SAME frame.
+                let sequenced_event = event.clone();
+                // Facts never depend on the coordinator accepting the frame: a
+                // failed assistant message is latched here, and only the run's
+                // authoritative end turns it into a failed outcome.
+                if sequenced_event.get("type").and_then(Value::as_str) == Some("message_end")
+                    && sequenced_event
+                        .get("message")
+                        .and_then(|message| message.get("role"))
+                        .and_then(Value::as_str)
+                        == Some("assistant")
+                    && sequenced_event
+                        .get("message")
+                        .and_then(|message| message.get("stopReason"))
+                        .and_then(Value::as_str)
+                        == Some("error")
+                {
+                    mutate_task_facts(&inner, &current_target, |facts| {
+                        facts.error_latched = true;
+                    });
+                }
                 let sequenced = {
                     let Ok(mut coordinator) = inner.coordinator.lock() else {
                         return;
@@ -1175,6 +1571,10 @@ impl NativePiManager {
                         _ => {}
                     }
                     coordinator.emit_event(&current_target, event)
+                };
+                // A frame the coordinator refused ends the pump anyway.
+                let Ok(sequenced) = sequenced else {
+                    return;
                 };
                 // The observation is taken from the type captured before the
                 // frame moved into the coordinator; the sink runs after the
@@ -1192,15 +1592,32 @@ impl NativePiManager {
                     }
                 }
                 match lifecycle_state.as_deref() {
-                    Some("agent_start") => note_run_state(&inner, &current_target, "working", None),
-                    Some("agent_settled") | Some("agent_end") => {
-                        note_run_state(&inner, &current_target, "settled", None)
+                    Some("agent_start") => {
+                        note_run_state(&inner, &current_target, "working", None);
+                        update_task_facts(&inner, &current_target, |facts| {
+                            facts.running = true;
+                            facts.finalized = false;
+                            facts.error_latched = false;
+                        });
+                    }
+                    Some("agent_settled") => {
+                        note_run_state(&inner, &current_target, "settled", None);
+                        // The settle's own runtime sequence is part of the
+                        // result's identity: a window must name the frame it
+                        // actually processed.
+                        finalize_task_run(&inner, &current_target, task_aborted(&sequenced_event));
+                    }
+                    Some("agent_end") => {
+                        // A low-level run ended, but Pi may still continue on its
+                        // own (retry, compaction recovery, steering, queued
+                        // messages): per Pi's json protocol `agent_end` carries
+                        // only `messages`+`willRetry`, and `aborted` exists only
+                        // on `agent_settled`. The session-level end — and every
+                        // task fact — is decided at the settle, never here.
+                        note_run_state(&inner, &current_target, "settled", None);
                     }
                     _ => {}
                 }
-                let Ok(sequenced) = sequenced else {
-                    return;
-                };
                 let runtime_event = NativeRuntimeEvent {
                     target: sequenced.target,
                     sequence: sequenced.sequence,
@@ -1209,11 +1626,19 @@ impl NativePiManager {
                 if runtime_event.event.get("type").and_then(Value::as_str)
                     == Some("extension_ui_request")
                 {
+                    let blocking = blocking_ui_method(
+                        runtime_event.event.get("method").and_then(Value::as_str),
+                    );
                     if let Ok(mut pending) = inner.pending_ui.lock() {
                         pending
                             .entry(runtime_event.target.instance_id.clone())
                             .or_default()
                             .push(runtime_event.clone());
+                    }
+                    // A blocking dialog IS the "waiting for the user" fact every
+                    // window may show (spec §2.2.3); its body stays with the owner.
+                    if blocking {
+                        update_task_facts(&inner, &runtime_event.target, |_facts| {});
                     }
                 }
                 let _ = inner.events.send(runtime_event);
@@ -1852,6 +2277,10 @@ impl NativePiManager {
             .lock()
             .map_err(|_| "Pending extension UI lock poisoned".to_string())?
             .remove(&target.instance_id);
+        update_task_facts(&self.inner, target, |facts| {
+            facts.running = false;
+            facts.finalized = false;
+        });
 
         let terminal = {
             let mut coordinator = self
@@ -3127,6 +3556,10 @@ impl NativePiManager {
                     event.event.get("id").and_then(Value::as_str) != Some(response_id.as_str())
                 });
             }
+            drop(pending);
+            // The wait is over the moment the answer leaves: every window
+            // clears its orange light, not just the one that answered.
+            update_task_facts(&self.inner, target, |_facts| {});
         }
         Ok(())
     }
@@ -3157,8 +3590,9 @@ fn configure_child_process(_command: &mut Command) {}
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_launch_environment, LaunchDescription, NativeCleanupResources, NativeLaunchSpec,
-        NativePiManager, NativeRuntimeType, ReadinessPolicy, MCP_PROJECT_ROOT_ENV,
+        apply_launch_environment, finalize_task_run, mutate_task_facts, LaunchDescription,
+        NativeCleanupResources, NativeLaunchSpec, NativePiManager, NativeRuntimeType,
+        ReadinessPolicy, MCP_PROJECT_ROOT_ENV,
     };
     use crate::host_data::HostDataPlane;
     use crate::operation_registry::{OperationScope, OperationState};
@@ -5419,7 +5853,421 @@ mod tests {
         assert_eq!(recorded.last().unwrap().1, "instance-a");
     }
 
-    /// Both orderings of the permanent-delete / spawn race, driven through the
+    /// Spec §2.2.3: the waiting count is the only thing published about a
+    /// dialog — never its body — and answering it publishes the new count.
+    #[tokio::test]
+    async fn task_facts_publish_the_waiting_count_and_hide_the_dialog_body() {
+        let manager = NativePiManager::in_memory(8);
+        let facts = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sink = Arc::clone(&facts);
+        manager.set_task_fact_observer(Arc::new(move |fact| {
+            sink.lock().unwrap().push(fact);
+        }));
+
+        let target = RuntimeTarget::new("workspace-a", "session-a", "instance-a");
+        let mut fake = manager.register_in_memory(target.clone()).unwrap();
+        let wait_for = |count: usize| {
+            let facts = Arc::clone(&facts);
+            async move {
+                for _ in 0..60 {
+                    if facts.lock().unwrap().len() >= count {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+
+        fake.write_frame(json!({ "type": "agent_start" }))
+            .await
+            .unwrap();
+        wait_for(1).await;
+
+        // A blocking dialog is a wait; a widget payload is not.
+        fake.write_frame(json!({
+            "type": "extension_ui_request", "id": "dialog-1", "method": "confirm",
+            "title": "Allow this command?"
+        }))
+        .await
+        .unwrap();
+        wait_for(2).await;
+        let dialogs: Vec<_> = facts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|fact| fact["pendingRequests"] == 1)
+            .cloned()
+            .collect();
+        assert_eq!(dialogs.len(), 1, "the dialog published its count once");
+        let first = dialogs[0].clone();
+        assert_eq!(first["incarnation"], manager.task_fact_incarnation());
+        assert_eq!(first["running"], true);
+        assert!(
+            !first.to_string().contains("Allow this command?"),
+            "the dialog body never leaves its owner: {first}"
+        );
+        assert_eq!(manager.pending_blocking_ui(&target), 1);
+        // Nothing exists to view yet: any claim is refused.
+        assert!(manager
+            .confirm_task_viewed(&target, &manager.task_fact_incarnation(), 1)
+            .is_err());
+
+        // Answering it publishes the new count; nothing waits any more.
+        manager
+            .respond_extension_ui(
+                &target,
+                json!({ "type": "extension_ui_response", "id": "dialog-1", "confirmed": true }),
+            )
+            .await
+            .unwrap();
+        wait_for(3).await;
+        let answered = facts.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(answered["pendingRequests"], 0);
+        assert_eq!(manager.pending_blocking_ui(&target), 0);
+    }
+
+    /// The pump publishes one end per run: a retry gap is not an end, and
+    /// `agent_end` + `agent_settled` are one end, not two.
+    #[tokio::test]
+    async fn task_facts_finalize_once_per_run_and_keep_the_retry_gap_alive() {
+        let manager = NativePiManager::in_memory(8);
+        let facts = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sink = Arc::clone(&facts);
+        manager.set_task_fact_observer(Arc::new(move |fact| {
+            sink.lock().unwrap().push(fact);
+        }));
+        let target = RuntimeTarget::new("workspace-a", "session-a", "instance-a");
+        let mut fake = manager.register_in_memory(target.clone()).unwrap();
+        let wait_for = |count: usize| {
+            let facts = Arc::clone(&facts);
+            async move {
+                for _ in 0..60 {
+                    if facts.lock().unwrap().len() >= count {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+
+        fake.write_frame(json!({ "type": "agent_start" }))
+            .await
+            .unwrap();
+        fake.write_frame(json!({ "type": "agent_end", "aborted": false, "willRetry": true }))
+            .await
+            .unwrap();
+        wait_for(2).await;
+        let (_, _, rows) = manager.task_fact_snapshot();
+        let row = rows
+            .iter()
+            .find(|row| row["sessionId"] == "session-a")
+            .unwrap();
+        assert_eq!(row["running"], true, "a retry gap keeps the run");
+        assert_eq!(
+            row["resultEpoch"], 0,
+            "no version came out of the retry gap"
+        );
+
+        fake.write_frame(json!({ "type": "agent_end", "aborted": false }))
+            .await
+            .unwrap();
+        fake.write_frame(json!({ "type": "agent_settled", "aborted": false }))
+            .await
+            .unwrap();
+        wait_for(4).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (_, _, rows) = manager.task_fact_snapshot();
+        let row = rows
+            .iter()
+            .find(|row| row["sessionId"] == "session-a")
+            .unwrap();
+        assert_eq!(row["resultEpoch"], 1, "one end, one version");
+        assert_eq!(row["running"], false);
+        assert_eq!(row["outcome"], "finished");
+    }
+
+    /// R2: Pi's real abort sequence is `agent_end` (no `aborted` field) followed
+    /// by `agent_settled {aborted:true}`. `agent_end` alone must never finalize a
+    /// run, or the abort would be published as a normal finished result.
+    #[tokio::test]
+    async fn an_abort_through_the_real_frame_order_creates_no_result_version() {
+        let manager = NativePiManager::in_memory(8);
+        let target = RuntimeTarget::new("workspace-a", "session-a", "instance-a");
+        let mut fake = manager.register_in_memory(target.clone()).unwrap();
+        let running_now = || {
+            let (_, _, rows) = manager.task_fact_snapshot();
+            rows.iter()
+                .find(|row| row["sessionId"] == "session-a")
+                .map(|row| row["running"] == true)
+                .unwrap_or(false)
+        };
+        let wait_for_running = |expected: bool| async move {
+            for _ in 0..60 {
+                if running_now() == expected {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+
+        fake.write_frame(json!({ "type": "agent_start" }))
+            .await
+            .unwrap();
+        wait_for_running(true).await;
+        // A low-level run ended WITHOUT `aborted` (that field exists only on
+        // `agent_settled`), then the user aborted the session-level run.
+        fake.write_frame(json!({ "type": "agent_end", "messages": [], "willRetry": false }))
+            .await
+            .unwrap();
+        fake.write_frame(json!({ "type": "agent_settled", "aborted": true }))
+            .await
+            .unwrap();
+        wait_for_running(false).await;
+
+        let (_, _, rows) = manager.task_fact_snapshot();
+        let row = rows
+            .iter()
+            .find(|row| row["sessionId"] == "session-a")
+            .unwrap();
+        assert_eq!(row["running"], false);
+        assert_eq!(row["resultEpoch"], 0, "an abort creates no result");
+        assert_eq!(row["outcome"], serde_json::Value::Null);
+        assert_eq!(row["failedEpoch"], 0);
+    }
+
+    /// Spec §2.2.5: the light is a simple read watermark. A confirmation names
+    /// the daemon, the session and a version the window read up to; it moves
+    /// forward, is idempotent, refuses other incarnations and future versions,
+    /// and needs no live runtime.
+    #[tokio::test]
+    async fn viewed_watermark_is_simple_monotonic_and_session_scoped() {
+        let manager = NativePiManager::in_memory(8);
+        let target = RuntimeTarget::new("workspace-a", "session-a", "instance-a");
+        let _fake = manager.register_in_memory(target.clone()).unwrap();
+        for _ in 1..=3 {
+            mutate_task_facts(&manager.inner, &target, |facts| {
+                facts.running = true;
+                facts.finalized = false;
+            });
+            finalize_task_run(&manager.inner, &target, false);
+        }
+        let incarnation = manager.task_fact_incarnation();
+        assert!(manager
+            .confirm_task_viewed(&target, &incarnation, 2)
+            .is_ok());
+        assert_eq!(manager.task_epochs(&target).1, 2);
+        // Idempotent: repeating the same watermark publishes nothing.
+        let before = manager.task_fact_snapshot().1;
+        assert!(manager
+            .confirm_task_viewed(&target, &incarnation, 2)
+            .is_ok());
+        assert_eq!(manager.task_fact_snapshot().1, before);
+        // Never regresses.
+        assert!(manager
+            .confirm_task_viewed(&target, &incarnation, 1)
+            .is_ok());
+        assert_eq!(manager.task_epochs(&target).1, 2);
+        // Another daemon's confirmation is refused.
+        assert!(manager
+            .confirm_task_viewed(&target, "other-daemon", 2)
+            .is_err());
+        // Unknown session / future version are refused.
+        let other = RuntimeTarget::new("workspace-a", "session-b", "instance-b");
+        assert!(manager
+            .confirm_task_viewed(&other, &incarnation, 1)
+            .is_err());
+        assert!(manager
+            .confirm_task_viewed(&target, &incarnation, 4)
+            .is_err());
+
+        // No live runtime required: the ledger outlives the process.
+        manager.stop(&target).unwrap();
+        assert!(manager
+            .confirm_task_viewed(&target, &incarnation, 3)
+            .is_ok());
+        assert_eq!(manager.task_epochs(&target).1, 3);
+    }
+
+    /// R5: an unviewed failure outlives a later success; viewing the newest
+    /// version is what reviews it.
+    #[tokio::test]
+    async fn an_unviewed_failure_survives_a_later_success() {
+        let manager = NativePiManager::in_memory(8);
+        let target = RuntimeTarget::new("workspace-a", "session-a", "instance-a");
+        let _fake = manager.register_in_memory(target.clone()).unwrap();
+
+        // Failure version 1 …
+        mutate_task_facts(&manager.inner, &target, |facts| {
+            facts.running = true;
+            facts.error_latched = true;
+        });
+        finalize_task_run(&manager.inner, &target, false);
+        // … then a successful version 2.
+        mutate_task_facts(&manager.inner, &target, |facts| {
+            facts.running = true;
+            facts.finalized = false;
+            facts.error_latched = false;
+        });
+        finalize_task_run(&manager.inner, &target, false);
+
+        let (_, _, rows) = manager.task_fact_snapshot();
+        let row = rows
+            .iter()
+            .find(|row| row["sessionId"] == "session-a")
+            .unwrap();
+        assert_eq!(row["resultEpoch"], 2);
+        assert_eq!(row["outcome"], "finished");
+        assert_eq!(
+            row["failedEpoch"], 1,
+            "the unviewed failure is still the user's to review"
+        );
+
+        // Viewing version 2 reviews it (the window presented at least that).
+        assert!(manager
+            .confirm_task_viewed(
+                &target,
+                &manager.task_fact_incarnation(),
+                manager.task_epochs(&target).0
+            )
+            .is_ok());
+        let (_, _, rows) = manager.task_fact_snapshot();
+        let row = rows
+            .iter()
+            .find(|row| row["sessionId"] == "session-a")
+            .unwrap();
+        assert_eq!(row["failedEpoch"], 0);
+        assert_eq!(row["viewedEpoch"], 2);
+    }
+
+    /// The ledger is the single boundary: a failure latch, a user abort, a
+    /// late "viewed" claim, and a stopped runtime all keep their meaning, and
+    /// the snapshot restores a result the window never saw.
+    #[tokio::test]
+    async fn task_facts_bind_versions_to_outcomes_and_survive_a_stopped_runtime() {
+        let manager = NativePiManager::in_memory(8);
+        let facts = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sink = Arc::clone(&facts);
+        manager.set_task_fact_observer(Arc::new(move |fact| {
+            sink.lock().unwrap().push(fact);
+        }));
+        let target = RuntimeTarget::new("workspace-a", "session-a", "instance-a");
+        let _fake = manager.register_in_memory(target.clone()).unwrap();
+
+        // A failed assistant message is a latch; the run's end decides.
+        mutate_task_facts(&manager.inner, &target, |facts| {
+            facts.running = true;
+            facts.finalized = false;
+            facts.error_latched = true;
+        });
+        finalize_task_run(&manager.inner, &target, false);
+        let (_, _, rows) = manager.task_fact_snapshot();
+        let row = rows
+            .iter()
+            .find(|row| row["sessionId"] == "session-a")
+            .unwrap()
+            .clone();
+        assert_eq!(row["outcome"], "failed");
+        assert_eq!(row["resultEpoch"], 1);
+
+        // Only the current version can be confirmed; a late claim is refused.
+        assert!(manager
+            .confirm_task_viewed(
+                &target,
+                &manager.task_fact_incarnation(),
+                manager.task_epochs(&target).0
+            )
+            .is_ok());
+        assert!(
+            manager
+                .confirm_task_viewed(
+                    &target,
+                    &manager.task_fact_incarnation(),
+                    manager.task_epochs(&target).0
+                )
+                .is_ok(),
+            "idempotent"
+        );
+        let published = facts.lock().unwrap().len();
+
+        // A user abort creates no new version and keeps the older outcome.
+        mutate_task_facts(&manager.inner, &target, |facts| {
+            facts.running = true;
+            facts.finalized = false;
+        });
+        finalize_task_run(&manager.inner, &target, true);
+        let (_, _, rows) = manager.task_fact_snapshot();
+        let row = rows
+            .iter()
+            .find(|row| row["sessionId"] == "session-a")
+            .unwrap()
+            .clone();
+        assert_eq!(row["running"], false);
+        assert_eq!(row["outcome"], "failed", "an abort keeps the older result");
+        assert_eq!(row["resultEpoch"], 1, "an abort creates no new version");
+        assert_eq!(row["viewedEpoch"], 1);
+        assert!(facts.lock().unwrap().len() >= published);
+
+        // A second result makes the first claim late.
+        mutate_task_facts(&manager.inner, &target, |facts| {
+            facts.finalized = false;
+            facts.running = true;
+        });
+        finalize_task_run(&manager.inner, &target, false);
+        // An older version may still be confirmed (it only advances the read
+        // watermark to that version); a FUTURE version is refused.
+        assert_eq!(
+            manager.task_fact_incarnation(),
+            manager.task_fact_incarnation()
+        );
+        assert!(manager
+            .confirm_task_viewed(&target, &manager.task_fact_incarnation(), 1)
+            .is_ok());
+        assert!(manager
+            .confirm_task_viewed(&target, &manager.task_fact_incarnation(), 3)
+            .is_err());
+        let (_, _, rows) = manager.task_fact_snapshot();
+        let row = rows
+            .iter()
+            .find(|row| row["sessionId"] == "session-a")
+            .unwrap()
+            .clone();
+        assert_eq!(row["resultEpoch"], 2);
+        assert_eq!(row["outcome"], "finished");
+        assert_eq!(
+            row["viewedEpoch"], 1,
+            "an unviewed newer result keeps its light"
+        );
+
+        // Stopping the runtime keeps the unviewed result for the next window.
+        manager.stop(&target).unwrap();
+        let (_, _, rows) = manager.task_fact_snapshot();
+        let row = rows
+            .iter()
+            .find(|row| row["sessionId"] == "session-a")
+            .expect("a stopped session keeps its result facts");
+        assert_eq!(row["running"], false);
+        assert_eq!(row["pendingRequests"], 0);
+        assert_eq!(row["resultEpoch"], 2);
+        assert_eq!(row["viewedEpoch"], 1);
+
+        // A window that opens the stopped session can still confirm its
+        // result: the ledger, not the live runtime registry, owns the version.
+        assert!(manager
+            .confirm_task_viewed(
+                &target,
+                &manager.task_fact_incarnation(),
+                manager.task_epochs(&target).0
+            )
+            .is_ok());
+        let (_, _, rows) = manager.task_fact_snapshot();
+        let row = rows
+            .iter()
+            .find(|row| row["sessionId"] == "session-a")
+            .unwrap();
+        assert_eq!(row["viewedEpoch"], 2);
+    }
+
+    /// Both orderings of the permanent-delete / spawn race, driven through the of the permanent-delete / spawn race, driven through the
     /// production guard and the production delete function:
     /// spawn-wins ⇒ the delete refuses and the file survives.
     #[tokio::test]

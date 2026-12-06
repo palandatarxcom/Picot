@@ -9,7 +9,7 @@ const stripIdPrefix = (value) => String(value || "").replace(/^(ws|workspace|his
  * page whose rows were not loaded yet still gets the right key: the display id
  * is derived from the registry id (`ws:<uuid>`, see mergeRegistryWorkspaces).
  */
-function findRowId(sidebar, workspaceId) {
+export function findRowId(sidebar, workspaceId) {
   const wanted = stripIdPrefix(workspaceId);
   const row = (sidebar?.projects || []).find(
     (item) =>

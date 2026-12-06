@@ -338,6 +338,17 @@ impl DaemonState {
         let officecli_watches = Arc::new(OfficecliWatchRuntime::new());
         host.set_officecli_watches(officecli_watches.clone());
         let host_events = host.event_sink();
+        // Task facts for the tabbed interface (spec §2.2.3): one native
+        // broadcast per fact change, so every window can roll up another
+        // window's waiting/finished state without ever seeing a dialog body.
+        {
+            let sink = host_events.clone();
+            runtimes.set_task_fact_observer(Arc::new(move |fact| {
+                // Desktop windows only: a paired device reads the same counts
+                // through `runtime_instances` and cannot answer or confirm.
+                sink.broadcast_desktop_event(fact);
+            }));
+        }
         terminals.set_event_sink({
             let host_events = host_events.clone();
             Arc::new(move |owner, event| {

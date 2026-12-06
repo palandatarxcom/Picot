@@ -130,13 +130,21 @@ export class SessionSidebar {
     this.tabsMode = options.tabsMode === true;
     // Tabbed sidebar facts: per-project unclosed tab counts, pushed by the
     // shell — the only layer that knows the tab sets.
-    this.tabsProjectMeta = { counts: new Map() };
+    // `tasks` is the per-project task rollup of the same shell: {state,
+    // incomplete} (spec §2.2.2). Counts and task states answer different
+    // questions and are never merged.
+    this.tabsProjectMeta = { counts: new Map(), tasks: new Map() };
     // Tabbed interface: a project header click enters that project, so its own
     // tab set (and active tab) is restored without spawning a runtime.
     this.onTabProjectEnter = options.onTabProjectEnter || null;
     // Tabbed interface: the shell takes the window out of a project the host
     // just closed (tab projection, chat surface, landing).
     this.onProjectClosed = options.onProjectClosed || null;
+    // Tabbed interface: the project row's menu offers the tab bar's two
+    // entries for THAT row's project. The shell owns the switch and the
+    // dialog, so a row can never act on the project it is not.
+    this.onOpenProjectSession = options.onOpenProjectSession || null;
+    this.onNewProjectSession = options.onNewProjectSession || null;
     this.unread = new Set(readJsonArray("pi-studio-unread"));
     // Pending-view states that outlive a run: "failed" (the run ended in an
     // error) and "waiting" (a blocking request needs this session). Cleared by
@@ -241,7 +249,10 @@ export class SessionSidebar {
   markRead(filePath) {
     if (!filePath) return;
     const hadUnread = this.unread.delete(filePath);
-    const hadAttention = this.attention.delete(filePath);
+    // Tabs mode: looking at a session reads its results; it does not answer a
+    // request that still waits for the user (spec §2.2.1).
+    const keepsWaiting = this.tabsMode && this.attention.get(filePath) === "waiting";
+    const hadAttention = keepsWaiting ? false : this.attention.delete(filePath);
     if (!hadUnread && !hadAttention) return;
     if (hadUnread) this.saveUnread();
     this.applyStatusToItem(filePath);
@@ -1176,7 +1187,11 @@ export class SessionSidebar {
     }
     // Opening a session is reading it: a failure or a waiting request it was
     // flagged for is now in front of the user.
-    if (filePath) this.attention.delete(filePath);
+    // In tabs mode only the results are read: a request that still waits for
+    // an answer keeps its light until it is answered or cancelled.
+    if (filePath && !(this.tabsMode && this.attention.get(filePath) === "waiting")) {
+      this.attention.delete(filePath);
+    }
     // Workspace header actions depend on which project owns the active
     // session. Render through the keyed row cache so the Focus button appears
     // immediately without a sidebar data refresh.
@@ -1207,6 +1222,23 @@ export class SessionSidebar {
     const registryRow = workspace?.source === "registry";
     const isPinned = Boolean(registryRow && workspace.pinned);
     const items = [
+      // Tabbed mode: the tab bar's own two entries, scoped to THIS row's
+      // project (Dr. Lin 2026-12-04). Registry rows only — a live-only row has
+      // no workspace id, and the shell cannot enter a project it cannot name.
+      ...(this.tabsMode && registryRow && this.onOpenProjectSession && this.onNewProjectSession
+        ? [
+            {
+              iconKind: "message-square",
+              label: t("tabs.openAction"),
+              action: () => this.onOpenProjectSession(workspace),
+            },
+            {
+              iconKind: "message-square-plus",
+              label: t("tabs.newAction"),
+              action: () => this.onNewProjectSession(workspace),
+            },
+          ]
+        : []),
       ...(registryRow && this.canManageRegistry()
         ? [
             {
@@ -1665,8 +1697,13 @@ export class SessionSidebar {
     try {
       const picked = await this.transport.pickFolder();
       pickedPath = typeof picked === "string" ? picked : (picked?.path ?? "");
-    } catch {
-      return; // user cancelled or picker unavailable
+    } catch (error) {
+      // Only a CANCEL resolves empty (the native picker answers `null`). A
+      // rejection means the picker never answered — the forwarded surface op
+      // failed — and treating that as a cancel made the first "add project"
+      // look like a button that does nothing (Dr. Lin 2026-12-04 field report).
+      this.onSessionNotice?.(`${t("sidebar.addFailed")}: ${String(error?.message || error)}`);
+      return;
     }
     if (!pickedPath) return;
     let result;
@@ -2206,6 +2243,26 @@ export class SessionSidebar {
     return true;
   }
 
+  /**
+   * Per-project task rollup, owned by the shell's single task-state
+   * projection. Same rule as the counts: unchanged input redraws nothing.
+   */
+  setTabsProjectTasks(tasks) {
+    const next = tasks instanceof Map ? tasks : new Map(Object.entries(tasks ?? {}));
+    const previous = this.tabsProjectMeta.tasks;
+    const same = (entry) => JSON.stringify(entry?.[1] ?? null);
+    const unchanged =
+      previous.size === next.size &&
+      [...next].every(
+        ([workspaceId, entry]) =>
+          same([workspaceId, previous.get(workspaceId)]) === same([workspaceId, entry]),
+      );
+    if (unchanged) return false;
+    this.tabsProjectMeta = { ...this.tabsProjectMeta, tasks: next };
+    this.render();
+    return true;
+  }
+
   /** Tabs mode: treat opening a project row as entering that project. */
   enterTabProject(workspace) {
     if (!this.tabsMode || !workspace?.workspaceId) return;
@@ -2464,6 +2521,7 @@ export class SessionSidebar {
       searchMode,
       tabsCount,
       tabsCurrent,
+      this.tabsMode ? (this.tabsProjectMeta.tasks.get(project.workspaceId) ?? null) : null,
       project.workspaceId === "" ? String(Math.random()) : "stable", // live rows always rebuild
     ]);
     const sessionsSignature = JSON.stringify([
@@ -2524,6 +2582,9 @@ export class SessionSidebar {
       entryOnly: this.tabsMode,
       current: tabsCurrent,
       metaPath: this.tabsMode ? project.path || "" : "",
+      taskState: this.tabsMode
+        ? (this.tabsProjectMeta.tasks.get(project.workspaceId) ?? null)
+        : null,
       onToggle: (expanded) => {
         if (this.tabsMode) {
           // Tabs mode: the project row IS the entry action. Collapsing it would

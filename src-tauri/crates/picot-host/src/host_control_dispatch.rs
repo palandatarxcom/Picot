@@ -306,12 +306,20 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         // workspace A's live sessions for sidebar status dots.
                         // Command admission remains owner+generation scoped.
                         let session_root = crate::pi_launch::resolve_pi_sessions_root();
+                        // Task facts come from ONE ledger snapshot (rows and
+                        // sequence under the same lock), so a fact that lands
+                        // later is always comparable with this read.
+                        let (incarnation, task_sequence, task_facts) =
+                            runtimes.task_fact_snapshot();
                         Ok(serde_json::json!({
                             "instances": runtime_instance_summaries(
                                 &runtimes,
                                 &metadata,
                                 session_root.as_deref(),
-                            )
+                            ),
+                            "taskFacts": task_facts,
+                            "taskIncarnation": incarnation,
+                            "taskSequence": task_sequence,
                         }))
                     }
                     "host_health" => {
@@ -1281,6 +1289,7 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                             }
                             let mut entry = serde_json::Map::new();
                             entry.insert("sessionId".into(), Value::String(session_id.to_string()));
+                            copy_tab_title(tab, &mut entry)?;
                             if let Some(file) = tab.get("sessionFile").and_then(Value::as_str) {
                                 entry.insert("sessionFile".into(), Value::String(file.to_string()));
                             }
@@ -1358,6 +1367,45 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                             "observation": observation,
                             "degraded": runtimes.observation_write_failures() > 0,
                         }))
+                    }
+                    // Tabbed interface: a window PRESENTED a session's newest
+                    // result, so every window (and its project rollup) clears
+                    // that red/blue light. Desktop-only, exact-epoch: an older
+                    // epoch is a late confirmation for a result that no longer
+                    // is the newest one, and accepting it would clear the
+                    // newer result. Broadcasts a fact, never content.
+                    "session_task_viewed" => {
+                        require_native_owner(&ctx)?;
+                        let workspace_id =
+                            arg_str("workspaceId").ok_or("workspaceId is required")?;
+                        let session_id = arg_str("sessionId").ok_or("sessionId is required")?;
+                        // The light contract needs a session identity, the
+                        // daemon it belongs to and the version the window read
+                        // up to (spec §2.2.5) — no content proof.
+                        let incarnation =
+                            arg_str("incarnation").ok_or("incarnation is required")?;
+                        let result_epoch = args
+                            .get("resultEpoch")
+                            .and_then(Value::as_u64)
+                            .ok_or("resultEpoch is required")?;
+                        // The result outlives its runtime (spec §2.2.4): a window
+                        // that opens a stopped session may still confirm it, so
+                        // a live target is preferred but not required. The
+                        // ledger, not the runtime registry, is the authority on
+                        // which version exists.
+                        let target = runtimes
+                            .running_targets()
+                            .into_iter()
+                            .find(|target| {
+                                target.workspace_id == workspace_id
+                                    && target.session_id == session_id
+                            })
+                            .unwrap_or_else(|| {
+                                RuntimeTarget::new(workspace_id.clone(), session_id.clone(), "")
+                            });
+                        let sequence =
+                            runtimes.confirm_task_viewed(&target, &incarnation, result_epoch)?;
+                        Ok(json!({ "sequence": sequence }))
                     }
                     // Tabbed interface: prove which recorded session files still
                     // exist. Only `NotFound` answers `absent`; an unreadable or
@@ -3227,6 +3275,9 @@ pub fn runtime_instance_summaries(
                 // Event-driven mid-turn flag: lets a late subscriber light the
                 // green dot for a turn whose agent_start it never saw.
                 "streaming": runtimes.is_working(&target),
+                // Task facts live in the ledger snapshot (`taskFacts`), which
+                // is read under one lock with its sequence: duplicating them
+                // here would let the two disagree.
             }))
         })
         .collect()
@@ -3283,6 +3334,14 @@ fn validate_tab_session_id(value: &str) -> Result<(), String> {
         || value.contains('\0')
     {
         return Err("invalid tab sessionId".to_string());
+    }
+    Ok(())
+}
+
+fn copy_tab_title(tab: &Value, entry: &mut serde_json::Map<String, Value>) -> Result<(), String> {
+    if let Some(title) = tab.get("title") {
+        let title = title.as_str().ok_or("tab title must be a string")?;
+        entry.insert("title".into(), Value::String(title.to_string()));
     }
     Ok(())
 }
@@ -3473,12 +3532,18 @@ async fn dispatch_device_navigation(
         "is_dev" => Ok(Value::from(cfg!(debug_assertions))),
         "runtime_instances" => {
             let session_root = crate::pi_launch::resolve_pi_sessions_root();
+            // Same single-boundary snapshot as the desktop face: counts and
+            // versions only, never a dialog body.
+            let (incarnation, task_sequence, task_facts) = state.runtimes.task_fact_snapshot();
             Ok(serde_json::json!({
                 "instances": runtime_instance_summaries(
                     &state.runtimes,
                     &state.metadata,
                     session_root.as_deref(),
-                )
+                ),
+                "taskFacts": task_facts,
+                "taskIncarnation": incarnation,
+                "taskSequence": task_sequence,
             }))
         }
         "pi_path_status" => Ok(serde_json::json!({
@@ -4258,6 +4323,26 @@ fn current_owner_session(
 mod tab_response_tests {
     use super::tab_write_response;
     use serde_json::json;
+
+    #[test]
+    fn tab_title_survives_normalization() {
+        let mut entry = serde_json::Map::new();
+        super::copy_tab_title(&json!({"title": "Existing session"}), &mut entry).unwrap();
+        assert_eq!(entry.get("title"), Some(&json!("Existing session")));
+        let temp = tempfile::tempdir().unwrap();
+        let store =
+            crate::metadata_store::MetadataStore::open(&temp.path().join("metadata.sqlite3"))
+                .unwrap();
+        let doc = json!({"revision": 1, "tabs": [entry], "activeSessionId": "s1"});
+        store.pref_set("ui.sessionTabs.project.test", &doc).unwrap();
+        assert_eq!(
+            store
+                .pref_get("ui.sessionTabs.project.test")
+                .unwrap()
+                .unwrap()["tabs"][0]["title"],
+            "Existing session"
+        );
+    }
 
     #[test]
     fn a_conflicting_write_is_reported_as_not_applied() {

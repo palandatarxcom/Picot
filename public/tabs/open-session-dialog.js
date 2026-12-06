@@ -192,17 +192,11 @@ export function createOpenSessionDialog({
 
     // A partial read is a persistent notice: it must stay visible while the
     // user scrolls/pages the rows that DID load, not just in the empty state.
-    const warningSlot = document.createElement("p");
-    warningSlot.className = "tabs-open-warning";
-    warningSlot.dataset.warning = "incomplete";
-    warningSlot.setAttribute("role", "status");
-    warningSlot.hidden = true;
-    warningSlot.textContent = t("tabs.openIncomplete");
 
-    panel.append(header, input, warningSlot, body, errorSlot);
+    panel.append(header, input, body, errorSlot);
     entry.content.appendChild(panel);
     entry.dialogEl.setAttribute("aria-labelledby", title.id);
-    return { ...entry, panel, input, body, errorSlot, warningSlot };
+    return { ...entry, panel, input, body, errorSlot };
   }
 
   const setBodyBlock = (kind) => {
@@ -213,10 +207,9 @@ export function createOpenSessionDialog({
 
   function renderBody() {
     if (!state) return;
-    const { body, input, errorSlot, warningSlot } = state.chrome;
+    const { body, input, errorSlot } = state.chrome;
     errorSlot.hidden = !state.error;
     errorSlot.textContent = state.error ? String(state.error) : "";
-    warningSlot.hidden = !state.incomplete;
     // Never rewrite the search field while the user is typing in it.
     if (input.value !== state.query && document.activeElement !== input) {
       input.value = state.query;
@@ -248,7 +241,8 @@ export function createOpenSessionDialog({
       const empty = document.createElement("p");
       empty.className = "tabs-open-empty";
       empty.dataset.reason = emptyReason();
-      empty.textContent = t(`tabs.openEmpty.${emptyReason()}`);
+      empty.textContent =
+        emptyReason() === "incomplete" ? "" : t(`tabs.openEmpty.${emptyReason()}`);
       body.appendChild(empty);
       return;
     }

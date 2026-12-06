@@ -326,6 +326,66 @@ async fn a_silent_app_fails_the_op_with_the_typed_unavailable_error() {
     fixture.state.shutdown_graceful("test").await;
 }
 
+// A reply that arrives AFTER the deadline must not resurrect the op: the
+// requester already got the typed failure (for a pick, it added nothing), so a
+// late id can neither settle it nor poison the next request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_after_the_deadline_settles_nothing_and_the_next_op_still_works() {
+    let fixture = Fixture::boot().await;
+    let mut app = fixture.attach_app().await;
+
+    let surface = Arc::clone(&fixture.surface);
+    let late = tokio::spawn(async move { surface.pick_folder().await });
+    let frame = next_json(&mut app).await;
+    assert_eq!(frame["op"], "pick_folder");
+    let id = frame["id"].as_str().unwrap().to_string();
+    let failure = tokio::time::timeout(Duration::from_secs(10), late)
+        .await
+        .expect("the op settles on its deadline")
+        .expect("no panic")
+        .expect_err("silence is a failure");
+    assert!(
+        failure.starts_with("app_surface_unavailable:"),
+        "the failure must be the typed one: {failure}"
+    );
+
+    // The human confirms the folder now — too late, and it goes nowhere.
+    send_json(
+        &mut app,
+        json!({"type": "surface_response", "id": id, "ok": true, "result": "/tmp/late"}),
+    )
+    .await;
+
+    // The next pick is a NEW request and answers normally: the timed-out slot
+    // is gone rather than waiting for a second reply.
+    let surface = Arc::clone(&fixture.surface);
+    let next = tokio::spawn(async move { surface.pick_folder().await });
+    let frame = next_json(&mut app).await;
+    assert_eq!(frame["op"], "pick_folder");
+    assert_ne!(
+        frame["id"].as_str().unwrap(),
+        id,
+        "a settled id is never reused"
+    );
+    send_json(
+        &mut app,
+        json!({
+            "type": "surface_response",
+            "id": frame["id"].clone(),
+            "ok": true,
+            "result": "/tmp/picked",
+        }),
+    )
+    .await;
+    let picked = tokio::time::timeout(Duration::from_secs(10), next)
+        .await
+        .expect("the second pick settles")
+        .expect("no panic")
+        .expect("the second pick answers");
+    assert_eq!(picked.as_deref(), Some("/tmp/picked"));
+    fixture.state.shutdown_graceful("test").await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn with_no_manager_attached_the_forwarding_surface_fails_closed() {
     let fixture = Fixture::boot().await;

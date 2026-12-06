@@ -249,6 +249,62 @@ describe("tabs mode project rows carry real project facts (A3)", () => {
   // Dr. Lin field report 2026-11-30: publishing counts replaced every row's DOM
   // node, which lost hover, fold and scroll. A count that did not change must
   // not redraw anything.
+  test("each project row carries its own task rollup in a light and in words", () => {
+    const { container, sidebar } = twoProjects();
+    sidebar.setTabsProjectTasks({
+      "ws-alpha": { state: "waiting", incomplete: false },
+      "ws-beta": { state: null, incomplete: true },
+    });
+    const dots = [...container.querySelectorAll(".project-task-dot")];
+    // The unproven rollup with no known state draws NO light and no grey ring
+    // (spec §2.2.4); the waiting project keeps its colour and its words.
+    expect(dots.map((dot) => dot.dataset.state)).toEqual(["waiting"]);
+    expect(dots[0].getAttribute("aria-label")).toContain("Waiting for reply");
+    expect(dots[0].title).toBe("Waiting for reply");
+  });
+
+  test("an unconfirmed row without a known state still says so on the row", () => {
+    const { container, sidebar } = twoProjects();
+    sidebar.setTabsProjectTasks({ "ws-alpha": { state: null, incomplete: true } });
+    const row = [...container.querySelectorAll(".workspace-header")].find((header) =>
+      header.textContent.includes("alpha"),
+    );
+    expect(row).toBeTruthy();
+    // No light and no new visible text — the existing row carries the note.
+    expect(container.querySelectorAll(".project-task-dot")).toHaveLength(0);
+    expect(row.getAttribute("title")).toContain("unconfirmed");
+  });
+
+  test("an unconfirmed row without a known state draws no placeholder ring", () => {
+    const { container, sidebar } = twoProjects();
+    // Incomplete but nothing known yet: no light, no grey dashed ring.
+    sidebar.setTabsProjectTasks({ "ws-alpha": { state: null, incomplete: true } });
+    expect(container.querySelectorAll(".project-task-dot")).toHaveLength(0);
+  });
+
+  test("an incomplete row with a known state keeps that colour and marks it unconfirmed", () => {
+    const { container, sidebar } = twoProjects();
+    sidebar.setTabsProjectTasks({
+      "ws-alpha": { state: "waiting", incomplete: true },
+      "ws-beta": { state: "failed", incomplete: true },
+    });
+    const dots = [...container.querySelectorAll(".project-task-dot")];
+    expect(dots.map((dot) => dot.dataset.state)).toEqual(["waiting", "failed"]);
+    expect(dots[0].getAttribute("aria-label")).toContain("unconfirmed");
+    expect(dots[1].title).toContain("unconfirmed");
+  });
+
+  test("a project with no task state shows no dot at all, and classic rows never do", () => {
+    const { container, sidebar } = twoProjects();
+    sidebar.setTabsProjectTasks({ "ws-alpha": { state: null, incomplete: false } });
+    expect(container.querySelectorAll(".project-task-dot")).toHaveLength(0);
+
+    // Classic rows carry no task rollup: the projection is tabbed-mode only.
+    const classic = setup();
+    classic.sidebar.setTabsProjectTasks({ "ws-alpha": { state: "working", incomplete: false } });
+    expect(classic.container.querySelectorAll(".project-task-dot")).toHaveLength(0);
+  });
+
   test("an unchanged count publish keeps every row's node", () => {
     const { container, sidebar } = twoProjects();
     sidebar.setTabsProjectMeta({ counts: { "ws-alpha": 3, "ws-beta": 0 } });
@@ -440,6 +496,50 @@ describe("tabbed project row affordances (Dr. Lin 2026-11-30)", () => {
     );
     expect(labels).toContain("Delete all main sessions");
     expect(labels).not.toContain("Close project");
+    sidebar.closeContextMenu();
+  });
+
+  // The row menu repeats the tab bar's two entries for THIS row's project, so a
+  // second project can be opened or given a session without entering it first.
+  test("a tabbed project row offers Open session and New session for that project", () => {
+    const onOpenProjectSession = vi.fn();
+    const onNewProjectSession = vi.fn();
+    const { sidebar, container } = twoProjects({ onOpenProjectSession, onNewProjectSession });
+    sidebar.render();
+    const beta = sidebar.projects[1];
+    sidebar.showWorkspaceContextMenu({ preventDefault() {}, clientX: 0, clientY: 0 }, beta);
+    const items = [...container.ownerDocument.querySelectorAll(".context-menu-item")];
+    const labels = items.map((node) => node.textContent.trim());
+    expect(labels.slice(0, 2)).toEqual(["Open session", "New session"]);
+
+    items[0].click();
+    expect(onOpenProjectSession).toHaveBeenCalledWith(expect.objectContaining({ path: beta.path }));
+    // The menu is gone before the action runs: two overlays never stack.
+    expect(container.ownerDocument.querySelector(".sidebar-context-menu")).toBeNull();
+
+    sidebar.showWorkspaceContextMenu({ preventDefault() {}, clientX: 0, clientY: 0 }, beta);
+    [...container.ownerDocument.querySelectorAll(".context-menu-item")][1].click();
+    expect(onNewProjectSession).toHaveBeenCalledWith(expect.objectContaining({ path: beta.path }));
+    expect(onOpenProjectSession).toHaveBeenCalledTimes(1);
+  });
+
+  // Classic mode keeps its own row actions: the tab entries do not exist there.
+  test("classic rows offer neither tab entry", () => {
+    const { sidebar, container } = setup({
+      onOpenProjectSession: vi.fn(),
+      onNewProjectSession: vi.fn(),
+    });
+    sidebar.projects = [{ ...project({ registryId: "w-alpha" }) }];
+    sidebar.render();
+    sidebar.showWorkspaceContextMenu(
+      { preventDefault() {}, clientX: 0, clientY: 0 },
+      sidebar.projects[0],
+    );
+    const labels = [...container.ownerDocument.querySelectorAll(".context-menu-item")].map((node) =>
+      node.textContent.trim(),
+    );
+    expect(labels).not.toContain("Open session");
+    expect(labels).not.toContain("New session");
     sidebar.closeContextMenu();
   });
 });

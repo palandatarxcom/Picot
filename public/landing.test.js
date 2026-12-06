@@ -10,6 +10,36 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 const INDEX = new JSDOM(readFileSync("public/index.html", "utf8")).window.document;
 const HOST_PICKER_HTML = INDEX.getElementById("host-picker").outerHTML;
 const HOST_BUTTON_HTML = INDEX.getElementById("host-switcher-btn").outerHTML;
+// The shipped launch-mode row, not a re-typed fixture: the landing shell renders
+// the SAME appearance page as the workspace shell, so its control must be the
+// one index.html ships.
+const CHAT_INTERFACE_ROW_HTML = INDEX.getElementById("setting-chat-interface-mode").outerHTML;
+
+/**
+ * The landing shell shares index.html with the workspace shell, so the Settings
+ * panel and its Appearance tab exist there too. The boot harness only builds the
+ * sidebar/landing chrome, so a test that opens Settings adds the shipped panel
+ * shape (nav + the two tabs it exercises) after boot.
+ */
+function installLandingSettingsShell() {
+  document.body.insertAdjacentHTML(
+    "beforeend",
+    `
+<div class="settings-panel hidden" id="settings-panel">
+  <div class="settings-nav">
+    <button class="settings-nav-back" id="settings-close" type="button"></button>
+    <div class="settings-nav-item active" data-settings-tab="general">General</div>
+    <div class="settings-nav-item" data-settings-tab="appearance">Appearance</div>
+  </div>
+  <div class="settings-tab active" data-settings-panel="general">
+    <select id="settings-language-select"></select>
+  </div>
+  <div class="settings-tab" data-settings-panel="appearance">
+    ${CHAT_INTERFACE_ROW_HTML}
+  </div>
+</div>`,
+  );
+}
 
 test("landing exposes only Global subagents without workspace identity", () => {
   const source = readFileSync("public/landing.js", "utf8");
@@ -145,6 +175,9 @@ vi.mock("./sidebar/index.js", () => ({
         // sidebar redraws here.
         setTabsProjectMeta: () => true,
         onTabProjectEnter: options.onTabProjectEnter,
+        // Tabs mode: the project row's own menu entries live on the instance.
+        onOpenProjectSession: options.onOpenProjectSession,
+        onNewProjectSession: options.onNewProjectSession,
         onRegisterWorkspace: options.onRegisterWorkspace,
         onOpenProject: options.onOpenProject,
         onWorkspaceFocus: options.onWorkspaceFocus,
@@ -170,6 +203,9 @@ vi.mock("./sidebar/index.js", () => ({
 
 function makeTransportStub() {
   return {
+    // The real transport is available from construction (only the capability
+    // flip waits for hello_ack), and the preference broker is native-only.
+    available: true,
     capabilities: { native: true },
     listSkillInventory: async () => ({ skills: [] }),
     setSkillEnabled: async () => ({}),
@@ -177,6 +213,10 @@ function makeTransportStub() {
     // pending pick keeps the area deterministically in the scanning state.
     pickSkillSource: () => new Promise(() => {}),
     getPreference: async (key) => ({ value: harness.preferences?.[key] ?? true }),
+    setPreference: async (key, value) => {
+      harness.preferences[key] = value;
+      return {};
+    },
     listPreferences: async (prefix) => ({
       preferences: Object.fromEntries(
         Object.entries(harness.preferences ?? {}).filter(([key]) => key.startsWith(prefix)),
@@ -315,8 +355,11 @@ function installDom() {
     <div id="tabs-open-dialog" class="tabs-open-dialog-root"></div>`;
 }
 
-async function bootLanding({ preferences = {}, workspaces = [] } = {}) {
+async function bootLanding({ preferences = {}, workspaces = [], settingsShell = false } = {}) {
   installDom();
+  // Settings markup must exist before landing.js is imported: it wires the
+  // controls once, exactly as index.html provides them at load.
+  if (settingsShell) installLandingSettingsShell();
   harness.origin = window.location.origin;
   harness.preferences = preferences;
   harness.workspaces = workspaces;
@@ -941,8 +984,8 @@ test("a record saved by an older build with the DISPLAY id still resolves", asyn
 // A native `/` cold start must render the tabbed shell whenever the setting is
 // tabs — with or without saved tabs, with or without projects. Only an explicit
 // `classic` setting starts the classic landing.
-async function bootMode({ preferences, workspaces }) {
-  await bootLanding({ preferences, workspaces });
+async function bootMode({ preferences, workspaces, settingsShell }) {
+  await bootLanding({ preferences, workspaces, settingsShell });
   harness.wsClient.dispatchEvent(new Event("hostCapabilities"));
   for (let index = 0; index < 20; index += 1) await Promise.resolve();
 }
@@ -1168,4 +1211,158 @@ test("registering a project at the tabbed landing binds it and starts no session
   expect(harness.commits).toHaveLength(1);
   // The workspace-only route: the shell renders the project with no open tab.
   expect(new URL(assigns[0]).pathname).toBe("/workspaces/wid");
+});
+
+// Dr. Lin 2026-12-04 review: the tabbed landing draws the SAME project rows
+// (it is where the window lands when a restore fails or the last project was
+// closed), so the row menu must carry the same two entries there. Both reuse
+// this page's own seams: New is the path-addressed spawn the row's "+" already
+// uses, Open selects the row's project for the landing history dialog.
+test("a tabbed landing row's Open session lists that row's project and enters nothing", async () => {
+  document.cookie = "picot-chat-interface-applied=tabs; path=/";
+  await bootLanding({
+    preferences: {
+      "ui.chatInterface": "tabs",
+      "ui.sessionTabs.lastWorkspace": { workspaceId: "a-uuid" },
+      "ui.sessionTabs.project.a-uuid": { revision: 1, tabs: [], activeSessionId: null },
+    },
+    workspaces: [
+      { workspaceId: "a-uuid", id: "a-uuid", canonicalPath: "/work/alpha" },
+      { workspaceId: "b-uuid", id: "b-uuid", canonicalPath: "/work/beta" },
+    ],
+  });
+  trackNavigation();
+  harness.wsClient.dispatchEvent(new Event("hostCapabilities"));
+  await vi.waitFor(() => expect(harness.commits).toHaveLength(1));
+
+  const openRow = harness.sidebarInstance.onOpenProjectSession;
+  expect(typeof openRow).toBe("function");
+  const preparesBefore = harness.prepares.length;
+  openRow({ workspaceId: "b-uuid", canonicalPath: "/work/beta" });
+
+  await vi.waitFor(() => expect(document.querySelector(".tabs-open-panel")).not.toBeNull());
+  // The clicked row decides the project, not the restored selection.
+  expect(harness.sessionListCalls.at(-1)).toBe("b-uuid");
+  // Reading history is not entering: no binding, no session.
+  expect(harness.prepares).toHaveLength(preparesBefore);
+  expect(harness.commits).toHaveLength(1);
+});
+
+test("a tabbed landing row's New session starts that row's project", async () => {
+  document.cookie = "picot-chat-interface-applied=tabs; path=/";
+  await bootLanding({
+    preferences: {
+      "ui.chatInterface": "tabs",
+      "ui.sessionTabs.lastWorkspace": { workspaceId: "a-uuid" },
+      "ui.sessionTabs.project.a-uuid": { revision: 1, tabs: [], activeSessionId: null },
+    },
+    workspaces: [
+      { workspaceId: "a-uuid", id: "a-uuid", canonicalPath: "/work/alpha" },
+      { workspaceId: "b-uuid", id: "b-uuid", canonicalPath: "/work/beta" },
+    ],
+  });
+  trackNavigation();
+  harness.wsClient.dispatchEvent(new Event("hostCapabilities"));
+  await vi.waitFor(() => expect(harness.commits).toHaveLength(1));
+
+  const newRow = harness.sidebarInstance.onNewProjectSession;
+  expect(typeof newRow).toBe("function");
+  const preparesBefore = harness.prepares.length;
+  // Registry rows carry `canonicalPath`; the sidebar hands rows with `.path`.
+  newRow({ workspaceId: "b-uuid", canonicalPath: "/work/beta", path: "/work/beta" });
+
+  await vi.waitFor(() => expect(harness.prepares.length).toBe(preparesBefore + 1));
+  expect(harness.prepares.at(-1).targetCwd).toBe("/work/beta");
+  // A New session is a spawn, never a bind-only entry.
+  expect(harness.prepares.at(-1).options.forceNewSession).toBe(true);
+  expect(harness.prepares.at(-1).options.bindOnly).toBeUndefined();
+});
+
+// The landing route is what a classic cold start stays on, and it renders the
+// same Settings → Appearance page as the workspace shell. That page must show
+// the SAVED mode, not the markup's `tabs selected` default.
+async function bootClassicLandingAndOpenAppearance() {
+  document.cookie = "picot-chat-interface-applied=classic; path=/";
+  await bootMode({
+    preferences: { "ui.chatInterface": "classic" },
+    workspaces: [{ workspaceId: "w1-uuid", id: "w1-uuid", canonicalPath: "/work/alpha" }],
+    settingsShell: true,
+  });
+  document.getElementById("settings-btn").click();
+  document.querySelector('.settings-nav-item[data-settings-tab="appearance"]').click();
+}
+
+test("landing Settings → Appearance shows the saved classic launch mode", async () => {
+  await bootClassicLandingAndOpenAppearance();
+
+  await vi.waitFor(
+    () => expect(document.getElementById("settings-chat-interface-mode").value).toBe("classic"),
+    { timeout: 3000 },
+  );
+  // The control sits in the appearance page the user just opened, not in a
+  // hidden panel.
+  expect(
+    document
+      .querySelector('.settings-tab[data-settings-panel="appearance"]')
+      .classList.contains("active"),
+  ).toBe(true);
+  expect(document.getElementById("setting-chat-interface-mode").hidden).toBe(false);
+  // Cold start really is the classic landing: no tab shell, no navigation.
+  expect(document.body.classList.contains("chat-interface-tabs")).toBe(false);
+  expect(harness.prepares).toHaveLength(0);
+});
+
+test("landing Settings saves the mode for the next launch and switches nothing", async () => {
+  await bootClassicLandingAndOpenAppearance();
+  const select = document.getElementById("settings-chat-interface-mode");
+  await vi.waitFor(() => expect(select.value).toBe("classic"), { timeout: 3000 });
+
+  select.value = "tabs";
+  select.dispatchEvent(new Event("change"));
+
+  await vi.waitFor(() => expect(harness.preferences["ui.chatInterface"]).toBe("tabs"), {
+    timeout: 3000,
+  });
+  // The handler echoes the accepted value once the write resolves.
+  await vi.waitFor(() => expect(select.value).toBe("tabs"), { timeout: 3000 });
+  expect(select.disabled).toBe(false);
+  // Next-launch semantics: this page keeps the mode it sampled.
+  expect(document.body.classList.contains("chat-interface-tabs")).toBe(false);
+  expect(harness.prepares).toHaveLength(0);
+  expect(document.getElementById("landing").classList.contains("hidden")).toBe(false);
+});
+
+test("landing Settings says unknown when the read fails and retries on reopen", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  document.cookie = "picot-chat-interface-applied=classic; path=/";
+  await bootMode({
+    preferences: { "ui.chatInterface": "classic" },
+    workspaces: [{ workspaceId: "w1-uuid", id: "w1-uuid", canonicalPath: "/work/alpha" }],
+    settingsShell: true,
+  });
+  const realGet = harness.transport.getPreference;
+  let failures = 1;
+  harness.transport.getPreference = async (key) => {
+    if (key === "ui.chatInterface" && failures > 0) {
+      failures -= 1;
+      throw new Error("db busy");
+    }
+    return realGet(key);
+  };
+  const select = document.getElementById("settings-chat-interface-mode");
+  const note = document.getElementById("settings-chat-interface-mode-note");
+
+  document.getElementById("settings-btn").click();
+  await vi.waitFor(() => expect(select.disabled).toBe(true), { timeout: 3000 });
+  // Unknown, not the markup's tabs default: nothing claims the DB answered.
+  expect(select.value).not.toBe("tabs");
+  expect(select.value).not.toBe("classic");
+  expect(note.textContent).not.toBe("");
+  expect(document.body.classList.contains("chat-interface-tabs")).toBe(false);
+
+  // The next open retries and the saved classic comes back, error cleared.
+  document.getElementById("settings-btn").click();
+  await vi.waitFor(() => expect(select.value).toBe("classic"), { timeout: 3000 });
+  expect(select.disabled).toBe(false);
+  expect(note.textContent).toBe("");
 });

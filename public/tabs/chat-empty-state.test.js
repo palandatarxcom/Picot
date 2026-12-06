@@ -27,8 +27,8 @@ describe("chat-area empty state", () => {
     expect(root.querySelector("button")).not.toBeNull();
   });
 
-  // The empty project is the same surface as a cold start: hero mark, landing
-  // wordmark, the fixed sentence, then the two entries (Dr. Lin 2026-11-30).
+  // The empty project is the same surface as a cold start: greeting, hero mark,
+  // the fixed sentence, then the two entries (Dr. Lin 2026-11-30 / 2026-12-04).
   test("shows the landing marks, the fixed sentence and both entries", () => {
     const { root, state } = mount();
     state.setVisible(true);
@@ -37,11 +37,18 @@ describe("chat-area empty state", () => {
     expect(logo).not.toBeNull();
     expect(logo.querySelectorAll("path")).toHaveLength(3);
     expect(logo.getAttribute("aria-hidden")).toBe("true");
-    expect(root.querySelector(".landing-name").textContent).toBe("Picot");
+    expect(root.querySelector(".landing-name")).toBeNull();
+    expect(root.querySelector(".landing-slogan").nextElementSibling).toBe(logo);
+    expect(root.querySelector("#tabs-empty-title")).toBe(root.querySelector(".landing-slogan"));
     expect(root.querySelector(".landing-slogan").textContent).toBe(
       "be proud of yourself, you're doing great",
     );
+    // "Greetings" sits directly above the fixed sentence, which stays.
+    const greeting = root.querySelector(".chat-empty-greeting");
+    expect(greeting.textContent).toBe("Greetings");
+    expect(greeting.nextElementSibling).toBe(root.querySelector(".landing-slogan"));
     const buttons = [...root.querySelectorAll("button")];
+    expect(buttons.every((button) => button.classList.contains("landing-btn"))).toBe(true);
     expect(buttons.map((button) => button.textContent)).toEqual([
       "tabs.openAction",
       "tabs.newAction",
@@ -55,6 +62,22 @@ describe("chat-area empty state", () => {
     state.setVisible(true);
     expect(root.textContent).toContain("be proud of yourself, you're doing great");
     expect(root.textContent).not.toContain("tabs.empty");
+  });
+
+  // "Slightly larger than that sentence" is the point of the greeting: both
+  // ends of its clamp must clear the slogan's, at every viewport width.
+  test("the greeting is one step larger than the sentence below it", () => {
+    const css = readFileSync(join(process.cwd(), "public/style.css"), "utf8");
+    const bounds = (selector) => {
+      const at = css.indexOf(`${selector} {`);
+      expect(at).toBeGreaterThan(-1);
+      const rule = css.slice(at, css.indexOf("}", at));
+      const match = rule.match(/font-size:\s*clamp\(\s*([\d.]+)rem[^,]*,\s*[^,]*,\s*([\d.]+)rem/);
+      expect(match).not.toBeNull();
+      return [Number(match[1]), Number(match[2])];
+    };
+    expect(bounds(".chat-empty-greeting")[0]).toBeGreaterThan(bounds(".landing-slogan")[0]);
+    expect(bounds(".chat-empty-greeting")[1]).toBeGreaterThan(bounds(".landing-slogan")[1]);
   });
 
   test("Open session opens the history dialog", () => {
@@ -84,6 +107,12 @@ describe("chat-area empty state", () => {
   // jsdom cannot read style.css, and `display: flex` beats the UA `[hidden]`
   // rule: without an explicit rule the empty copy stayed on screen above an
   // open tab's history (Dr. Lin field report 2026-11-29).
+  test("the slogan stays on one line and tab bar actions align right", () => {
+    const css = readFileSync(join(process.cwd(), "public/style.css"), "utf8");
+    expect(css).toMatch(/\.chat-empty-state\s+\.landing-slogan\s*\{[^}]*white-space:\s*nowrap/s);
+    expect(css).toMatch(/\.chat-tabs-empty-actions\s*\{[^}]*margin-left:\s*auto/s);
+  });
+
   test("the stylesheet really hides the empty state while [hidden] is set", () => {
     const css = readFileSync(join(process.cwd(), "public/style.css"), "utf8");
     expect(css).toMatch(/\.chat-empty-state\[hidden\]\s*\{\s*display:\s*none;/);

@@ -507,6 +507,14 @@ export class WsTransport {
     });
   }
 
+  readSavedSessionTitle(workspaceId, sessionId, sessionFile) {
+    return this.wsClient.sendData("read_saved_session_title", {
+      workspaceId,
+      sessionId,
+      sessionFile,
+    });
+  }
+
   sessionRename(filePath, name) {
     return this._control("session_rename", { filePath, name });
   }
@@ -628,6 +636,28 @@ export class WsTransport {
 
   runtimeInstances() {
     return this._control("runtime_instances", {});
+  }
+
+  /**
+   * Desktop only: report the read watermark of a session this window has
+   * activated (spec §2.2.5). No content proof travels with it.
+   */
+  /**
+   * Desktop only: which recorded session files exist on disk
+   * (`present` | `absent` | `unknown`). Used to tell a brand-new session whose
+   * path Pi announced but never wrote apart from real history.
+   */
+  sessionFilesStatus({ filePaths }) {
+    return this._control("session_files_status", { filePaths });
+  }
+
+  sessionTaskViewed({ workspaceId, sessionId, resultEpoch, incarnation }) {
+    return this._control("session_task_viewed", {
+      workspaceId,
+      sessionId,
+      resultEpoch,
+      incarnation,
+    });
   }
 
   // Agent/config text files are host-owned: the read/write keeps the exact bytes

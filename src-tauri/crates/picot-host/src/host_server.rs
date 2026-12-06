@@ -2404,31 +2404,27 @@ pub(crate) async fn run_session<S, E>(
             host_event = host_events.recv() => {
                 match host_event {
                     Ok(event)
-                        if client_context.as_ref().is_some_and(|context| {
-                            // Owner events (git_status, git_diff, git_command_failed)
-                            // reach both principals: a desktop owner by its window
-                            // binding, a paired device by its pairing owner. The
-                            // Desktop-only gate starved the remote Git panel — the
-                            // daemon emits git results as owner events, and the
-                            // device's relay session silently dropped every one.
-                            matches!(
-                                context.kind,
-                                crate::host_router::ClientKind::Desktop
-                                    | crate::host_router::ClientKind::Remote
-                            )
-                                && event.owner.as_ref().is_none_or(|owner| {
-                                    // Desktop: owner_id; Remote: pairing owner via
-                                    // data_plane_owner. Either way, only the
-                                    // owner's own events are delivered.
-                                    context.data_plane_owner() == Some(owner.as_str())
-                                })
-                        }) => {
+                        if client_context
+                            .as_ref()
+                            .is_some_and(|context| event_reaches_client(&event, context)) => {
                             if outgoing_tx.send(outbound_message(event.value, PayloadKind::Event)).is_err() {
                                 break;
                             }
                         }
                     Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // The owner/global stream overflowed: some fact was
+                        // dropped, so this client's task state is no longer
+                        // provable. Say so explicitly instead of letting a stale
+                        // light stand until the next unrelated read
+                        // (spec §2.2.4).
+                        if outgoing_tx
+                            .send(outbound_message(task_facts_stale_frame(), PayloadKind::Event))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -2613,6 +2609,37 @@ impl crate::relay::transport::RelaySessionSink for RelaySessionBridge {
         // unregisters its internal id on the way out.
         self.sessions.lock().unwrap().remove(connection_id);
     }
+}
+
+/// "Your task facts are no longer provable": the client must reconcile against
+/// a fresh snapshot instead of trusting what it has (spec §2.2.4). Carries no
+/// facts of its own, so it can never be mistaken for one.
+pub(crate) fn task_facts_stale_frame() -> Value {
+    json!({ "type": "task_facts_stale", "reason": "lagged" })
+}
+
+/// Which authenticated clients an owner/global event reaches.
+///
+/// Owner events (git_status, git_diff, git_command_failed) reach both
+/// principals: a desktop owner by its window binding, a paired device by its
+/// pairing owner (the Desktop-only gate starved the remote Git panel — the
+/// daemon emits git results as owner events, and the device's relay session
+/// silently dropped every one). A `desktop_only` push (task facts) never
+/// reaches a paired device: those facts are the machine's own windows' state.
+fn event_reaches_client(
+    event: &crate::host_control::OwnerEvent,
+    context: &HostClientContext,
+) -> bool {
+    if event.desktop_only && !matches!(context.kind, crate::host_router::ClientKind::Desktop) {
+        return false;
+    }
+    matches!(
+        context.kind,
+        crate::host_router::ClientKind::Desktop | crate::host_router::ClientKind::Remote
+    ) && event
+        .owner
+        .as_ref()
+        .is_none_or(|owner| context.data_plane_owner() == Some(owner.as_str()))
 }
 
 fn runtime_event_frame(event: crate::native_pi_manager::NativeRuntimeEvent) -> Value {
@@ -4447,6 +4474,37 @@ async fn dispatch(
                         "historyIncomplete": incomplete,
                     }))
                 }
+                Some("read_saved_session_title") => {
+                    let session_id = frame
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .ok_or(("invalid_session", "sessionId is required".into()))?
+                        .to_owned();
+                    let session_file = frame
+                        .get("sessionFile")
+                        .and_then(Value::as_str)
+                        .ok_or(("invalid_session", "sessionFile is required".into()))?
+                        .to_owned();
+                    let data = state.data.clone();
+                    let workspace_id = workspace_id.to_owned();
+                    let title = tokio::task::spawn_blocking(move || {
+                        data.read_saved_session_title(&workspace_id, &session_id, &session_file)
+                    })
+                    .await
+                    .map_err(|_| {
+                        (
+                            "session_read_failed",
+                            "Session title read failed".to_string(),
+                        )
+                    })?
+                    .map_err(host_data_error)?;
+                    Ok(json!({
+                        "type": "data_response",
+                        "requestId": request_id,
+                        "operation": "read_saved_session_title",
+                        "title": title,
+                    }))
+                }
                 Some("read_session_messages") => {
                     let session_id = frame
                         .get("sessionId")
@@ -5915,6 +5973,29 @@ mod tests {
         let messages = response["messages"].as_array().expect("messages array");
         assert_eq!(messages.len(), 1, "{response}");
         assert_eq!(messages[0]["content"], "hello");
+
+        harness
+            .socket
+            .send(Message::Text(
+                json!({
+                    "type": "data_request", "protocolVersion": 2, "requestId": "title-op-1",
+                    "operation": "read_saved_session_title",
+                    "workspaceId": harness.workspace_id,
+                    "sessionId": "msgs-op",
+                    "sessionFile": hint_file.to_string_lossy(),
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), harness.socket.next())
+            .await
+            .expect("reply within 5s")
+            .unwrap()
+            .unwrap();
+        let response: Value = serde_json::from_str(response.to_text().unwrap()).unwrap();
+        assert_eq!(response["operation"], "read_saved_session_title");
+        assert_eq!(response["title"], "hello");
 
         let _ = harness.socket.close(None).await;
         host.stop();
@@ -9302,6 +9383,63 @@ mod tests {
         let _ = socket.close(None).await;
         host.stop();
         let _ = fs::remove_dir_all(temp);
+    }
+
+    /// F7 boundary rule: a desktop-only fact push never reaches a paired
+    /// device, while ordinary global pushes and owner events keep their
+    /// existing reach.
+    #[test]
+    fn desktop_only_events_never_reach_a_remote_client() {
+        use crate::host_control::OwnerEvent;
+        use crate::host_router::{DevicePrincipal, HostClientContext};
+        let owner = crate::window_owner::OwnerId::from_string("owner-a".to_string());
+        let desktop = HostClientContext::desktop(
+            "desktop-1",
+            owner.clone(),
+            crate::window_owner::OwnerWorkspaceSnapshot::Registered {
+                wid: "workspace-a".into(),
+                generation: 1,
+                root: std::path::PathBuf::from("/tmp/workspace-a"),
+            },
+        );
+        let mut remote = HostClientContext::remote("remote-1");
+        remote.device = Some(DevicePrincipal {
+            device_id: "phone-1".into(),
+            owner_id: owner.as_str().to_string(),
+        });
+
+        let fact = OwnerEvent {
+            owner: None,
+            desktop_only: true,
+            value: json!({ "type": "session_task_fact" }),
+        };
+        assert!(super::event_reaches_client(&fact, &desktop));
+        assert!(
+            !super::event_reaches_client(&fact, &remote),
+            "a task fact is the windows' own state, not the phone's"
+        );
+
+        let global = OwnerEvent {
+            owner: None,
+            desktop_only: false,
+            value: json!({ "type": "registry_changed" }),
+        };
+        assert!(super::event_reaches_client(&global, &desktop));
+        assert!(
+            super::event_reaches_client(&global, &remote),
+            "registry stays shared"
+        );
+
+        let owner_event = OwnerEvent {
+            owner: Some(owner),
+            desktop_only: false,
+            value: json!({ "type": "git_status" }),
+        };
+        assert!(super::event_reaches_client(&owner_event, &desktop));
+        assert!(
+            super::event_reaches_client(&owner_event, &remote),
+            "paired owner keeps git"
+        );
     }
 
     #[tokio::test]

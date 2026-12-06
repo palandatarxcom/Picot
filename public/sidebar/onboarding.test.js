@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { JSDOM } from "jsdom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { initI18n } from "../i18n.js";
@@ -19,6 +21,7 @@ beforeEach(async () => {
             showMore: "Show more",
             showLess: "Show less",
             addProject: "Add project",
+            emptyRegistryHint: "Add a project to see its sessions here.",
             loadingSessions: "Loading sessions...",
             pinned: "PINNED",
             projects: "PROJECTS",
@@ -184,5 +187,41 @@ describe("SessionSidebar onboarding empty state", () => {
     expect(groups[0].style.display).toBe("");
     expect(groups[0].querySelector(".session-item").classList.contains("hidden")).toBe(false);
     expect(groups[1].style.display).toBe("none");
+  });
+});
+
+// Dr. Lin field re-test 2026-12-04: the zero-project surface must read as one
+// instruction with its action underneath, in the user's language.
+describe("zero-project empty state layout", () => {
+  test("puts the add-project action below the hint and keeps it accessible", () => {
+    const dom = new JSDOM('<div id="sessions"></div>', { url: "http://localhost" });
+    globalThis.document = dom.window.document;
+    globalThis.localStorage = dom.window.localStorage;
+
+    const onOpenProject = vi.fn();
+    const sidebar = new SessionSidebar(document.getElementById("sessions"), vi.fn(), vi.fn(), {
+      onOpenProject,
+    });
+    sidebar.projects = [];
+    sidebar.render();
+
+    const empty = document.querySelector(".session-empty-state");
+    expect(empty.firstElementChild.className).toBe("session-empty-hint");
+    expect(empty.lastElementChild.className).toBe("session-empty-open-project");
+    // Stacked, not side by side: the wrapper's flex direction is the layout.
+    const css = readFileSync(join(process.cwd(), "public/style.css"), "utf8");
+    const rule = css.match(/\.session-empty-state\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(rule).toMatch(/flex-direction:\s*column/);
+  });
+
+  test("ships the agreed Chinese wording and keeps the other languages", () => {
+    const zh = JSON.parse(readFileSync(join(process.cwd(), "public/locales/zh.json"), "utf8"));
+    expect(zh.sidebar.emptyRegistryHint).toBe("添加一个项目后，在这里管理项目和会话");
+    for (const locale of ["en", "ja", "es"]) {
+      const messages = JSON.parse(
+        readFileSync(join(process.cwd(), `public/locales/${locale}.json`), "utf8"),
+      );
+      expect(messages.sidebar.emptyRegistryHint.length).toBeGreaterThan(0);
+    }
   });
 });

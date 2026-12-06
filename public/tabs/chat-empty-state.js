@@ -9,8 +9,10 @@ const PI_LOGO_PATHS = [
   ["#F08200", "M517.36 400H634.72V634.72H517.36Z"],
 ];
 
-// Deliberately not an i18n key: the sentence must read exactly this in every
-// locale, the same way the landing slogan is fixed English (Dr. Lin 2026-11-30).
+// Deliberately not i18n keys: this is hero copy, and it must read exactly this
+// in every locale, the same way the landing slogan is fixed English
+// (Dr. Lin 2026-11-30 / 2026-12-04).
+const EMPTY_GREETING = "Greetings";
 const EMPTY_SLOGAN = "be proud of yourself, you're doing great";
 
 function piLogo() {
@@ -39,37 +41,36 @@ function piLogo() {
 export function createChatEmptyState({ root, t, onOpen, onNew }) {
   root.textContent = "";
 
-  // A project with no open tab is the same surface a cold start shows, so it
-  // reuses the landing's own classes: hero mark → slogan → wordmark → entries.
+  // Reuse landing typography and buttons for the empty-project surface.
+  const greeting = document.createElement("p");
+  greeting.className = "chat-empty-greeting";
+  greeting.textContent = EMPTY_GREETING;
+
   const slogan = document.createElement("p");
   slogan.className = "landing-slogan";
+  slogan.id = "tabs-empty-title";
   const sloganLine = document.createElement("span");
   sloganLine.className = "landing-slogan-line";
   sloganLine.textContent = EMPTY_SLOGAN;
   slogan.appendChild(sloganLine);
 
-  const name = document.createElement("div");
-  name.className = "landing-name";
-  name.id = "tabs-empty-title";
-  name.textContent = "Picot";
-
   const actions = document.createElement("div");
   actions.className = "chat-empty-actions";
   const open = document.createElement("button");
   open.type = "button";
-  open.className = "chat-tab-action";
+  open.className = "landing-btn";
   open.dataset.action = "open";
   open.textContent = t("tabs.openAction");
   open.addEventListener("click", () => onOpen());
   const create = document.createElement("button");
   create.type = "button";
-  create.className = "chat-tab-action chat-empty-new";
+  create.className = "landing-btn";
   create.dataset.action = "new";
   create.textContent = t("tabs.newAction");
   create.addEventListener("click", () => onNew());
   actions.append(open, create);
 
-  root.append(piLogo(), slogan, name, actions);
+  root.append(greeting, slogan, piLogo(), actions);
   root.hidden = true;
 
   return {
