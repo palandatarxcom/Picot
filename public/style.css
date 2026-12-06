@@ -2932,6 +2932,8 @@ html.macos-overlay .settings-drag-region {
   background: transparent;
   color: var(--text-secondary);
   font: inherit;
+  /* Sub-tab tier: the extensions/skills/MCP scope tabs run at sm. */
+  font-size: var(--font-size-sm);
   cursor: pointer;
 }
 
@@ -12433,6 +12435,16 @@ html.macos-overlay .file-preview-tabs-bar {
   .skills-skill-row {
     grid-template-columns: minmax(0, 1fr) max-content;
   }
+}
+
+/* MCP: the tab row, scope description and counter line sit directly in the
+   settings-body flex column, whose 20px gap stacked with the help margin put
+   ~32px of air around each line — the Subagents page runs a 12px rhythm. */
+.settings-tab[data-settings-panel="mcp"] .settings-body {
+  gap: var(--space-3);
+}
+.settings-tab[data-settings-panel="mcp"] .settings-help {
+  margin-bottom: 0;
 }
 
 /* Skills page: sourceRoot section */
