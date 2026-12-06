@@ -396,7 +396,9 @@ function renderActivityPanel(target, payload) {
     intensityByDay.set(key, (intensityByDay.get(key) || 0) + Number(session.totalTokens || 0));
   }
 
-  const TOTAL_DAYS = 365;
+  // Match the analysis window: the payload only ever carries ≤90d of
+  // sessions, so cells beyond that would render as permanently-empty level 0.
+  const TOTAL_DAYS = 90;
   const today = new Date();
   today.setHours(0, 0, 0, 0);
   const days = [];

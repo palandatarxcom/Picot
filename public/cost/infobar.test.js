@@ -10,9 +10,14 @@ import {
   renderInfobarProjects,
   renderInfobarToolCost,
   renderInfobarUsage,
+  // Activity heatmap covers the last 90 days; keep fixture dates inside it.
 } from "./infobar.js";
 
 const localeDir = resolve(import.meta.dirname, "..", "locales");
+
+// Activity heatmap covers the last 90 days; keep fixture dates inside it.
+const isoDaysAgo = (days) => new Date(Date.now() - days * 86400000).toISOString();
+const shortMonthOf = (iso) => new Date(iso).toLocaleDateString(undefined, { month: "short" });
 const enMessages = JSON.parse(readFileSync(resolve(localeDir, "en.json"), "utf-8"));
 const zhMessages = JSON.parse(readFileSync(resolve(localeDir, "zh.json"), "utf-8"));
 
@@ -312,7 +317,7 @@ describe("cost infobar renderers", () => {
           title: "Session 1",
           workspace: "/work/pi-alpha",
           model: "gpt-4.1",
-          time: "2026-05-18T10:00:00.000Z",
+          time: isoDaysAgo(2),
           totalCost: 1.2,
           totalTokens: 900,
           toolCalls: 1,
@@ -374,7 +379,7 @@ describe("cost infobar renderers", () => {
     expect(section.querySelector("#infobar-overview-grid").textContent).not.toContain("Peak hour");
     expect(
       section.querySelector("#infobar-activity-panel .infobar-activity-months").textContent,
-    ).toContain("May");
+    ).toContain(shortMonthOf(isoDaysAgo(2)));
     expect(
       section.querySelector("#infobar-activity-panel .infobar-activity-weekdays").textContent,
     ).toContain("Mon");
