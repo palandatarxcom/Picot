@@ -1236,27 +1236,26 @@ html.macos-overlay .sidebar-header {
 .sidebar-confirm-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.35);
+  /* Dialog reference backdrop (quota reset). Above Quick Chat (9000): its
+     discard/close confirmations render here, and a confirm underneath the
+     chat would never be seen or answered. */
+  background: rgba(0, 0, 0, 0.45);
   display: flex;
   align-items: center;
   justify-content: center;
-  /* Above Quick Chat (9000): its discard/close confirmations render here, and
-     a confirm underneath the chat would never be seen or answered. */
   z-index: 9100;
-  padding: var(--space-5);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  padding: var(--space-4);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
 }
 
 .sidebar-confirm-dialog {
   width: min(420px, 100%);
-  background: var(--bg-frosted);
-  backdrop-filter: blur(var(--blur-heavy)) saturate(1.5);
-  -webkit-backdrop-filter: blur(var(--blur-heavy)) saturate(1.5);
+  background: var(--bg-solid);
   border: 1px solid var(--border-hover);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-lg), var(--shadow-inset);
-  padding: var(--space-6);
+  border-radius: var(--dialog-radius);
+  box-shadow: var(--dialog-shadow);
+  padding: var(--space-4);
   animation: sidebarConfirmIn 0.18s var(--ease);
 }
 
@@ -1284,30 +1283,47 @@ html.macos-overlay .sidebar-header {
 }
 
 .sidebar-confirm-actions button {
+  /* The look is the dialog-pill family; the semantic classes
+     (.sidebar-confirm-no/-yes) stay as test hooks. */
   border: none;
-  background: var(--accent);
-  color: #fff;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-pill);
   padding: var(--space-2) var(--space-4);
   cursor: pointer;
-  font-size: var(--font-size-md);
+  font: inherit;
+  font-weight: 600;
+  white-space: nowrap;
   transition:
-    background var(--duration) var(--ease),
+    background-color var(--duration) var(--ease),
+    border-color var(--duration) var(--ease),
     color var(--duration) var(--ease);
 }
 
-.sidebar-confirm-actions button:hover {
-  filter: brightness(1.08);
+.sidebar-confirm-actions .sidebar-confirm-no {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-primary);
 }
 
-.sidebar-confirm-actions .sidebar-confirm-no {
-  background: var(--bg-glass);
-  color: var(--text-primary);
-  border: 1px solid var(--border);
+.sidebar-confirm-actions .sidebar-confirm-no:hover:not(:disabled) {
+  background-color: var(--bg-glass-hover);
+  border-color: var(--border-bright);
 }
 
 .sidebar-confirm-actions .sidebar-confirm-yes {
-  background: #ef4444;
+  background: var(--accent);
+  color: var(--bg-solid);
+}
+
+.sidebar-confirm-actions .sidebar-confirm-yes:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--accent) 90%, var(--bg-solid));
+}
+
+.sidebar-confirm-actions .sidebar-confirm-yes.danger {
+  background: var(--error);
+}
+
+.sidebar-confirm-actions .sidebar-confirm-yes.danger:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--error) 90%, var(--bg-solid));
 }
 
 .workspace-delete-confirm-dialog {
@@ -7386,14 +7402,15 @@ body.hide-thinking .thinking-block {
 #dialog-container {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.35);
+  /* Dialog reference backdrop (quota reset). */
+  background: rgba(0, 0, 0, 0.45);
   display: flex;
   align-items: center;
   justify-content: center;
   z-index: 1000;
   animation: fadeIn 0.15s;
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
 }
 
 @keyframes fadeIn {
@@ -7406,17 +7423,15 @@ body.hide-thinking .thinking-block {
 }
 
 .dialog {
-  background: var(--bg-frosted);
-  backdrop-filter: blur(var(--blur-heavy)) saturate(1.5);
-  -webkit-backdrop-filter: blur(var(--blur-heavy)) saturate(1.5);
+  background: var(--bg-solid);
   border: 1px solid var(--border-hover);
-  border-radius: var(--radius-lg);
-  padding: var(--space-8);
+  border-radius: var(--dialog-radius);
+  padding: var(--space-6);
   max-width: 420px;
   width: 90%;
   max-height: min(80vh, 720px);
   overflow-y: auto;
-  box-shadow: var(--shadow-lg), var(--shadow-inset);
+  box-shadow: var(--dialog-shadow);
   animation: sheetIn 0.3s var(--ease);
 }
 
@@ -7680,36 +7695,38 @@ details.sg-section > summary {
    Sizing matches .questionnaire-actions button. */
 .dialog-actions button {
   min-height: var(--control-height-md);
-  padding: 0 var(--space-4);
-  border-radius: var(--radius-md);
-  font-size: var(--font-size-md);
-  font-family: inherit;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  white-space: nowrap;
   cursor: pointer;
   transition:
-    background var(--duration) var(--ease),
+    background-color var(--duration) var(--ease),
     color var(--duration) var(--ease),
-    border-color var(--duration) var(--ease),
-    filter var(--duration) var(--ease);
+    border-color var(--duration) var(--ease);
 }
 
-.dialog-actions .dialog-cancel,
-.dialog-actions .dialog-no {
-  border: 1px solid var(--border);
-  background: var(--bg-glass);
-  color: var(--text-primary);
-}
-
-.dialog-actions .dialog-cancel:hover:not(:disabled),
-.dialog-actions .dialog-no:hover:not(:disabled) {
+.dialog-actions button:hover:not(:disabled) {
   background-color: var(--bg-glass-hover);
   border-color: var(--border-bright);
   color: var(--text-primary);
 }
 
+.dialog-actions .dialog-cancel,
+.dialog-actions .dialog-no,
 .dialog-actions .dialog-yes,
 .dialog-actions .dialog-submit,
 .dialog-actions .dialog-save {
-  border: 1px solid var(--accent);
+  font-weight: 600;
+}
+
+.dialog-actions .dialog-yes,
+.dialog-actions .dialog-submit,
+.dialog-actions .dialog-save {
+  border-color: var(--accent);
   background: var(--accent);
   color: var(--bg-solid);
 }
@@ -7723,7 +7740,7 @@ details.sg-section > summary {
 }
 
 .dialog-actions button:disabled {
-  opacity: 0.35;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
