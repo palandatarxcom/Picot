@@ -183,6 +183,7 @@ import { setupScrollbarAutoHide } from "./ui/scrollbar-auto-hide.js";
 import { setupSessionSearchDialog } from "./ui/session-search-dialog.js";
 import { setupSkillSlashCommand } from "./ui/skill-slash-command.js";
 import { SubagentAsyncMirrorPanel } from "./ui/subagent-async-mirror.js";
+import { createThinkingBlockTracker } from "./ui/thinking-blocks.js";
 import { ToolCardRenderer } from "./ui/tool-card.js";
 import { createTurnSection } from "./ui/turn.js";
 import { mountTurnFilesCard, renderTurnFilesCard } from "./ui/turn-files-card.js";
@@ -3512,6 +3513,9 @@ let pendingUserKey = null; // runtime key the bubble was rendered under
 let pendingPromptPreview = ""; // prompt text for the turn registry at open
 let turnRailSteps = 0;
 let turnRailToolCalls = 0;
+// Live thinking blocks of the OPEN assistant message, one per content block
+// (thinking → tool_use → thinking inside one message stays two blocks).
+const thinkingBlocks = createThinkingBlockTracker();
 
 function runtimeKeyOf(target) {
   if (!target?.workspaceId || !target?.sessionId) return "route";
@@ -3564,6 +3568,9 @@ function turnProducedNothing(turn) {
 function openLiveTurn(event = null, { deferElapsed = false } = {}) {
   if (!TURNS_RENDERING) return;
   closeLiveTurn();
+  // A new turn streams its own thinking blocks: an adopted turn can resume
+  // mid-message, so the previous turn's blocks must not leak into it.
+  thinkingBlocks.reset();
   // Adoption (a session returning to the front mid-run) has no known start:
   // Pi never re-emits agent_start, so the clock waits for the first live output
   // instead of counting from the moment we mounted the turn.
@@ -3789,6 +3796,7 @@ function handleMessageStart(message) {
   if (message.role === "assistant") {
     currentStreamingText = "";
     currentStreamingThinking = "";
+    thinkingBlocks.reset();
     // P1: a live turn's new assistant segment opens in the answer slot.
     currentStreamingElement = messageRenderer.renderAssistantMessage(
       { content: "" },
@@ -3867,18 +3875,11 @@ function getAssistantText(message) {
     .join("\n");
 }
 
-function getAssistantThinking(message) {
-  if (!Array.isArray(message?.content)) return "";
-  return message.content
-    .filter((block) => block.type === "thinking")
-    .map((block) => block.thinking || "")
-    .join("\n");
-}
-
 function ensureStreamingAssistantElement(message = null) {
   if (currentStreamingElement) return currentStreamingElement;
   currentStreamingText = getAssistantText(message);
-  currentStreamingThinking = getAssistantThinking(message);
+  const thinkingRows = thinkingBlocks.apply({ message });
+  currentStreamingThinking = thinkingBlocks.text();
   // P1: with a live turn open, the assistant segment renders into the turn's
   // answer slot; demotion moves it into the rail when a tool call follows.
   const turnHost = activeTurn?.answer?.host ?? null;
@@ -3889,12 +3890,12 @@ function ensureStreamingAssistantElement(message = null) {
     turnHost,
   );
   currentStreamingStartedAt = Date.now();
-  if (currentStreamingThinking) {
-    if (activeTurn) {
-      messageRenderer.renderStreamingThinkingInto(activeTurn.rail.host, currentStreamingThinking);
-    } else {
-      messageRenderer.updateStreamingThinking(currentStreamingElement, currentStreamingThinking);
+  if (activeTurn) {
+    for (const row of thinkingRows) {
+      messageRenderer.renderStreamingThinkingInto(activeTurn.rail.host, row.text, row.key);
     }
+  } else if (currentStreamingThinking) {
+    messageRenderer.updateStreamingThinking(currentStreamingElement, currentStreamingThinking);
   }
   if (currentStreamingText) {
     messageRenderer.updateStreamingMessage(currentStreamingElement, currentStreamingText);
@@ -3910,11 +3911,19 @@ function handleMessageUpdate(event) {
   }
 
   if (assistantMessageEvent.type === "thinking_delta") {
-    currentStreamingThinking =
-      getAssistantThinking(message) || currentStreamingThinking + assistantMessageEvent.delta;
+    // P1: thinking renders into the rail, never inside .message-content — one
+    // row per thinking content block, so the separate reasoning segments of a
+    // turn stay separate rows instead of merging into the first one.
+    const thinkingRows = thinkingBlocks.apply({
+      delta: assistantMessageEvent.delta,
+      contentIndex: assistantMessageEvent.contentIndex,
+      message,
+    });
+    currentStreamingThinking = thinkingBlocks.text();
     if (activeTurn) {
-      // P1: thinking renders into the rail, never inside .message-content.
-      messageRenderer.renderStreamingThinkingInto(activeTurn.rail.host, currentStreamingThinking);
+      for (const row of thinkingRows) {
+        messageRenderer.renderStreamingThinkingInto(activeTurn.rail.host, row.text, row.key);
+      }
     } else if (currentStreamingElement) {
       messageRenderer.updateStreamingThinking(currentStreamingElement, currentStreamingThinking);
     }
@@ -3958,6 +3967,13 @@ function handleMessageEnd(message, eventSessionFile = null, entryId = null) {
   }
   if (!currentStreamingElement && message?.role === "assistant") {
     ensureStreamingAssistantElement(message);
+  }
+  if (message?.role === "assistant" && activeTurn) {
+    // The final message is authoritative for its thinking blocks — reconcile
+    // the rail rows with it so the live turn reads like the history render.
+    for (const row of thinkingBlocks.apply({ message })) {
+      messageRenderer.renderStreamingThinkingInto(activeTurn.rail.host, row.text, row.key);
+    }
   }
   if (currentStreamingElement) {
     // Pass usage info for cost display

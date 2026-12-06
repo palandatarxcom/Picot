@@ -379,16 +379,23 @@ export class MessageRenderer {
   }
 
   /**
-   * P1 rail-hosted streaming thinking: one .thinking-block element kept in
-   * `host` (the turn rail), updated in place. Unlike the legacy in-content
-   * variant, the element is standalone and never prefixes .message-content.
+   * P1 rail-hosted streaming thinking: one .thinking-block element per
+   * thinking content block, kept in `host` (the turn rail) and updated in
+   * place. `blockKey` identifies the block (message ordinal + content
+   * index), so the separate reasoning segments of one turn stay separate
+   * blocks instead of collapsing into the first one. Unlike the legacy
+   * in-content variant, the element is standalone and never prefixes
+   * .message-content.
    */
-  renderStreamingThinkingInto(host, thinking) {
+  renderStreamingThinkingInto(host, thinking, blockKey = "0") {
     if (!host) return;
-    let thinkingDiv = host.querySelector(":scope > .thinking-block.streaming-thinking");
+    let thinkingDiv = host.querySelector(
+      `:scope > .thinking-block.streaming-thinking[data-thinking-key="${blockKey}"]`,
+    );
     if (!thinkingDiv) {
       thinkingDiv = document.createElement("div");
       thinkingDiv.className = "thinking-block streaming-thinking";
+      thinkingDiv.dataset.thinkingKey = blockKey;
       const markup = `
         <div class="thinking-toggle expanded" data-thinking-toggle="true" role="button" tabindex="0">
           <span class="chevron"><svg width="8" height="8" viewBox="0 0 8 8" fill="currentColor"><path d="M2 1l4 3-4 3z"/></svg></span>
