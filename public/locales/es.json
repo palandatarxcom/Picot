@@ -598,6 +598,10 @@
     "searchNext": "Coincidencia siguiente",
     "searchClose": "Cerrar barra de búsqueda"
   },
+  "chatFind": {
+    "placeholder": "Buscar en la conversación",
+    "noResults": "Sin resultados"
+  },
   "landing": {
     "hint": "Selecciona una sesión en la barra lateral para empezar, o pulsa el + de un espacio de trabajo para iniciar una nueva.",
     "addHost": "Añadir host remoto",

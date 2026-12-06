@@ -598,6 +598,10 @@
     "searchNext": "Next match",
     "searchClose": "Close find bar"
   },
+  "chatFind": {
+    "placeholder": "Find in conversation",
+    "noResults": "No results"
+  },
   "landing": {
     "hint": "Select a session from the sidebar to begin, or click a workspace's + to start a new session.",
     "addHost": "Add remote host",

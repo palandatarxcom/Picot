@@ -161,6 +161,7 @@ import { resolveTerminalTheme, TerminalTab } from "./terminal-tab.js";
 import { applyTheme, getCurrentTheme, themes } from "./themes.js";
 import { createHostFileMentionSearch, setupAtFileMention } from "./ui/at-file-mention.js";
 import { BackgroundQuestionnaireStore } from "./ui/background-questionnaire-store.js";
+import { ChatFind } from "./ui/chat-find.js";
 import { guardComposerArrowInsertion } from "./ui/composer-caret-guard.js";
 import { createTriggerRouter } from "./ui/composer-triggers.js";
 import { repaintContextViz, setupContextViz } from "./ui/context-viz.js";
@@ -999,6 +1000,10 @@ if (convNavTooltip.parentElement && convNavTooltip.parentElement !== document.bo
 }
 const mainContainer = document.querySelector(".main");
 const headerEl = document.querySelector(".header");
+// In-conversation find (Cmd/Ctrl+F). The module owns the bar, the shortcut and
+// the match Ranges; it no-ops on engines without the CSS Custom Highlight API.
+const chatFind = new ChatFind({ host: mainContainer, scope: messagesElement });
+chatFind.mount();
 const inputAreaEl = document.querySelector(".input-area");
 const settingsDragRegion = document.getElementById("settings-drag-region");
 
@@ -8453,6 +8458,7 @@ onLocaleChange(() => {
   refreshGitBranch();
   repaintContextViz();
   terminalSearch.applyLocale();
+  chatFind.applyLocale();
 });
 
 function normalizeSettingsTabKey(tabKey) {

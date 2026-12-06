@@ -598,6 +598,10 @@
     "searchNext": "次の一致",
     "searchClose": "検索バーを閉じる"
   },
+  "chatFind": {
+    "placeholder": "会話内を検索",
+    "noResults": "該当なし"
+  },
   "landing": {
     "hint": "サイドバーからセッションを選ぶか、ワークスペースの + をクリックして新しいセッションを開始してください。",
     "addHost": "リモートホストを追加",

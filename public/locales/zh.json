@@ -598,6 +598,10 @@
     "searchNext": "下一个匹配",
     "searchClose": "关闭查找栏"
   },
+  "chatFind": {
+    "placeholder": "在对话中查找",
+    "noResults": "无结果"
+  },
   "landing": {
     "hint": "从侧栏选择一个会话开始，或点击工作区的 + 开始新会话。",
     "addHost": "添加远程主机",
