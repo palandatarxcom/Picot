@@ -11,6 +11,7 @@ const enMessages = {
   messages: {
     copyMessage: "Copy message",
     thinking: "Thinking",
+    thinkingSummary: "Thinking summary",
     attachedImage: "Attached image",
     copy: "Copy",
     copied: "Copied!",
@@ -29,6 +30,7 @@ const zhMessages = {
   messages: {
     copyMessage: "复制消息",
     thinking: "思考中",
+    thinkingSummary: "思考总结",
     attachedImage: "附件图片",
     copy: "复制",
     copied: "已复制！",
@@ -319,11 +321,56 @@ describe("MessageRenderer locale change", () => {
       false,
     );
     const labelEl = el.querySelector(".thinking-label-text");
-    expect(labelEl.textContent).toBe("Thinking");
+    // A legacy in-content block is a finished segment: summary, not thinking.
+    expect(labelEl.textContent).toBe("Thinking summary");
 
     await setLocale("zh");
 
-    expect(labelEl.textContent).toBe("思考中");
+    expect(labelEl.textContent).toBe("思考总结");
+  });
+
+  describe("rail thinking labels", () => {
+    let railContainer;
+    let railRenderer;
+
+    beforeEach(() => {
+      railContainer = document.createElement("div");
+      railRenderer = new MessageRenderer(railContainer);
+    });
+
+    it("labels a still-streaming rail row as thinking", () => {
+      railRenderer.renderStreamingThinkingInto(railContainer, "pondering", "0");
+      expect(railContainer.querySelector(".thinking-label-text").textContent).toBe("Thinking");
+    });
+
+    it("switches to the summary label when the segment collapses", () => {
+      railRenderer.renderStreamingThinkingInto(railContainer, "pondering", "0");
+      railRenderer.collapseRailThinking(railContainer);
+      const label = railContainer.querySelector(".thinking-label-text");
+      expect(label.textContent).toBe("Thinking summary");
+
+      // Re-opening by hand is reading a finished segment: the label stays.
+      railContainer.querySelector(".thinking-toggle").click();
+      expect(label.textContent).toBe("Thinking summary");
+    });
+
+    it("labels a history rail row as a summary", () => {
+      railRenderer.renderHistoryThinkingInto(railContainer, "pondering", "0");
+      const label = railContainer.querySelector(".thinking-label-text");
+      expect(label.textContent).toBe("Thinking summary");
+    });
+
+    it("keeps each row's label across a locale change", async () => {
+      railRenderer.renderStreamingThinkingInto(railContainer, "pondering", "0");
+      railRenderer.renderHistoryThinkingInto(railContainer, "earlier", "1");
+
+      await setLocale("zh");
+
+      const labels = [...railContainer.querySelectorAll(".thinking-label-text")].map(
+        (el) => el.textContent,
+      );
+      expect(labels).toEqual(["思考中", "思考总结"]);
+    });
   });
 
   it("re-renders welcome on locale change when .welcome exists", async () => {

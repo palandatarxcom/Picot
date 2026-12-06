@@ -526,6 +526,7 @@
     "attachedImage": "Attached image",
     "copyMessage": "Copy message",
     "thinking": "Thinking",
+    "thinkingSummary": "Thinking summary",
     "copy": "Copy",
     "copied": "Copied!",
     "addToChat": "Add to chat",
@@ -1725,6 +1726,22 @@
       "tools": "Tools",
       "cost": "Cost",
       "date": "Date"
+    },
+    "timing": {
+      "dowTitle": "By weekday",
+      "todTitle": "By time of day",
+      "afterMidnight": "After midnight (0–5)",
+      "morning": "Morning (6–11)",
+      "afternoon": "Afternoon (12–16)",
+      "evening": "Evening (17–21)",
+      "night": "Night (22–23)"
+    },
+    "modelTable": {
+      "model": "Model",
+      "sessions": "Sessions",
+      "cost": "Cost",
+      "costPerSession": "Cost/Session",
+      "share": "Share"
     },
     "modelTokens": "{input} in · {output} out",
     "projectSessions": "{count} sessions",

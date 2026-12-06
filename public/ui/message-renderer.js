@@ -117,7 +117,7 @@ export class MessageRenderer {
         btn.title = t("messages.copyMessage");
       });
       this.container.querySelectorAll(".thinking-label-text").forEach((el) => {
-        el.textContent = t("messages.thinking");
+        el.textContent = this._thinkingLabelText(el.closest(".thinking-block"));
       });
       this.container.querySelectorAll(".message-user-collapse-toggle").forEach((button) => {
         button.textContent =
@@ -351,15 +351,27 @@ export class MessageRenderer {
     return `<div class="thinking-block">
 <div class="thinking-toggle" data-thinking-toggle="true" role="button" tabindex="0">
 <span class="chevron"><svg width="8" height="8" viewBox="0 0 8 8" fill="currentColor"><path d="M2 1l4 3-4 3z"/></svg></span>
-<span class="thinking-label"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M12 5v13"/><path d="M6.5 9h11"/><path d="M7 13h10"/></svg> <span class="thinking-label-text">${this.escapeHtml(t("messages.thinking"))}</span></span>
+<span class="thinking-label"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M12 5v13"/><path d="M6.5 9h11"/><path d="M7 13h10"/></svg> <span class="thinking-label-text">${this.escapeHtml(t("messages.thinkingSummary"))}</span></span>
 </div>
 <div class="thinking-content">${this.escapeHtml(thinking)}</div>
 </div>`;
   }
 
+  /**
+   * A thinking row reads as "thinking" only while its segment is still
+   * arriving: the live rail row carries .streaming-thinking until
+   * collapseRailThinking marks it done. Collapsed, history and legacy
+   * in-content rows are summaries, and a reader re-opening one keeps the
+   * summary label — it is a finished segment.
+   */
+  _thinkingLabelText(block) {
+    const live = block?.classList.contains("streaming-thinking") && !block.dataset.thinkingDone;
+    return t(live ? "messages.thinking" : "messages.thinkingSummary");
+  }
+
   _setupThinkingToggles(root) {
     root.querySelectorAll(".thinking-label-text").forEach((label) => {
-      label.textContent = t("messages.thinking");
+      label.textContent = this._thinkingLabelText(label.closest(".thinking-block"));
     });
     root.querySelectorAll("[data-thinking-toggle]").forEach((toggle) => {
       if (toggle.dataset.bound === "true") return;
@@ -429,8 +441,11 @@ export class MessageRenderer {
     if (!host) return;
     for (const block of host.querySelectorAll(":scope > .thinking-block")) {
       if (keys && !keys.has(block.dataset.thinkingKey)) continue;
+      block.dataset.thinkingDone = "true";
       block.querySelector(".thinking-toggle")?.classList.remove("expanded");
       block.querySelector(".thinking-content")?.classList.remove("expanded");
+      const label = block.querySelector(".thinking-label-text");
+      if (label) label.textContent = this._thinkingLabelText(block);
     }
   }
 

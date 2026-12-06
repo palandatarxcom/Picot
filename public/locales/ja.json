@@ -526,6 +526,7 @@
     "attachedImage": "添付画像",
     "copyMessage": "メッセージをコピー",
     "thinking": "考え中",
+    "thinkingSummary": "思考のまとめ",
     "copy": "コピー",
     "copied": "コピーしました！",
     "addToChat": "チャットに追加",
@@ -1725,6 +1726,22 @@
       "tools": "ツール",
       "cost": "コスト",
       "date": "日付"
+    },
+    "timing": {
+      "dowTitle": "曜日別",
+      "todTitle": "時間帯別",
+      "afterMidnight": "深夜 (0–5)",
+      "morning": "午前 (6–11)",
+      "afternoon": "午後 (12–16)",
+      "evening": "夜 (17–21)",
+      "night": "深夜 (22–23)"
+    },
+    "modelTable": {
+      "model": "モデル",
+      "sessions": "セッション",
+      "cost": "コスト",
+      "costPerSession": "コスト/セッション",
+      "share": "占有率"
     },
     "modelTokens": "{input}入力 · {output}出力",
     "projectSessions": "{count}件のセッション",

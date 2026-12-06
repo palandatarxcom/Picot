@@ -526,6 +526,7 @@
     "attachedImage": "附加图片",
     "copyMessage": "复制消息",
     "thinking": "思考中",
+    "thinkingSummary": "思考总结",
     "copy": "复制",
     "copied": "已复制！",
     "addToChat": "添加到对话",
@@ -1725,6 +1726,22 @@
       "tools": "工具",
       "cost": "成本",
       "date": "日期"
+    },
+    "timing": {
+      "dowTitle": "按星期",
+      "todTitle": "按时段",
+      "afterMidnight": "凌晨 (0–5)",
+      "morning": "上午 (6–11)",
+      "afternoon": "下午 (12–16)",
+      "evening": "晚间 (17–21)",
+      "night": "深夜 (22–23)"
+    },
+    "modelTable": {
+      "model": "模型",
+      "sessions": "会话",
+      "cost": "成本",
+      "costPerSession": "成本/会话",
+      "share": "占比"
     },
     "modelTokens": "{input} 输入 · {output} 输出",
     "projectSessions": "{count} 个会话",

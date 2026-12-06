@@ -37,10 +37,22 @@
 
 .process-details-body {
   display: none;
+  position: relative;
   margin-top: var(--space-1);
-  /* Timeline spine: the group's steps hang off one vertical line. */
-  padding-left: var(--space-2);
-  border-left: 1px solid var(--border);
+  /* Timeline spine: the group's steps hang off one vertical line. Drawn as a
+     pseudo-element rather than border-left so each row's dot can sit on it
+     (20px gutter, 6px inset, 2px wide). */
+  padding-left: var(--space-5);
+}
+
+.process-details-body::before {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: var(--space-2);
+  bottom: var(--space-2);
+  width: 2px;
+  background: var(--border);
 }
 
 .process-details-group.expanded .process-details-body {
@@ -49,25 +61,48 @@
   gap: var(--space-1);
 }
 
-/* One dot, on the step's own leading edge: only the newest step of a LIVE turn
-   is running, and only it reads as active. Finished steps and history carry no
-   dot, so the rail's spine is the timeline and the dot is the "still working"
-   signal. The dot lives inside its row instead of the spine's gutter: thinking
-   blocks and tool cards clip their own overflow (rounded hover fills), so a dot
-   outside them would be cut in half. */
-.process-details-body.rail-live > :last-child {
+/* Gutter for the spine: a full-width row paints its own background (and
+   backdrop-filter) over the spine line, so the rows are indented clear of it.
+   The dot then hangs back into the gutter, which needs the row's own
+   overflow:hidden lifted. */
+.process-details-body > * {
   position: relative;
+  overflow: visible;
+}
+
+/* Compensates the clip the rows just gave up: the toggle's hover fill would
+   otherwise square off the card's rounded top corners. */
+.process-details-body .thinking-toggle {
+  border-radius: var(--radius) var(--radius) 0 0;
+}
+
+/* One dot per step, centred on the spine: the row's content starts 20px in, the
+   dot is 14px wide, the spine's centre sits 7px from the body's left edge.
+   A finished step and a history step read as done; only the newest step of a
+   LIVE turn is still running, and only it reads as active. */
+.process-details-body > *::before {
+  content: "✓";
+  position: absolute;
+  left: -20px;
+  top: var(--space-1);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: var(--radius-pill);
+  background: var(--success);
+  color: white;
+  /* design-token-ignore: ✓ glyph inside a 14px dot cannot fit --font-size-sm */
+  font-size: 9px;
+  line-height: 1;
 }
 
 .process-details-body.rail-live > :last-child::before {
   content: "";
-  position: absolute;
-  left: 0;
-  top: var(--space-2);
-  width: var(--space-1-5);
-  height: var(--space-1-5);
-  border-radius: var(--radius-pill);
-  background: var(--success);
+  background: transparent;
+  border: 2px solid var(--accent-text);
+  box-shadow: 0 0 8px 1px var(--accent-glow);
   animation: rail-dot-pulse 1.6s var(--ease) infinite;
 }
 

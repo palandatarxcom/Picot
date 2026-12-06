@@ -526,6 +526,7 @@
     "attachedImage": "Imagen adjunta",
     "copyMessage": "Copiar mensaje",
     "thinking": "Pensando",
+    "thinkingSummary": "Resumen del pensamiento",
     "copy": "Copiar",
     "copied": "¡Copiado!",
     "addToChat": "Añadir al chat",
@@ -1725,6 +1726,22 @@
       "tools": "Herramientas",
       "cost": "Costo",
       "date": "Fecha"
+    },
+    "timing": {
+      "dowTitle": "Por día de la semana",
+      "todTitle": "Por franja horaria",
+      "afterMidnight": "Madrugada (0–5)",
+      "morning": "Mañana (6–11)",
+      "afternoon": "Tarde (12–16)",
+      "evening": "Noche (17–21)",
+      "night": "Noche tardía (22–23)"
+    },
+    "modelTable": {
+      "model": "Modelo",
+      "sessions": "Sesiones",
+      "cost": "Coste",
+      "costPerSession": "Coste/sesión",
+      "share": "Proporción"
     },
     "modelTokens": "{input} entrada · {output} salida",
     "projectSessions": "{count} sesiones",
