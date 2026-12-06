@@ -82,7 +82,7 @@ Implemented. Picot now uses Pi's no-argument `SessionManager.listAll()` names, p
 ### Unified Button & Dialog System
 
 Every button and modal in Settings (and the app shell) now follows one
-contract, specified in [`.design/button-spec.md`](.design/button-spec.md):
+contract, specified in [`docs/button-spec.md`](./docs/button-spec.md):
 four semantic tiers (primary = solid accent in dialogs, secondary = glass
 row button with border-highlight hover, danger-tint for inline
 destructive actions, danger-solid for irreversible confirms) plus pill
