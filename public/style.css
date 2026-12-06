@@ -12958,3 +12958,24 @@ html.macos-overlay .file-preview-tabs-bar {
   opacity: 0.7;
   pointer-events: none;
 }
+
+/* ── Selection actions: floating Copy / Add to chat bar ─────────────── */
+
+.selection-actions {
+  position: fixed;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1);
+  background: var(--bg-frosted);
+  backdrop-filter: blur(var(--blur));
+  border: 1px solid var(--border-bright);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+}
+
+/* Success flash only; the button styling itself is the .ui-button primitive. */
+.selection-actions .copied {
+  color: var(--success);
+}

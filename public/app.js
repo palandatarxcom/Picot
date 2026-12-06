@@ -180,6 +180,7 @@ import { QuestionnaireCard } from "./ui/questionnaire-card.js";
 import { isRpivTodoCommandNotify, RpivTodoMirrorPanel } from "./ui/rpiv-todo-mirror.js";
 import { SafetyGuardDialog } from "./ui/safety-guard-dialog.js";
 import { setupScrollbarAutoHide } from "./ui/scrollbar-auto-hide.js";
+import { insertSelectionAtCaret, setupSelectionActions } from "./ui/selection-actions.js";
 import { setupSessionSearchDialog } from "./ui/session-search-dialog.js";
 import { setupSkillSlashCommand } from "./ui/skill-slash-command.js";
 import { SubagentAsyncMirrorPanel } from "./ui/subagent-async-mirror.js";
@@ -4230,6 +4231,14 @@ messageInput.addEventListener("input", () => {
   messageInput.style.height = "auto";
   messageInput.style.height = `${Math.min(messageInput.scrollHeight, 160)}px`;
   scheduleDraftSave();
+});
+
+// Floating Copy / Add to chat bar for selections in answers and tool output.
+// The module owns the bar; this layer only lands the piece in the composer
+// draft (never sends) — its "input" event drives resize, draft save and send state.
+setupSelectionActions({ container: messagesElement });
+document.addEventListener("selection-insert", (event) => {
+  insertSelectionAtCaret(messageInput, event.detail?.text);
 });
 
 // ═══════════════════════════════════════

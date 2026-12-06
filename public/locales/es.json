@@ -528,6 +528,7 @@
     "thinking": "Pensando",
     "copy": "Copiar",
     "copied": "¡Copiado!",
+    "addToChat": "Añadir al chat",
     "responseTime": "Tiempo de respuesta",
     "processDetails": "Detalles del proceso",
     "processStep": "{count} paso",
