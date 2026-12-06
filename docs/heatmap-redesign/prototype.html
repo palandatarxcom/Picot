@@ -106,7 +106,7 @@ const DAYS = seededDays();
 function buildMonths(days) {
   const labels = []; const seen = new Set();
   days.forEach((day, index) => {
-    const date = new Date(day.key + "T00:00:00");
+    const date = new Date(`${day.key}T00:00:00`);
     const mk = `${date.getFullYear()}-${date.getMonth()}`;
     if (seen.has(mk)) return; seen.add(mk);
     labels.push({ col: Math.floor(index / 7) + 1, name: date.toLocaleDateString("zh-CN", { month: "short" }).replace("月", "月") });
