@@ -6329,6 +6329,19 @@ body.hide-thinking .thinking-block {
   vertical-align: middle;
 }
 
+/* Path + its menu trigger. The trigger is a sibling, not a child: a button
+   inside a button is unreachable by keyboard. */
+.tool-file-ref-group {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.tool-file-ref-menu:focus-visible {
+  opacity: 1;
+}
+
 /* Per-turn written-file chips under the final assistant message. */
 /* ── Turn files card (2026-09-19 spec): thinking-block shell, one row per
    written file with frozen git badges and +N -M stats ── */

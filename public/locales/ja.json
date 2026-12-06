@@ -172,6 +172,8 @@
     "typeMessageFollowUpHint": "、実行中は ⌥/Alt+Enter でキュー"
   },
   "tools": {
+    "copyPath": "パスをコピー",
+    "fileActions": "ファイル操作",
     "copyOutput": "出力をコピー",
     "openInPreview": "プレビューで開く",
     "streaming": "実行中",

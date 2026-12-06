@@ -172,6 +172,8 @@
     "typeMessageFollowUpHint": ", ⌥/Alt+Enter encola durante la ejecución"
   },
   "tools": {
+    "copyPath": "Copiar ruta",
+    "fileActions": "Acciones del archivo",
     "copyOutput": "Copiar salida",
     "openInPreview": "Abrir en vista previa",
     "streaming": "ejecutando",

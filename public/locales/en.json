@@ -172,6 +172,8 @@
     "typeMessageFollowUpHint": ", ⌥/Alt+Enter queues while running"
   },
   "tools": {
+    "copyPath": "Copy path",
+    "fileActions": "File actions",
     "copyOutput": "Copy output",
     "openInPreview": "Open in preview",
     "streaming": "streaming",

@@ -172,6 +172,8 @@
     "typeMessageFollowUpHint": "，⌥/Alt+Enter 运行中入队"
   },
   "tools": {
+    "copyPath": "复制路径",
+    "fileActions": "文件操作",
     "copyOutput": "复制输出",
     "openInPreview": "在预览中打开",
     "streaming": "执行中",
