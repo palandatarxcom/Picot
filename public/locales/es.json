@@ -527,6 +527,8 @@
     "copyMessage": "Copiar mensaje",
     "thinking": "Pensando",
     "thinkingSummary": "Resumen del pensamiento",
+    "thinkingStep": "Paso {n}",
+
     "copy": "Copiar",
     "copied": "¡Copiado!",
     "addToChat": "Añadir al chat",

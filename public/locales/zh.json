@@ -527,6 +527,8 @@
     "copyMessage": "复制消息",
     "thinking": "思考中",
     "thinkingSummary": "思考总结",
+    "thinkingStep": "步骤 {n}",
+
     "copy": "复制",
     "copied": "已复制！",
     "addToChat": "添加到对话",

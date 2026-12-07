@@ -77,15 +77,16 @@ describe("process rail timeline", () => {
 });
 
 describe("thinking summary paragraph rail", () => {
-  test("the rail body is a 20px gutter with its own spine", () => {
+  test("the rail body is a 24px gutter with its spine pushed clear of the dot", () => {
     const rail = ruleBody(".thinking-content.thinking-rail");
     expect(rail).toContain("position: relative");
-    // --space-5 is the 20px gutter the dot hangs back into.
-    expect(rail).toContain("padding-left: var(--space-5)");
+    // --space-6 is the 24px gutter the dot hangs back into.
+    expect(rail).toContain("padding-left: var(--space-6)");
 
     const spine = ruleBody(".thinking-content.thinking-rail::before");
     expect(spine).toContain("position: absolute");
-    expect(spine).toContain("left: 6px");
+    // Spine centre 10px in, matching the 12px dot's centre.
+    expect(spine).toContain("left: 9px");
     expect(spine).toContain("top: var(--space-2)");
     expect(spine).toContain("bottom: var(--space-2)");
     expect(spine).toContain("width: 2px");
@@ -99,18 +100,30 @@ describe("thinking summary paragraph rail", () => {
     expect(ruleBody(".thinking-rail-step:last-child")).toContain("margin-bottom: 0");
   });
 
-  test("a finished step's dot is a green ✓ centred on the spine", () => {
+  test("each step leads with a secondary-weight title", () => {
+    const title = ruleBody(".thinking-rail-step-title");
+    expect(title).toContain("font-size: var(--font-size-sm)");
+    expect(title).toContain("font-weight: 600");
+    expect(title).toContain("color: var(--text-secondary)");
+    expect(title).toContain("margin-bottom: var(--space-0-5)");
+  });
+
+  test("a finished step's dot is a green ✓ centred on the title's first line", () => {
     const dot = ruleBody(".thinking-rail-step::before");
     expect(dot).toContain("position: absolute");
-    // 20px gutter, 14px dot, spine centre 7px in.
+    // 24px gutter, 12px dot, spine centre 10px in → the dot's left edge is
+    // -20px, so the pullback is --space-5, not the --space-6 gutter.
     expect(dot).toContain("left: calc(var(--space-5) * -1)");
-    expect(dot).toContain("width: 14px");
-    expect(dot).toContain("height: 14px");
+    expect(dot).toContain("top: 4px");
+    expect(dot).toContain("width: 12px");
+    expect(dot).toContain("height: 12px");
     // The running dot's 2px ring must not grow the dot off the spine.
     expect(dot).toContain("box-sizing: border-box");
     expect(dot).toContain("border-radius: var(--radius-pill)");
     expect(dot).toContain('content: "✓"');
     expect(dot).toContain("background: var(--success)");
+    // design-token-ignore: ✓ glyph inside a 12px dot cannot fit --font-size-sm
+    expect(dot).toContain("font-size: 8px");
   });
 
   test("only a still-arriving trace's newest paragraph reads as running", () => {

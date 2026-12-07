@@ -527,6 +527,8 @@
     "copyMessage": "メッセージをコピー",
     "thinking": "考え中",
     "thinkingSummary": "思考のまとめ",
+    "thinkingStep": "ステップ {n}",
+
     "copy": "コピー",
     "copied": "コピーしました！",
     "addToChat": "チャットに追加",

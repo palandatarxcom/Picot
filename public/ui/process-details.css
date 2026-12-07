@@ -99,13 +99,13 @@
 
 .thinking-content.thinking-rail {
   position: relative;
-  padding-left: var(--space-5);
+  padding-left: var(--space-6);
 }
 
 .thinking-content.thinking-rail::before {
   content: "";
   position: absolute;
-  left: 6px;
+  left: 9px;
   top: var(--space-2);
   bottom: var(--space-2);
   width: 2px;
@@ -121,26 +121,34 @@
   margin-bottom: 0;
 }
 
-/* Dot hangs back into the 20px gutter, centred on the spine: the step's text
-   starts 20px in, the dot is 14px wide, the spine's centre sits 7px in. */
+.thinking-rail-step-title {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-bottom: var(--space-0-5);
+}
+
+/* Dot hangs back into the 24px gutter, centred on the spine: the spine's
+   centre sits 10px in, so a 12px dot starts 4px in — 20px back, not the 24px
+   gutter the padding uses. */
 .thinking-rail-step::before {
   content: "✓";
   position: absolute;
   /* Pseudo-elements are outside the global border-box reset: without this the
-     running dot's 2px ring would grow it past 14px and off the spine. */
+     running dot's 2px ring would grow it past 12px and off the spine. */
   box-sizing: border-box;
   left: calc(var(--space-5) * -1);
-  top: 3px;
+  top: 4px;
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 14px;
-  height: 14px;
+  width: 12px;
+  height: 12px;
   border-radius: var(--radius-pill);
   background: var(--success);
   color: white;
-  /* design-token-ignore: ✓ glyph inside a 14px dot cannot fit --font-size-sm */
-  font-size: 9px;
+  /* design-token-ignore: ✓ glyph inside a 12px dot cannot fit --font-size-sm */
+  font-size: 8px;
   line-height: 1;
 }
 

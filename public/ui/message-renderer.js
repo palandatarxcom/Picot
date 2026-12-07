@@ -25,6 +25,11 @@ function splitThinkingParagraphs(text) {
     .filter(Boolean);
 }
 
+/** Every step leads with its 1-based position, so a trace reads as a sequence. */
+function thinkingStepTitle(index) {
+  return t("messages.thinkingStep", { n: index + 1 });
+}
+
 export function shouldCollapseUserMessage(text) {
   if (typeof text !== "string" || text.length === 0) return false;
   return (
@@ -360,7 +365,10 @@ export class MessageRenderer {
 
   renderThinkingBlock(thinking) {
     const steps = splitThinkingParagraphs(thinking)
-      .map((paragraph) => `<div class="thinking-rail-step">${this.escapeHtml(paragraph)}</div>`)
+      .map(
+        (paragraph, index) =>
+          `<div class="thinking-rail-step"><div class="thinking-rail-step-title">${this.escapeHtml(thinkingStepTitle(index))}</div>${this.escapeHtml(paragraph)}</div>`,
+      )
       .join("");
     return `<div class="thinking-block">
 <div class="thinking-toggle" data-thinking-toggle="true" role="button" tabindex="0">
@@ -385,9 +393,15 @@ export class MessageRenderer {
       if (!step) {
         step = document.createElement("div");
         step.className = "thinking-rail-step";
+        const title = document.createElement("div");
+        title.className = "thinking-rail-step-title";
+        title.textContent = thinkingStepTitle(index);
+        step.appendChild(title);
+        // The paragraph itself is the step's own trailing text node.
+        step.appendChild(document.createTextNode(""));
         contentEl.appendChild(step);
       }
-      if (step.textContent !== paragraph) step.textContent = paragraph;
+      if (step.lastChild.textContent !== paragraph) step.lastChild.textContent = paragraph;
     });
     while (steps.length > paragraphs.length) steps[steps.length - 1].remove();
   }
