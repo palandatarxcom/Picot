@@ -109,7 +109,7 @@ Open 应区分可确认的无历史与读取不完整或失败；不能把未知
 | 汇总事实 | 左侧项目任务灯 / 当前项目工具条任务灯 | 工具条任务状态文字 | title / aria |
 | --- | --- | --- | --- |
 | 完整，已知橙/红/绿/蓝 | 按相同优先级显示同一颜色 | 分别为“等待答复”/“失败”/“执行中”/“完成” | 描述所属项目及任务状态 |
-| 不完整，但有已知具体任务状态 | 保留上次已知颜色；仍按橙 > 红 > 绿 > 蓝求已知汇总 | 不显示 | 标明上次已知状态及“状态待确认”，不能称为实时最高状态 |
+| 不完整，但有已知具体任务状态 | 保留上次已知颜色；仍按橙 > 红 > 绿 > 蓝求已知汇总 | 显示已知状态文字（Dr. Lin 2026-12-07：待确认不再隐藏文字） | 标明上次已知状态及“状态待确认”，不能称为实时最高状态 |
 | 未知/不完整，且没有已知具体任务状态 | 无灯，无灰色虚线环或其他占位环 | 不显示 | 标明“状态待确认”；没有灯时使用现有项目行/汇总容器的 title/aria，不新造占位灯 |
 | 已确认空闲，或没有当前项目 | 无任务灯 | 不显示 | 按实际情况说明空闲或未选择项目，不把未知写成空闲 |
 
@@ -393,7 +393,7 @@ WebView 参数、cursor、scope、路径和确认结果不可信，host 逐请�
 | A36 | 删除本功能专用指纹、run-start/known cursor、entry/proof/stamp、节点/视口/焦点证明及其专用测试；普通首轮/历史/重复激活都能通过简单身份与版本完成已读。其他用途的分页/树游标、消息 ID、渲染和权限回归保持通过 | 调用者清点 + 删除范围审查 + 正向测试 |
 | A37 | 连接中、已连接、断开/异常均只显示连接文字，无连接状态灯；任务开始/等待/失败不改变连接文字的含义，任务文字为空也不隐藏连接异常 | DOM + 连接状态回归 |
 | A38 | 工具条任务灯与左侧当前项目汇总同源同色，同项目竞争取橙 > 红 > 绿 > 蓝；状态完整时工具条依次显示“等待答复”“失败”“执行中”“完成”；非当前项目不污染工具条 | 汇总投影 + DOM/文案 |
-| A39 | 分别覆盖已知橙/红/绿/蓝且 incomplete 的四种组合：两处保留同一已知颜色、工具条任务文字为空、title/aria 标注待确认；未知/不完整且无已知具体状态时无灯，无灰色占位环，无新增可见状态文案；数据保持未知/不完整而非 idle | 组合状态 + a11y + 断连/读取失败 |
+| A39 | 分别覆盖已知橙/红/绿/蓝且 incomplete 的四种组合：两处保留同一已知颜色与文字、工具条任务文字保留、title/aria 标注待确认（Dr. Lin 2026-12-07 修订，2026-12-07 前的记录为“文字为空”）；未知/不完整且无已知具体状态时无灯，无灰色占位环，无新增可见状态文案；数据保持未知/不完整而非 idle | 组合状态 + a11y + 断连/读取失败 |
 | A40 | 左侧空闲/未知/不完整均无灰色虚线环；当前空闲页签仍是实心灰灯。工具条任务灯位置未确认，不能把“项目目录按钮之前”作为测试断言或实施要求 | DOM/CSS + 范围审查 |
 
 ### 10.2 可复用测试与命令
@@ -950,7 +950,7 @@ Dr. Lin 裁决：停止为跨窗口严格并发做过度设计，复用现有 st
 | --- | --- | --- |
 | A37 连接仅文字 | 删除 `index.html` 的 `#status-indicator`，`app.js` 对指示灯的类操作改为空值安全；`status-text` 的所有状态文字与断连文字保留 | app 级「the connection status keeps its text and has no dot in any state」 |
 | A38 灯同源同色 + 四色文字 | 工具条只取 `toolbarSummary()` 的已知状态（不再推导 `unknown`），项目行同样只认已知状态；完整时文字固定为 橙“等待答复”/红“失败”/绿“执行中”/蓝“完成”（四语言同步为 §2.2.2 用词） | 「the toolbar carries the four task words and nothing when idle」「the toolbar light is the current project row's light, never another project's」 |
-| A39 不完整组合 | 不完整且有已知状态：两处保留同一颜色灯，工具条**不显示**任务文字，`title`/`aria` 标“任务状态待确认”；不完整且无已知状态：无灯、无灰色环、无新增可见文案。`task-status` 的 stale 规则从“整体转 unknown”改为“已知具体状态保留，只有 idle 不许冒充”（橙不会因失去完整性而消失） | 「an incomplete rollup keeps its known colour, hides the words and says so in the title」「an unconfirmed rollup with no known state shows no light at all」 |
+| A39 不完整组合 | 不完整且有已知状态：两处保留同一颜色灯与任务文字（Dr. Lin 2026-12-07 修订：待确认不再隐藏文字；此前实现为“工具条不显示”），`title`/`aria` 标“任务状态待确认”；不完整且无已知状态：无灯、无文字、无灰色环、无新增可见文案。`task-status` 的 stale 规则从“整体转 unknown”改为“已知具体状态保留，只有 idle 不许冒充”（橙不会因失去完整性而消失） | 「an incomplete rollup keeps its known colour, still shows the words and says so in the title」「a stale-fact notice invalidates the lights until the facts are re-read」「an unconfirmed rollup with no known state shows no light at all」 |
 | A40 无灰色占位环 | `sidebar-workspace-group.js` 去掉 `unknown` 回退；删除 `.project-task-dot[data-state="unknown"]` 与 `.header-task-dot[data-state="unknown"]` 的虚线环规则；页签的当前空闲实心灰灯不变 | `sidebar-tabs-mode.test.js`「an unconfirmed row without a known state draws no placeholder ring」「…keeps that colour and marks it unconfirmed」；CSS 契约断言（`streaming-unread-dots.test.js`） |
 
 既有回归：激活即已读、等待橙灯只由权威答复/取消清除、abort/retry 不产生完成标记、`app-mobile-tabs`/`landing`/`i18n-keys-completeness` 通过。

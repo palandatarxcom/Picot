@@ -8639,12 +8639,12 @@ function renderTaskToolbar(workspaceId) {
   if (!root || !tag) return;
   const summary = taskStatus.toolbarSummary(workspaceId);
   // Same source and colour as the current project's sidebar row. The toolbar
-  // shows a coloured TEXT TAG (no dot): the four task words while the rollup is
-  // complete, nothing at all when idle, unconfirmed or without a project
-  // (spec §2.2.2/§2.2.4).
+  // shows a coloured TEXT TAG (no dot): the four task words whenever a state
+  // is known — even while the rollup is unconfirmed (Dr. Lin 2026-12-07);
+  // nothing at all when idle, unknown or without a project (spec §2.2.2/§2.2.4).
   const state = summary.state ?? null;
   const words = state ? t(`tabs.taskStatus.${state}`) : "";
-  const visible = Boolean(state) && !summary.incomplete;
+  const visible = Boolean(state);
   tag.dataset.state = state ?? "none";
   tag.textContent = visible ? words : "";
   tag.hidden = !visible;

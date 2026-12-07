@@ -2493,9 +2493,9 @@ test("a stale-fact notice invalidates the lights until the facts are re-read", a
   harness.failRuntimeInstances = true;
   socket.reply({ type: "task_facts_stale", reason: "lagged" });
   await vi.waitFor(() => expect(socket.frames("runtime_instances").length).toBeGreaterThan(reads));
-  // No visible task words while unconfirmed; the summary container carries the
-  // warning.
-  await vi.waitFor(() => expect(toolbarText()).toBe(""));
+  // Known words stay visible while unconfirmed (Dr. Lin 2026-12-07); the
+  // summary container still carries the warning.
+  await vi.waitFor(() => expect(toolbarText()).toBe(enMessages.tabs.taskStatus.working));
   expect(document.getElementById("header-task-summary").getAttribute("aria-label")).toContain(
     "unconfirmed",
   );
@@ -2550,7 +2550,7 @@ test("a live-list answer from before an invalidation never lands", async () => {
   );
 });
 
-test("an incomplete rollup keeps its known colour, hides the words and says so in the title", async () => {
+test("an incomplete rollup keeps its known colour, still shows the words and says so in the title", async () => {
   harness.taskFacts = [
     {
       workspaceId: W1_ID,
@@ -2570,13 +2570,17 @@ test("an incomplete rollup keeps its known colour, hides the words and says so i
   await expectTabsMounted();
   await vi.waitFor(() => expect(toolbarDot()).toBe("working"));
 
-  // A dropped fact makes the rollup unconfirmed: the LAST KNOWN colour stays on
-  // both surfaces, the task words disappear, and the title says unconfirmed.
+  // A dropped fact makes the rollup unconfirmed: the LAST KNOWN colour and
+  // words stay (Dr. Lin 2026-12-07), and the title says unconfirmed.
   harness.failRuntimeInstances = true;
   socket.reply({ type: "task_facts_stale", reason: "lagged" });
-  await vi.waitFor(() => expect(toolbarText()).toBe(""));
+  await vi.waitFor(() =>
+    expect(document.getElementById("header-task-summary").title).toContain("unconfirmed"),
+  );
+  // Dr. Lin 2026-12-07: unconfirmed but known keeps the WORDS on the toolbar,
+  // not only the colour.
+  expect(toolbarText()).toBe(enMessages.tabs.taskStatus.working);
   expect(toolbarDot()).toBe("working");
-  expect(document.getElementById("header-task-summary").title).toContain("unconfirmed");
   expect(projectDot("w1")).toBe("working");
 });
 
