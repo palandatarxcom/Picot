@@ -72,6 +72,9 @@ class FakeWebSocket extends EventTarget {
   static diskTruncated = false;
   // Test fixture: tree served for read_session_tree requests.
   static treeData = null;
+  // When set, read_session_tree replies this error text with ok:false —
+  // the shape the host swaps in when the payload exceeds the frame limit.
+  static treeError = null;
   // Test fixture: payload for runtime get_entries requests. "fail" forces
   // the fallback to the disk data plane.
   static getEntriesData = null;
@@ -200,6 +203,15 @@ class FakeWebSocket extends EventTarget {
           ok: true,
           messages: FakeWebSocket.diskMessages,
           truncated: FakeWebSocket.diskTruncated === true,
+        });
+        return;
+      }
+      if (frame.operation === "read_session_tree" && FakeWebSocket.treeError) {
+        this.reply({
+          type: "data_response",
+          requestId: frame.requestId,
+          ok: false,
+          error: FakeWebSocket.treeError,
         });
         return;
       }
@@ -570,6 +582,75 @@ test("a runtime with no live tree falls back to the session file", async () => {
   } finally {
     FakeWebSocket.getEntriesData = null;
     FakeWebSocket.treeData = null;
+  }
+});
+
+test("an unreadable history clears the panel instead of keeping the previous session's tree", async () => {
+  // Corrupt-after-compaction shape: the runtime serves no entries AND the
+  // session file yields no tree. The panel must never keep showing the
+  // PREVIOUS session's history (Dr. Lin 2026-12-07).
+  FakeWebSocket.getEntriesData = {
+    entries: [
+      {
+        type: "message",
+        id: "p1",
+        parentId: null,
+        message: { role: "user", content: [{ type: "text", text: "previous session question" }] },
+      },
+    ],
+    leafId: "p1",
+  };
+  try {
+    await import("./app.js?tree-failure-clears");
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => {
+      expect(document.getElementById("info-panel")?.textContent).toContain(
+        "previous session question",
+      );
+    });
+    FakeWebSocket.getEntriesData = "fail";
+    FakeWebSocket.treeData = null;
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => {
+      expect(document.getElementById("info-panel")?.textContent).not.toContain(
+        "previous session question",
+      );
+    });
+  } finally {
+    FakeWebSocket.getEntriesData = null;
+    FakeWebSocket.treeData = null;
+  }
+});
+
+test("a payload-limited session skips the runtime tree on later refreshes", async () => {
+  // Dr. Lin 2026-12-07 real session: the live tree frame exceeds the RPC
+  // limit and the disk response exceeds the outbound limit. After one such
+  // round-trip, later refreshes go straight to the disk source instead of
+  // re-paying the runtime attempt every time.
+  FakeWebSocket.getEntriesData = "fail";
+  FakeWebSocket.treeError = "Outbound payload exceeds protocol limit";
+  try {
+    await import("./app.js?tree-skip-live");
+    const socket = FakeWebSocket.instances.at(-1);
+    document.getElementById("file-sidebar-info-tab").click();
+    const getEntries = () =>
+      socket.sent.filter(
+        (frame) => frame.type === "runtime_request" && frame.command?.type === "get_entries",
+      );
+    await vi.waitFor(() => expect(getEntries().length).toBeGreaterThanOrEqual(1));
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    socket.sent.length = 0;
+    document.getElementById("file-sidebar-info-tab").click();
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(getEntries().length).toBe(0);
+    expect(
+      socket.sent.some(
+        (frame) => frame.type === "data_request" && frame.operation === "read_session_tree",
+      ),
+    ).toBe(true);
+  } finally {
+    FakeWebSocket.getEntriesData = null;
+    FakeWebSocket.treeError = null;
   }
 });
 

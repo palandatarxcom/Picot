@@ -1260,6 +1260,10 @@ let pendingPostSyncComposer = null;
 // Sequence token for in-flight tree refreshes: stale responses are dropped
 // (upstream's infoTreeSeq pattern).
 let infoTreeSeq = 0;
+// Sessions whose tree once exceeded a frame limit: refreshes skip the
+// runtime get_entries attempt (a timeout-sized wait per refresh) and go
+// straight to the budget-windowed disk source (Dr. Lin 2026-12-07).
+const oversizedTreeSessions = new Set();
 let lastRenderedWelcomeWorkspacePath = null;
 let foregroundWorkspacePath = "";
 function logSessionRoute(label, details = {}) {
@@ -2643,56 +2647,72 @@ async function refreshInfoTree() {
   const target = wsClient.getRuntimeTarget();
   if (!target?.workspaceId || !target?.sessionId) return;
   const seq = ++infoTreeSeq;
-  try {
-    const data = await wsRequest({ type: "get_entries" });
-    if (seq !== infoTreeSeq) return;
-    // An empty result is not a tree (fresh spawn, wrong-instance routing):
-    // fall through to the file instead of wiping the panel.
-    if (Array.isArray(data?.entries) && data.entries.length > 0) {
-      sessionDebug.tree = {
-        source: "runtime",
-        entries: data.entries.length,
-        session: target.sessionId,
-        at: Date.now(),
-      };
-      infoPanel.updateTree({ entries: data.entries, leafId: data.leafId ?? null });
-      return;
-    }
-    throw new Error("Runtime get_entries returned no entries");
-  } catch (runtimeError) {
+  // A session whose tree once exceeded a frame limit skips the runtime
+  // get_entries attempt (a timeout-sized wait per refresh) and goes
+  // straight to the budget-windowed disk source (Dr. Lin 2026-12-07).
+  let runtimeError = null;
+  if (!oversizedTreeSessions.has(target.sessionId)) {
     try {
-      const response = await wsClient.sendData("read_session_tree", {
-        workspaceId: target.workspaceId,
-        sessionId: target.sessionId,
-      });
+      const data = await wsRequest({ type: "get_entries" });
       if (seq !== infoTreeSeq) return;
-      const entries = response?.tree?.entries;
-      if (Array.isArray(entries) && entries.length > 0) {
+      // An empty result is not a tree (fresh spawn, wrong-instance
+      // routing): fall through to the file instead of wiping the panel.
+      if (Array.isArray(data?.entries) && data.entries.length > 0) {
         sessionDebug.tree = {
-          source: "session-file",
-          entries: entries.length,
+          source: "runtime",
+          entries: data.entries.length,
           session: target.sessionId,
           at: Date.now(),
         };
-        infoPanel.updateTree({
-          entries,
-          leafId: response?.tree?.leafId ?? null,
-        });
+        infoPanel.updateTree({ entries: data.entries, leafId: data.leafId ?? null });
         return;
       }
-      throw new Error("read_session_tree returned no entries");
-    } catch (fileError) {
-      // A session with neither a live tree nor a file (brand-new chat) has
-      // no tree anywhere: an empty panel, not a warning per sync.
-      if (
-        String(runtimeError?.message || runtimeError).includes("not found") ||
-        String(fileError?.message || fileError).includes("not found")
-      ) {
-        infoPanel.updateTree({ entries: [], leafId: null });
-        return;
-      }
-      console.warn("[InfoPanel] tree refresh failed:", runtimeError, fileError);
+      throw new Error("Runtime get_entries returned no entries");
+    } catch (error) {
+      runtimeError = error;
     }
+  }
+  try {
+    const response = await wsClient.sendData("read_session_tree", {
+      workspaceId: target.workspaceId,
+      sessionId: target.sessionId,
+    });
+    if (seq !== infoTreeSeq) return;
+    const entries = response?.tree?.entries;
+    if (Array.isArray(entries) && entries.length > 0) {
+      sessionDebug.tree = {
+        source: "session-file",
+        entries: entries.length,
+        session: target.sessionId,
+        at: Date.now(),
+      };
+      infoPanel.updateTree({
+        entries,
+        leafId: response?.tree?.leafId ?? null,
+      });
+      return;
+    }
+    throw new Error("read_session_tree returned no entries");
+  } catch (fileError) {
+    // A session with neither a live tree nor a file (brand-new chat) has
+    // no tree anywhere: an empty panel, not a warning per sync.
+    const runtimeText = String(runtimeError?.message ?? runtimeError ?? "");
+    const fileText = String(fileError?.message ?? fileError);
+    if (runtimeText.includes("not found") || fileText.includes("not found")) {
+      infoPanel.updateTree({ entries: [], leafId: null });
+      return;
+    }
+    // A payload-limit rejection means the tree cannot cross the frames at
+    // all: remember the session so later refreshes skip the runtime
+    // attempt instead of re-paying it every refresh.
+    if (/payload|too large|protocol limit/i.test(fileText)) {
+      oversizedTreeSessions.add(target.sessionId);
+    }
+    // History exists but is unreadable (e.g. corrupt after compaction):
+    // never keep the PREVIOUS session's tree on the panel (Dr. Lin
+    // 2026-12-07). The next successful refresh repopulates it.
+    console.warn("[InfoPanel] tree refresh failed:", runtimeError, fileError);
+    infoPanel.updateTree({ entries: [], leafId: null });
   }
 }
 
@@ -2782,12 +2802,17 @@ async function loadHistoryTurnsForTaskDebugger() {
   const sessionId = target?.sessionId;
   if (!target?.workspaceId || !sessionId) return [];
   try {
-    const data = await wsRequest({ type: "get_entries" });
-    if (Array.isArray(data?.entries) && data.entries.length > 0) {
-      if (wsClient.getRuntimeTarget()?.sessionId !== sessionId) return [];
-      return buildTurnsFromEntries(data.entries, { target, leafId: data.leafId ?? null });
+    // Oversized sessions skip the live attempt — the tree cannot cross the
+    // frame limit (same rule as the Info panel tree) — and rebuild from the
+    // budget-windowed disk read below.
+    if (!oversizedTreeSessions.has(sessionId)) {
+      const data = await wsRequest({ type: "get_entries" });
+      if (Array.isArray(data?.entries) && data.entries.length > 0) {
+        if (wsClient.getRuntimeTarget()?.sessionId !== sessionId) return [];
+        return buildTurnsFromEntries(data.entries, { target, leafId: data.leafId ?? null });
+      }
+      throw new Error("Runtime get_entries returned no entries");
     }
-    throw new Error("Runtime get_entries returned no entries");
   } catch {
     if (!mirrorActiveSessionFile) return [];
   }

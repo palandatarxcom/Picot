@@ -46,6 +46,9 @@ pub struct SessionSummary {
 pub struct SessionTreeSnapshot {
     pub entries: Vec<serde_json::Value>,
     pub leaf_id: Option<String>,
+    /// True when the newest-window cut dropped older entries: the response
+    /// is a tail, not the whole history.
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -905,14 +908,41 @@ impl HostDataPlane {
         let file = std::fs::File::open(&path).map_err(|e| HostDataError::Io(e.to_string()))?;
         let lines = parse_session_lines(file);
         let entries: Vec<serde_json::Value> = lines.iter().map(|l| l.entry.clone()).collect();
-        // The leaf follows the same tip rule as the transcript; a cyclic
-        // parent chain leaves the leaf unset (entries still return).
         let leaf_id = active_chain(&lines).and_then(|(chain, intact)| {
             intact
                 .then(|| chain.last().map(|&tip| lines[tip].id.clone()))
                 .flatten()
         });
-        Ok(SessionTreeSnapshot { entries, leaf_id })
+        // Keep the NEWEST entries within the outbound budget: the tip the
+        // panel leads with survives, the oldest context is dropped and
+        // reported. The newest entry is always kept — a single oversized
+        // entry must not empty the tree.
+        let mut size = 0usize;
+        let mut kept_from = entries.len();
+        for (index, entry) in entries.iter().enumerate().rev() {
+            let length = serde_json::to_string(entry)
+                .map(|text| text.len())
+                .unwrap_or(0);
+            let already_kept = kept_from < entries.len();
+            if already_kept && size + length > SESSION_TREE_BYTES_BUDGET {
+                break;
+            }
+            size += length;
+            kept_from = index;
+        }
+        let truncated = kept_from > 0;
+        // A leaf outside the kept window cannot highlight an active path.
+        let leaf_in_window = leaf_id.as_ref().is_some_and(|leaf| {
+            entries[kept_from..]
+                .iter()
+                .any(|entry| entry.get("id").and_then(|id| id.as_str()) == Some(leaf.as_str()))
+        });
+        let leaf_id = leaf_in_window.then_some(leaf_id).flatten();
+        Ok(SessionTreeSnapshot {
+            entries: entries[kept_from..].to_vec(),
+            leaf_id,
+            truncated,
+        })
     }
 
     /// Resolve a sidebar-scanned JSONL path. The path stays untrusted: it must
@@ -2407,6 +2437,11 @@ fn message_with_entry_id(mut message: serde_json::Value, entry_id: &str) -> serd
 /// sendable and bounds the work, while the newest turns — the ones on
 /// screen — always survive.
 pub const SESSION_MESSAGES_BYTES_BUDGET: usize = 8 * 1024 * 1024;
+/// Outbound budget for the Info panel's flat session-tree snapshot. The tree
+/// has no messages-side pagination, so an unbounded legal session would blow
+/// the 16 MiB outbound frame limit (Dr. Lin 2026-12-07 real 23 MiB session);
+/// the newest window carries the tip chain the panel leads with.
+pub const SESSION_TREE_BYTES_BUDGET: usize = 8 * 1024 * 1024;
 
 /// Legacy `sessionActivityTime`: mtime, else parsed timestamp, else ctime.
 /// Legacy `sessionActivityTime`: mtime, else parsed timestamp, else ctime.
@@ -3975,6 +4010,71 @@ mod tests {
         // Active leaf follows the last-message tip rule (same as the transcript):
         // the final message entry in the file heads the active branch.
         assert_eq!(tree.leaf_id.as_deref(), Some("a3"));
+
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// A session whose serialized entries exceed the tree budget keeps the
+    /// NEWEST window and reports the cut, so a 20+ MiB history still renders
+    /// recent context instead of tripping the outbound frame limit (Dr. Lin
+    /// 2026-12-07 real session: 23 MiB of legal entries, two 16 MiB frames).
+    #[test]
+    fn read_session_tree_keeps_a_newest_window_within_the_bytes_budget() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("picot-host-tree-budget-{nonce}"));
+        let workspace = temp.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let (data, workspace_id) = test_data(&workspace);
+        let data = data.with_session_root(temp.join("sessions"));
+        let bucket_dir = data
+            .session_bucket_for_workspace(&workspace_id)
+            .expect("persisted session bucket");
+        fs::create_dir_all(&bucket_dir).unwrap();
+        let cwd = serde_json::to_string(&workspace.to_string_lossy()).unwrap();
+        // 400 entries of ~30 KiB each ≈ 12 MiB total: over the 8 MiB budget,
+        // under any single-entry limit, so the window must drop OLDEST lines.
+        let filler = "x".repeat(30_720);
+        let mut lines: Vec<String> = vec![format!(
+            "{{\"type\":\"session\",\"id\":\"session-a\",\"timestamp\":\"2026-01-01\",\"cwd\":{cwd}}}"
+        )];
+        for index in 0..400 {
+            lines.push(format!(
+                "{{\"type\":\"message\",\"id\":\"m{index}\",\"parentId\":{},\"message\":{{\"role\":\"user\",\"content\":\"{filler}\"}}}}",
+                if index == 0 { "null".into() } else { format!("\"m{}\"", index - 1) }
+            ));
+        }
+        fs::write(
+            bucket_dir.join("2026-01-01T00-00-00-000Z_session-a.jsonl"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+
+        let tree = data.read_session_tree(&workspace_id, "session-a").unwrap();
+
+        assert!(tree.truncated, "an over-budget session reports the cut");
+        let bytes = serde_json::to_string(&tree.entries)
+            .unwrap_or_default()
+            .len();
+        assert!(
+            bytes <= crate::host_data::SESSION_TREE_BYTES_BUDGET + 40_960,
+            "the kept window respects the budget (plus one entry of slack): {bytes}"
+        );
+        let kept_ids: Vec<&str> = tree
+            .entries
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap())
+            .collect();
+        assert!(
+            !kept_ids.contains(&"m0"),
+            "the OLDEST entries are dropped, not the newest"
+        );
+        assert_eq!(kept_ids.last(), Some(&"m399"), "the tip survives");
+        // The leaf stays usable for active-path highlighting: it names an id
+        // that is actually in the kept window.
+        assert_eq!(tree.leaf_id.as_deref(), Some("m399"));
 
         fs::remove_dir_all(temp).unwrap();
     }
