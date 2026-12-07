@@ -285,6 +285,25 @@ export function setupSubagentsTab({
     }
     // Scope description (PM copy) above the sub-tab segmented control.
     frame.append(text("p", "settings-help", t(`settings.subagents.scopeDescription.${active}`)));
+    // 全局默认开关只属于 global 作用域（键在用户级 settings.json），放在两个
+    // 内页签（定义/包）上方；无 configGateway 的挂载点不渲染。
+    if (configGateway && active === "global") {
+      const row = text("div", "subagents-inherit-global", "");
+      const toggle = text("button", `settings-toggle${inheritGlobal ? " on" : ""}`, "");
+      toggle.type = "button";
+      toggle.setAttribute("aria-label", t("settings.subagents.inheritGlobal.label"));
+      toggle.setAttribute("aria-pressed", String(inheritGlobal === true));
+      toggle.disabled = inheritGlobal === null || saving;
+      toggle.addEventListener("click", () => void writeInheritGlobal(inheritGlobal !== true));
+      row.append(toggle);
+      const copy = text("div", "subagents-inherit-global-copy", "");
+      copy.append(
+        text("span", "subagents-inherit-global-label", t("settings.subagents.inheritGlobal.label")),
+        text("p", "settings-help", t("settings.subagents.inheritGlobal.hint")),
+      );
+      row.append(copy);
+      frame.append(row);
+    }
     frame.append(subTabRow);
     // Counter line between the sub-tab row and the master/detail layout,
     // mirroring the Skills page's list-count placement.
@@ -305,25 +324,6 @@ export function setupSubagentsTab({
         );
       }
       frame.append(text("p", "settings-help", countLine));
-    }
-    // 全局默认开关只属于 global 作用域（键在用户级 settings.json）；无
-    // configGateway 的挂载点（无 config runtime）不渲染。
-    if (configGateway && active === "global") {
-      const row = text("div", "subagents-inherit-global", "");
-      const toggle = text("button", `settings-toggle${inheritGlobal ? " on" : ""}`, "");
-      toggle.type = "button";
-      toggle.setAttribute("aria-label", t("settings.subagents.inheritGlobal.label"));
-      toggle.setAttribute("aria-pressed", String(inheritGlobal === true));
-      toggle.disabled = inheritGlobal === null || saving;
-      toggle.addEventListener("click", () => void writeInheritGlobal(inheritGlobal !== true));
-      row.append(toggle);
-      const copy = text("div", "subagents-inherit-global-copy", "");
-      copy.append(
-        text("span", "subagents-inherit-global-label", t("settings.subagents.inheritGlobal.label")),
-        text("p", "settings-help", t("settings.subagents.inheritGlobal.hint")),
-      );
-      row.append(copy);
-      frame.append(row);
     }
     if (notice) frame.append(text("p", "subagents-feedback", notice));
     // Master/detail reuses the Extensions package-manager shell (page tabs,
