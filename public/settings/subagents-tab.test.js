@@ -1730,3 +1730,106 @@ describe("subagents diagnostics and wording", () => {
     );
   });
 });
+
+describe("subagents tab inherit-global default switch", () => {
+  function makeGateway({
+    get = { ok: true, data: { value: true, effective: true } },
+    set = null,
+  } = {}) {
+    return {
+      call: vi.fn(async (op) => {
+        if (op === "subagents.config.get") return get;
+        if (op === "subagents.config.set") return set ?? { ok: true, data: { effective: false } };
+        return { ok: true, data: {} };
+      }),
+    };
+  }
+
+  async function activateWith(gateway, transport = makeTransport()) {
+    transport.listSubagents.mockResolvedValue(inventory([]));
+    const { page } = setup(transport, { configGateway: gateway });
+    await page.activate();
+    await flush();
+    await flush();
+    return transport;
+  }
+
+  it("renders the switch ON when the setting is effective and persists a toggle off", async () => {
+    const gateway = makeGateway();
+    await activateWith(gateway);
+    const toggle = container.querySelector(".subagents-inherit-global .settings-toggle");
+    expect(toggle).not.toBeNull();
+    expect(toggle.classList.contains("on")).toBe(true);
+    expect(toggle.disabled).toBe(false);
+    gateway.call.mockImplementationOnce(async () => ({
+      ok: true,
+      data: { value: null, effective: false },
+    }));
+    toggle.click();
+    await flush();
+    await flush();
+    expect(gateway.call).toHaveBeenCalledWith("subagents.config.set", { enabled: false });
+    expect(
+      container
+        .querySelector(".subagents-inherit-global .settings-toggle")
+        .classList.contains("on"),
+    ).toBe(false);
+    expect(container.querySelector(".subagents-feedback")?.textContent).not.toBe("");
+  });
+
+  it("stays OFF and reports the failure when the write fails", async () => {
+    const gateway = makeGateway({
+      get: { ok: true, data: { value: null, effective: false } },
+      set: { ok: false, error: "disk full" },
+    });
+    await activateWith(gateway);
+    container.querySelector(".subagents-inherit-global .settings-toggle").click();
+    await flush();
+    await flush();
+    expect(
+      container
+        .querySelector(".subagents-inherit-global .settings-toggle")
+        .classList.contains("on"),
+    ).toBe(false);
+    expect(container.querySelector(".subagents-feedback")?.textContent).toContain("disk full");
+  });
+
+  it("stays disabled until the config gateway answers", async () => {
+    let resolveGet;
+    const gateway = {
+      call: vi.fn(
+        (op) =>
+          new Promise((resolve) => {
+            if (op === "subagents.config.get") resolveGet = resolve;
+            else resolve({ ok: true, data: {} });
+          }),
+      ),
+    };
+    await activateWith(gateway);
+    expect(container.querySelector(".subagents-inherit-global .settings-toggle").disabled).toBe(
+      true,
+    );
+    resolveGet({ ok: true, data: { value: false, effective: false } });
+    await flush();
+    expect(container.querySelector(".subagents-inherit-global .settings-toggle").disabled).toBe(
+      false,
+    );
+  });
+
+  it("hides the switch without a config gateway", async () => {
+    const transport = makeTransport();
+    transport.listSubagents.mockResolvedValue(inventory([]));
+    const { page } = setup(transport, {});
+    await page.activate();
+    await flush();
+    expect(container.querySelector(".subagents-inherit-global")).toBeNull();
+  });
+
+  it("hides the switch on the project scope", async () => {
+    await activateWith(makeGateway());
+    container.querySelector('[data-subagents-scope="project"]').click();
+    await flush();
+    await flush();
+    expect(container.querySelector(".subagents-inherit-global")).toBeNull();
+  });
+});

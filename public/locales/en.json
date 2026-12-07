@@ -526,8 +526,8 @@
   "messages": {
     "attachedImage": "Attached image",
     "copyMessage": "Copy message",
-    "thinking": "Thinking",
-    "thinkingSummary": "Thinking summary",
+    "thinking": "Thinking in progress",
+    "thinkingSummary": "Reasoning summary",
     "thinkingStep": "Step {n}",
 
     "copy": "Copy",
@@ -1190,6 +1190,10 @@
       "scopeDescription": {
         "global": "Manage global custom subagents and subagents discovered from global extension packages. Custom definitions live in ~/.pi/agent/agents; configuration overrides are saved to ~/.pi/agent/settings.json.",
         "project": "Manage custom subagents for the current project and subagents discovered from project extension packages. Custom definitions live in <cwd>/.pi/agents; configuration overrides are saved to <cwd>/.pi/settings.json."
+      },
+      "inheritGlobal": {
+        "label": "Inherit global context",
+        "hint": "User-level default: subagents also receive the global context file (~/.pi/agent/AGENTS.md). Explicit per-agent settings still win. Takes effect in new sessions."
       }
     },
     "updates": "Updates",

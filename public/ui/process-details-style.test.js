@@ -21,6 +21,13 @@ function processRailRules() {
     .map(([, , declarations]) => declarations.replaceAll(/\/\*[\s\S]*?\*\//g, ""));
 }
 
+/** Every rule selector targeting the process rail. */
+function processRailSelectors() {
+  return [...stylesheet.matchAll(/([^{}]+)\{([^}]*)\}/g)]
+    .map(([, selector]) => selector.trim())
+    .filter((selector) => selector.includes(".process-details-body"));
+}
+
 describe("process rail timeline", () => {
   test("the body is a 20px gutter with its own spine", () => {
     const body = ruleBody(".process-details-body");
@@ -52,8 +59,10 @@ describe("process rail timeline", () => {
     expect(toggle).toContain("border-radius: var(--radius) var(--radius) 0 0");
   });
 
-  test("every step's dot is one plain grey marker centred on the spine", () => {
-    const dot = ruleBody(".process-details-body > *::before");
+  test("every tool and thinking step's dot is one plain grey marker on the spine", () => {
+    const dot = ruleBody(
+      ".process-details-body > .thinking-block::before, .process-details-body > .tool-card::before",
+    );
     expect(dot).toContain('content: ""');
     expect(dot).not.toContain("✓");
     // 20px gutter, 8px dot, spine centre 7px in → the dot's left edge is -17px.
@@ -65,6 +74,17 @@ describe("process rail timeline", () => {
     expect(dot).toContain("background: var(--border)");
     // Status lives in the row's own text, never in the dot.
     expect(dot).not.toContain("var(--success)");
+  });
+
+  test("model text demoted onto the rail keeps the spine but gets no dot", () => {
+    const dotSelectors = processRailSelectors().filter(
+      (selector) =>
+        selector.includes("::before") && !selector.endsWith(".process-details-body::before"),
+    );
+    for (const selector of dotSelectors) {
+      expect(selector).not.toContain("> *");
+      expect(selector).not.toContain(".message");
+    }
   });
 
   test("the rail carries no state styling", () => {
