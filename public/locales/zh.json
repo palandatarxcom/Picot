@@ -172,6 +172,8 @@
     "typeMessageFollowUpHint": "，⌥/Alt+Enter 运行中入队"
   },
   "tools": {
+    "copyPath": "复制路径",
+    "fileActions": "文件操作",
     "copyOutput": "复制输出",
     "openInPreview": "在预览中打开",
     "streaming": "执行中",
@@ -264,7 +266,8 @@
       },
       "closeAll": "关闭全部标签页",
       "hide": "隐藏面板",
-      "closeTab": "关闭标签页"
+      "closeTab": "关闭标签页",
+      "mermaidError": "图表渲染失败："
     },
     "unsaved": {
       "title": "未保存的更改",
@@ -524,8 +527,12 @@
     "attachedImage": "附加图片",
     "copyMessage": "复制消息",
     "thinking": "思考中",
+    "thinkingSummary": "思考总结",
+    "thinkingStep": "步骤 {n}",
+
     "copy": "复制",
     "copied": "已复制！",
+    "addToChat": "添加到对话",
     "responseTime": "响应时长",
     "scrollToBottom": "滚动到最新消息",
     "processDetails": "过程详情",
@@ -574,8 +581,11 @@
     "gitBashMissing": "未找到 Git for Windows。请安装它或选择其他配置。",
     "statusCreating": "启动中…",
     "statusExited": "已退出",
+    "exitedWith": "Shell 已退出（code {{code}}）",
     "statusFailed": "启动失败",
     "statusRestarted": "应用重启后已重启",
+    "recovering": "正在恢复终端…",
+    "recoveryFailed": "终端恢复失败：{{message}}",
     "remoteAttaching": "正在连接终端…",
     "remoteUnavailableProtocol": "该主机无法把终端绑定到本页工作区，请升级主机后重新加载。",
     "remoteUnavailableRuntime": "该会话没有运行中的运行时，终端不可用。",
@@ -591,6 +601,10 @@
     "searchPrevious": "上一个匹配",
     "searchNext": "下一个匹配",
     "searchClose": "关闭查找栏"
+  },
+  "chatFind": {
+    "placeholder": "在对话中查找",
+    "noResults": "无结果"
   },
   "landing": {
     "hint": "从侧栏选择一个会话开始，或点击工作区的 + 开始新会话。",
@@ -653,9 +667,6 @@
     "refreshSessions": "刷新会话",
     "settings": "设置",
     "updateAvailable": "有可用更新",
-    "extensionUpdates": "更新扩展",
-    "extensionUpdatesAvailable": "扩展有可用更新",
-    "extensionOpenInSettings": "在设置中打开扩展更新",
     "update": "更新",
     "pinned": "置顶",
     "projects": "项目",
@@ -1077,6 +1088,7 @@
     "appearance": "外观",
     "agent": "智能体",
     "subagents": {
+      "discardConfirm": "放弃对此项目子代理的未保存修改？",
       "title": "子代理",
       "scopes": {
         "global": "全局",
@@ -1426,6 +1438,19 @@
         "dark": "深色"
       }
     },
+    "markdownPreview": {
+      "title": "Markdown 预览",
+      "theme": "Markdown 预览主题",
+      "themeDescription": "Markdown 文件预览的排版风格；明暗仍跟随 Picot。",
+      "themeDefault": "Picot（默认）",
+      "themeNames": {
+        "han": "汉风",
+        "whitey": "纸白",
+        "turing": "打字机"
+      },
+      "fontSize": "字体大小",
+      "fontSizeDescription": "Markdown 文件预览的文字大小。"
+    },
     "chat": {
       "title": "聊天",
       "fontSize": "字体大小",
@@ -1721,6 +1746,22 @@
       "tools": "工具",
       "cost": "成本",
       "date": "日期"
+    },
+    "timing": {
+      "dowTitle": "按星期",
+      "todTitle": "按时段",
+      "afterMidnight": "凌晨 (0–5)",
+      "morning": "上午 (6–11)",
+      "afternoon": "下午 (12–16)",
+      "evening": "晚间 (17–21)",
+      "night": "深夜 (22–23)"
+    },
+    "modelTable": {
+      "model": "模型",
+      "sessions": "会话",
+      "cost": "成本",
+      "costPerSession": "成本/会话",
+      "share": "占比"
     },
     "modelTokens": "{input} 输入 · {output} 输出",
     "projectSessions": "{count} 个会话",

@@ -8,6 +8,7 @@ import {
   CHAT_FONT_SIZE_PX,
   CODE_FONT_SIZE_PX,
   DEFAULT_FONT_SIZE_LEVEL,
+  DEFAULT_MARKDOWN_THEME_MODE,
   DEFAULT_PREVIEW_THEME_MODE,
   DEFAULT_SCROLLBACK_LIMIT,
   DEFAULT_SMOOTH_SCROLL_DURATION,
@@ -15,9 +16,11 @@ import {
   defaultWebglRenderer,
   FONT_SIZE_LEVELS,
   loadAppearanceCookie,
+  MARKDOWN_FONT_SIZE_PX,
   migrateLegacyTerminalPreferences,
   nearestFontLevel,
   normalizeFontLevel,
+  normalizeMarkdownThemeMode,
   normalizePreviewThemeMode,
   normalizeScrollbackLimit,
   normalizeSmoothScrollDuration,
@@ -28,7 +31,7 @@ import {
   TERMINAL_FONT_SIZE_PX,
   TERMINAL_THEME_MODES,
 } from "./appearance-preferences.js";
-import { PREVIEW_THEME_IDS } from "./preview-themes.js";
+import { MARKDOWN_THEME_IDS, PREVIEW_THEME_IDS } from "./preview-themes.js";
 
 const COOKIE_KEY = "picot-appearance";
 
@@ -50,6 +53,8 @@ beforeEach(clearCookie);
 afterEach(() => {
   clearCookie();
   document.documentElement.removeAttribute("data-preview-theme");
+  document.documentElement.removeAttribute("data-markdown-theme");
+  document.documentElement.style.removeProperty("--markdown-font-size");
   document.documentElement.style.removeProperty("--chat-font-size");
   document.documentElement.style.removeProperty("--preview-font-size");
 });
@@ -130,7 +135,9 @@ test("appearance cookie round-trips and normalizes partial writes", () => {
   expect(loadAppearanceCookie()).toEqual({
     chatFontSize: "large",
     previewFontSize: "normal",
+    markdownFontSize: "normal",
     previewTheme: "follow",
+    markdownTheme: "picot",
     terminalFontSize: "xlarge",
     terminalThemeMode: "dark",
     terminalScrollbackLimit: 1000,
@@ -142,7 +149,9 @@ test("appearance cookie round-trips and normalizes partial writes", () => {
   expect(loadAppearanceCookie()).toEqual({
     chatFontSize: "large",
     previewFontSize: "small",
+    markdownFontSize: "normal",
     previewTheme: "github-light",
+    markdownTheme: "picot",
     terminalFontSize: "xlarge",
     terminalThemeMode: "dark",
     terminalScrollbackLimit: 1000,
@@ -156,7 +165,9 @@ test("corrupt or stale cookie values fall back to defaults", () => {
   expect(loadAppearanceCookie()).toEqual({
     chatFontSize: "normal",
     previewFontSize: "normal",
+    markdownFontSize: "normal",
     previewTheme: "follow",
+    markdownTheme: "picot",
     terminalFontSize: "normal",
     terminalThemeMode: "dark",
     terminalScrollbackLimit: 1000,
@@ -170,7 +181,9 @@ test("corrupt or stale cookie values fall back to defaults", () => {
   expect(loadAppearanceCookie()).toEqual({
     chatFontSize: "normal",
     previewFontSize: "normal",
+    markdownFontSize: "normal",
     previewTheme: "follow",
+    markdownTheme: "picot",
     terminalFontSize: "normal",
     terminalThemeMode: "dark",
     terminalScrollbackLimit: 1000,
@@ -352,4 +365,76 @@ test("applyAppearanceToDom publishes the named editor theme id", () => {
   });
   expect(document.documentElement.getAttribute("data-preview-theme")).toBe("light");
   expect(document.documentElement.getAttribute("data-preview-editor-theme")).toBe("gruvbox-light");
+});
+
+test("normalizeMarkdownThemeMode keeps the catalog ids and falls back to picot", () => {
+  for (const id of MARKDOWN_THEME_IDS) {
+    expect(normalizeMarkdownThemeMode(id)).toBe(id);
+  }
+  expect(MARKDOWN_THEME_IDS).toEqual([
+    "picot",
+    "github",
+    "obsidian",
+    "serif",
+    "notion",
+    "han",
+    "whitey",
+    "turing",
+  ]);
+  expect(DEFAULT_MARKDOWN_THEME_MODE).toBe("picot");
+  expect(normalizeMarkdownThemeMode("typora-github")).toBe("picot");
+  expect(normalizeMarkdownThemeMode(undefined)).toBe("picot");
+  expect(normalizeMarkdownThemeMode(null)).toBe("picot");
+  expect(normalizeMarkdownThemeMode(42)).toBe("picot");
+});
+
+test("markdownTheme and markdownFontSize round-trip through the cookie", () => {
+  saveAppearanceCookie({ markdownTheme: "obsidian", markdownFontSize: "large" });
+  let cookie = loadAppearanceCookie();
+  expect(cookie.markdownTheme).toBe("obsidian");
+  expect(cookie.markdownFontSize).toBe("large");
+  // Other surfaces keep their own values (no bleed between the two font scales).
+  expect(cookie.previewFontSize).toBe("normal");
+
+  saveAppearanceCookie({ markdownTheme: "nope", markdownFontSize: "giant" });
+  cookie = loadAppearanceCookie();
+  expect(cookie.markdownTheme).toBe("picot");
+  expect(cookie.markdownFontSize).toBe("normal");
+});
+
+test("MARKDOWN_FONT_SIZE_PX keeps the historical 14px preview body at normal", () => {
+  expect(Object.keys(MARKDOWN_FONT_SIZE_PX).sort()).toEqual([...FONT_SIZE_LEVELS].sort());
+  expect(MARKDOWN_FONT_SIZE_PX.normal).toBe(14);
+  expect(MARKDOWN_FONT_SIZE_PX.small).toBeLessThan(MARKDOWN_FONT_SIZE_PX.normal);
+  expect(MARKDOWN_FONT_SIZE_PX.xlarge).toBeGreaterThan(MARKDOWN_FONT_SIZE_PX.large);
+});
+
+test("applyAppearanceToDom publishes --markdown-font-size and the markdown theme attribute", () => {
+  applyAppearanceToDom({
+    chatFontSize: "normal",
+    previewFontSize: "small",
+    markdownFontSize: "xlarge",
+    previewTheme: "follow",
+    markdownTheme: "serif",
+    picotThemeIsDark: false,
+  });
+  const root = document.documentElement;
+  expect(root.style.getPropertyValue("--markdown-font-size")).toBe("20px");
+  // The source-file preview size no longer drives the Markdown body.
+  expect(root.style.getPropertyValue("--preview-font-size")).toBe("11px");
+  expect(root.getAttribute("data-markdown-theme")).toBe("serif");
+
+  // Default theme clears the attribute so the stylesheet fallbacks (today's
+  // Picot look) apply; unknown values normalize to the same default.
+  for (const value of ["picot", "sepia", undefined]) {
+    applyAppearanceToDom({
+      chatFontSize: "normal",
+      previewFontSize: "normal",
+      markdownFontSize: "normal",
+      previewTheme: "follow",
+      markdownTheme: value,
+      picotThemeIsDark: true,
+    });
+    expect(root.getAttribute("data-markdown-theme")).toBe(null);
+  }
 });

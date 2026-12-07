@@ -221,8 +221,112 @@ test("a scripted live turn renders rail + answer + settled status in one section
   expect(duration.textContent).toContain("Worked for");
   expect(duration.parentElement.lastElementChild).toBe(duration);
   expect(section.querySelector(".turn-rail").classList.contains("expanded")).toBe(false);
-  expect(section.querySelector(".process-details-label").textContent).toContain("2");
-  expect(section.querySelector(".process-details-label").textContent).toContain("1");
+  const label = section.querySelector(".process-details-label").textContent;
+  expect(label).toContain("2");
+  expect(label).toContain("1");
+  // The settled label carries this turn's duration.
+  expect(label).toMatch(/· \d+s$/);
+});
+
+test("a second assistant segment's thinking renders as its own rail block", async () => {
+  await import("./app.js?turn-live-thinking-blocks");
+
+  const ws = wsInstances.at(-1);
+  expect(ws).toBeTruthy();
+
+  let sequence = 0;
+  const target = { workspaceId: "w1", sessionId: "s1", instanceId: "primary" };
+  const send = (event) =>
+    ws.onmessage({
+      data: JSON.stringify({
+        type: "runtime_event",
+        protocolVersion: 2,
+        sequence: ++sequence,
+        target,
+        event,
+      }),
+    });
+
+  // Pi's wire format is delta-only: message_update carries no cumulative
+  // message, and contentIndex identifies the content block.
+  send({ type: "agent_start" });
+  send({ type: "message_start", message: { role: "assistant", content: [] } });
+  send({
+    type: "message_update",
+    assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "first thought" },
+  });
+  send({
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "step one" },
+  });
+  send({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "first thought" },
+        { type: "text", text: "step one" },
+        { type: "toolCall", id: "t1", name: "bash", arguments: { command: "ls" } },
+      ],
+    },
+    entryId: "e1",
+  });
+  send({
+    type: "tool_execution_start",
+    toolCallId: "t1",
+    toolName: "bash",
+    args: { command: "ls" },
+  });
+  send({
+    type: "tool_execution_end",
+    toolCallId: "t1",
+    result: { content: [{ type: "text", text: "done" }] },
+    isError: false,
+  });
+  send({ type: "message_start", message: { role: "assistant", content: [] } });
+  send({
+    type: "message_update",
+    assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "second thought" },
+  });
+  send({
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "final answer" },
+  });
+  send({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "second thought" },
+        { type: "text", text: "final answer" },
+      ],
+    },
+    entryId: "e2",
+  });
+  send({ type: "agent_end" });
+
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  const section = document.getElementById("messages").querySelector("section.turn");
+  expect(section).not.toBeNull();
+
+  // Two reasoning segments → two thinking blocks, each keeping its own text.
+  const blocks = [...section.querySelectorAll(".thinking-block")];
+  expect(blocks).toHaveLength(2);
+  expect(blocks[0].textContent).toContain("first thought");
+  expect(blocks[0].textContent).not.toContain("second thought");
+  expect(blocks[1].textContent).toContain("second thought");
+  expect(blocks[1].textContent).not.toContain("first thought");
+
+  // Arrival order: the first block precedes the tool card, the second follows it.
+  const railChildren = [...section.querySelector(".turn-rail .process-details-body").children];
+  const thinkingIndexes = railChildren
+    .map((el, index) => (el.classList.contains("thinking-block") ? index : -1))
+    .filter((index) => index >= 0);
+  const toolIndex = railChildren.findIndex((el) => el.classList.contains("tool-card"));
+  expect(thinkingIndexes).toHaveLength(2);
+  expect(thinkingIndexes[0]).toBeLessThan(toolIndex);
+  expect(thinkingIndexes[1]).toBeGreaterThan(toolIndex);
 });
 
 test("abort mid-turn closes the live turn — settled without duration, rail folded, no live spinner", async () => {
@@ -473,4 +577,80 @@ test("a live successful subagent fan-out lists its changedFiles and queries thei
   const rows = [...document.getElementById("messages").querySelectorAll(".turn-files-row")];
   expect(gitTurnStatsRequests).toEqual([files]);
   expect(rows.map((row) => row.dataset.path)).toEqual(files);
+});
+
+test("a live thinking row collapses when its segment ends, and re-opens on click", async () => {
+  await import("./app.js?turn-live-thinking-collapse");
+
+  const ws = wsInstances.at(-1);
+  let sequence = 0;
+  const target = { workspaceId: "w1", sessionId: "s1", instanceId: "primary" };
+  const send = (event) =>
+    ws.onmessage({
+      data: JSON.stringify({
+        type: "runtime_event",
+        protocolVersion: 2,
+        sequence: ++sequence,
+        target,
+        event,
+      }),
+    });
+  const railRow = () =>
+    document
+      .getElementById("messages")
+      .querySelector(".turn-rail .process-details-body > .thinking-block");
+  const isExpanded = (row) =>
+    row.querySelector(".thinking-toggle").classList.contains("expanded") &&
+    row.querySelector(".thinking-content").classList.contains("expanded");
+
+  send({ type: "agent_start" });
+  send({ type: "message_start", message: { role: "assistant", content: [] } });
+  send({
+    type: "message_update",
+    assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "pondering" },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  // Streaming: the reasoning segment is readable while it arrives.
+  expect(isExpanded(railRow())).toBe(true);
+
+  // The first non-thinking event ends the segment: the row stays on the rail as
+  // a summary.
+  send({
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "step one" },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(isExpanded(railRow())).toBe(false);
+
+  // A reader who re-opens the summary keeps it open for the rest of the segment.
+  railRow().querySelector(".thinking-toggle").click();
+  expect(isExpanded(railRow())).toBe(true);
+  send({
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: " (more)" },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(isExpanded(railRow())).toBe(true);
+
+  // message_end reconciles the message's rows and leaves every one collapsed.
+  send({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "pondering" },
+        { type: "text", text: "step one (more)" },
+      ],
+    },
+    entryId: "e1",
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const rows = [
+    ...document
+      .getElementById("messages")
+      .querySelectorAll(".turn-rail .process-details-body > .thinking-block"),
+  ];
+  expect(rows).toHaveLength(1);
+  for (const row of rows) expect(isExpanded(row)).toBe(false);
 });

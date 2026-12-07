@@ -14,6 +14,7 @@ function mountedPanel(opts = {}) {
     client,
     subscribeLocale: opts.subscribeLocale,
     getAvailableHeight: opts.getAvailableHeight || (() => opts.availableHeight || 800),
+    confirm: opts.confirm,
   });
   panel.mount({ toggleContainer: document.body, panelContainer: document.body });
   return { panel, client };
@@ -29,6 +30,53 @@ test("formats Git for Windows start failures with localized guidance", () => {
   );
   expect(formatTerminalStartError("pty spawn failed")).toBe("pty spawn failed");
   expect(formatTerminalStartError("")).toBe("terminal.statusFailed");
+});
+
+test("an exited tab stays with a status line and keeps its bar actions", () => {
+  const restart = vi.fn();
+  const { panel } = mountedPanel({ client: { restart } });
+  panel.setTabs([
+    { terminalId: "t1", generation: 1, label: "zsh", profileId: "default", status: "running" },
+  ]);
+  panel.markExited("t1", 0);
+
+  const tab = panel.tabs.find((candidate) => candidate.terminalId === "t1");
+  expect(tab.status).toBe("exited");
+  expect(tab.exitCode).toBe(0);
+  // The tab is still projected: bar + body indicator, not removed.
+  expect(panel.bodyEl.querySelector("[data-terminal-exited]")).not.toBeNull();
+  const exitedEl = panel.bodyEl.querySelector("[data-terminal-exited]");
+  expect(exitedEl.getAttribute("role")).toBe("status");
+  // The panel suite runs without an initialized i18n: t() returns the key.
+  expect(exitedEl.textContent).toBe("terminal.exitedWith");
+  const restartBtn = panel.tabBarEl.querySelector(".terminal-tab-restart");
+  expect(restartBtn).not.toBeNull();
+  restartBtn.click();
+  expect(restart).toHaveBeenCalledWith("t1", 1);
+});
+
+test("an exited tab without a code falls back to the plain exited label", () => {
+  const { panel } = mountedPanel();
+  panel.setTabs([
+    { terminalId: "t1", generation: 1, label: "zsh", profileId: "default", status: "running" },
+  ]);
+  panel.markExited("t1", null);
+  expect(panel.bodyEl.querySelector("[data-terminal-exited]").textContent).toBe(
+    "terminal.statusExited",
+  );
+});
+
+test("setTabs clears a stale exited indicator", () => {
+  const { panel } = mountedPanel();
+  panel.setTabs([
+    { terminalId: "t1", generation: 1, label: "zsh", profileId: "default", status: "running" },
+  ]);
+  panel.markExited("t1", 1);
+  expect(panel.bodyEl.querySelector("[data-terminal-exited]")).not.toBeNull();
+  panel.setTabs([
+    { terminalId: "t1", generation: 2, label: "zsh", profileId: "default", status: "running" },
+  ]);
+  expect(panel.bodyEl.querySelector("[data-terminal-exited]")).toBeNull();
 });
 
 test("failed tab metadata shows the host error inside the panel", () => {
@@ -58,11 +106,13 @@ test("running tabs clear a previous start error", () => {
   expect(panel.bodyEl.querySelector("[data-terminal-start-error]")).toBeNull();
 });
 
-test("a failed tab shows the banner while other tabs stay interactive", () => {
+test("a failed tab shows the banner while other tabs stay interactive", async () => {
   const restart = vi.fn();
   const close = vi.fn();
-  const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
-  const { panel } = mountedPanel({ client: { restart, close } });
+  const { panel } = mountedPanel({
+    client: { restart, close },
+    confirm: () => Promise.resolve(true),
+  });
   panel.setTabs([
     {
       terminalId: "t-fail",
@@ -83,12 +133,12 @@ test("a failed tab shows the banner while other tabs stay interactive", () => {
   okItem.querySelector(".terminal-tab-restart").click();
   expect(restart).toHaveBeenCalledWith("t-ok", 1);
   okItem.querySelector(".terminal-tab-close").click();
+  await Promise.resolve();
   expect(close).toHaveBeenCalledWith("t-ok", 1);
 
   // The error exists only as the body banner, never inside tab-bar DOM.
   expect(panel.bodyEl.querySelectorAll("[data-terminal-start-error]")).toHaveLength(1);
   expect(panel.tabBarEl.querySelector("[data-terminal-start-error]")).toBeNull();
-  confirm.mockRestore();
 });
 
 test("retrying a failed tab drives client.restart and success clears the banner", () => {
@@ -251,22 +301,47 @@ test("enlarged panel reserves the header offset and controls remain interactive"
   expect(panel.root.classList.contains("hidden")).toBe(true);
 });
 
-test("closing a running tab requires confirmation", () => {
+test("closing a running tab requires confirmation", async () => {
   const close = vi.fn();
-  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  // No `confirm` injected: this exercises the production default — the DOM
+  // confirm, since window.confirm is silently false inside the Tauri WebView.
   const { panel } = mountedPanel({ client: { close } });
   panel.setTabs([
     { terminalId: "t1", generation: 1, label: "zsh", profileId: "default", status: "running" },
   ]);
 
-  panel.tabButtons.get("t1").parentElement.querySelector(".terminal-tab-close").click();
+  const closeBtn = () =>
+    panel.tabButtons.get("t1").parentElement.querySelector(".terminal-tab-close");
+  closeBtn().click();
+  const overlay = document.querySelector(".dom-confirm-overlay");
+  expect(overlay).not.toBeNull();
+  expect(overlay.querySelector(".sidebar-confirm-message").textContent).toBe(
+    "terminal.closeConfirmBody",
+  );
 
-  expect(confirm).toHaveBeenCalledTimes(1);
+  // Decline: the tab stays.
+  overlay.querySelector(".sidebar-confirm-no").click();
+  await Promise.resolve();
   expect(close).not.toHaveBeenCalled();
-  confirm.mockReturnValue(true);
-  panel.tabButtons.get("t1").parentElement.querySelector(".terminal-tab-close").click();
+  expect(document.querySelector(".dom-confirm-overlay")).toBeNull();
+
+  // Confirm: the host is asked to close.
+  closeBtn().click();
+  document.querySelector(".dom-confirm-overlay .sidebar-confirm-yes").click();
+  await Promise.resolve();
   expect(close).toHaveBeenCalledWith("t1", 1);
-  confirm.mockRestore();
+});
+
+test("an exited tab closes without any confirmation", () => {
+  const close = vi.fn();
+  const confirm = vi.fn();
+  const { panel } = mountedPanel({ client: { close }, confirm });
+  panel.setTabs([
+    { terminalId: "t1", generation: 1, label: "zsh", profileId: "default", status: "exited" },
+  ]);
+  panel.tabButtons.get("t1").parentElement.querySelector(".terminal-tab-close").click();
+  expect(confirm).not.toHaveBeenCalled();
+  expect(close).toHaveBeenCalledWith("t1", 1);
 });
 
 test("getCloseRisk reports only live terminals with stable labels", async () => {
@@ -547,4 +622,65 @@ test("a blocked binding renders the reload guidance, not a retry loop", () => {
   const banner = panel.bodyEl.querySelector("[data-terminal-availability='blocked']");
   expect(banner.dataset.terminalAvailability).toBe("blocked");
   expect(banner.textContent).toContain("binding changed");
+});
+
+test("a recovering tab shows a status region, not a loading mask", () => {
+  const { panel } = mountedPanel();
+  panel.setTabs([
+    { terminalId: "t1", generation: 1, label: "zsh", profileId: "default", status: "running" },
+  ]);
+  panel.setRecoveryState("t1", "loading");
+  const el = panel.bodyEl.querySelector("[data-terminal-recovery='loading']");
+  expect(el).not.toBeNull();
+  expect(el.getAttribute("role")).toBe("status");
+  expect(el.textContent).toBe("terminal.recovering");
+});
+
+test("a recovery error is an alert with a keyboard reachable retry", () => {
+  const restart = vi.fn();
+  const { panel } = mountedPanel({ client: { restart } });
+  panel.setTabs([
+    { terminalId: "t1", generation: 1, label: "zsh", profileId: "default", status: "running" },
+  ]);
+  panel.setRecoveryState("t1", "error", "parser exploded");
+  const el = panel.bodyEl.querySelector("[data-terminal-recovery='error']");
+  expect(el).not.toBeNull();
+  expect(el.getAttribute("role")).toBe("alert");
+  expect(el.querySelector("[data-terminal-recovery-message]").textContent).toBe(
+    "terminal.recoveryFailed",
+  );
+  const retry = el.querySelector("[data-terminal-recovery-retry]");
+  expect(retry).not.toBeNull();
+  // A real button, so the control is reachable by keyboard rather than by pointer only.
+  expect(retry.tagName).toBe("BUTTON");
+  expect(retry.textContent).toBe("terminal.retry");
+  retry.click();
+  expect(restart).toHaveBeenCalledWith("t1", 1);
+});
+
+test("recovery state is per tab and clears with the projection", () => {
+  const { panel } = mountedPanel();
+  panel.setTabs([
+    { terminalId: "t1", generation: 1, label: "a", profileId: "default", status: "running" },
+    { terminalId: "t2", generation: 1, label: "b", profileId: "default", status: "running" },
+  ]);
+  panel.setRecoveryState("t2", "error", "boom");
+  // Only the active tab's own state is rendered.
+  expect(panel.bodyEl.querySelector("[data-terminal-recovery]")).toBeNull();
+  panel.setActiveTerminalId("t2");
+  expect(panel.bodyEl.querySelector("[data-terminal-recovery='error']")).not.toBeNull();
+  panel.setRecoveryState("t2", "ready");
+  expect(panel.bodyEl.querySelector("[data-terminal-recovery]")).toBeNull();
+  panel.clearProjection();
+  expect(panel.recoveryByTab.size).toBe(0);
+});
+
+test("a removed tab drops its recovery state", () => {
+  const { panel } = mountedPanel();
+  panel.setTabs([
+    { terminalId: "t1", generation: 1, label: "a", profileId: "default", status: "running" },
+  ]);
+  panel.setRecoveryState("t1", "error", "boom");
+  panel.setTabs([]);
+  expect(panel.recoveryByTab.size).toBe(0);
 });

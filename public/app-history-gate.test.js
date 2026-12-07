@@ -944,3 +944,51 @@ test("history ignores a failed subagent fan-out", async () => {
 
   expect(document.getElementById("messages").querySelector(".turn-files-card")).toBeNull();
 });
+
+test("history thinking renders as its own rail row, collapsed by default", async () => {
+  await import("./app.js?history-thinking-rail");
+  await renderHistoryEntries(
+    [
+      {
+        id: "think-u",
+        parentId: null,
+        type: "message",
+        message: { role: "user", content: "think prompt" },
+      },
+      {
+        id: "think-a",
+        parentId: "think-u",
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "private reasoning" },
+            { type: "text", text: "the answer" },
+          ],
+        },
+      },
+    ],
+    "history-thinking-rail",
+  );
+
+  const railBody = document.querySelector(
+    "#messages section.turn .turn-rail .process-details-body",
+  );
+  expect(railBody).not.toBeNull();
+
+  // Same DOM shape as the live rail: a standalone .thinking-block child of the
+  // rail body, never nested inside the demoted .message wrapper.
+  const rows = [...railBody.querySelectorAll(":scope > .thinking-block")];
+  expect(rows).toHaveLength(1);
+  expect(rows[0].textContent).toContain("private reasoning");
+  expect(railBody.querySelector(".message .thinking-block")).toBeNull();
+
+  // Collapsed by default; the header opens it.
+  const toggle = rows[0].querySelector(".thinking-toggle");
+  const content = rows[0].querySelector(".thinking-content");
+  expect(toggle.classList.contains("expanded")).toBe(false);
+  expect(content.classList.contains("expanded")).toBe(false);
+  toggle.click();
+  expect(toggle.classList.contains("expanded")).toBe(true);
+  expect(content.classList.contains("expanded")).toBe(true);
+});

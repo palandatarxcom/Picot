@@ -9,6 +9,8 @@ function makeFetchMock(handlers = {}) {
         error: "error",
         copyOutput: "Copy output",
         openInPreview: "Open in preview",
+        copyPath: "Copy path",
+        fileActions: "File actions",
       },
     },
     zh: {
@@ -18,6 +20,8 @@ function makeFetchMock(handlers = {}) {
         error: "错误",
         copyOutput: "复制输出",
         openInPreview: "在预览中打开",
+        copyPath: "复制路径",
+        fileActions: "文件操作",
       },
     },
   };
@@ -233,6 +237,13 @@ describe("ToolCardRenderer file references", () => {
     const ref = container.querySelector(".tool-file-ref");
     expect(ref).not.toBeNull();
     expect(ref.dataset.path).toBe("docs/index.html");
+    // The path rides behind the shared 16px file-type glyph (same icon set as
+    // the Files panel), and the glyph stays out of the accessible name.
+    const icon = ref.querySelector("svg.file-type-icon");
+    expect(icon).not.toBeNull();
+    expect(icon.getAttribute("width")).toBe("16");
+    expect(icon.getAttribute("aria-hidden")).toBe("true");
+    expect(ref.textContent).toBe("docs/index.html");
     expect(ref.getAttribute("aria-label")).toContain("docs/index.html");
     ref.click();
     expect(seen).toEqual(["docs/index.html"]);
@@ -276,5 +287,155 @@ describe("ToolCardRenderer file references", () => {
 
     expect(container.querySelector(".tool-file-ref")).toBeNull();
     expect(container.querySelector(".tool-args-preview")?.textContent).toBe("ls -la");
+  });
+
+  it("gives rebuilt history cards the same icon on their file reference", async () => {
+    vi.stubGlobal("fetch", makeFetchMock());
+    const { initI18n } = await importFreshI18n();
+    await initI18n();
+    const { ToolCardRenderer } = await import("./ui/tool-card.js");
+
+    const container = document.createElement("div");
+    const renderer = new ToolCardRenderer(container, { enableFileRefs: true });
+    renderer.createHistoryCard({
+      toolCallId: "write-3",
+      toolName: "write",
+      args: { path: "src/app.ts" },
+    });
+
+    const ref = container.querySelector(".tool-file-ref");
+    expect(ref).not.toBeNull();
+    const icon = ref.querySelector("svg.file-type-icon");
+    expect(icon).not.toBeNull();
+    expect(icon.getAttribute("width")).toBe("16");
+    expect(ref.textContent).toBe("src/app.ts");
+  });
+});
+
+describe("ToolCardRenderer file reference menu", () => {
+  async function renderCard(container) {
+    vi.stubGlobal("fetch", makeFetchMock());
+    const { initI18n, setLocale } = await importFreshI18n();
+    await initI18n();
+    const { ToolCardRenderer } = await import("./ui/tool-card.js");
+    const renderer = new ToolCardRenderer(container, { enableFileRefs: true });
+    // Attached so the menu trigger can actually take focus (detached nodes
+    // cannot be focused in jsdom or the browser).
+    document.body.appendChild(container);
+    renderer.createToolCard({
+      toolCallId: "write-menu",
+      toolName: "write",
+      status: "complete",
+      args: { path: "docs/index.html" },
+    });
+    return { renderer, setLocale };
+  }
+
+  // importFreshI18n() resets the module registry, so the context-menu instance
+  // under test can differ between tests; drop stray menus by DOM instead.
+  function dropMenus() {
+    for (const menu of document.querySelectorAll(".file-context-menu")) menu.remove();
+  }
+
+  function menuItems() {
+    return [...document.querySelectorAll(".file-context-menu .context-menu-item")];
+  }
+
+  beforeEach(() => {
+    dropMenus();
+    for (const el of document.body.querySelectorAll(":scope > div")) el.remove();
+    Object.defineProperty(globalThis.navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: vi.fn(async () => {}) },
+    });
+  });
+
+  it("exposes a keyboard-reachable menu trigger next to the file reference", async () => {
+    const container = document.createElement("div");
+    await renderCard(container);
+
+    const trigger = container.querySelector(".tool-file-ref-menu");
+    expect(trigger).not.toBeNull();
+    expect(trigger.tagName).toBe("BUTTON");
+    expect(trigger.getAttribute("aria-haspopup")).toBe("menu");
+    expect(trigger.getAttribute("aria-label")).toContain("docs/index.html");
+    // The trigger is a sibling of the ref button, never nested inside it: a
+    // button inside a button is unreachable by keyboard on some hosts.
+    const ref = container.querySelector(".tool-file-ref");
+    expect(ref.contains(trigger)).toBe(false);
+    expect(trigger.closest(".tool-file-ref")).toBeNull();
+
+    trigger.focus();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("opens a two-item menu and focuses the first item", async () => {
+    const container = document.createElement("div");
+    await renderCard(container);
+
+    container.querySelector(".tool-file-ref-menu").click();
+    expect(menuItems().map((item) => item.textContent)).toEqual(["Copy path", "Open in preview"]);
+    // Keyboard users land on an item, not on the page body.
+    expect(document.activeElement).toBe(menuItems()[0]);
+
+    const seen = [];
+    container.addEventListener("previewfile", (event) => seen.push(event.detail.path));
+    // The main click on the path itself still opens the preview, unchanged.
+    expect(seen).toEqual([]);
+    container.querySelector(".tool-file-ref").click();
+    expect(seen).toEqual(["docs/index.html"]);
+  });
+
+  it("Copy path writes the file path to the clipboard and shows copy feedback", async () => {
+    const container = document.createElement("div");
+    await renderCard(container);
+
+    const trigger = container.querySelector(".tool-file-ref-menu");
+    trigger.click();
+    menuItems()[0].click();
+
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith("docs/index.html");
+    expect(menuItems()).toEqual([]);
+    // The copied flash lands after the clipboard promise settles.
+    await vi.waitFor(() => expect(trigger.classList.contains("copied")).toBe(true));
+  });
+
+  it("Open preview emits previewfile with the path and closes the menu", async () => {
+    const container = document.createElement("div");
+    await renderCard(container);
+    const seen = [];
+    container.addEventListener("previewfile", (event) => seen.push(event.detail.path));
+
+    container.querySelector(".tool-file-ref-menu").click();
+    menuItems()[1].click();
+
+    expect(seen).toEqual(["docs/index.html"]);
+    expect(menuItems()).toEqual([]);
+  });
+
+  it("closes on Escape and on a click outside the menu", async () => {
+    const container = document.createElement("div");
+    await renderCard(container);
+    const trigger = container.querySelector(".tool-file-ref-menu");
+
+    trigger.click();
+    expect(menuItems()).toHaveLength(2);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(menuItems()).toEqual([]);
+
+    trigger.click();
+    expect(menuItems()).toHaveLength(2);
+    document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    expect(menuItems()).toEqual([]);
+  });
+
+  it("localizes the trigger label on locale change", async () => {
+    const container = document.createElement("div");
+    const { setLocale } = await renderCard(container);
+
+    await setLocale("zh");
+    const trigger = container.querySelector(".tool-file-ref-menu");
+    expect(trigger.getAttribute("aria-label")).toBe("文件操作: docs/index.html");
+    expect(trigger.title).toBe("文件操作");
   });
 });

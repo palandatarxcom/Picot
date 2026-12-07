@@ -2,7 +2,9 @@ use std::path::PathBuf;
 
 pub const PREF_KEY: &str = "pi.pathEnabled";
 
+#[cfg(any(not(target_os = "windows"), test))]
 const MARKER_BEGIN: &str = "# >>> picot embedded pi >>>";
+#[cfg(any(not(target_os = "windows"), test))]
 const MARKER_END: &str = "# <<< picot embedded pi <<<";
 
 /// Q3: one rc file per detected login shell; unsupported shells disable the
@@ -16,6 +18,8 @@ pub fn rc_filename_for_shell(shell: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(any(not(target_os = "windows"), test))]
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub(crate) enum RcApplyOutcome {
     Applied,
     Unchanged,
@@ -23,6 +27,7 @@ pub(crate) enum RcApplyOutcome {
     Conflict(String),
 }
 
+#[cfg(any(not(target_os = "windows"), test))]
 fn marker_block(pi_dir: &str) -> String {
     // Q7: append to PATH so an existing user-installed pi keeps precedence.
     format!("{MARKER_BEGIN}\nexport PATH=\"$PATH:{pi_dir}\"\n{MARKER_END}\n")
@@ -30,6 +35,7 @@ fn marker_block(pi_dir: &str) -> String {
 
 /// Pure rc-text transform behind the toggle: append a managed marker block,
 /// refresh it when the embedded path moved, refuse to touch user edits.
+#[cfg(any(not(target_os = "windows"), test))]
 pub(crate) fn apply_to_rc_text(text: &str, pi_dir: &str) -> (RcApplyOutcome, String) {
     let expected = marker_block(pi_dir);
     if let (Some(begin), Some(end)) = (text.find(MARKER_BEGIN), text.find(MARKER_END)) {
@@ -74,6 +80,7 @@ pub(crate) fn apply_to_rc_text(text: &str, pi_dir: &str) -> (RcApplyOutcome, Str
 }
 
 /// Remove only the managed marker block (Q2); leave everything else intact.
+#[cfg(any(not(target_os = "windows"), test))]
 pub(crate) fn remove_from_rc_text(text: &str) -> (bool, String) {
     if let (Some(begin), Some(end)) = (text.find(MARKER_BEGIN), text.find(MARKER_END)) {
         if begin < end {
@@ -219,6 +226,8 @@ mod tests {
 
 #[cfg(target_os = "windows")]
 mod windows_impl {
+    use super::user_path_units;
+
     const ENVIRONMENT: &str = "Environment";
     const PATH_VALUE: &str = "Path";
 
@@ -229,7 +238,7 @@ mod windows_impl {
     fn read_user_path() -> Result<(Vec<u16>, u32), String> {
         use windows_sys::Win32::System::Registry as reg;
         #[allow(non_snake_case)]
-        let HKEY_CURRENT_USER = unsafe { reg::HKEY_CURRENT_USER };
+        let HKEY_CURRENT_USER = reg::HKEY_CURRENT_USER;
         unsafe {
             let mut key = reg::HKEY::default();
             if reg::RegOpenKeyExW(
@@ -271,7 +280,9 @@ mod windows_impl {
             }
             buffer.truncate(len as usize);
             let units: Vec<u16> = buffer
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                 .take_while(|&unit| unit != 0)
                 .collect();
@@ -282,7 +293,7 @@ mod windows_impl {
     fn write_user_path(units: &[u16], kind: u32) -> Result<(), String> {
         use windows_sys::Win32::System::Registry as reg;
         #[allow(non_snake_case)]
-        let HKEY_CURRENT_USER = unsafe { reg::HKEY_CURRENT_USER };
+        let HKEY_CURRENT_USER = reg::HKEY_CURRENT_USER;
         unsafe {
             let mut key = reg::HKEY::default();
             if reg::RegCreateKeyExW(

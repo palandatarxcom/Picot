@@ -387,6 +387,10 @@ mod tests {
                 .map(|principal| principal.owner_id),
             Some(None)
         );
+        // Windows cannot delete the store while its SQLite connection is open,
+        // and both `auth` and `_store` hold an Arc into it.
+        drop(auth);
+        drop(_store);
         fs::remove_dir_all(temp).unwrap();
     }
 
@@ -398,6 +402,10 @@ mod tests {
         let token = auth.exchange(&pairing.token, "phone", 1_001).unwrap();
         auth.revoke("phone").unwrap();
         assert_eq!(auth.authenticate(&token).unwrap(), None);
+        // Windows cannot delete the store while its SQLite connection is open,
+        // and both `auth` and `_store` hold an Arc into it.
+        drop(auth);
+        drop(_store);
         fs::remove_dir_all(temp).unwrap();
     }
 
@@ -417,6 +425,10 @@ mod tests {
             !String::from_utf8_lossy(&fs::read(temp.join("picot.sqlite3")).unwrap())
                 .contains(&device_token)
         );
+        // Windows cannot delete the store while its SQLite connection is open,
+        // and both `auth` and `_store` hold an Arc into it.
+        drop(auth);
+        drop(_store);
         fs::remove_dir_all(temp).unwrap();
     }
 
@@ -434,6 +446,10 @@ mod tests {
             auth.exchange(&second.token, "phone", 1_201),
             Err(PairingError::InvalidOrUsed)
         );
+        // Windows cannot delete the store while its SQLite connection is open,
+        // and both `auth` and `_store` hold an Arc into it.
+        drop(auth);
+        drop(_store);
         fs::remove_dir_all(temp).unwrap();
     }
 
@@ -447,6 +463,10 @@ mod tests {
             Err(PairingError::InvalidOrUsed)
         );
         assert!(auth.exchange(&fresh.token, "phone", 1_102).is_ok());
+        // Windows cannot delete the store while its SQLite connection is open,
+        // and both `auth` and `_store` hold an Arc into it.
+        drop(auth);
+        drop(_store);
         fs::remove_dir_all(temp).unwrap();
     }
 
@@ -460,6 +480,10 @@ mod tests {
         // (spec 2026-10-17-relay-phase2 §2.10, `now == expires_at` usable).
         let _next = auth.create_pairing(4_300, None);
         assert!(auth.exchange(&pairing.token, "phone", 4_300).is_ok());
+        // Windows cannot delete the store while its SQLite connection is open,
+        // and both `auth` and `_store` hold an Arc into it.
+        drop(auth);
+        drop(_store);
         fs::remove_dir_all(temp).unwrap();
     }
 
@@ -476,6 +500,10 @@ mod tests {
         let token = auth.exchange(&pairing.token, "phone", 3_001).unwrap();
         auth.revoke("phone").unwrap();
         assert!(!auth.authorize(&token).unwrap());
+        // Windows cannot delete the store while its SQLite connection is open,
+        // and both `auth` and `_store` hold an Arc into it.
+        drop(auth);
+        drop(_store);
         fs::remove_dir_all(temp).unwrap();
     }
 }

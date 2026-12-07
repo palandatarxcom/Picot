@@ -483,7 +483,7 @@ export function setupMcpPage({
       // CLI diagnostics are page-level status, separate from the save/import
       // summary. The host only ever sends fixed safe text here.
       const note = document.createElement("div");
-      note.className = "mcp-group-error mcp-status-diagnostics";
+      note.className = "settings-help mcp-status-diagnostics";
       const parts = [];
       if (statusDiagnostics.errors.length > 0) {
         parts.push(t("settings.mcp.status.errors", { count: statusDiagnostics.errors.length }));
@@ -501,7 +501,7 @@ export function setupMcpPage({
     }
     if (activeTab === "project" && entries.length === 0 && !data.groupErrors?.project) {
       const empty = document.createElement("div");
-      empty.className = "mcp-group-error";
+      empty.className = "settings-help";
       empty.textContent = t("settings.mcp.noProject");
       masterEl.appendChild(empty);
     }

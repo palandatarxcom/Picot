@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<!-- ABOUTME: 活动热力图重设计候选——90 天窗口下的格子尺寸方案对比（设计稿，非产品代码） -->
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>活动热力图重设计候选 · 90 天</title>
+<style>
+  /* ===== Picot token 仿真（取自 style-theme.css / style.css 默认主题） ===== */
+  :root {
+    --radius-xs: 4px;
+    --space-1: 4px;
+    --font-size-sm: 12px;
+  }
+  body { font-family: -apple-system, "PingFang SC", sans-serif; margin: 24px; background: #111; color: #ddd; }
+  h1 { font-size: 16px; } h2 { font-size: 13px; font-weight: 600; margin: 0 0 12px; }
+  .note { font-size: 12px; color: #888; margin: 4px 0 20px; max-width: 860px; }
+  .theme-dark  { --accent: #a0a0a0; --text-primary: rgba(255,255,255,.88); --text-secondary: rgba(255,255,255,.5); --panel-bg: #212121; }
+  .theme-light { --accent: #0580c4; --text-primary: rgba(0,0,0,.88);    --text-secondary: rgba(0,0,0,.55);    --panel-bg: #ffffff; }
+  .section { margin: 28px 0; }
+  .panel { background: var(--panel-bg); border-radius: 10px; padding: 16px 18px; max-width: 920px; }
+  .badge { display:inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; margin-left: 8px; vertical-align: middle; }
+  .theme-dark .badge { background: rgba(255,255,255,.08); } .theme-light .badge { background: rgba(0,0,0,.06); }
+  .recommend { background: #0580c4; color: #fff; }
+
+  /* ===== 共享结构（与产品 DOM 同构） ===== */
+  .infobar-activity-panel { margin-top: 4px; }
+  .infobar-activity-months {
+    display: grid;
+    grid-template-columns: repeat(var(--activity-columns), var(--cell-total));
+    padding-left: 38px; /* 星期列宽 */
+    margin-bottom: 6px;
+    color: var(--text-secondary);
+    font-size: var(--font-size-sm);
+  }
+  .infobar-activity-month { white-space: nowrap; }
+  .infobar-activity-body { display: grid; grid-template-columns: 38px minmax(0,1fr); gap: 8px; }
+  .infobar-activity-weekdays {
+    display: grid; grid-template-rows: repeat(7, var(--cell));
+    gap: var(--space-1); color: var(--text-secondary); font-size: var(--font-size-sm); line-height: 1;
+  }
+  .infobar-activity-weekdays span { display: flex; align-items: center; }
+  .infobar-activity-grid {
+    display: grid;
+    width: 100%;
+    grid-auto-flow: column;
+    grid-template-rows: repeat(7, var(--cell));
+    grid-auto-columns: var(--cell);
+    gap: var(--space-1);
+    justify-content: var(--align, start);
+  }
+  .infobar-activity-cell { width: 100%; height: 100%; border-radius: var(--radius-xs); background: color-mix(in srgb, var(--text-primary) 8%, transparent); }
+  .infobar-activity-cell.is-empty { background: color-mix(in srgb, var(--text-primary) 6%, transparent); }
+  .infobar-activity-cell.level-1 { background: color-mix(in srgb, var(--accent) 32%, transparent); }
+  .infobar-activity-cell.level-2 { background: color-mix(in srgb, var(--accent) 52%, transparent); }
+  .infobar-activity-cell.level-3 { background: color-mix(in srgb, var(--accent) 72%, transparent); }
+  .infobar-activity-cell.level-4 { background: color-mix(in srgb, var(--accent) 92%, transparent); }
+  .infobar-activity-footer { display: flex; align-items: center; justify-content: flex-end; gap: 6px; margin-top: 10px; color: var(--text-secondary); font-size: var(--font-size-sm); }
+  .infobar-activity-footer .infobar-activity-cell { width: 10px; height: 10px; flex: 0 0 10px; }
+
+  /* ===== 候选差异 ===== */
+  /* A：紧凑固定 10px，左对齐 */
+  .cand-a .infobar-activity-grid, .cand-a { --cell: 10px; --cell-total: 14px; }
+  /* B：舒适固定 12px，居中 */
+  .cand-b .infobar-activity-grid, .cand-b { --cell: 12px; --cell-total: 16px; --align: center; }
+  .cand-b .infobar-activity-months { padding-left: 38px; }
+  /* C：弹性上限（产品落地 diff 最小：现有弹性布局 + max-width 封顶 + 居中） */
+  .cand-c .infobar-activity-grid, .cand-c { --cell: 12px; --cell-total: 16px; }
+  .cand-c .infobar-activity-grid {
+    /* 恢复产品同款弹性：格子 = min(容器/列数, 12px 上限) */
+    --cell: auto; --cell-total: auto;
+    width: min(100%, calc(var(--activity-columns) * (12px + var(--space-1)) - var(--space-1)));
+    aspect-ratio: var(--activity-columns) / 7;
+    grid-template-rows: repeat(7, minmax(0,1fr));
+    grid-auto-columns: minmax(0,1fr);
+    margin: 0 auto;
+  }
+  .cand-c .infobar-activity-weekdays { grid-template-rows: repeat(7, minmax(0,1fr)); height: 100%; }
+  .cand-c .infobar-activity-months { grid-template-columns: repeat(var(--activity-columns), minmax(0,1fr)); width: min(100%, calc(var(--activity-columns) * (12px + var(--space-1)) - var(--space-1))); margin: 0 auto 6px; padding-left: 38px; }
+</style>
+</head>
+<body>
+<h1>活动热力图重设计候选 · 90 天（13-14 周 × 7）</h1>
+<p class="note">背景：分析窗口从 365 天改为 90 天后，格子尺寸（弹性 = 容器宽 ÷ 列数）膨胀约 4 倍。
+三个候选都用固定小格子收敛观感；明暗两套 Picot token 各渲染一遍（accent 跟随主题，色阶为 color-mix 透明度）。强度数据为固定 seed 假数据，两边一致。</p>
+
+<div id="root"></div>
+
+<script>
+// 固定 seed 伪随机，两个主题看到同一强度分布
+function seededDays() {
+  let seed = 42;
+  const rand = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+  const days = [];
+  const today = new Date(); today.setHours(0,0,0,0);
+  for (let i = 89; i >= 0; i--) {
+    const d = new Date(today); d.setDate(d.getDate() - i);
+    // 周末概率性低谷 + 随机强度
+    const weekend = d.getDay() === 0 || d.getDay() === 6;
+    const r = rand() * (weekend ? 0.5 : 1);
+    days.push({ key: d.toISOString().slice(0,10), weekday: d.getDay(), value: r });
+  }
+  return days;
+}
+const DAYS = seededDays();
+
+function buildMonths(days) {
+  const labels = []; const seen = new Set();
+  days.forEach((day, index) => {
+    const date = new Date(`${day.key}T00:00:00`);
+    const mk = `${date.getFullYear()}-${date.getMonth()}`;
+    if (seen.has(mk)) return; seen.add(mk);
+    labels.push({ col: Math.floor(index / 7) + 1, name: date.toLocaleDateString("zh-CN", { month: "short" }).replace("月", "月") });
+  });
+  return labels;
+}
+
+function panelHTML(candClass, cols) {
+  const months = buildMonths(DAYS)
+    .map((l) => `<span class="infobar-activity-month" style="grid-column:${l.col}">${l.name}</span>`).join("");
+  const weekday = (w) => ["","","一","","三","","五"][w] || "";
+  const weekdays = Array.from({ length: 7 }, (_, w) => `<span>${weekday(w)}</span>`).join("");
+  // 首列按星期补空格
+  const leading = DAYS[0].weekday;
+  const emptyCells = Array.from({ length: leading }, () => `<div class="infobar-activity-cell is-empty"></div>`).join("");
+  const max = Math.max(...DAYS.map((d) => d.value), 0);
+  const cells = DAYS.map((d) => {
+    const ratio = d.value / max; let level = 0;
+    if (ratio >= 0.75) level = 4; else if (ratio >= 0.5) level = 3; else if (ratio >= 0.25) level = 2; else if (ratio > 0) level = 1;
+    return `<div class="infobar-activity-cell level-${level}" title="${d.key}"></div>`;
+  }).join("");
+  const legend = ["0","1","2","3","4"].map((l) => `<span class="infobar-activity-cell level-${l}"></span>`).join("");
+  return `
+  <div class="panel ${candClass}" style="--activity-columns:${cols}">
+    <div class="infobar-activity-panel">
+      <div class="infobar-activity-months" aria-hidden="true">${months}</div>
+      <div class="infobar-activity-body">
+        <div class="infobar-activity-weekdays" aria-hidden="true">${weekdays}</div>
+        <div class="infobar-activity-grid">${emptyCells}${cells}</div>
+      </div>
+      <div class="infobar-activity-footer">
+        <span>少</span>${legend}<span>多</span>
+      </div>
+    </div>
+  </div>`;
+}
+
+// 90 天窗口：起始日星期决定空格数 → 列数 = ceil((leading + 90) / 7)
+const cols = Math.ceil((DAYS[0].weekday + 90) / 7);
+
+const cands = [
+  { cls: "cand-a", tag: "", name: "候选 A · 固定 10px · 左对齐", why: "最接近 GitHub 贡献图观感；高度最省（网格 ~74px）；面板宽时右侧留白。" },
+  { cls: "cand-b", tag: "", name: "候选 B · 固定 12px · 居中", why: "稍大更醒目；窄面板下居中比左对齐平衡。" },
+  { cls: "cand-c", tag: "recommend", name: "候选 C · 弹性 + 12px 上限 · 居中（推荐）", why: "保留现有弹性布局，仅加 max-width 封顶 + 居中——产品落地只改 cost.css 两行；窄面板自动缩，宽面板不超 12px。" },
+];
+
+let html = "";
+for (const theme of ["dark", "light"]) {
+  html += `<div class="section theme-${theme}"><h2>${theme === "dark" ? "暗色主题" : "亮色主题"}（accent 跟随主题 token）</h2>`;
+  for (const c of cands) {
+    html += `<h2>${c.name}<span class="badge ${c.tag}">${c.tag === "recommend" ? "推荐" : "候选"}</span></h2>
+             <p class="note">${c.why}</p>${panelHTML(c.cls, cols)}`;
+  }
+  html += `</div>`;
+}
+// pi-lens-ignore: no-inner-html-js — 本地设计稿，内容全部来自固定 seed 假数据，无输入面
+document.getElementById("root").innerHTML = html;
+</script>
+</body>
+</html>

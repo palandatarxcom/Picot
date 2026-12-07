@@ -88,6 +88,17 @@ afterEach(() => {
   document.body.textContent = "";
 });
 
+/** Answer the DOM confirm that replaced window.confirm (silently false in Tauri). */
+async function answerDomConfirm(ok) {
+  await vi.waitFor(() => expect(document.querySelector(".dom-confirm-overlay")).not.toBeNull());
+  document
+    .querySelector(
+      ok ? ".dom-confirm-overlay .sidebar-confirm-yes" : ".dom-confirm-overlay .sidebar-confirm-no",
+    )
+    .click();
+  await vi.waitFor(() => expect(document.querySelector(".dom-confirm-overlay")).toBeNull());
+}
+
 describe("workspace reset", () => {
   test("clears the tree, the path label, and the selection", () => {
     const { browser, container, pathEl } = makeBrowser();
@@ -620,9 +631,10 @@ describe("inline create and rename", () => {
     window.addEventListener("picot-toast", (event) => toasts.push(event.detail.message));
     const { browser } = makeBrowser({ tree, options });
     await browser.load();
-    vi.spyOn(globalThis, "confirm").mockReturnValue(true);
 
-    await browser.deletePath("README.md", false);
+    const deleting = browser.deletePath("README.md", false);
+    await answerDomConfirm(true);
+    await deleting;
 
     expect(toasts[0]).toBe(locales.en.files.errorGeneric);
   });
@@ -683,9 +695,10 @@ describe("delete", () => {
     });
     await browser.load();
     listFiles.mockClear();
-    vi.spyOn(globalThis, "confirm").mockReturnValue(true);
 
-    await browser.deletePath("README.md", false);
+    const deleting = browser.deletePath("README.md", false);
+    await answerDomConfirm(true);
+    await deleting;
 
     expect(deleteEntry).toHaveBeenCalledWith("README.md");
     expect(listFiles.mock.calls.map(([path]) => path)).toEqual([ROOT]);
@@ -695,9 +708,10 @@ describe("delete", () => {
     const deleteEntry = vi.fn();
     const { browser } = makeBrowser({ tree, options: { ...mutationStubs(), deleteEntry } });
     await browser.load();
-    vi.spyOn(globalThis, "confirm").mockReturnValue(false);
 
-    await browser.deletePath("README.md", false);
+    const deleting = browser.deletePath("README.md", false);
+    await answerDomConfirm(false);
+    await deleting;
 
     expect(deleteEntry).not.toHaveBeenCalled();
   });

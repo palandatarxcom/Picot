@@ -4,8 +4,10 @@
 // ABOUTME: Renders tool-call cards (bash, edit, etc.) with collapsible args/output.
 // ABOUTME: Copy output uses the shared action-icon registry.
 
+import { createFileTypeIcon } from "../file-type-icons.js";
 import { setButtonIcon } from "../icons.js";
 import { createScrollOwner } from "../session/scroll-ownership.js";
+import { showContextMenu } from "../workspace/file-context-menu.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -18,6 +20,28 @@ function filePathFromArgs(args) {
     if (typeof value === "string" && value.trim()) return value.trim();
   }
   return "";
+}
+
+/** Clipboard write with the legacy execCommand fallback for hosts without the
+ * async Clipboard API. Shared by the copy-output button and Copy path. */
+function copyText(text) {
+  if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(text);
+  return new Promise((resolve) => {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.style.cssText = "position:fixed;left:-9999px";
+    document.body.appendChild(textarea);
+    textarea.select();
+    document.execCommand("copy");
+    textarea.remove();
+    resolve();
+  });
+}
+
+/** Flash the shared copy-success class on `button` for 1.5s. */
+function flashCopied(button) {
+  button.classList.add("copied");
+  setTimeout(() => button.classList.remove("copied"), 1500);
 }
 
 export class ToolCardRenderer {
@@ -58,22 +82,7 @@ export class ToolCardRenderer {
       const output = btn.closest(".tool-card")?.querySelector(".tool-output");
       const text = output?.textContent?.trim();
       if (!text) return;
-      const copy = navigator.clipboard?.writeText
-        ? navigator.clipboard.writeText(text)
-        : new Promise((resolve) => {
-            const textarea = document.createElement("textarea");
-            textarea.value = text;
-            textarea.style.cssText = "position:fixed;left:-9999px";
-            document.body.appendChild(textarea);
-            textarea.select();
-            document.execCommand("copy");
-            textarea.remove();
-            resolve();
-          });
-      copy.then(() => {
-        btn.classList.add("copied");
-        setTimeout(() => btn.classList.remove("copied"), 1500);
-      });
+      copyText(text).then(() => flashCopied(btn));
     };
 
     this.container.addEventListener("click", this._onContainerClickToggle);
@@ -83,6 +92,11 @@ export class ToolCardRenderer {
     // follow module, so no direct panel dependency is needed here. Only the
     // main view has that listener, so the handler is only wired when the
     // renderer is told file references are enabled.
+    this._previewFile = (path) => {
+      this.container?.dispatchEvent(
+        new CustomEvent("previewfile", { bubbles: true, detail: { path } }),
+      );
+    };
     this._onContainerClickFileRef = (e) => {
       const btn = e.target.closest(".tool-file-ref");
       if (!btn) return;
@@ -90,12 +104,36 @@ export class ToolCardRenderer {
       e.preventDefault();
       const path = btn.dataset.path;
       if (!path || !this.container) return;
-      this.container.dispatchEvent(
-        new CustomEvent("previewfile", { bubbles: true, detail: { path } }),
-      );
+      this._previewFile(path);
+    };
+    // Every file reference also gets a menu button (a sibling, not a nested
+    // button) so Copy path / Open preview are reachable by keyboard too. The
+    // menu itself is the shared transient menu used by the Files panel.
+    this._onContainerClickFileMenu = (e) => {
+      const btn = e.target.closest(".tool-file-ref-menu");
+      if (!btn) return;
+      e.stopPropagation();
+      e.preventDefault();
+      const path = btn.dataset.path;
+      if (!path) return;
+      const rect = btn.getBoundingClientRect();
+      showContextMenu({
+        clientX: rect.left,
+        clientY: rect.bottom,
+        label: t("tools.fileActions"),
+        items: [
+          {
+            label: t("tools.copyPath"),
+            onSelect: () => copyText(path).then(() => flashCopied(btn)),
+          },
+          { label: t("tools.openInPreview"), onSelect: () => this._previewFile(path) },
+        ],
+      });
+      document.querySelector(".file-context-menu .context-menu-item")?.focus();
     };
     if (this.enableFileRefs) {
       this.container.addEventListener("click", this._onContainerClickFileRef);
+      this.container.addEventListener("click", this._onContainerClickFileMenu);
     }
 
     // Re-localize rendered status text and copy-button labels on locale change.
@@ -114,6 +152,11 @@ export class ToolCardRenderer {
         el.title = label;
         const path = el.dataset.path || el.textContent;
         el.setAttribute("aria-label", `${label}: ${path}`);
+      }
+      for (const el of this.container.querySelectorAll(".tool-file-ref-menu")) {
+        const label = t("tools.fileActions");
+        el.title = label;
+        el.setAttribute("aria-label", `${label}: ${el.dataset.path}`);
       }
     });
   }
@@ -414,15 +457,32 @@ export class ToolCardRenderer {
   _createArgsPreview(previewText, args) {
     const filePath = filePathFromArgs(args);
     if (filePath && this.enableFileRefs) {
+      const group = document.createElement("span");
+      group.className = "tool-file-ref-group";
+
       const button = document.createElement("button");
       button.type = "button";
       button.className = "tool-args-preview tool-file-ref";
       button.dataset.path = filePath;
-      button.textContent = previewText;
+      // Type icon in front of the path, same 16px glyph as the Files panel;
+      // inline so the path keeps its ellipsis truncation.
+      button.append(createFileTypeIcon({ name: filePath }, { size: 16 }), previewText);
       const label = t("tools.openInPreview");
       button.title = label;
       button.setAttribute("aria-label", `${label}: ${filePath}`);
-      return button;
+
+      const menuButton = document.createElement("button");
+      menuButton.type = "button";
+      menuButton.className = "tool-action-btn tool-file-ref-menu";
+      menuButton.dataset.path = filePath;
+      menuButton.setAttribute("aria-haspopup", "menu");
+      const menuLabel = t("tools.fileActions");
+      menuButton.title = menuLabel;
+      menuButton.setAttribute("aria-label", `${menuLabel}: ${filePath}`);
+      setButtonIcon(menuButton, "ellipsis", { size: 13 });
+
+      group.append(button, menuButton);
+      return group;
     }
     const preview = document.createElement("span");
     preview.className = "tool-args-preview";
@@ -530,10 +590,13 @@ export class ToolCardRenderer {
       this.container.removeEventListener("click", this._onContainerClickToggle);
       this.container.removeEventListener("click", this._onContainerClickCopy);
       this.container.removeEventListener("click", this._onContainerClickFileRef);
+      this.container.removeEventListener("click", this._onContainerClickFileMenu);
     }
     this._onContainerClickToggle = null;
     this._onContainerClickCopy = null;
     this._onContainerClickFileRef = null;
+    this._onContainerClickFileMenu = null;
+    this._previewFile = null;
     this.toolCards.clear();
     this.container = null;
   }

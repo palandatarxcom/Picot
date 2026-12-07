@@ -1,11 +1,14 @@
 // ABOUTME: Appearance preferences for the dedicated Appearance settings page:
 // ABOUTME: five-level font sizes (chat / preview / terminal), the named preview
-// ABOUTME: editor theme, and every terminal display preference (theme mode,
-// ABOUTME: scrollback, smooth scroll, WebGL). Cookie is the synchronous render
-// ABOUTME: cache; the DB mirror goes through PREFERENCE_KEYS like ui.theme.
+// ABOUTME: editor theme, the Markdown preview typography theme, and every
+// ABOUTME: terminal display preference (theme mode, scrollback, smooth scroll,
+// ABOUTME: WebGL). Cookie is the synchronous render cache; the DB mirror goes
+// ABOUTME: through PREFERENCE_KEYS like ui.theme.
 
 import {
+  DEFAULT_MARKDOWN_THEME,
   FOLLOW_PICOT,
+  normalizeMarkdownThemeId,
   normalizePreviewThemeId,
   resolvePreviewThemeKind,
 } from "./preview-themes.js";
@@ -26,10 +29,15 @@ export const CHAT_FONT_SIZE_PX = { small: 14, normal: 16, medium: 18, large: 20,
  */
 export const CODE_FONT_SIZE_PX = { small: 12, normal: 14, medium: 16, large: 18, xlarge: 20 };
 export const PREVIEW_FONT_SIZE_PX = { small: 11, normal: 13, medium: 15, large: 17, xlarge: 19 };
+/** Markdown file previews have their own scale; `normal` keeps the 14px body
+ * the preview has always rendered at. */
+export const MARKDOWN_FONT_SIZE_PX = { small: 12, normal: 14, medium: 16, large: 18, xlarge: 20 };
 export const TERMINAL_FONT_SIZE_PX = { small: 12, normal: 15, medium: 18, large: 22, xlarge: 26 };
 
 /** Preview editor theme ids live in ./preview-themes.js (the catalog). */
 export const DEFAULT_PREVIEW_THEME_MODE = FOLLOW_PICOT;
+/** Markdown preview typography theme ids live in the same catalog. */
+export const DEFAULT_MARKDOWN_THEME_MODE = DEFAULT_MARKDOWN_THEME;
 
 /** Terminal color scheme modes: follow the Picot theme, or force one. */
 export const TERMINAL_THEME_MODES = ["system", "light", "dark"];
@@ -70,6 +78,11 @@ export function nearestFontLevel(px, pxMap) {
  */
 export function normalizePreviewThemeMode(value) {
   return normalizePreviewThemeId(value);
+}
+
+/** Unknown/stale Markdown preview theme values fall back to the Picot look. */
+export function normalizeMarkdownThemeMode(value) {
+  return normalizeMarkdownThemeId(value);
 }
 
 /** Unknown/stale terminal theme values fall back to dark. */
@@ -143,7 +156,9 @@ export function loadAppearanceCookie() {
   return {
     chatFontSize: normalizeFontLevel(raw.chatFontSize),
     previewFontSize: normalizeFontLevel(raw.previewFontSize),
+    markdownFontSize: normalizeFontLevel(raw.markdownFontSize),
     previewTheme: normalizePreviewThemeMode(raw.previewTheme),
+    markdownTheme: normalizeMarkdownThemeMode(raw.markdownTheme),
     terminalFontSize: normalizeFontLevel(raw.terminalFontSize),
     terminalThemeMode: normalizeThemeMode(raw.terminalThemeMode),
     terminalScrollbackLimit: normalizeScrollbackLimit(raw.terminalScrollbackLimit),
@@ -159,7 +174,9 @@ export function saveAppearanceCookie(patch) {
   writeAppearanceCookieRaw({
     chatFontSize: normalizeFontLevel(merged.chatFontSize),
     previewFontSize: normalizeFontLevel(merged.previewFontSize),
+    markdownFontSize: normalizeFontLevel(merged.markdownFontSize),
     previewTheme: normalizePreviewThemeMode(merged.previewTheme),
+    markdownTheme: normalizeMarkdownThemeMode(merged.markdownTheme),
     terminalFontSize: normalizeFontLevel(merged.terminalFontSize),
     terminalThemeMode: normalizeThemeMode(merged.terminalThemeMode),
     terminalScrollbackLimit: normalizeScrollbackLimit(merged.terminalScrollbackLimit),
@@ -173,14 +190,18 @@ export function saveAppearanceCookie(patch) {
 
 /**
  * Mirror the rendered appearance onto the document: font-size custom
- * properties, the panel-level preview light/dark attribute, and the code
- * editor's named theme id. For "follow" both attributes are REMOVED so the
- * panel and its editor keep the active Picot theme's own palette.
+ * properties, the panel-level preview light/dark attribute, the code editor's
+ * named theme id, and the Markdown preview typography theme. For "follow" both
+ * preview attributes are REMOVED so the panel and its editor keep the active
+ * Picot theme's own palette; the default Markdown theme removes its attribute
+ * so the stylesheet's `--md-*` fallbacks (today's Picot look) apply.
  */
 export function applyAppearanceToDom({
   chatFontSize,
   previewFontSize,
+  markdownFontSize,
   previewTheme,
+  markdownTheme,
   picotThemeIsDark,
 }) {
   const root = document.documentElement;
@@ -193,6 +214,10 @@ export function applyAppearanceToDom({
     "--preview-font-size",
     `${PREVIEW_FONT_SIZE_PX[normalizeFontLevel(previewFontSize)]}px`,
   );
+  root.style.setProperty(
+    "--markdown-font-size",
+    `${MARKDOWN_FONT_SIZE_PX[normalizeFontLevel(markdownFontSize)]}px`,
+  );
   const mode = normalizePreviewThemeMode(previewTheme);
   if (mode === FOLLOW_PICOT) {
     root.removeAttribute("data-preview-theme");
@@ -202,6 +227,12 @@ export function applyAppearanceToDom({
     // The editor's own chrome palette rides a separate attribute: panel
     // background and markdown preview stay on the Picot palette above.
     root.setAttribute("data-preview-editor-theme", mode);
+  }
+  const markdown = normalizeMarkdownThemeMode(markdownTheme);
+  if (markdown === DEFAULT_MARKDOWN_THEME_MODE) {
+    root.removeAttribute("data-markdown-theme");
+  } else {
+    root.setAttribute("data-markdown-theme", markdown);
   }
 }
 

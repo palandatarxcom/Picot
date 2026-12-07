@@ -440,8 +440,20 @@ body {
   display: grid;
   grid-template-columns: repeat(var(--activity-columns), minmax(0, 1fr));
   gap: var(--activity-cell-gap);
-  padding-left: var(--space-12);
-  margin-bottom: 6px;
+  /* 与网格同宽同起点（38px 星期列 gutter）封顶居中，标签列对齐格子列 */
+  width: min(
+    100%,
+    calc(
+      var(--activity-columns) *
+      (16px + var(--activity-cell-gap)) -
+      var(--activity-cell-gap) +
+      38px
+    )
+  );
+  margin: 0 auto 6px;
+  /* design-token-ignore: 必须等于 .infobar-activity-body 的 38px 星期列 gutter，token 表无对应值 */
+  padding-left: 38px;
+  box-sizing: border-box;
   color: var(--text-secondary);
   font-size: var(--font-size-sm);
 }
@@ -473,15 +485,17 @@ body {
 
 .infobar-activity-grid {
   display: grid;
-  width: 100%;
+  /* 90 天窗口：格子为 16×10 扁长方形，宽度封顶居中，宽面板不再撑成大色块 */
+  width: min(
+    100%,
+    calc(var(--activity-columns) * (16px + var(--activity-cell-gap)) - var(--activity-cell-gap))
+  );
   min-width: 0;
-  aspect-ratio: var(--activity-columns) / 7;
   grid-auto-flow: column;
-  grid-template-rows: repeat(7, minmax(0, 1fr));
+  grid-template-rows: repeat(7, 10px);
   grid-auto-columns: minmax(0, 1fr);
   gap: var(--activity-cell-gap);
-  justify-content: start;
-  min-height: 0;
+  margin: 0 auto;
 }
 
 .infobar-activity-cell {
@@ -658,6 +672,48 @@ body {
   white-space: nowrap;
 }
 
+.infobar-table {
+  width: 100%;
+  margin-top: 14px;
+  border-collapse: collapse;
+  font-size: var(--font-size-sm);
+  color: var(--text-primary);
+}
+
+.infobar-table th {
+  padding: var(--space-1) var(--space-3) var(--space-1-5) 0;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  font-weight: 700;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.infobar-table td {
+  padding: var(--space-1-5) var(--space-3) var(--space-1-5) 0;
+  white-space: nowrap;
+}
+
+.infobar-table th:first-child,
+.infobar-table td:first-child {
+  padding-left: 0;
+}
+
+.infobar-table th.num,
+.infobar-table td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.infobar-table tbody tr:last-child td {
+  padding-bottom: 0;
+}
+
+.infobar-right-col {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
 .infobar-right-col {
   display: flex;
   flex-direction: column;

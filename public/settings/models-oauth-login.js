@@ -57,11 +57,7 @@ export function createModelsOAuthLoginDialog({
   }
 
   function button(action, label, primary = false) {
-    const node = el(
-      "button",
-      `ui-button ${primary ? "ui-button--primary" : "ui-button--secondary"}`,
-      label,
-    );
+    const node = el("button", primary ? "dialog-pill dialog-pill--primary" : "dialog-pill", label);
     node.type = "button";
     node.dataset.action = action;
     return node;

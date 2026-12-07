@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createFileRenderer } from "./file-preview-renderers.js";
 import { initI18n } from "./i18n.js";
 
@@ -43,6 +43,23 @@ describe("createFileRenderer — renderer selection", () => {
     renderer.mount(container);
     expect(renderer.contentType).toBe("markdown");
     expect(container.querySelector(".file-markdown-preview")).not.toBeNull();
+    renderer.destroy();
+  });
+
+  test("Markdown preview inlines relative images through the raw reader", async () => {
+    const readImageRaw = vi.fn(() => Promise.resolve("QUJD"));
+    const renderer = createFileRenderer({
+      filePath: "/work/picot/README.md",
+      content: "![logo](images/logo.png)",
+      mode: "preview",
+      workspaceRoot: "/work/picot",
+      readImageRaw,
+    });
+    renderer.mount(container);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(readImageRaw).toHaveBeenCalledWith("images/logo.png");
+    expect(container.querySelector("img")?.getAttribute("src")).toBe("data:image/png;base64,QUJD");
     renderer.destroy();
   });
 

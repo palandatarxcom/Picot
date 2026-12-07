@@ -84,6 +84,23 @@ function detailText() {
   return jobs()[0]?.querySelector(".subagent-async-panel__detail")?.textContent ?? "";
 }
 
+function metaText() {
+  return jobs()[0]?.querySelector(".subagent-async-panel__meta")?.textContent ?? "";
+}
+
+function mainChildClasses() {
+  return [...(jobs()[0]?.querySelector(".subagent-async-panel__jobMain")?.children ?? [])].map(
+    (element) => element.className.split(" ")[0],
+  );
+}
+
+const stylesheet = readFileSync(join(process.cwd(), "public/ui/subagent-async-mirror.css"), "utf8");
+
+function ruleBody(selector) {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return stylesheet.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`))?.[1] ?? "";
+}
+
 describe("subagent-async mirror panel", () => {
   beforeEach(() => {
     setMessages(en);
@@ -223,6 +240,11 @@ describe("subagent-async mirror panel", () => {
     expect(job.querySelector(".subagent-async-panel__attention").textContent).toContain(
       "Needs attention",
     );
+    // Badge sits immediately left of the state word; the state word stays rightmost.
+    expect(mainChildClasses().slice(-2)).toEqual([
+      "subagent-async-panel__attention",
+      "subagent-async-panel__state",
+    ]);
     for (const state of ["active_long_running", "active", "wat"]) {
       panel.applyWidgetLines(linesFor(snapshot({ runs: [run({ activity: { state } })] })), NOW);
       expect(jobs()[0].querySelector(".subagent-async-panel__attention")).toBeNull();
@@ -247,7 +269,7 @@ describe("subagent-async mirror panel", () => {
       ),
       NOW,
     );
-    expect(detailText()).toContain("30s elapsed");
+    expect(metaText()).toContain("30s elapsed");
     panel.applyWidgetLines(
       linesFor(
         snapshot({
@@ -256,12 +278,12 @@ describe("subagent-async mirror panel", () => {
       ),
       NOW,
     );
-    expect(detailText()).toContain("15s elapsed");
+    expect(metaText()).toContain("15s elapsed");
     panel.applyWidgetLines(
       linesFor(snapshot({ runs: [run({ state: "running", startedAt: NOW - 20_000 })] })),
       NOW,
     );
-    expect(detailText()).toContain("20s elapsed");
+    expect(metaText()).toContain("20s elapsed");
     panel.applyWidgetLines(
       linesFor(
         snapshot({
@@ -270,16 +292,16 @@ describe("subagent-async mirror panel", () => {
       ),
       NOW,
     );
-    expect(detailText()).toContain("0s elapsed");
+    expect(metaText()).toContain("0s elapsed");
     panel.applyWidgetLines(
       linesFor(
         snapshot({ runs: [run({ state: "complete", startedAt: NOW, endedAt: NOW - 10_000 })] }),
       ),
       NOW,
     );
-    expect(detailText()).not.toContain("elapsed");
+    expect(metaText()).not.toContain("elapsed");
     panel.applyWidgetLines(linesFor(snapshot({ runs: [run({ startedAt: "soon" })] })), NOW);
-    expect(detailText()).not.toContain("elapsed");
+    expect(metaText()).not.toContain("elapsed");
   });
 
   it("shows current tool, tool runtime, turns and tool calls when present", () => {
@@ -304,14 +326,60 @@ describe("subagent-async mirror panel", () => {
     const detail = detailText();
     expect(detail).toContain("Tool grep");
     expect(detail).toContain("running 12s");
-    expect(detail).toContain("6 turns");
     expect(detail).toContain("14 tool calls");
+    // Turns and total runtime live in the meta span, never in the detail line.
+    expect(detail).not.toContain("turns");
+    expect(detail).not.toContain("elapsed");
+    expect(metaText()).toBe("6 turns · 10s elapsed");
     panel.applyWidgetLines(
       linesFor(snapshot({ runs: [run({ activity: { turnCount: 0, toolCount: 0 } })] })),
       NOW,
     );
-    expect(detailText()).toContain("0 turns");
+    expect(metaText()).toContain("0 turns");
     expect(detailText()).toContain("0 tool calls");
+  });
+
+  it("keeps turns and total runtime beside the name and the state word rightmost", () => {
+    const panel = mount();
+    panel.applyWidgetLines(
+      linesFor(snapshot({ runs: [run({ activity: { turnCount: 3, toolCount: 4 } })] })),
+      NOW,
+    );
+    expect(mainChildClasses()).toEqual([
+      "subagent-async-panel__glyph",
+      "subagent-async-panel__name",
+      "subagent-async-panel__meta",
+      "subagent-async-panel__state",
+    ]);
+    expect(metaText()).toBe("3 turns · 10s elapsed");
+  });
+
+  it("drops a missing meta part together with its separator", () => {
+    const panel = mount();
+    // No turn count: elapsed stands alone with no leading separator.
+    panel.applyWidgetLines(linesFor(snapshot({ runs: [run()] })), NOW);
+    expect(metaText()).toBe("10s elapsed");
+    // Untrusted start time: turns stand alone with no trailing separator.
+    panel.applyWidgetLines(
+      linesFor(snapshot({ runs: [run({ startedAt: "soon", activity: { turnCount: 2 } })] })),
+      NOW,
+    );
+    expect(metaText()).toBe("2 turns");
+    // Nothing to show: no empty span left behind to eat a flex gap.
+    panel.applyWidgetLines(linesFor(snapshot({ runs: [run({ startedAt: "soon" })] })), NOW);
+    expect(jobs()[0].querySelector(".subagent-async-panel__meta")).toBeNull();
+  });
+
+  it("keeps the short label tight and lets a long one ellipsize", () => {
+    const panel = mount();
+    panel.applyWidgetLines(linesFor(snapshot({ runs: [run()] })), NOW);
+    expect(jobs()[0].querySelector(".subagent-async-panel__name").textContent).toBe("worker");
+    const longLabel = "x".repeat(200);
+    panel.applyWidgetLines(linesFor(snapshot({ runs: [run({ label: longLabel })] })), NOW);
+    const name = jobs()[0].querySelector(".subagent-async-panel__name");
+    expect(name.textContent).toBe(longLabel);
+    expect(name.title).toBe(longLabel);
+    expect(name.classList.contains("subagent-async-panel__name")).toBe(true);
   });
 
   it("keeps the rendered text stable without a timer between frames", () => {
@@ -319,10 +387,10 @@ describe("subagent-async mirror panel", () => {
     try {
       const panel = mount();
       panel.applyWidgetLines(linesFor(snapshot({ runs: [run({ startedAt: NOW - 20_000 })] })), NOW);
-      const before = detailText();
+      const before = `${metaText()}|${detailText()}`;
       vi.advanceTimersByTime(60_000);
-      expect(detailText()).toBe(before);
-      expect(before).toContain("20s elapsed");
+      expect(`${metaText()}|${detailText()}`).toBe(before);
+      expect(metaText()).toContain("20s elapsed");
     } finally {
       vi.useRealTimers();
     }
@@ -346,9 +414,10 @@ describe("subagent-async mirror panel", () => {
     );
     const detail = detailText();
     expect(detail).toContain("4 tool calls");
-    expect(detail).toContain("10s elapsed");
     expect(detail).not.toContain("turns");
     expect(detail).not.toContain("Tool");
+    expect(metaText()).toContain("10s elapsed");
+    expect(metaText()).not.toContain("turns");
   });
 
   it("clears and hides on malformed frames without leaking raw JSON", () => {
@@ -465,7 +534,7 @@ describe("subagent-async mirror panel", () => {
       "1 运行中",
     );
     expect(detailText()).toContain("工具 grep");
-    expect(detailText()).toContain("3 轮");
+    expect(metaText()).toContain("3 轮");
   });
 
   it("re-renders every translated string after a locale switch without a new frame", async () => {
@@ -501,7 +570,7 @@ describe("subagent-async mirror panel", () => {
       "+3 个后台任务",
     );
     expect(detailText()).toContain("工具 grep");
-    expect(detailText()).toContain("3 轮");
+    expect(metaText()).toContain("3 轮");
   });
 
   it("relocalizes the details-unavailable summary without a new frame", async () => {
@@ -530,6 +599,37 @@ describe("subagent-async mirror panel", () => {
     expect(summary.textContent).toBe("1 Running");
     expect(panel.element.querySelector(".subagent-async-panel__title").textContent).toBe(
       "Background Tasks",
+    );
+  });
+});
+
+describe("subagent-async mirror styles", () => {
+  it("keeps meta beside a short name and pushes only the state word right", () => {
+    const name = ruleBody(".subagent-async-panel__name");
+    expect(name).toContain("flex: 0 1 auto");
+    expect(name).toContain("min-width: 0");
+    expect(name).toContain("text-overflow: ellipsis");
+
+    const meta = ruleBody(".subagent-async-panel__meta");
+    expect(meta).toContain("flex: none");
+    expect(meta).toContain("font-size: var(--font-size-sm)");
+    expect(meta).toContain("color: var(--text-secondary)");
+    expect(meta).toContain("font-variant-numeric: tabular-nums");
+    expect(meta).toContain("white-space: nowrap");
+
+    expect(ruleBody(".subagent-async-panel__state")).toContain("margin-left: auto");
+  });
+
+  it("drops the title-to-list gap and keeps the detail on one ellipsized line", () => {
+    expect(ruleBody(".subagent-async-panel__list")).toContain("margin: 0;");
+    const detail = ruleBody(".subagent-async-panel__detail");
+    expect(detail).toContain("white-space: nowrap");
+    expect(detail).toContain("overflow: hidden");
+    expect(detail).toContain("text-overflow: ellipsis");
+    expect(detail).not.toContain("flex-wrap");
+    // Row height must not jump: header min-height and row padding stay untouched.
+    expect(ruleBody(".subagent-async-panel__header")).toContain(
+      "min-height: var(--control-height-sm)",
     );
   });
 });
@@ -615,5 +715,80 @@ describe("subagent-async app.js wiring", () => {
     expect(jobs()).toHaveLength(1);
     expect(registry.handleWidgetRequest(realDelete, runtime)).toBe(true);
     expect(document.querySelector(".subagent-async-panel")).toBeNull();
+  });
+});
+
+describe("subagent-async activity detail", () => {
+  beforeEach(() => {
+    setMessages(en);
+    document.body.innerHTML = '<div class="input-area"><form></form></div>';
+    host = document.querySelector(".input-area");
+  });
+
+  function activityLines() {
+    return [...(jobs()[0]?.querySelectorAll(".subagent-async-panel__activityLine") ?? [])].map(
+      (element) => element.textContent,
+    );
+  }
+
+  it("renders the newest two activity lines under the row", () => {
+    const panel = mount();
+    panel.setActivityProvider(() => ["newest", "older", "hidden third"]);
+    panel.applyWidgetLines(
+      linesFor(snapshot({ runs: [run({ activity: { currentTool: "Bash" } })] })),
+      NOW,
+    );
+
+    expect(activityLines()).toEqual(["newest", "older"]);
+    expect(jobs()[0].lastElementChild.className).toBe("subagent-async-panel__activity");
+    // A layer detail stays: activity is additive, not a replacement.
+    expect(jobs()[0].querySelector(".subagent-async-panel__detail")).not.toBeNull();
+  });
+
+  it("drops empty provider lines and keeps a single line with no filler", () => {
+    const panel = mount();
+    panel.setActivityProvider(() => ["", "only line", null, 42]);
+    panel.applyWidgetLines(linesFor(snapshot({ runs: [run()] })), NOW);
+    expect(activityLines()).toEqual(["only line"]);
+  });
+
+  it("falls back to the A-layer row when the provider has nothing", () => {
+    const panel = mount();
+    panel.setActivityProvider(() => null);
+    panel.applyWidgetLines(linesFor(snapshot({ runs: [run()] })), NOW);
+    expect(document.querySelector(".subagent-async-panel__activity")).toBeNull();
+    expect(jobs()).toHaveLength(1);
+
+    panel.setActivityProvider(() => ["newest"]);
+    expect(activityLines()).toEqual(["newest"]);
+    // Activity disappears again: the row repaints back to the A layer.
+    panel.setActivityProvider(() => []);
+    expect(document.querySelector(".subagent-async-panel__activity")).toBeNull();
+  });
+
+  it("only polls what it can see: running rows and a live snapshot", () => {
+    const panel = mount();
+    expect(panel.hasRunningRows()).toBe(false);
+    panel.applyWidgetLines(linesFor(snapshot({ runs: [run()] })), NOW);
+    expect(panel.hasRunningRows()).toBe(true);
+    expect(panel.runs().map((item) => item.label)).toEqual(["worker"]);
+    panel.applyWidgetLines(
+      linesFor(snapshot({ runs: [run({ state: "complete", endedAt: NOW })] })),
+      NOW,
+    );
+    expect(panel.hasRunningRows()).toBe(false);
+  });
+
+  it("styles the activity lines like the detail row, one ellipsized line each", () => {
+    const activity = ruleBody(".subagent-async-panel__activity");
+    expect(activity).toContain("font-size: var(--font-size-sm)");
+    expect(activity).toContain("color: var(--text-secondary)");
+    expect(activity).toContain("line-height: 1.5");
+    expect(activity).toContain("margin: var(--space-0-5) 0 0");
+    expect(activity).toContain("calc(var(--space-4) + var(--space-2))");
+    const line = ruleBody(".subagent-async-panel__activityLine");
+    expect(line).toContain("white-space: nowrap");
+    expect(line).toContain("text-overflow: ellipsis");
+    expect(line).toContain("overflow: hidden");
   });
 });

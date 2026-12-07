@@ -211,5 +211,8 @@ describe("shared constants and labels", () => {
   test("summarizeTurnRail delegates to the process-group summary", () => {
     expect(summarizeTurnRail(3, 2)).toContain("3");
     expect(summarizeTurnRail(3, 2)).toContain("2");
+    const base = summarizeTurnRail(3, 2);
+    expect(summarizeTurnRail(3, 2, 12500)).toBe(`${base} · 13s`);
+    expect(summarizeTurnRail(3, 2, null)).toBe(base);
   });
 });

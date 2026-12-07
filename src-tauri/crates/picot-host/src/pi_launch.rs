@@ -209,8 +209,8 @@ pub(crate) fn sanitize_extension_path_for_pi(original: &str) -> String {
 #[cfg(target_os = "windows")]
 fn mirror_to_space_free_dir(src: &Path) -> std::io::Result<PathBuf> {
     let file_name = src.file_name().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
             "extension path has no file name",
         )
     })?;
@@ -637,7 +637,15 @@ mod launch_spec_tests {
         let dir = std::env::temp_dir();
         let resolved = canonical_project_root(&dir);
         assert!(resolved.is_absolute());
-        assert_eq!(resolved, dir.canonicalize().expect("temp dir must resolve"));
+        // `canonicalize` answers with Windows' extended-length form
+        // (`\?\C:\...`); the resolver under test strips exactly that prefix,
+        // so the expectation is normalized the same way.
+        let expected = strip_verbatim_prefix(
+            &dir.canonicalize()
+                .expect("temp dir must resolve")
+                .to_string_lossy(),
+        );
+        assert_eq!(resolved, expected);
     }
 
     #[test]

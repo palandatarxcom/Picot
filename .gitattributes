@@ -1,0 +1,5 @@
+# One line-ending policy for every checkout: LF in the repository and in the
+# working tree. Without this, a Windows clone with `core.autocrlf=true` rewrites
+# every file to CRLF and `bun run check` fails with hundreds of formatter
+# diffs that have nothing to do with the change under review.
+* text=auto eol=lf

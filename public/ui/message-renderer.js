@@ -14,6 +14,22 @@ import { sanitizeMarkup } from "./sanitize-markup.js";
 const USER_MESSAGE_COLLAPSE_CHAR_THRESHOLD = 400;
 const USER_MESSAGE_COLLAPSE_NEWLINE_THRESHOLD = 8;
 
+/**
+ * A reasoning trace's paragraphs are its steps: blank-line separated, trimmed,
+ * empty ones dropped.
+ */
+function splitThinkingParagraphs(text) {
+  return String(text ?? "")
+    .split(/\n\s*\n/)
+    .map((paragraph) => paragraph.trim())
+    .filter(Boolean);
+}
+
+/** Every step leads with its 1-based position, so a trace reads as a sequence. */
+function thinkingStepTitle(index) {
+  return t("messages.thinkingStep", { n: index + 1 });
+}
+
 export function shouldCollapseUserMessage(text) {
   if (typeof text !== "string" || text.length === 0) return false;
   return (
@@ -117,7 +133,7 @@ export class MessageRenderer {
         btn.title = t("messages.copyMessage");
       });
       this.container.querySelectorAll(".thinking-label-text").forEach((el) => {
-        el.textContent = t("messages.thinking");
+        el.textContent = this._thinkingLabelText(el.closest(".thinking-block"));
       });
       this.container.querySelectorAll(".message-user-collapse-toggle").forEach((button) => {
         button.textContent =
@@ -348,18 +364,63 @@ export class MessageRenderer {
   }
 
   renderThinkingBlock(thinking) {
+    const steps = splitThinkingParagraphs(thinking)
+      .map(
+        (paragraph, index) =>
+          `<div class="thinking-rail-step"><div class="thinking-rail-step-title">${this.escapeHtml(thinkingStepTitle(index))}</div>${this.escapeHtml(paragraph)}</div>`,
+      )
+      .join("");
     return `<div class="thinking-block">
 <div class="thinking-toggle" data-thinking-toggle="true" role="button" tabindex="0">
 <span class="chevron"><svg width="8" height="8" viewBox="0 0 8 8" fill="currentColor"><path d="M2 1l4 3-4 3z"/></svg></span>
-<span class="thinking-label"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M12 5v13"/><path d="M6.5 9h11"/><path d="M7 13h10"/></svg> <span class="thinking-label-text">${this.escapeHtml(t("messages.thinking"))}</span></span>
+<span class="thinking-label"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M12 5v13"/><path d="M6.5 9h11"/><path d="M7 13h10"/></svg> <span class="thinking-label-text">${this.escapeHtml(t("messages.thinkingSummary"))}</span></span>
 </div>
-<div class="thinking-content">${this.escapeHtml(thinking)}</div>
+<div class="thinking-content thinking-rail">${steps}</div>
 </div>`;
+  }
+
+  /**
+   * A thinking summary's body is a timeline: one step per paragraph, its dot
+   * drawn by CSS. Steps are diffed in place, so a delta that only grows the
+   * newest paragraph leaves the finished ones untouched (O(delta) per update).
+   */
+  _renderThinkingRail(contentEl, thinking) {
+    contentEl.classList.add("thinking-rail");
+    const paragraphs = splitThinkingParagraphs(thinking);
+    const steps = contentEl.children;
+    paragraphs.forEach((paragraph, index) => {
+      let step = steps[index];
+      if (!step) {
+        step = document.createElement("div");
+        step.className = "thinking-rail-step";
+        const title = document.createElement("div");
+        title.className = "thinking-rail-step-title";
+        title.textContent = thinkingStepTitle(index);
+        step.appendChild(title);
+        // The paragraph itself is the step's own trailing text node.
+        step.appendChild(document.createTextNode(""));
+        contentEl.appendChild(step);
+      }
+      if (step.lastChild.textContent !== paragraph) step.lastChild.textContent = paragraph;
+    });
+    while (steps.length > paragraphs.length) steps[steps.length - 1].remove();
+  }
+
+  /**
+   * A thinking row reads as "thinking" only while its segment is still
+   * arriving: the live rail row carries .streaming-thinking until
+   * collapseRailThinking marks it done. Collapsed, history and legacy
+   * in-content rows are summaries, and a reader re-opening one keeps the
+   * summary label — it is a finished segment.
+   */
+  _thinkingLabelText(block) {
+    const live = block?.classList.contains("streaming-thinking") && !block.dataset.thinkingDone;
+    return t(live ? "messages.thinking" : "messages.thinkingSummary");
   }
 
   _setupThinkingToggles(root) {
     root.querySelectorAll(".thinking-label-text").forEach((label) => {
-      label.textContent = t("messages.thinking");
+      label.textContent = this._thinkingLabelText(label.closest(".thinking-block"));
     });
     root.querySelectorAll("[data-thinking-toggle]").forEach((toggle) => {
       if (toggle.dataset.bound === "true") return;
@@ -379,30 +440,61 @@ export class MessageRenderer {
   }
 
   /**
-   * P1 rail-hosted streaming thinking: one .thinking-block element kept in
-   * `host` (the turn rail), updated in place. Unlike the legacy in-content
-   * variant, the element is standalone and never prefixes .message-content.
+   * P1 rail thinking row: one standalone .thinking-block element per thinking
+   * content block, kept in `host` (the turn rail) and updated in place.
+   * `blockKey` identifies the block, so the separate reasoning segments of one
+   * turn stay separate rows instead of collapsing into the first one. A
+   * streaming row carries .streaming-thinking and starts expanded (its deltas
+   * are arriving); a history row is the same element, collapsed. Unlike the
+   * legacy in-content variant, the element never prefixes .message-content.
    */
-  renderStreamingThinkingInto(host, thinking) {
+  renderStreamingThinkingInto(host, thinking, blockKey = "0", { streaming = true } = {}) {
     if (!host) return;
-    let thinkingDiv = host.querySelector(":scope > .thinking-block.streaming-thinking");
+    const selector = streaming
+      ? `:scope > .thinking-block.streaming-thinking[data-thinking-key="${blockKey}"]`
+      : `:scope > .thinking-block[data-thinking-key="${blockKey}"]`;
+    let thinkingDiv = host.querySelector(selector);
     if (!thinkingDiv) {
+      const expanded = streaming ? " expanded" : "";
       thinkingDiv = document.createElement("div");
-      thinkingDiv.className = "thinking-block streaming-thinking";
+      thinkingDiv.className = streaming ? "thinking-block streaming-thinking" : "thinking-block";
+      thinkingDiv.dataset.thinkingKey = blockKey;
       const markup = `
-        <div class="thinking-toggle expanded" data-thinking-toggle="true" role="button" tabindex="0">
+        <div class="thinking-toggle${expanded}" data-thinking-toggle="true" role="button" tabindex="0">
           <span class="chevron"><svg width="8" height="8" viewBox="0 0 8 8" fill="currentColor"><path d="M2 1l4 3-4 3z"/></svg></span>
           <span class="thinking-label"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M12 5v13"/><path d="M6.5 9h11"/><path d="M7 13h10"/></svg> <span class="thinking-label-text"></span></span>
         </div>
-        <div class="thinking-content expanded"></div>`;
+        <div class="thinking-content${expanded}"></div>`;
       this._appendMarkup(thinkingDiv, markup);
       host.appendChild(thinkingDiv);
       this._setupThinkingToggles(thinkingDiv);
     }
     const contentEl = thinkingDiv.querySelector(".thinking-content");
     if (contentEl) {
-      contentEl.textContent = thinking;
+      this._renderThinkingRail(contentEl, thinking);
       this.scrollToBottom();
+    }
+  }
+
+  /** History rail row: same standalone element as the live rail, collapsed. */
+  renderHistoryThinkingInto(host, thinking, blockKey) {
+    this.renderStreamingThinkingInto(host, thinking, blockKey, { streaming: false });
+  }
+
+  /**
+   * Auto-close rail thinking rows whose segment ended: the row stays as a
+   * summary and the reader can re-open it. `keys` limits the collapse to those
+   * rows (a Set / array of data-thinking-key); omit it to collapse every row.
+   */
+  collapseRailThinking(host, keys = null) {
+    if (!host) return;
+    for (const block of host.querySelectorAll(":scope > .thinking-block")) {
+      if (keys && !keys.has(block.dataset.thinkingKey)) continue;
+      block.dataset.thinkingDone = "true";
+      block.querySelector(".thinking-toggle")?.classList.remove("expanded");
+      block.querySelector(".thinking-content")?.classList.remove("expanded");
+      const label = block.querySelector(".thinking-label-text");
+      if (label) label.textContent = this._thinkingLabelText(block);
     }
   }
 
@@ -425,7 +517,7 @@ export class MessageRenderer {
     }
     const contentEl = thinkingDiv.querySelector(".thinking-content");
     if (contentEl) {
-      contentEl.textContent = thinking;
+      this._renderThinkingRail(contentEl, thinking);
       this.scrollToBottom();
     }
   }

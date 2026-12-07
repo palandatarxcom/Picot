@@ -1624,6 +1624,17 @@ fn outbound_payload_kind(frame_type: Option<&str>, command_type: Option<&str>) -
     }
 }
 
+/// The explicit resync a lagging owner receives instead of silent frame loss.
+///
+/// It carries no terminal identity: the page re-lists its own authorized
+/// workspace, so a dropped frame from one workspace can never leak into another.
+pub(crate) fn owner_lag_resync_frame() -> Value {
+    json!({
+        "type": "terminal_event",
+        "payload": { "type": "terminal_journal_resync" }
+    })
+}
+
 fn outbound_message(value: Value, kind: PayloadKind) -> Message {
     if validate(&value, kind).is_err() {
         // Keep the requestId from the replaced frame: without it the pending
@@ -2420,6 +2431,28 @@ pub(crate) async fn run_session<S, E>(
                         // (spec §2.2.4).
                         if outgoing_tx
                             .send(outbound_message(task_facts_stale_frame(), PayloadKind::Event))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        // This owner's outbound backlog overflowed, so the last
+                        // dropped frame may have been the one that mattered (a
+                        // terminal output sequence, for instance) and silence would
+                        // leave the page permanently out of step. Ask this owner to
+                        // re-list instead: one owner-local notice through the
+                        // current connection, never a rebroadcast, and it carries no
+                        // terminal identity from another workspace.
+                        if client_context.as_ref().is_some_and(|context| {
+                            matches!(
+                                context.kind,
+                                crate::host_router::ClientKind::Desktop
+                                    | crate::host_router::ClientKind::Remote
+                            )
+                        }) && outgoing_tx
+                            .send(outbound_message(
+                                owner_lag_resync_frame(),
+                                PayloadKind::Event,
+                            ))
                             .is_err()
                         {
                             break;
@@ -5531,7 +5564,53 @@ fn now_seconds() -> u64 {
 
 #[cfg(test)]
 mod tests {
+
+    /// The trust store key, JSON-encoded: the product canonicalizes and strips
+    /// the Windows verbatim prefix, and the store is JSON, so a raw path is not
+    /// a valid string.
+    fn json_key(path: &std::path::Path) -> String {
+        let canonical = path.canonicalize().unwrap();
+        let key = crate::pi_launch::strip_verbatim_prefix(&canonical.to_string_lossy());
+        serde_json::to_string(&key).unwrap()
+    }
+
+    /// Windows refuses to delete a file that is still open, and a stopped
+    /// server's background tasks (SQLite store included) outlive `stop()`.
+    /// Cleanup retries briefly — a sharing violation clears once the holder
+    /// exits — and then reports instead of swallowing every error class
+    /// forever (a persistent handle leak must stay visible). Unix retries
+    /// never: a failure is a real cleanup regression.
+    fn remove_temp_dir(dir: &std::path::Path) {
+        let attempts = if cfg!(windows) { 20 } else { 1 };
+        for attempt in 0..attempts {
+            match std::fs::remove_dir_all(dir) {
+                Ok(()) => return,
+                Err(error) if attempt + 1 < attempts => {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    let _ = error; // retried below; only the last failure reports
+                }
+                Err(error) => panic!("remove temp dir {}: {error}", dir.display()),
+            }
+        }
+    }
     use super::notification_bundle_identifier;
+
+    #[test]
+    fn owner_lag_resync_frame_is_owner_scoped_and_carries_no_terminal_identity() {
+        let frame = super::owner_lag_resync_frame();
+        assert_eq!(frame["type"], "terminal_event");
+        assert_eq!(frame["payload"]["type"], "terminal_journal_resync");
+        // A wildcard resync: the page re-lists its own workspace, so no terminal
+        // id, generation or epoch from another workspace can ride along.
+        assert!(frame["payload"].get("terminalId").is_none());
+        assert!(frame["payload"].get("generation").is_none());
+        assert!(frame["payload"].get("deliveryEpoch").is_none());
+        assert!(crate::transport_limits::validate(
+            &frame,
+            crate::transport_limits::PayloadKind::Event
+        )
+        .is_ok());
+    }
 
     #[test]
     fn notification_bundle_identifier_defaults_to_the_production_bundle() {
@@ -5832,7 +5911,7 @@ mod tests {
         assert_eq!(also_big["type"], "runtime_response", "frame: {also_big:?}");
 
         host.stop();
-        fs::remove_dir_all(temp).unwrap();
+        remove_temp_dir(&temp);
     }
 
     #[tokio::test]
@@ -6898,7 +6977,7 @@ mod tests {
         assert!(content_type.starts_with("text/html"), "{content_type}");
         assert!(response.text().await.unwrap().contains("Picot"));
         host.stop();
-        fs::remove_dir_all(temp).unwrap();
+        remove_temp_dir(&temp);
     }
 
     /// Landing-owner variant of `desktop_harness`: the owner carries NO
@@ -7761,7 +7840,10 @@ mod tests {
         let (host, mut harness, temp) = desktop_harness("data-priority", None).await;
         host.set_control_handler(Arc::new(|_, _, _| {
             Box::pin(async move {
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                // Far above the data budget below: the assertion is that the
+                // data answer arrives FIRST, and a 300 ms gap is smaller than
+                // the scheduling noise of a loaded host.
+                tokio::time::sleep(Duration::from_secs(5)).await;
                 Ok(json!({ "delayed": true }))
             })
         }));
@@ -7789,7 +7871,10 @@ mod tests {
             .await
             .unwrap();
 
-        let response = tokio::time::timeout(Duration::from_millis(150), harness.socket.next())
+        // Ordering, not a wall clock: the first frame back must be the data
+        // answer. The budget only has to sit below the slow operation's delay
+        // (5 s) and above what a loaded host needs to serve the data path.
+        let response = tokio::time::timeout(Duration::from_secs(2), harness.socket.next())
             .await
             .expect("sidebar count must not wait for slow host request")
             .expect("socket stays open")
@@ -7837,7 +7922,7 @@ mod tests {
                 "{{\"type\":\"session\",\"id\":\"sess-1\",\"timestamp\":\"2026-09-01T00:00:00Z\",\"cwd\":\"{cwd}\"}}\n\
                  {{\"type\":\"session_info\",\"name\":\"History probe\"}}\n\
                  {{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"hello history\"}}}}\n",
-                cwd = canonical.to_string_lossy()
+                cwd = canonical.to_string_lossy().replace('\\', "\\\\")
             ),
         )
         .unwrap();
@@ -8676,7 +8761,7 @@ mod tests {
 
         assert_eq!(owner_a.as_str().len(), 32);
         host.stop();
-        fs::remove_dir_all(temp).unwrap();
+        remove_temp_dir(&temp);
     }
 
     #[tokio::test]
@@ -8775,7 +8860,7 @@ mod tests {
             }
         }
         host.stop();
-        fs::remove_dir_all(temp).unwrap();
+        remove_temp_dir(&temp);
     }
 
     #[tokio::test]
@@ -8819,7 +8904,7 @@ mod tests {
         assert!(index.contains("Picot native host"));
 
         host.stop();
-        fs::remove_dir_all(temp).unwrap();
+        remove_temp_dir(&temp);
     }
 
     #[tokio::test]
@@ -8877,7 +8962,7 @@ mod tests {
         assert_eq!(app_js, "export const marker = 1;");
 
         host.stop();
-        fs::remove_dir_all(temp).unwrap();
+        remove_temp_dir(&temp);
     }
 
     #[tokio::test]
@@ -8957,7 +9042,7 @@ mod tests {
         assert_eq!(event["sequence"], 1);
 
         host.stop();
-        fs::remove_dir_all(temp).unwrap();
+        remove_temp_dir(&temp);
     }
 
     #[tokio::test]
@@ -9151,7 +9236,7 @@ mod tests {
         );
 
         host.stop();
-        fs::remove_dir_all(temp).unwrap();
+        remove_temp_dir(&temp);
     }
 
     #[tokio::test]
@@ -9997,7 +10082,7 @@ mod tests {
         );
 
         host.stop();
-        fs::remove_dir_all(temp).unwrap();
+        remove_temp_dir(&temp);
     }
 
     #[tokio::test]
@@ -10124,7 +10209,7 @@ mod tests {
         );
 
         host.stop();
-        fs::remove_dir_all(temp).unwrap();
+        remove_temp_dir(&temp);
     }
 
     async fn ws_send(
@@ -10314,7 +10399,7 @@ mod tests {
         );
 
         host.stop();
-        fs::remove_dir_all(temp).unwrap();
+        remove_temp_dir(&temp);
     }
 
     #[tokio::test]
@@ -10438,7 +10523,7 @@ mod tests {
         assert_eq!(replay_a["event"]["id"], "dialog-pending");
 
         host.stop();
-        fs::remove_dir_all(temp).unwrap();
+        remove_temp_dir(&temp);
     }
     #[tokio::test]
     async fn subagents_host_ops_scope_gates_over_ws() {
@@ -10464,10 +10549,7 @@ mod tests {
         .unwrap();
         fs::write(
             agent_root.join("trust.json"),
-            format!(
-                "{{\n  \"{}\": true\n}}\n",
-                workspace.canonicalize().unwrap().display()
-            ),
+            format!("{{\n  {}: true\n}}\n", json_key(&workspace)),
         )
         .unwrap();
         let public = temp.join("public");
@@ -10834,7 +10916,7 @@ mod tests {
                 "disconnect unregisters the loopback client"
             );
             host.stop();
-            std::fs::remove_dir_all(temp).unwrap();
+            super::remove_temp_dir(&temp);
         }
 
         #[tokio::test]
@@ -10869,7 +10951,7 @@ mod tests {
             );
             drop(in_tx);
             host.stop();
-            std::fs::remove_dir_all(temp).unwrap();
+            super::remove_temp_dir(&temp);
         }
     }
 

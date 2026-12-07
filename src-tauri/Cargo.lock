@@ -3933,7 +3933,6 @@ dependencies = [
  "crypto_secretbox",
  "curve25519-dalek",
  "dirs 5.0.1",
- "fix-path-env",
  "futures-util",
  "hex",
  "hmac",

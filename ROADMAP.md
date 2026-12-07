@@ -79,6 +79,23 @@ Embedded terminal panel (xterm.js) showing real-time bash output from Pi's tool 
 
 Implemented. Picot now uses Pi's no-argument `SessionManager.listAll()` names, preserves the existing catalog policy, exposes a loopback-only managed-session rename endpoint, and provides target-aware rename controls across sidebar row variants. See [`docs/session-naming.md`](docs/session-naming.md) for the persisted contract and validation boundaries.
 
+### Unified Button & Dialog System
+
+Every button and modal in Settings (and the app shell) now follows one
+contract, specified in [`docs/button-spec.md`](./docs/button-spec.md):
+four semantic tiers (primary = solid accent in dialogs, secondary = glass
+row button with border-highlight hover, danger-tint for inline
+destructive actions, danger-solid for irreversible confirms) plus pill
+dialog primitives (`.dialog-pill*`). All modal families — extension
+dialogs, sidebar confirms, provider/OAuth/settings dialogs, git dialogs,
+skills install — wear the same reference surface (solid `--bg-solid`,
+`--dialog-radius`, `--dialog-shadow`, blurred backdrop). Two design
+tokens were added for dialog geometry/elevation. Native `window.confirm`
+— silently `false` inside the Tauri WebView — is fully replaced by the
+DOM confirm, which also unblocked two deadlocked flows (landing Quick
+Chat could never be closed; Subagents drafts blocked leaving Settings).
+The dead config-editor modal was removed.
+
 ---
 
 ## 🚀 Ready to Ship
@@ -101,6 +118,18 @@ Implemented. Picot now uses Pi's no-argument `SessionManager.listAll()` names, p
 ### Quick Actions on Tool Results
 
 Copy output button on tool cards. Expand/collapse all. Maybe re-run command. ~30 mins.
+
+### Dialog & Button Follow-ups
+
+- Host TOFU "Trust and connect" has no primary fill — it reads exactly
+  like its Cancel (the same bug the daemon restart confirm had). One
+  class swap to `.dialog-pill--primary`.
+- `.quota-dialog-action` (Usage → Codex reset) still carries the
+  hardcoded brand blue `#0a84ff`; decide whether it becomes a token or
+  stays a deliberate exception.
+- Command palette and session search keep their frosted surfaces — they
+  were deliberately out of the dialog-unification scope. Revisit only if
+  the mixed materials bother anyone.
 
 ---
 

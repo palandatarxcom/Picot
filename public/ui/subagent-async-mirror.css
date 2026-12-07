@@ -50,7 +50,7 @@
 }
 
 .subagent-async-panel__list {
-  margin: var(--space-1) 0 0;
+  margin: 0;
   padding: 0;
   list-style: none;
 }
@@ -120,7 +120,8 @@
 }
 
 .subagent-async-panel__name {
-  flex: 1 1 auto;
+  /* Shrink-only: a short name keeps the meta beside it instead of at the row end. */
+  flex: 0 1 auto;
   overflow: hidden;
   min-width: 0;
   font-weight: 600;
@@ -128,8 +129,17 @@
   text-overflow: ellipsis;
 }
 
+.subagent-async-panel__meta {
+  flex: none;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .subagent-async-panel__state {
   flex: none;
+  margin-left: auto;
   font-size: var(--font-size-sm);
 }
 
@@ -144,21 +154,36 @@
 }
 
 .subagent-async-panel__detail {
-  display: flex;
-  flex-wrap: wrap;
-  column-gap: var(--space-2);
   margin-left: calc(var(--space-4) + var(--space-2));
   color: var(--text-secondary);
   font-size: var(--font-size-sm);
   font-variant-numeric: tabular-nums;
   line-height: 1.5;
-  overflow-wrap: anywhere;
   user-select: text;
+  /* One line, tail ellipsis: inline spans still honour text-overflow. */
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .subagent-async-panel__detail > span + span::before {
   margin-right: var(--space-2);
   content: "·";
+}
+
+/* Child activity tail under a row: newest line first, at most two lines. */
+.subagent-async-panel__activity {
+  margin: var(--space-0-5) 0 0 calc(var(--space-4) + var(--space-2));
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+  user-select: text;
+}
+
+.subagent-async-panel__activityLine {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .subagent-async-panel__more {

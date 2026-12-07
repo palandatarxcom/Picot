@@ -11,6 +11,8 @@ const enMessages = {
   messages: {
     copyMessage: "Copy message",
     thinking: "Thinking",
+    thinkingSummary: "Thinking summary",
+    thinkingStep: "Step {n}",
     attachedImage: "Attached image",
     copy: "Copy",
     copied: "Copied!",
@@ -29,6 +31,8 @@ const zhMessages = {
   messages: {
     copyMessage: "复制消息",
     thinking: "思考中",
+    thinkingSummary: "思考总结",
+    thinkingStep: "步骤 {n}",
     attachedImage: "附件图片",
     copy: "复制",
     copied: "已复制！",
@@ -319,11 +323,141 @@ describe("MessageRenderer locale change", () => {
       false,
     );
     const labelEl = el.querySelector(".thinking-label-text");
-    expect(labelEl.textContent).toBe("Thinking");
+    // A legacy in-content block is a finished segment: summary, not thinking.
+    expect(labelEl.textContent).toBe("Thinking summary");
 
     await setLocale("zh");
 
-    expect(labelEl.textContent).toBe("思考中");
+    expect(labelEl.textContent).toBe("思考总结");
+  });
+
+  describe("rail thinking labels", () => {
+    let railContainer;
+    let railRenderer;
+
+    beforeEach(() => {
+      railContainer = document.createElement("div");
+      railRenderer = new MessageRenderer(railContainer);
+    });
+
+    it("labels a still-streaming rail row as thinking", () => {
+      railRenderer.renderStreamingThinkingInto(railContainer, "pondering", "0");
+      expect(railContainer.querySelector(".thinking-label-text").textContent).toBe("Thinking");
+    });
+
+    it("switches to the summary label when the segment collapses", () => {
+      railRenderer.renderStreamingThinkingInto(railContainer, "pondering", "0");
+      railRenderer.collapseRailThinking(railContainer);
+      const label = railContainer.querySelector(".thinking-label-text");
+      expect(label.textContent).toBe("Thinking summary");
+
+      // Re-opening by hand is reading a finished segment: the label stays.
+      railContainer.querySelector(".thinking-toggle").click();
+      expect(label.textContent).toBe("Thinking summary");
+    });
+
+    it("labels a history rail row as a summary", () => {
+      railRenderer.renderHistoryThinkingInto(railContainer, "pondering", "0");
+      const label = railContainer.querySelector(".thinking-label-text");
+      expect(label.textContent).toBe("Thinking summary");
+    });
+
+    it("keeps each row's label across a locale change", async () => {
+      railRenderer.renderStreamingThinkingInto(railContainer, "pondering", "0");
+      railRenderer.renderHistoryThinkingInto(railContainer, "earlier", "1");
+
+      await setLocale("zh");
+
+      const labels = [...railContainer.querySelectorAll(".thinking-label-text")].map(
+        (el) => el.textContent,
+      );
+      expect(labels).toEqual(["思考中", "思考总结"]);
+    });
+  });
+
+  describe("thinking paragraph rail", () => {
+    let railContainer;
+    let railRenderer;
+    const steps = () => [...railContainer.querySelectorAll(".thinking-rail-step")];
+
+    const stepTitles = () =>
+      steps().map((el) => el.querySelector(".thinking-rail-step-title")?.textContent);
+    const stepTexts = () =>
+      steps().map((el) =>
+        el.textContent.slice(el.querySelector(".thinking-rail-step-title").textContent.length),
+      );
+
+    beforeEach(() => {
+      railContainer = document.createElement("div");
+      railRenderer = new MessageRenderer(railContainer);
+    });
+
+    it("splits the trace into one numbered step per blank-line separated paragraph", () => {
+      railRenderer.renderStreamingThinkingInto(railContainer, "first\n\nsecond", "0");
+
+      expect(railContainer.querySelector(".thinking-content").classList).toContain("thinking-rail");
+      expect(stepTitles()).toEqual(["Step 1", "Step 2"]);
+      expect(stepTexts()).toEqual(["first", "second"]);
+    });
+
+    it("keeps a single paragraph as one step and drops empty ones", () => {
+      railRenderer.renderStreamingThinkingInto(railContainer, "\n\n  one line  \n\n", "0");
+      expect(stepTitles()).toEqual(["Step 1"]);
+      expect(stepTexts()).toEqual(["one line"]);
+    });
+
+    it("appends new steps instead of rebuilding the earlier ones", () => {
+      railRenderer.renderStreamingThinkingInto(railContainer, "first", "0");
+      const firstStep = steps()[0];
+      const firstTitle = firstStep.querySelector(".thinking-rail-step-title");
+
+      railRenderer.renderStreamingThinkingInto(railContainer, "first\n\nsecond", "0");
+      railRenderer.renderStreamingThinkingInto(railContainer, "first\n\nsecond grows", "0");
+
+      expect(steps()).toHaveLength(2);
+      // Same node: a finished paragraph is never rebuilt per delta.
+      expect(steps()[0]).toBe(firstStep);
+      expect(steps()[0].querySelector(".thinking-rail-step-title")).toBe(firstTitle);
+      // One title per step, numbered by position — deltas never duplicate it.
+      expect(stepTitles()).toEqual(["Step 1", "Step 2"]);
+      expect(stepTexts()).toEqual(["first", "second grows"]);
+    });
+
+    it("keeps the newest step last until the segment ends", () => {
+      railRenderer.renderStreamingThinkingInto(railContainer, "first\n\nsecond", "0");
+      const block = railContainer.querySelector(".thinking-block");
+      const content = block.querySelector(".thinking-content");
+      // The rail's running dot is the last step's, gated on a still-live block.
+      expect(steps().at(-1)).toBe(content.lastElementChild);
+      expect(block.classList.contains("streaming-thinking")).toBe(true);
+      expect(block.dataset.thinkingDone).toBeUndefined();
+
+      railRenderer.collapseRailThinking(railContainer);
+
+      // Collapsed: every dot reads as done because the block is marked done.
+      expect(block.dataset.thinkingDone).toBe("true");
+    });
+
+    it("localises the step title", async () => {
+      await setLocale("zh");
+      railRenderer.renderStreamingThinkingInto(railContainer, "first\n\nsecond", "0");
+      expect(stepTitles()).toEqual(["步骤 1", "步骤 2"]);
+    });
+
+    it("renders an in-content thinking summary as a paragraph rail too", () => {
+      const el = railRenderer.renderAssistantMessage({
+        content: [{ type: "thinking", thinking: "step one\n\nstep two" }],
+      });
+
+      const rendered = [...el.querySelectorAll(".thinking-rail-step")].map((node) =>
+        node.textContent.slice(node.querySelector(".thinking-rail-step-title").textContent.length),
+      );
+      expect(rendered).toEqual(["step one", "step two"]);
+      const titles = [...el.querySelectorAll(".thinking-rail-step-title")].map(
+        (node) => node.textContent,
+      );
+      expect(titles).toEqual(["Step 1", "Step 2"]);
+    });
   });
 
   it("re-renders welcome on locale change when .welcome exists", async () => {

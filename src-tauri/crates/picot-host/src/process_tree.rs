@@ -1,6 +1,7 @@
 // ABOUTME: Owns platform-specific process-tree membership and termination.
 // ABOUTME: Provides exact-child identity guards with bounded graceful escalation.
 use std::process::{Child, ExitStatus};
+#[cfg(unix)]
 use std::time::Duration;
 
 #[derive(Debug)]
@@ -128,7 +129,7 @@ impl ProcessTree {
                     "{job_error}; job termination unconfirmed after direct-child kill"
                 ));
             }
-            return Ok(true);
+            Ok(true)
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -194,7 +195,7 @@ mod windows_job {
             if SetInformationJobObject(
                 job,
                 JobObjectExtendedLimitInformation,
-                (&mut limits as *mut _).cast(),
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
                 std::mem::size_of_val(&limits) as u32,
             ) == 0
             {

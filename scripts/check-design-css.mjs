@@ -1,17 +1,19 @@
 #!/usr/bin/env bun
 
 import { readdir, readFile, writeFile } from "node:fs/promises";
-import { extname, join, relative } from "node:path";
+import { extname, join, relative, sep } from "node:path";
 
 const root = process.cwd();
 const publicDir = join(root, "public");
 const fix = process.argv.includes("--fix");
 const tokenSource = "public/style-theme.css";
+// Windows separators would make every `public/vendor/...` look in-scope.
+const rel = (path) => relative(root, path).split(sep).join("/");
 const cssFiles = (await walk(publicDir)).filter(
-  (path) => extname(path) === ".css" && !relative(root, path).startsWith("public/vendor/"),
+  (path) => extname(path) === ".css" && !rel(path).startsWith("public/vendor/"),
 );
 const jsFiles = (await walk(publicDir)).filter(
-  (path) => extname(path) === ".js" && !relative(root, path).startsWith("public/vendor/"),
+  (path) => extname(path) === ".js" && !rel(path).startsWith("public/vendor/"),
 );
 
 const exactTokens = new Map([

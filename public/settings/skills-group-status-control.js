@@ -1,7 +1,7 @@
-// ABOUTME: Shared group-level status control for the Skills tabs (扩展包 and
-// ABOUTME: 已发现): one tag-styled button carrying the 全部启用/全部禁用/
-// ABOUTME: {x}/{X} 已启用 label, replacing the label-plus-switch pair that
-// ABOUTME: used to sit next to each other in the group header.
+// ABOUTME: Shared group-level status control for the package Skills tab:
+// ABOUTME: a read-only status pill (same span as the Discovered tab's badge)
+// ABOUTME: plus the same tri-state switch the Discovered tab uses, flipping
+// ABOUTME: the whole group.
 
 import { t } from "../i18n.js";
 
@@ -28,7 +28,7 @@ function el(tag, props = {}, children = []) {
   return node;
 }
 
-/** {enabled}/{total} → the label every group-level status control shows. */
+/** {enabled}/{total} → the label every group-level status pill shows. */
 function describeGroupState(state, enabled, total) {
   if (state === "all-on") return t("settings.skills.allEnabled");
   if (state === "all-off") return t("settings.skills.allDisabled");
@@ -36,9 +36,15 @@ function describeGroupState(state, enabled, total) {
 }
 
 /**
- * The one group-level affordance both Skills tabs share: clicking anything not
- * fully enabled turns everything on; clicking the all-on state turns
- * everything off (the checkbox semantics it replaces).
+ * The group-level affordance of the package Skills tab, structurally identical
+ * to the Discovered tab's header:
+ *
+ * - an info pill (`span.skills-group-status`) reporting the current state —
+ *   the same read-only badge the Discovered tab renders;
+ * - the same tri-state switch (`input.skills-switch`): checked for an all-on
+ *   group, indeterminate while mixed, unchecked when everything is off.
+ *   Clicking an all-on switch disables the group, any other state enables it
+ *   (the checkbox semantics the old tag carried).
  *
  * @param {{
  *   state: "all-on"|"all-off"|"mixed",
@@ -46,7 +52,7 @@ function describeGroupState(state, enabled, total) {
  *   total: number,
  *   disabled?: boolean,
  *   dataset?: Record<string, string>,
- *   ariaLabel: string,
+ *   groupLabel: string,
  *   onToggle: (next: boolean) => void,
  * }} options
  */
@@ -56,21 +62,28 @@ export function renderGroupStatusControl({
   total,
   disabled = false,
   dataset = {},
-  ariaLabel,
+  groupLabel,
   onToggle,
 }) {
+  const toggle = el("input", {
+    type: "checkbox",
+    class: "skills-switch",
+    disabled,
+    dataset,
+    aria: {
+      label: `${describeGroupState(state, enabled, total)}: ${groupLabel}`,
+      checked: state === "mixed" ? "mixed" : String(state === "all-on"),
+    },
+  });
+  toggle.checked = state === "all-on";
+  toggle.indeterminate = state === "mixed";
+  toggle.addEventListener("change", () => onToggle(toggle.checked));
   return el("div", { class: "skills-group-enable-all" }, [
-    el("button", {
-      type: "button",
+    el("span", {
       class: `skills-group-status ${state}`,
       text: describeGroupState(state, enabled, total),
-      disabled,
-      dataset,
-      aria: {
-        label: ariaLabel,
-        pressed: String(state === "all-on"),
-      },
-      onClick: () => onToggle(state !== "all-on"),
+      dataset: { groupState: state },
     }),
+    toggle,
   ]);
 }

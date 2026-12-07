@@ -364,8 +364,10 @@ mod tests {
             )))
         );
         let (_, message) = startup_failure_copy("en", &failure);
+        // Built from the same resolver: the separator is platform-specific.
+        let expected = picot_host::daemon::instance::log_path(Path::new("/tmp/picot-data"));
         assert!(
-            message.contains("/tmp/picot-data/picot-daemon.log"),
+            message.contains(&expected.to_string_lossy().to_string()),
             "{message}"
         );
     }

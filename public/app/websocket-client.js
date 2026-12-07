@@ -13,6 +13,8 @@ const WS_CONNECTING = 0;
 const WS_OPEN = 1;
 const WS_CLOSING = 2;
 const WS_CLOSED = 3;
+/** How many ephemeral frames may wait for a socket that is still opening. */
+const MAX_PENDING_EPHEMERAL = 32;
 
 // `bg1_` plus 43 unpadded base64url characters (32 random bytes). The shape is
 // re-checked here so a malformed value can never reach the wire, whatever the
@@ -89,6 +91,12 @@ export class WebSocketClient extends EventTarget {
     // arrives (or on timeout / disconnect). `onProgress` receives streamed
     // control_progress frames (e.g. updater download chunks).
     this.pendingControls = new Map();
+    // Ephemeral frames issued while the socket is still CONNECTING. Held
+    // rather than refused: the landing config runtime spawns before the page
+    // calls connect(), so its first command would otherwise report "transport
+    // unavailable" on every launch. Flushed right after the authenticated
+    // hello; dropped (and reported) if the socket dies first.
+    this.pendingEphemeral = [];
     this.controlTimeoutMs = 30000;
     this.sequenceGapRecoveryPending = false;
   }
@@ -214,6 +222,9 @@ export class WebSocketClient extends EventTarget {
       const helloGrant = pendingGrant;
       pendingGrant = null;
       this._sendClientHello(helloGrant);
+      // After the hello: the host authenticates the connection before it will
+      // admit an ephemeral_command.
+      this.flushPendingEphemeral();
     };
 
     socket.onmessage = (event) => {
@@ -239,6 +250,7 @@ export class WebSocketClient extends EventTarget {
       this.dispatchEvent(new CustomEvent("disconnected"));
 
       this.rejectAllControls(new Error("WebSocket disconnected"));
+      this.rejectAllEphemeral(new Error("WebSocket disconnected"));
 
       if (!this.isIntentionallyClosed) {
         this.attemptReconnect();
@@ -468,25 +480,75 @@ export class WebSocketClient extends EventTarget {
   // derives the owner from the authenticated connection, never from the payload.
   sendEphemeral(instanceId, generation, payload) {
     if (this.ws && this.ws.readyState === WS_OPEN) {
-      const requestId = `ep-${++this.requestCounter}`;
-      const envelope = {
-        type: "ephemeral_command",
-        protocolVersion: 2,
-        requestId,
+      return this._sendEphemeralNow({
+        requestId: `ep-${++this.requestCounter}`,
+        ephemeralInstanceId: instanceId,
+        generation,
+        payload,
+      });
+    }
+    // A socket that is still opening is a wait, not a failure: queue the frame
+    // and hand back its requestId, exactly as if it had been written.
+    if (this.ws && this.ws.readyState === WS_CONNECTING) {
+      if (this.pendingEphemeral.length >= MAX_PENDING_EPHEMERAL) {
+        console.error("[WS] Cannot queue ephemeral command, backlog full");
+        return null;
+      }
+      const entry = {
+        requestId: `ep-${++this.requestCounter}`,
         ephemeralInstanceId: instanceId,
         generation,
         payload,
       };
-      try {
-        this.ws.send(JSON.stringify(envelope));
-      } catch (err) {
-        console.error("[WS] Failed to send ephemeral command:", err);
-        return null;
-      }
-      return requestId;
+      this.pendingEphemeral.push(entry);
+      return entry.requestId;
     }
     console.error("[WS] Cannot send ephemeral command, not connected");
     return null;
+  }
+
+  /** Write one ephemeral_command envelope; `null` when the socket refused it. */
+  _sendEphemeralNow(entry) {
+    const envelope = {
+      type: "ephemeral_command",
+      protocolVersion: 2,
+      requestId: entry.requestId,
+      ephemeralInstanceId: entry.ephemeralInstanceId,
+      generation: entry.generation,
+      payload: entry.payload,
+    };
+    try {
+      this.ws.send(JSON.stringify(envelope));
+    } catch (err) {
+      console.error("[WS] Failed to send ephemeral command:", err);
+      return null;
+    }
+    return entry.requestId;
+  }
+
+  /** Flush frames queued while the socket was opening, in issue order. */
+  flushPendingEphemeral() {
+    if (!this.pendingEphemeral.length) return;
+    if (!this.ws || this.ws.readyState !== WS_OPEN) return;
+    const queued = this.pendingEphemeral;
+    this.pendingEphemeral = [];
+    for (const entry of queued) this._sendEphemeralNow(entry);
+  }
+
+  /**
+   * A socket that dies before it opens drops the queued frames and says so per
+   * request, so a caller's own timer is not the first thing to notice.
+   */
+  rejectAllEphemeral(error) {
+    const queued = this.pendingEphemeral;
+    this.pendingEphemeral = [];
+    for (const entry of queued) {
+      this.dispatchEvent(
+        new CustomEvent("ephemeralCommandFailed", {
+          detail: { requestId: entry.requestId, error: error?.message || "disconnected" },
+        }),
+      );
+    }
   }
 
   // Resolve once the socket is OPEN, or reject after `timeoutMs`. Lets control

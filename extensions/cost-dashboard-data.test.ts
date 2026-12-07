@@ -13,6 +13,9 @@ describe("buildCostDashboardPayload infobar aggregation", () => {
           workspace: "/work/pi-alpha",
           model: "gpt-4.1",
           time: "2026-06-05T10:00:00.000Z",
+          messages: 4,
+          modelsUsed: ["gpt-4.1"],
+          costByModel: { "gpt-4.1": 4.5 },
           totalCost: 4.5,
           inputTokens: 1000,
           outputTokens: 500,
@@ -31,6 +34,9 @@ describe("buildCostDashboardPayload infobar aggregation", () => {
           workspace: "/work/pi-beta",
           model: "gpt-4.1-mini",
           time: "2026-06-06T09:00:00.000Z",
+          messages: 2,
+          modelsUsed: ["gpt-4.1-mini"],
+          costByModel: { "gpt-4.1-mini": 1.5 },
           totalCost: 1.5,
           inputTokens: 400,
           outputTokens: 300,
@@ -49,6 +55,9 @@ describe("buildCostDashboardPayload infobar aggregation", () => {
           workspace: "/work/pi-alpha",
           model: "gpt-4.1",
           time: "2026-06-06T11:30:00.000Z",
+          messages: 6,
+          modelsUsed: ["gpt-4.1"],
+          costByModel: { "gpt-4.1": 3 },
           totalCost: 3,
           inputTokens: 600,
           outputTokens: 200,
@@ -69,7 +78,9 @@ describe("buildCostDashboardPayload infobar aggregation", () => {
         scope: "all",
         range: "30d",
       },
-      new Date("2026-06-06T18:00:00.000Z"),
+      // Local-day keys (session-breakdown口径): 15:00Z shares s3's local day
+      // in every common timezone (offsets between -9h and +9h).
+      new Date("2026-06-06T15:00:00.000Z"),
     );
 
     expect(payload.infobar.overview).toMatchObject({

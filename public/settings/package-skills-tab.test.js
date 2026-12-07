@@ -314,12 +314,10 @@ describe("setupPackageSkillsTab — mutations", () => {
       showError,
     });
     await tab.activate();
-    // The affordance is now a tri-state tag button; clicking it enables all
-    // (the fixture starts mixed, so the click turns everything on).
-    const enableAll = container.querySelector(
-      ".skills-group-enable-all button.skills-group-status",
-    );
-    expect(enableAll.textContent).toBe("settings.skills.enabledCount");
+    // The header now pairs a read-only status pill with a tri-state action
+    // button; clicking the action enables all (the fixture starts mixed).
+    const enableAll = container.querySelector(".skills-group-enable-all .skills-switch");
+    expect(enableAll.checked).toBe(false);
     enableAll.click();
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(showError).toHaveBeenCalledWith("settings.packageSkills.bulkFailure");
@@ -412,30 +410,128 @@ describe("setupPackageSkillsTab — scope tabs, summary, tri-state tag", () => {
     });
   });
 
-  it("renders the package toggle-all as a tri-state tag and flips it on click", async () => {
+  it("renders the group header as a read-only status pill plus a tri-state switch", async () => {
     const allOn = makeCard({
       candidates: [makeCandidate(), makeCandidate({ name: "beta" })],
     });
     const container = await renderInventory(makeInventory({ packages: [allOn] }));
-    const tag = container.querySelector(".skills-group-enable-all button.skills-group-status");
-    expect(tag.textContent).toBe("settings.skills.allEnabled");
-    expect(tag.dataset.groupState).toBe("all-on");
-    expect(tag.getAttribute("aria-pressed")).toBe("true");
 
+    // Info pill: a plain span, the same shape as the Discovered tab's badge.
+    const pill = container.querySelector(".skills-group-enable-all .skills-group-status");
+    expect(pill.tagName).toBe("SPAN");
+    expect(pill.classList.contains("all-on")).toBe(true);
+    expect(pill.textContent).toBe("settings.skills.allEnabled");
+    expect(pill.dataset.groupState).toBe("all-on");
+    expect(pill.closest("button")).toBeNull();
+
+    // Tri-state switch, the same control the Discovered tab uses: checked for
+    // an all-on group, and it is never a button.
+    const toggle = container.querySelector(".skills-group-enable-all .skills-switch");
+    expect(toggle.tagName).toBe("INPUT");
+    expect(toggle.type).toBe("checkbox");
+    expect(toggle.checked).toBe(true);
+    expect(toggle.indeterminate).toBe(false);
+    expect(toggle.dataset.packageEnableAll).toBe("npm:pkg");
+    expect(toggle.dataset.groupState).toBe("all-on");
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(toggle.closest("button")).toBeNull();
+
+    // mixed → {x}/{total} 已启用 on the pill, indeterminate on the switch.
     const partial = makeCard({
       candidates: [makeCandidate(), makeCandidate({ name: "beta", enabled: false })],
     });
-    const container2 = await renderInventory(makeInventory({ packages: [partial] }));
-    const mixed = container2.querySelector(".skills-group-enable-all button.skills-group-status");
-    expect(mixed.textContent).toBe("settings.skills.enabledCount");
-    expect(mixed.dataset.groupState).toBe("mixed");
+    await renderInventory(makeInventory({ packages: [partial] }));
+    const mixedPill = container.querySelector(".skills-group-enable-all .skills-group-status");
+    expect(mixedPill.tagName).toBe("SPAN");
+    expect(mixedPill.textContent).toBe("settings.skills.enabledCount");
+    expect(mixedPill.dataset.groupState).toBe("mixed");
+    const mixedToggle = container.querySelector(".skills-group-enable-all .skills-switch");
+    expect(mixedToggle.indeterminate).toBe(true);
+    expect(mixedToggle.getAttribute("aria-checked")).toBe("mixed");
+    expect(mixedToggle.dataset.groupState).toBe("mixed");
 
+    // all-off → both sides report the off state; the switch enables on click.
     const none = makeCard({
       candidates: [makeCandidate({ enabled: false })],
     });
-    const container3 = await renderInventory(makeInventory({ packages: [none] }));
-    const off = container3.querySelector(".skills-group-enable-all button.skills-group-status");
-    expect(off.textContent).toBe("settings.skills.allDisabled");
-    expect(off.dataset.groupState).toBe("all-off");
+    await renderInventory(makeInventory({ packages: [none] }));
+    const offPill = container.querySelector(".skills-group-enable-all .skills-group-status");
+    expect(offPill.textContent).toBe("settings.skills.allDisabled");
+    const offToggle = container.querySelector(".skills-group-enable-all .skills-switch");
+    expect(offToggle.checked).toBe(false);
+    expect(offToggle.indeterminate).toBe(false);
+  });
+
+  it("enables every candidate when a mixed switch is turned on", async () => {
+    document.body.innerHTML = '<div id="container"></div>';
+    const container = document.getElementById("container");
+    const card = makeCard({
+      candidates: [
+        makeCandidate(),
+        makeCandidate({ name: "beta", relativePath: "skills/b", enabled: false }),
+      ],
+    });
+    const mutations = [];
+    const rpcCommand = vi.fn(async (cmd) => {
+      if (cmd.type === "list_package_skill_inventory") {
+        return { success: true, data: makeInventory({ packages: [card] }) };
+      }
+      mutations.push(cmd);
+      return { success: true, data: { inventory: makeInventory({ packages: [card] }) } };
+    });
+    const tab = setupPackageSkillsTab({ container, rpcCommand });
+    await tab.activate();
+
+    const toggle = container.querySelector(".skills-group-enable-all .skills-switch");
+    expect(toggle.indeterminate).toBe(true);
+    toggle.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // A mixed group enables everything: the direction must not be inferred
+    // from the indeterminate state.
+    expect(mutations).toHaveLength(2);
+    expect(mutations.every((cmd) => cmd.enabled === true)).toBe(true);
+    expect(mutations.map((cmd) => cmd.target.relativePath).sort()).toEqual([
+      "skills/a",
+      "skills/b",
+    ]);
+  });
+
+  it("keeps the project-scope guard on the tri-state switch", async () => {
+    const container = await renderInventory(
+      makeInventory({ trusted: false, packages: [makeCard({ scope: "project" })] }),
+    );
+
+    const toggle = container.querySelector(".skills-group-enable-all .skills-switch");
+    expect(toggle.disabled).toBe(true);
+    expect(container.querySelector("span.skills-group-status")).toBeTruthy();
+  });
+
+  it("turns the whole package off when the all-on switch is clicked", async () => {
+    document.body.innerHTML = '<div id="container"></div>';
+    const container = document.getElementById("container");
+    const card = makeCard({ candidates: [makeCandidate()] });
+    const mutations = [];
+    const rpcCommand = vi.fn(async (cmd) => {
+      if (cmd.type === "list_package_skill_inventory") {
+        return { success: true, data: makeInventory({ packages: [card] }) };
+      }
+      mutations.push(cmd);
+      return { success: true, data: { inventory: makeInventory({ packages: [card] }) } };
+    });
+    const tab = setupPackageSkillsTab({ container, rpcCommand });
+    await tab.activate();
+    const toggle = container.querySelector(".skills-group-enable-all .skills-switch");
+    expect(toggle.checked).toBe(true);
+    toggle.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(mutations).toEqual([
+      {
+        type: "set_package_skill_enabled",
+        scope: "global",
+        target: { packageIdentity: "npm:pkg", relativePath: "skills/a" },
+        enabled: false,
+      },
+    ]);
   });
 });

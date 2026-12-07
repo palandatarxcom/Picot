@@ -31,7 +31,6 @@ import {
   TERMINAL_THEME_MODES,
 } from "./appearance-preferences.js";
 import { EphemeralChatView } from "./ephemeral-chat-view.js";
-import { setupExtensionUpdateIndicator } from "./extension-update-indicator.js";
 import { setupHostSwitcher } from "./host-switcher.js";
 import {
   getLanguagePreference,
@@ -50,7 +49,11 @@ import {
   PREFERENCE_KEYS,
   saveUserRenderPreference,
 } from "./preferences-client.js";
-import { renderPreviewThemeOptions } from "./preview-themes.js";
+import {
+  normalizeMarkdownThemeId,
+  renderMarkdownThemeOptions,
+  renderPreviewThemeOptions,
+} from "./preview-themes.js";
 import { QuickChatDialog } from "./quick-chat-dialog.js";
 import { setupChatInterfaceModeSelect } from "./settings/chat-interface-mode-select.js";
 import { setupConfigRuntime } from "./settings/config-runtime.js";
@@ -84,6 +87,7 @@ import { createProjectTabCountsPublisher } from "./tabs/project-tab-counts.js";
 import { createSessionTabBar } from "./tabs/session-tab-bar.js";
 import { createSessionTabStore, preferenceTabBackend } from "./tabs/session-tab-store.js";
 import { applyTheme, getCurrentTheme, themes } from "./themes.js";
+import { showDomConfirm } from "./ui/dom-confirm.js";
 import { WindowCloseCoordinator } from "./window-close-coordinator.js";
 import {
   consumeNavState,
@@ -133,9 +137,8 @@ for (const rootId of ["quick-chat-dialog-root", "quick-chat-chip-root"]) {
   if (root && root.parentElement !== document.body) document.body.appendChild(root);
 }
 
-// Landing Quick Chat: no active-session model catalog dependency (there is no
-// ConfigGateway here — the catalog filter treats null as "no filtering"), no
-// workspace root, and no Side Chat.
+// Landing Quick Chat: its model list comes from the landing config runtime
+// (the bridge-backed gateway below), it has no workspace root, and no Side Chat.
 const createLandingEphemeralView = (runtime) =>
   new EphemeralChatView({
     runtime,
@@ -143,11 +146,17 @@ const createLandingEphemeralView = (runtime) =>
     toolsEnabled: runtime.kind === "side-chat",
     remoteHost,
     getWorkspaceRoot: () => null,
-    loadModelCatalog: () => Promise.resolve(null),
+    // The visibility filter fails closed on a missing catalog (selection.js),
+    // so a null here silently empties the model picker. Ask the landing config
+    // runtime — it spawns the Pi that answers `list_model_catalog` on demand.
+    loadModelCatalog: () => landingConfig.configGateway.call("list_model_catalog"),
   });
 
 function confirmEphemeralDiscard() {
-  return Promise.resolve(window.confirm(t("ephemeral.confirmDiscard")) ? "discard" : "cancel");
+  // window.confirm is silently false in the Tauri WebView: with a native confirm
+  // here a landing Quick Chat could never be closed or replaced once it had
+  // messages.
+  return showDomConfirm(t("ephemeral.confirmDiscard")).then((ok) => (ok ? "discard" : "cancel"));
 }
 
 const quickChatDialog = new QuickChatDialog({
@@ -164,9 +173,24 @@ const quickChatDialog = new QuickChatDialog({
 const windowCloseCoordinator = new WindowCloseCoordinator({
   transport,
   showSummaryDialog: () =>
-    Promise.resolve(window.confirm(t("ephemeral.confirmCloseSummary")) ? "discard" : "cancel"),
+    showDomConfirm(t("ephemeral.confirmCloseSummary")).then((ok) => (ok ? "discard" : "cancel")),
 });
 windowCloseCoordinator.registerParticipant("quick", quickChatDialog);
+// The landing copy of app.js's ephemeral routing: without it no reply ever
+// reaches the runtime, so `get_available_models` and every other command
+// promise would stay pending forever.
+wsClient.addEventListener("ephemeralEvent", (event) => {
+  const instanceId = event.detail?.instanceId;
+  // No id means nothing to route; without this the two `undefined`s compare
+  // equal and the null runtime is dereferenced.
+  if (!instanceId) return;
+  if (quickChatDialog.runtime?.instanceId === instanceId) {
+    quickChatDialog.runtime.applySequencedEvent(event.detail);
+  }
+});
+wsClient.addEventListener("ephemeralCommandFailed", (event) => {
+  quickChatDialog.runtime?.handleCommandFailure(event.detail?.requestId);
+});
 wsClient.addEventListener("windowCloseRequest", (event) => {
   windowCloseCoordinator.handleHostCloseRequest(event.detail?.requestId);
 });
@@ -649,11 +673,6 @@ wsClient.addEventListener("hostCapabilities", () => {
   // that capabilities are real — same fix class as loadLandingPiVersion,
   // and the same shape app.js already uses for its own updater init.
   void updater.initUpdaterUI();
-  // The extension update pill never ran at landing: nothing called refresh()
-  // after the handshake, so the sidebar button stayed hidden until the user
-  // manually opened Settings > Extensions. Same shape as app.js's startup
-  // check, which gates on native capability and throttles rechecks.
-  void extensionUpdateIndicator?.refresh();
   // Cold start in tabs mode: the tabbed shell, then any recorded restore.
   void startTabbedLanding();
 });
@@ -748,6 +767,8 @@ function buildLandingLanguageSelector() {
 
 function openLandingSettings(tabKey = "general") {
   document.getElementById("settings-panel")?.classList.remove("hidden");
+  // Same contract as the workspace page: Settings takes the whole surface.
+  quickChatDialog.suspendForOverlay();
   selectLandingSettingsTab(tabKey);
   buildLandingThemeGrid();
   buildLandingLanguageSelector();
@@ -809,6 +830,7 @@ const daemonSection = setupDaemonSection({
 const landingSubagents = setupSubagentsTab({
   container: document.getElementById("settings-subagents"),
   transport,
+  confirmDiscard: (message) => showDomConfirm(message, { danger: true }),
   getWorkspaceIdentity: () => null,
   landingOnly: true,
   configGateway: landingConfig.configGateway,
@@ -872,6 +894,7 @@ function selectLandingSettingsTab(tabKey) {
 landingSubagents.leave();
 function closeLandingSettings() {
   document.getElementById("settings-panel")?.classList.add("hidden");
+  quickChatDialog.resumeAfterOverlay();
   daemonSection.leave();
   void refreshLandingCredentialCard();
 }
@@ -929,7 +952,9 @@ function applyLandingAppearance() {
   applyAppearanceToDom({
     chatFontSize: appearance.chatFontSize,
     previewFontSize: appearance.previewFontSize,
+    markdownFontSize: appearance.markdownFontSize,
     previewTheme: appearance.previewTheme,
+    markdownTheme: appearance.markdownTheme,
     picotThemeIsDark: currentPicotThemeIsDark(),
   });
 }
@@ -959,6 +984,15 @@ const landingFontControls = [
     write: (level) => {
       appearance.previewFontSize = normalizeFontLevel(level);
       saveAppearanceCookie({ previewFontSize: appearance.previewFontSize });
+    },
+  },
+  {
+    prefix: "settings-markdown-font-size",
+    pref: PREFERENCE_KEYS.markdownFontSize,
+    read: () => appearance.markdownFontSize,
+    write: (level) => {
+      appearance.markdownFontSize = normalizeFontLevel(level);
+      saveAppearanceCookie({ markdownFontSize: appearance.markdownFontSize });
     },
   },
   {
@@ -1007,6 +1041,14 @@ function buildLandingAppearanceSelectors() {
       t,
     });
   }
+  const markdownSelect = document.getElementById("settings-markdown-theme-select");
+  if (markdownSelect) {
+    renderMarkdownThemeOptions({
+      select: markdownSelect,
+      selected: appearance.markdownTheme,
+      t,
+    });
+  }
   const terminalSelect = document.getElementById("settings-terminal-theme-select");
   if (terminalSelect) {
     terminalSelect.replaceChildren();
@@ -1050,6 +1092,17 @@ document.getElementById("settings-preview-theme-select")?.addEventListener("chan
     client: preferencesClient,
     key: PREFERENCE_KEYS.previewTheme,
     value: appearance.previewTheme,
+    apply: () => applyLandingAppearance(),
+  });
+});
+
+document.getElementById("settings-markdown-theme-select")?.addEventListener("change", (event) => {
+  appearance.markdownTheme = normalizeMarkdownThemeId(event.currentTarget.value);
+  saveAppearanceCookie({ markdownTheme: appearance.markdownTheme });
+  void saveUserRenderPreference({
+    client: preferencesClient,
+    key: PREFERENCE_KEYS.markdownTheme,
+    value: appearance.markdownTheme,
     apply: () => applyLandingAppearance(),
   });
 });
@@ -1529,7 +1582,6 @@ const packageManager = setupPackageManager({
   getWorkspaceId: () => "",
   getSessionId: () => "",
   onRestarted: () => {},
-  onUpdatesChecked: () => {},
   // Advisor's section (and future bridge-family package settings) renders
   // through the landing config runtime; the proxy spawns on demand.
   configGateway: landingConfig.configGateway,
@@ -1557,14 +1609,6 @@ setupExtensionsTabShell({
     if (name === "installed") return packageManager.auto();
     if (name === "community") return packageBrowse.load();
   },
-});
-
-const extensionUpdateIndicator = setupExtensionUpdateIndicator({
-  transport,
-  nativeAvailable: () => transport.capabilities.native,
-  t,
-  buttonEl: document.getElementById("sidebar-extension-update-btn"),
-  onOpen: () => openLandingSettings("extensions"),
 });
 
 // ── Reveal + boot ────────────────────────────────────────────────────────────

@@ -493,6 +493,9 @@ mod tests {
         assert_eq!(row["publicKeyB64"], json!(first.public_key_b64));
         assert!(row.get("secretKeyB64").is_some());
 
+        // Windows cannot delete the fixture while the store connection is open;
+        // `store` was already dropped above, the live handle is `reopened`.
+        drop(reopened);
         fs::remove_dir_all(&temp).unwrap();
     }
 
@@ -505,6 +508,8 @@ mod tests {
         let left = std::thread::spawn(move || load_or_create_identity(&left_store).unwrap());
         let right = std::thread::spawn(move || load_or_create_identity(&right_store).unwrap());
         assert_eq!(left.join().unwrap(), right.join().unwrap());
+        // Windows cannot delete the fixture while the store connection is open.
+        drop(store);
         fs::remove_dir_all(&temp).unwrap();
     }
 
@@ -543,6 +548,8 @@ mod tests {
             .unwrap();
         assert!(load_or_create_identity(&store).is_err());
 
+        // Windows cannot delete the fixture while the store connection is open.
+        drop(store);
         fs::remove_dir_all(&temp).unwrap();
     }
 
@@ -556,6 +563,8 @@ mod tests {
         assert!(!rendered.contains(&identity.secret_key_b64));
         // The public half stays visible for log correlation.
         assert!(rendered.contains(&identity.public_key_b64));
+        // Windows cannot delete the fixture while the store connection is open.
+        drop(store);
         fs::remove_dir_all(&temp).unwrap();
     }
 }

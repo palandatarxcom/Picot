@@ -2340,6 +2340,9 @@ mod tests {
         run(&["init", "-q", "-b", "main"]);
         run(&["config", "user.name", "Test"]);
         run(&["config", "user.email", "test@example.com"]);
+        // Byte-stable checkouts on every host: a global `core.autocrlf=true`
+        // would rewrite the fixture's line endings on Windows.
+        run(&["config", "core.autocrlf", "false"]);
         (dir, root)
     }
 
@@ -2414,6 +2417,10 @@ mod tests {
     }
 
     #[test]
+    // Windows filenames cannot contain a newline, so the newline-in-path
+    // fixture this pins down (git -z parsing must survive it) is unrepresentable
+    // there; the -z parser's own unit tests cover the decoding on Windows.
+    #[cfg(unix)]
     fn log_detail_and_commit_diff_preserve_empty_message_fields() {
         let (_dir, root) = test_repo();
         std::fs::write(root.join("line\nname.txt"), "one\n").unwrap();
@@ -2795,6 +2802,10 @@ mod tests {
                 .unwrap()
         };
         assert!(run(&["init"]).status.success());
+        // Deterministic bytes across machines: this machine's system git
+        // config sets core.autocrlf=true, which rewrites LF content on
+        // checkout. The test compares exact file bytes, so pin it off.
+        assert!(run(&["config", "core.autocrlf", "false"]).status.success());
         std::fs::write(root.path().join("file.txt"), "one\n").unwrap();
         assert!(run(&["add", "file.txt"]).status.success());
         assert!(run(&[
@@ -3176,7 +3187,9 @@ mod tests {
         );
         std::thread::sleep(Duration::from_millis(50));
         service.clear_workspace_state("owner");
-        let frame = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        // The contract is the frame's content, not the commit's latency; git on
+        // a loaded host needs far more than the original 10 s.
+        let frame = rx.recv_timeout(Duration::from_secs(60)).unwrap();
         assert!(
             frame.contains("\"status\":\"succeeded\""),
             "frame was: {frame}"

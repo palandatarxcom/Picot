@@ -230,6 +230,51 @@ describe("WebSocketClient control commands", () => {
     expect(sent[0].sourcePort).toBeUndefined();
   });
 
+  // The landing config runtime spawns before the page calls connect(), so its
+  // first command is issued while the socket is still CONNECTING. That is a
+  // wait, not a failure: the frame is queued and flushed after the hello
+  // instead of reporting "config runtime transport unavailable".
+  test("sendEphemeral queues the frame while the socket is still connecting", () => {
+    const sent = [];
+    const client = new WebSocketClient("ws://127.0.0.1:49000/v2/ws");
+    const socket = { readyState: WebSocket.CONNECTING, send: (m) => sent.push(JSON.parse(m)) };
+    client.ws = socket;
+
+    const id = client.sendEphemeral("inst-1", 3, { type: "config_request", op: "list_models" });
+    expect(id).toBe("ep-1");
+    expect(sent).toEqual([]);
+    expect(client.pendingEphemeral).toHaveLength(1);
+
+    socket.readyState = WebSocket.OPEN;
+    client.flushPendingEphemeral();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      type: "ephemeral_command",
+      requestId: "ep-1",
+      ephemeralInstanceId: "inst-1",
+      payload: { type: "config_request", op: "list_models" },
+    });
+    expect(client.pendingEphemeral).toHaveLength(0);
+  });
+
+  test("a queued ephemeral frame is reported when the socket dies first", () => {
+    const client = new WebSocketClient("ws://127.0.0.1:49000/v2/ws");
+    client.ws = { readyState: WebSocket.CONNECTING, send: () => {} };
+    const seen = [];
+    client.addEventListener("ephemeralCommandFailed", (event) => seen.push(event.detail));
+    const id = client.sendEphemeral("inst-1", 3, { type: "config_request", op: "list_models" });
+
+    client.rejectAllEphemeral(new Error("WebSocket disconnected"));
+
+    expect(client.pendingEphemeral).toHaveLength(0);
+    expect(seen).toEqual([{ requestId: id, error: "WebSocket disconnected" }]);
+  });
+
+  test("sendEphemeral still refuses when there is no socket at all", () => {
+    const client = new WebSocketClient("ws://127.0.0.1:49000/v2/ws");
+    expect(client.sendEphemeral("inst-1", 3, { type: "prompt" })).toBeNull();
+  });
+
   test("ephemeral_event, ephemeral_snapshot, and ephemeral_command_failed dispatch events", () => {
     const client = new WebSocketClient("ws://127.0.0.1:49000/v2/ws");
     const events = [];

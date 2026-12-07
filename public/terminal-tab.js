@@ -10,6 +10,7 @@
  * back to the DOM renderer.
  */
 import { loadTerminalFont } from "./terminal-font.js";
+import { serializeTerminalCheckpoint } from "./terminal-serializer.js";
 
 export class TerminalTab {
   constructor({
@@ -33,9 +34,22 @@ export class TerminalTab {
     this.generation = generation;
     this.sendInput = sendInput;
     this.sendResize = sendResize;
-    this.lastAppliedSequence = 0;
     this.destroyed = false;
     this.resizeTimer = null;
+    /**
+     * True once a fit measured usable geometry. `ready` alone proves nothing:
+     * a hidden or collapsed container makes the fit a no-op.
+     */
+    this.geometryReady = false;
+    /** A snapshot restore suppresses the temporary restore-size resize message. */
+    this.restoringGeometry = false;
+    /**
+     * Keystrokes stay closed until the client's recovery gate opens: replaying
+     * output into a half-restored screen must not reach the PTY.
+     */
+    this.inputEnabled = false;
+    /** Settle functions for writes awaiting their parser callback. */
+    this.pendingWrites = new Set();
     this._fontReady = Promise.resolve()
       .then(() => loadFont())
       .catch(() => undefined);
@@ -78,7 +92,7 @@ export class TerminalTab {
     }
 
     this._dataDisposable = this.terminal.onData((data) => {
-      if (this.destroyed) {
+      if (this.destroyed || !this.inputEnabled) {
         return;
       }
       this.sendInput?.(this.terminalId, this.generation, encodeBase64(toBytes(data)));
@@ -88,20 +102,40 @@ export class TerminalTab {
     });
     // Never measure xterm cells against the fallback font. Callers can await
     // `ready` when they need to know the first fit has completed.
-    this.ready = this._fontReady.then(() => this._fit());
+    this.ready = this.refit();
   }
 
+  /** Open or close the keystroke gate for this tab. */
+  setInputEnabled(enabled) {
+    this.inputEnabled = Boolean(enabled);
+  }
+
+  /**
+   * Refit the renderer after measuring its container. Resolves whether usable
+   * geometry exists: a hidden or collapsed container deliberately resolves
+   * `false` instead of pretending the tab is ready.
+   */
   refit() {
-    return this._fontReady.then(() => this._fit());
+    return this._fontReady.then(() => {
+      this._fit();
+      return this.geometryReady;
+    });
   }
 
   _fit() {
     if (this.destroyed) return;
     try {
       this.fitAddon.fit();
+      const { cols, rows } = this.getGeometry();
+      if (cols > 0 && rows > 0) this.geometryReady = true;
     } catch {
       // Container not measurable yet (hidden/collapsed); caller refits on activation.
     }
+  }
+
+  /** The renderer's current geometry; the source of a checkpoint tuple. */
+  getGeometry() {
+    return { cols: Number(this.terminal?.cols) || 0, rows: Number(this.terminal?.rows) || 0 };
   }
 
   /**
@@ -167,27 +201,73 @@ export class TerminalTab {
     }
   }
 
-  writeSnapshot(snapshotBase64) {
-    const text = decodeBase64(snapshotBase64);
+  /**
+   * Replace the screen with a serialized checkpoint. Resolves only when xterm
+   * has parsed it, so callers can order a snapshot before later journal bytes.
+   */
+  writeSnapshot(snapshotBase64, geometry = null) {
+    if (this.destroyed) return Promise.reject(new Error("terminal destroyed"));
+    // The snapshot must be parsed at the geometry it was captured at, otherwise
+    // wrapping differs and the restored screen is not the saved screen. The
+    // measured target is reapplied afterwards.
+    const target = this.geometryReady ? this.getGeometry() : null;
+    this.restoringGeometry = true;
+    if (this.resizeTimer) {
+      clearTimeout(this.resizeTimer);
+      this.resizeTimer = null;
+    }
     try {
+      if (geometry?.cols > 0 && geometry?.rows > 0) {
+        this.terminal.resize(geometry.cols, geometry.rows);
+      }
       this.terminal.reset();
-      this.terminal.write(text);
-    } catch {
-      // Ignore write errors during teardown.
+    } catch (error) {
+      this.restoringGeometry = false;
+      return Promise.reject(error);
     }
+    return this._write(decodeBase64(snapshotBase64)).finally(() => {
+      this.restoringGeometry = false;
+      if (target?.cols > 0 && target?.rows > 0 && !this.destroyed) {
+        try {
+          this.terminal.resize(target.cols, target.rows);
+          this._scheduleResize(target.cols, target.rows);
+        } catch {
+          // Teardown raced the restore; nothing to restore to.
+        }
+      }
+    });
   }
 
+  /** Append opaque output bytes; resolves after the parser callback, never on enqueue. */
   writeOutput(dataBase64) {
-    const bytes = decodeBase64(dataBase64);
-    try {
-      this.terminal.write(bytes);
-    } catch {
-      // Ignore write errors during teardown.
-    }
+    return this._write(decodeBase64(dataBase64));
   }
 
-  ack(sequence) {
-    this.lastAppliedSequence = sequence;
+  /**
+   * xterm's write callback is the only proof that output reached the parser, so
+   * delivery credit and checkpoint watermarks hang off it. A destroyed tab, a
+   * synchronous parser throw, or the 5 s bound rejects instead of resolving.
+   */
+  _write(bytes) {
+    return new Promise((resolve, reject) => {
+      if (this.destroyed) {
+        reject(new Error("terminal destroyed"));
+        return;
+      }
+      const finish = (error) => {
+        clearTimeout(timer);
+        this.pendingWrites.delete(finish);
+        if (error) reject(error);
+        else resolve();
+      };
+      const timer = setTimeout(() => finish(new Error("terminal parse timed out")), 5000);
+      this.pendingWrites.add(finish);
+      try {
+        this.terminal.write(bytes, () => finish());
+      } catch (error) {
+        finish(error);
+      }
+    });
   }
 
   /**
@@ -224,9 +304,13 @@ export class TerminalTab {
     return changed;
   }
 
-  /** Serialize the screen plus up to `scrollback` lines for a checkpoint. */
+  /**
+   * Serialize the screen plus up to `scrollback` lines for a checkpoint. The
+   * adapter restores the cursor/mode state the raw addon drops and throws when
+   * xterm's private layout is unrecognized.
+   */
   serializeForCheckpoint(scrollback = 2000) {
-    return this.serializeAddon.serialize({ scrollback });
+    return serializeTerminalCheckpoint(this.terminal, this.serializeAddon, scrollback);
   }
 
   setGeneration(generation) {
@@ -295,6 +379,11 @@ export class TerminalTab {
       clearTimeout(this.resizeTimer);
       this.resizeTimer = null;
     }
+    // Cancel pending parses before disposing: a write that finishes after
+    // teardown must never look like accepted output to its caller.
+    for (const finish of [...this.pendingWrites]) {
+      finish(new Error("terminal destroyed"));
+    }
     this._dataDisposable?.dispose?.();
     this._resizeDisposable?.dispose?.();
     this._dataDisposable = null;
@@ -313,6 +402,9 @@ export class TerminalTab {
   }
 
   _scheduleResize(cols, rows) {
+    // Temporary restore geometry is a renderer concern and must never reach the
+    // PTY as a resize; the final measured size is scheduled after replay.
+    if (this.restoringGeometry) return;
     if (this.resizeTimer) {
       clearTimeout(this.resizeTimer);
     }

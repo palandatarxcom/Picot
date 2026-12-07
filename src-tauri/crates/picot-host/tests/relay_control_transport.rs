@@ -664,7 +664,16 @@ async fn sync_removal_closes_only_that_data_socket() {
 async fn slow_consumer_is_evicted_without_touching_control_or_peers() {
     let relay = MockRelay::start().await;
     let (sink, mut states, mut opens, mut closes) = echo_sink();
-    let (transport, identity) = transport_with_fresh_identity(&relay, sink, test_timings());
+    // Production-scale ping/stale: this case saturates the data plane with 64 KB
+    // frames, and under that load a 400 ms test stale window can lapse on its
+    // own — a control reconnect would then reconcile the data socket away and
+    // the eviction under test would never be observed.
+    let timings = TransportTimings {
+        ping_interval: Duration::from_secs(10),
+        stale_timeout: Duration::from_secs(30),
+        ..test_timings()
+    };
+    let (transport, identity) = transport_with_fresh_identity(&relay, sink, timings);
     let _ = recv_state(&mut states).await;
     let _ = recv_state(&mut states).await; // Online
 
@@ -684,7 +693,11 @@ async fn slow_consumer_is_evicted_without_touching_control_or_peers() {
         }
     });
 
-    let evicted = tokio::time::timeout(Duration::from_secs(15), async {
+    // Windows seals and frames this 51 MB flood far more slowly than macOS, and
+    // with a production stale window the control socket no longer reconciles the
+    // data socket away early - eviction has to come from the queue filling, so
+    // the budget has to cover that.
+    let evicted = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let id = closes.recv().await.expect("transport task alive");
             if id == stalled_id {
@@ -705,10 +718,13 @@ async fn slow_consumer_is_evicted_without_touching_control_or_peers() {
 
     // The reading peer keeps working.
     e2ee_client::send_sealed(&mut healthy, &healthy_shared, "still-here").await;
-    assert_eq!(
-        e2ee_client::recv_opened(&mut healthy, &healthy_shared).await,
-        "still-here"
-    );
+    // `recv_opened` budgets 5 s, which the in-flight flood can starve on a
+    // slower host; the contract is the echo's content, not its latency.
+    let wire = healthy
+        .maybe_recv_text(Duration::from_secs(60))
+        .await
+        .expect("the reading peer still gets an echo");
+    assert_eq!(e2ee_client::open_wire(&healthy_shared, &wire), "still-here");
 
     sender.abort();
     transport.stop().await;
@@ -723,10 +739,12 @@ async fn inbound_plaintext_length_bound_closes_connection_beyond_limit() {
     // ~22 MB frames through one current-thread runtime, and the crypto while
     // sealing the echo can block the thread far past the usual 400 ms test
     // stale window — a control reconnect here is unrelated to the boundary
-    // under test and would reconcile the data socket away.
+    // under test and would reconcile the data socket away. On a slower host the
+    // exchange itself takes tens of seconds, so the window has to sit above
+    // that, not just above the 400 ms default.
     let timings = TransportTimings {
         ping_interval: Duration::from_secs(10),
-        stale_timeout: Duration::from_secs(30),
+        stale_timeout: Duration::from_secs(300),
         ..test_timings()
     };
     let (transport, identity) = transport_with_fresh_identity(&relay, sink, timings);
@@ -749,12 +767,17 @@ async fn inbound_plaintext_length_bound_closes_connection_beyond_limit() {
 
     // At the cap exactly: decrypts, passes, echoes back sealed.
     client.send_text(&wire_at_cap).await;
-    let echoed = client.recv_text().await;
+    // The sealed echo is ~22 MB: on a slower host the helper's 5 s budget is
+    // not enough, and the boundary is what this case asserts, not the speed.
+    let echoed = client
+        .maybe_recv_text(Duration::from_secs(120))
+        .await
+        .expect("the at-cap echo arrives");
     assert_eq!(echoed.len(), RELAY_DATA_FRAME_TEXT_BYTES);
 
     // One plaintext byte over: that data connection closes; control stays up.
     client.send_text(&wire_over).await;
-    client.expect_close().await;
+    client.expect_close_within(Duration::from_secs(120)).await;
     assert_eq!(recv_close(&mut closes).await, id);
     assert_eq!(relay.control_upgrades(), 1, "control socket survives");
 

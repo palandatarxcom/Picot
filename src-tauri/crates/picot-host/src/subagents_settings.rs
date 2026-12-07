@@ -853,6 +853,19 @@ mod tests {
     use crate::window_owner::{OwnerId, TemporaryKind};
     use std::fs;
 
+    fn trust_json(entries: &[(PathBuf, serde_json::Value)]) -> String {
+        let mut map = serde_json::Map::new();
+        for (path, value) in entries {
+            map.insert(
+                crate::project_trust::canonical_trust_key(path),
+                value.clone(),
+            );
+        }
+        let mut text = serde_json::to_string_pretty(&map).expect("trust json serializes");
+        text.push('\n');
+        text
+    }
+
     struct ScopeDirs {
         root: PathBuf,
         agent_root: PathBuf,
@@ -880,10 +893,10 @@ mod tests {
         fs::write(workspace.join(".agents/hidden.md"), "OUT_OF_SCOPE_SENTINEL").unwrap();
         fs::write(
             agent_root.join("trust.json"),
-            format!(
-                "{{\n  \"{}\": true\n}}\n",
-                workspace.canonicalize().unwrap().display()
-            ),
+            trust_json(&[(
+                workspace.canonicalize().unwrap(),
+                serde_json::Value::Bool(true),
+            )]),
         )
         .unwrap();
         ScopeDirs {
@@ -993,10 +1006,10 @@ mod tests {
         let untrusted = make_fixture();
         fs::write(
             untrusted.agent_root.join("trust.json"),
-            format!(
-                "{{\n  \"{}\": false\n}}\n",
-                untrusted.workspace.canonicalize().unwrap().display()
-            ),
+            trust_json(&[(
+                untrusted.workspace.canonicalize().unwrap(),
+                serde_json::Value::Bool(false),
+            )]),
         )
         .unwrap();
         assert_eq!(
@@ -1559,10 +1572,10 @@ mod tests {
         let denied = make_fixture();
         fs::write(
             denied.agent_root.join("trust.json"),
-            format!(
-                "{{\n  \"{}\": false\n}}\n",
-                denied.workspace.canonicalize().unwrap().display()
-            ),
+            trust_json(&[(
+                denied.workspace.canonicalize().unwrap(),
+                serde_json::Value::Bool(false),
+            )]),
         )
         .unwrap();
         assert_eq!(
@@ -2036,10 +2049,10 @@ mod tests {
         let denied = make_fixture();
         fs::write(
             denied.agent_root.join("trust.json"),
-            format!(
-                "{{\n  \"{}\": false\n}}\n",
-                denied.workspace.canonicalize().unwrap().display()
-            ),
+            trust_json(&[(
+                denied.workspace.canonicalize().unwrap(),
+                serde_json::Value::Bool(false),
+            )]),
         )
         .unwrap();
         assert_eq!(
@@ -2058,11 +2071,16 @@ mod tests {
         fs::create_dir_all(&nested).unwrap();
         fs::write(
             fx.agent_root.join("trust.json"),
-            format!(
-                "{{\n  \"{}\": true,\n  \"{}\": true\n}}\n",
-                fx.workspace.canonicalize().unwrap().display(),
-                nested.canonicalize().unwrap().display()
-            ),
+            trust_json(&[
+                (
+                    fx.workspace.canonicalize().unwrap(),
+                    serde_json::Value::Bool(true),
+                ),
+                (
+                    nested.canonicalize().unwrap(),
+                    serde_json::Value::Bool(true),
+                ),
+            ]),
         )
         .unwrap();
         let mismatched = OwnerWorkspaceSnapshot::Registered {

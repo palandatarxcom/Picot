@@ -172,6 +172,8 @@
     "typeMessageFollowUpHint": ", ⌥/Alt+Enter queues while running"
   },
   "tools": {
+    "copyPath": "Copy path",
+    "fileActions": "File actions",
     "copyOutput": "Copy output",
     "openInPreview": "Open in preview",
     "streaming": "streaming",
@@ -264,7 +266,8 @@
       },
       "closeAll": "Close all tabs",
       "hide": "Hide panel",
-      "closeTab": "Close tab"
+      "closeTab": "Close tab",
+      "mermaidError": "Diagram failed to render:"
     },
     "unsaved": {
       "title": "Unsaved changes",
@@ -524,8 +527,12 @@
     "attachedImage": "Attached image",
     "copyMessage": "Copy message",
     "thinking": "Thinking",
+    "thinkingSummary": "Thinking summary",
+    "thinkingStep": "Step {n}",
+
     "copy": "Copy",
     "copied": "Copied!",
+    "addToChat": "Add to chat",
     "responseTime": "Response time",
     "scrollToBottom": "Scroll to latest message",
     "processDetails": "Process details",
@@ -574,8 +581,11 @@
     "gitBashMissing": "Git for Windows was not found. Install it or choose another profile.",
     "statusCreating": "Starting…",
     "statusExited": "Exited",
+    "exitedWith": "Shell exited (code {{code}})",
     "statusFailed": "Failed to start",
     "statusRestarted": "Restarted after app relaunch",
+    "recovering": "Restoring terminal…",
+    "recoveryFailed": "Terminal recovery failed: {{message}}",
     "remoteAttaching": "Connecting terminal…",
     "remoteUnavailableProtocol": "This host cannot bind terminals to this page's workspace. Update the host and reload.",
     "remoteUnavailableRuntime": "This session has no live runtime, so terminals are unavailable.",
@@ -591,6 +601,10 @@
     "searchPrevious": "Previous match",
     "searchNext": "Next match",
     "searchClose": "Close find bar"
+  },
+  "chatFind": {
+    "placeholder": "Find in conversation",
+    "noResults": "No results"
   },
   "landing": {
     "hint": "Select a session from the sidebar to begin, or click a workspace's + to start a new session.",
@@ -653,9 +667,6 @@
     "refreshSessions": "Refresh sessions",
     "settings": "Settings",
     "updateAvailable": "Update available",
-    "extensionUpdates": "Update extensions",
-    "extensionUpdatesAvailable": "Extension updates available",
-    "extensionOpenInSettings": "Open extension updates in settings",
     "update": "Update",
     "pinned": "PINNED",
     "projects": "PROJECTS",
@@ -1077,6 +1088,7 @@
     "appearance": "Appearance",
     "agent": "Agent",
     "subagents": {
+      "discardConfirm": "Discard unsaved changes to this project's subagents?",
       "title": "Subagents",
       "scopes": {
         "global": "Global",
@@ -1426,6 +1438,19 @@
         "dark": "Dark"
       }
     },
+    "markdownPreview": {
+      "title": "Markdown preview",
+      "theme": "Markdown preview theme",
+      "themeDescription": "Typography for Markdown file previews; light and dark still follow Picot.",
+      "themeDefault": "Picot (default)",
+      "themeNames": {
+        "han": "Han",
+        "whitey": "Paper White",
+        "turing": "Typewriter"
+      },
+      "fontSize": "Font size",
+      "fontSizeDescription": "Text size for Markdown file previews."
+    },
     "chat": {
       "title": "Chat",
       "fontSize": "Font size",
@@ -1721,6 +1746,22 @@
       "tools": "Tools",
       "cost": "Cost",
       "date": "Date"
+    },
+    "timing": {
+      "dowTitle": "By weekday",
+      "todTitle": "By time of day",
+      "afterMidnight": "After midnight (0–5)",
+      "morning": "Morning (6–11)",
+      "afternoon": "Afternoon (12–16)",
+      "evening": "Evening (17–21)",
+      "night": "Night (22–23)"
+    },
+    "modelTable": {
+      "model": "Model",
+      "sessions": "Sessions",
+      "cost": "Cost",
+      "costPerSession": "Cost/Session",
+      "share": "Share"
     },
     "modelTokens": "{input} in · {output} out",
     "projectSessions": "{count} sessions",

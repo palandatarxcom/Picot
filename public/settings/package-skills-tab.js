@@ -283,7 +283,7 @@ export function setupPackageSkillsTab({ container, rpcCommand, showSuccess, show
       total,
       disabled: card.scope === "project",
       dataset: { packageEnableAll: card.id, groupState: state },
-      ariaLabel: `${t("settings.packageSkills.enableAll")}: ${card.source}`,
+      groupLabel: card.source,
       onToggle: (next) => void setAllEnabled(card, next),
     });
   }

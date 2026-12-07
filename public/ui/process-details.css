@@ -37,12 +37,147 @@
 
 .process-details-body {
   display: none;
+  position: relative;
   margin-top: var(--space-1);
-  padding-left: var(--space-2);
+  /* Timeline spine: the group's steps hang off one vertical line. Drawn as a
+     pseudo-element rather than border-left so each row's dot can sit on it
+     (20px gutter, 6px inset, 2px wide). */
+  padding-left: var(--space-5);
+}
+
+.process-details-body::before {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: var(--space-2);
+  bottom: var(--space-2);
+  width: 2px;
+  background: var(--border);
 }
 
 .process-details-group.expanded .process-details-body {
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
+}
+
+/* Gutter for the spine: a full-width row paints its own background (and
+   backdrop-filter) over the spine line, so the rows are indented clear of it.
+   The dot then hangs back into the gutter, which needs the row's own
+   overflow:hidden lifted. */
+.process-details-body > * {
+  position: relative;
+  overflow: visible;
+}
+
+/* Compensates the clip the rows just gave up: the toggle's hover fill would
+   otherwise square off the card's rounded top corners. */
+.process-details-body .thinking-toggle {
+  border-radius: var(--radius) var(--radius) 0 0;
+}
+
+/* One dot per step, centred on the spine: the row's content starts 20px in, the
+   dot is 8px wide, so its left edge sits at -17px to put the dot's centre on the
+   spine's centre (7px in). Grey and contentless on purpose — a step's state is
+   told by its own text (tool card pill, thinking label), never by the dot. */
+.process-details-body > *::before {
+  content: "";
+  position: absolute;
+  left: -17px;
+  top: var(--space-1);
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-pill);
+  background: var(--border);
+}
+
+/* Thinking summary rail — the paragraphs of one reasoning trace hang off their
+   own short spine inside the process rail's row, each paragraph a step with a
+   dot on the line. This inner rail is a second, nested timeline: its dots carry
+   state (done green ✓, running accent ring), unlike the process rail's flat grey
+   step markers. Mirrors beautiful-chat's reasoning-trace body. */
+
+.thinking-content.thinking-rail {
+  position: relative;
+  padding-left: var(--space-6);
+}
+
+.thinking-content.thinking-rail::before {
+  content: "";
+  position: absolute;
+  left: 9px;
+  top: var(--space-2);
+  bottom: var(--space-2);
+  width: 2px;
+  background: var(--border);
+}
+
+.thinking-rail-step {
+  position: relative;
+  margin-bottom: var(--space-2);
+}
+
+.thinking-rail-step:last-child {
+  margin-bottom: 0;
+}
+
+.thinking-rail-step-title {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-bottom: var(--space-0-5);
+}
+
+/* Dot hangs back into the 24px gutter, centred on the spine: the spine's
+   centre sits 10px in, so a 12px dot starts 4px in — 20px back, not the 24px
+   gutter the padding uses. */
+.thinking-rail-step::before {
+  content: "✓";
+  position: absolute;
+  /* Pseudo-elements are outside the global border-box reset: without this the
+     running dot's 2px ring would grow it past 12px and off the spine. */
+  box-sizing: border-box;
+  left: calc(var(--space-5) * -1);
+  top: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  border-radius: var(--radius-pill);
+  background: var(--success);
+  color: white;
+  /* design-token-ignore: ✓ glyph inside a 12px dot cannot fit --font-size-sm */
+  font-size: 8px;
+  line-height: 1;
+}
+
+/* Only the newest paragraph of a trace that is still arriving is running. Every
+   other case — history rows, a collapsed row, a row the reader re-opened —
+   carries data-thinking-done, so its dots read as done with no extra DOM. */
+.thinking-block.streaming-thinking:not([data-thinking-done])
+.thinking-rail-step:last-child::before {
+  content: "";
+  background: transparent;
+  border: 2px solid var(--accent-text);
+  box-shadow: 0 0 8px 1px var(--accent-glow);
+  animation: rail-dot-pulse 1.6s var(--ease) infinite;
+}
+
+@keyframes rail-dot-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.3;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .thinking-block.streaming-thinking:not([data-thinking-done])
+    .thinking-rail-step:last-child::before {
+    animation: none;
+  }
 }

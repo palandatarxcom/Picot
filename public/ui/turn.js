@@ -9,7 +9,9 @@ let localTurnCounter = 0;
 /**
  * Build one turn section. The rail is a process-details group that starts
  * EXPANDED while the turn is live (items stream into it) and collapses to the
- * summarized label when the turn settles. The status row has a fixed height
+ * summarized label when the turn settles — unless the reader toggled it, whose
+ * choice the group keeps from then on (see createProcessDetailsGroup). The
+ * status row has a fixed height
  * so phase text changes (working → worked-for) never reflow the transcript,
  * and renders LAST: auto-scroll keeps the bottom edge visible, so the live
  * model + elapsed readout stays on screen while the rail and answer grow
@@ -172,10 +174,7 @@ export function createTurnSection({
         group.setLabel(text);
       },
       setDisclosure(expanded) {
-        group.wrapper.classList.toggle("expanded", expanded);
-        group.wrapper
-          .querySelector(".process-details-toggle")
-          ?.setAttribute("aria-expanded", String(expanded));
+        group.setDisclosure(expanded);
       },
     },
     answer: {

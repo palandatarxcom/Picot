@@ -1,0 +1,481 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Picot Settings · Button System</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-synthesis: none;
+        text-rendering: optimizeLegibility;
+        --font-size-sm: 12px;
+        --font-size-md: 14px;
+        --space-1: 4px;
+        --space-2: 8px;
+        --space-3: 12px;
+        --space-4: 16px;
+        --space-5: 20px;
+        --control-height-sm: 28px;
+        --control-height-md: 32px;
+        --radius-sm: 6px;
+        --radius-md: 10px;
+        --duration: 0.2s;
+        --ease: cubic-bezier(0.4, 0, 0.2, 1);
+        --blur: 24px;
+        --focus-ring-width: 3px;
+        --disabled-opacity: 0.5;
+        --bg-solid: #212121;
+        --bg-glass: rgba(255, 255, 255, 0.04);
+        --bg-glass-hover: rgba(255, 255, 255, 0.06);
+        --bg-glass-active: rgba(255, 255, 255, 0.08);
+        --bg-glass-strong: rgba(255, 255, 255, 0.05);
+        --bg-frosted: rgba(33, 33, 33, 0.85);
+        --text-primary: rgba(255, 255, 255, 0.88);
+        --text-secondary: rgba(255, 255, 255, 0.5);
+        --text-dim: rgba(255, 255, 255, 0.3);
+        --accent: #a0a0a0;
+        --accent-glow: rgba(255, 255, 255, 0.06);
+        --accent-subtle: rgba(255, 255, 255, 0.04);
+        --accent-text: #c0c0c0;
+        --error: #f87171;
+        --border: rgba(255, 255, 255, 0.06);
+        --border-hover: rgba(255, 255, 255, 0.1);
+        --border-bright: rgba(255, 255, 255, 0.14);
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        min-width: 320px;
+        margin: 0;
+        padding: clamp(var(--space-4), 4vw, 48px);
+        background: var(--bg-solid);
+        color: var(--text-primary);
+        font-size: var(--font-size-md);
+        line-height: 1.45;
+      }
+
+      main {
+        width: min(100%, 1320px);
+        margin: 0 auto;
+      }
+
+      .eyebrow,
+      .micro-label {
+        color: var(--text-secondary);
+        font-size: var(--font-size-sm);
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+      }
+
+      header {
+        display: flex;
+        align-items: flex-end;
+        justify-content: space-between;
+        gap: var(--space-5);
+        padding-bottom: var(--space-5);
+        border-bottom: 1px solid var(--border);
+      }
+
+      h1 {
+        margin: var(--space-1) 0 0;
+        font-size: clamp(24px, 4vw, 32px);
+        font-weight: 600;
+        letter-spacing: -0.035em;
+      }
+
+      .intro {
+        max-width: 560px;
+        margin: var(--space-2) 0 0;
+        color: var(--text-secondary);
+        font-size: var(--font-size-sm);
+      }
+
+      .theme-note {
+        flex: 0 0 auto;
+        padding: var(--space-1) var(--space-2);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        color: var(--text-secondary);
+        font-size: var(--font-size-sm);
+        white-space: nowrap;
+      }
+
+      .size-scale {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--space-2);
+        padding: var(--space-4) 0;
+        color: var(--text-secondary);
+        font-size: var(--font-size-sm);
+      }
+
+      .size-scale span {
+        padding-right: var(--space-3);
+        border-right: 1px solid var(--border);
+      }
+
+      .size-scale span:last-child {
+        border: 0;
+      }
+
+      .showcase {
+        overflow: hidden;
+        border: 1px solid var(--border-bright);
+        border-radius: var(--radius-md);
+        background: var(--bg-frosted);
+        -webkit-backdrop-filter: blur(var(--blur));
+        backdrop-filter: blur(var(--blur));
+      }
+
+      .state-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--space-3);
+        padding: var(--space-2) var(--space-3);
+        border-bottom: 1px solid var(--border);
+        background: var(--bg-glass-strong);
+        color: var(--text-dim);
+        font-size: var(--font-size-sm);
+        letter-spacing: 0.04em;
+      }
+
+      .tier-grid {
+        display: grid;
+        grid-template-columns: repeat(5, minmax(0, 1fr));
+      }
+
+      .tier-grid {
+        min-height: 380px;
+      }
+
+      .tier {
+        min-width: 0;
+        padding: var(--space-4) var(--space-3) var(--space-5);
+        border-right: 1px solid var(--border);
+      }
+
+      .tier:last-child {
+        border-right: 0;
+      }
+
+      .tier h2 {
+        min-height: 42px;
+        margin: 0;
+        font-size: var(--font-size-md);
+        font-weight: 600;
+      }
+
+      .tier code {
+        display: block;
+        min-height: 34px;
+        margin-top: var(--space-1);
+        color: var(--text-dim);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        overflow-wrap: anywhere;
+      }
+
+      .specimen-state {
+        display: flex;
+        min-height: 82px;
+        flex-direction: column;
+        justify-content: center;
+        gap: var(--space-1);
+        padding: var(--space-2) 0;
+        border-top: 1px solid var(--border);
+      }
+
+      .state-name {
+        color: var(--text-dim);
+        font-size: 11px;
+      }
+
+      .sample-button {
+        display: inline-flex;
+        width: fit-content;
+        max-width: 100%;
+        min-height: var(--control-height-md);
+        align-items: center;
+        justify-content: center;
+        padding: 0 var(--space-3);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        background: var(--bg-glass);
+        color: var(--text-primary);
+        font: inherit;
+        font-size: var(--font-size-md);
+        white-space: nowrap;
+        transition:
+          background var(--duration) var(--ease),
+          border-color var(--duration) var(--ease),
+          color var(--duration) var(--ease),
+          opacity var(--duration) var(--ease);
+      }
+
+      .sample-button.primary {
+        border-color: var(--accent);
+        background: var(--accent);
+        color: var(--bg-solid);
+      }
+
+      .sample-button.secondary {
+        border-color: var(--border);
+        background: var(--bg-glass);
+        color: var(--text-primary);
+      }
+
+      .sample-button.danger-tint {
+        border-color: color-mix(in srgb, var(--error) 40%, transparent);
+        background: color-mix(in srgb, var(--error) 12%, transparent);
+        color: var(--error);
+      }
+
+      .sample-button.danger-solid {
+        border-color: var(--error);
+        background: var(--error);
+        color: var(--text-primary);
+      }
+
+      .sample-button.add {
+        border-style: dashed;
+        border-color: var(--accent);
+        background: transparent;
+        color: var(--accent-text);
+      }
+
+      .sample-button.primary:hover,
+      .sample-button.primary.preview-hover {
+        border-color: color-mix(in srgb, var(--accent) 65%, var(--text-primary));
+        background-color: color-mix(in srgb, var(--accent) 90%, var(--bg-solid));
+      }
+
+      .sample-button.secondary:hover,
+      .sample-button.secondary.preview-hover {
+        border-color: var(--border-bright);
+        background-color: var(--bg-glass-hover);
+      }
+
+      .sample-button.danger-tint:hover,
+      .sample-button.danger-tint.preview-hover {
+        border-color: var(--error);
+        background-color: color-mix(in srgb, var(--error) 20%, transparent);
+      }
+
+      .sample-button.danger-solid:hover,
+      .sample-button.danger-solid.preview-hover {
+        border-color: color-mix(in srgb, var(--error) 55%, var(--text-primary));
+        background-color: color-mix(in srgb, var(--error) 90%, var(--bg-solid));
+      }
+
+      .sample-button.add:hover,
+      .sample-button.add.preview-hover {
+        border-color: color-mix(in srgb, var(--accent) 65%, var(--text-primary));
+        background-color: var(--accent-subtle);
+        color: var(--accent-text);
+      }
+
+      .sample-button.disabled {
+        opacity: var(--disabled-opacity);
+        cursor: not-allowed;
+      }
+
+      .prototype-note {
+        display: flex;
+        justify-content: space-between;
+        gap: var(--space-3);
+        padding: var(--space-3) 0 0;
+        color: var(--text-secondary);
+        font-size: var(--font-size-sm);
+      }
+
+      .prototype-note strong {
+        color: var(--text-primary);
+        font-weight: 500;
+      }
+
+      @media (max-width: 900px) {
+        header {
+          align-items: flex-start;
+          flex-direction: column;
+        }
+
+        .tier-grid {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+
+        .tier {
+          border-bottom: 1px solid var(--border);
+        }
+
+        .tier:nth-child(2n) {
+          border-right: 0;
+        }
+      }
+
+      @media (max-width: 560px) {
+        body {
+          padding: var(--space-4) var(--space-3);
+        }
+
+        .tier-grid {
+          grid-template-columns: minmax(0, 1fr);
+        }
+
+        .tier,
+        .tier:nth-child(2n) {
+          border-right: 0;
+          border-bottom: 1px solid var(--border);
+        }
+
+        .tier:last-child {
+          border-bottom: 0;
+        }
+
+        .tier h2,
+        .tier code {
+          min-height: 0;
+        }
+
+        .prototype-note {
+          flex-direction: column;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        *,
+        *::before,
+        *::after {
+          scroll-behavior: auto !important;
+          transition-duration: 0.01ms !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <div class="eyebrow">Picot / Settings / UI contract</div>
+          <h1>Button system</h1>
+          <p class="intro">
+            五档语义共享一条 hover 合同：可用状态下底色微调、边框高亮；危险操作用 error token，主动作跟随当前主题 accent。
+          </p>
+        </div>
+        <div class="theme-note">Dusk · default theme tokens</div>
+      </header>
+
+      <section class="size-scale" aria-label="Button size reference">
+        <span><strong>SM</strong> · 12px · 28px · 4 × 8px</span>
+        <span><strong>MD</strong> · 14px · 32px · 0 × 12px</span>
+        <span>radius-md · 10px</span>
+        <span>--accent · #a0a0a0</span>
+        <span>--error · #f87171</span>
+      </section>
+
+      <section class="showcase" aria-label="Button visual state comparison">
+        <div class="state-head" aria-hidden="true">
+          <span>五档并列 · token-first</span>
+          <span>每档依次展示 Rest / Hover / Disabled</span>
+        </div>
+        <div class="tier-grid">
+          <article class="tier">
+            <h2>Primary</h2>
+            <code>.ui-button--primary</code>
+            <div class="specimen-state">
+              <span class="state-name">常态 / Save changes</span>
+              <span class="sample-button primary" aria-hidden="true">Save changes</span>
+            </div>
+            <div class="specimen-state">
+              <span class="state-name">Hover preview / border highlight</span>
+              <span class="sample-button primary preview-hover" aria-hidden="true">Save changes</span>
+            </div>
+            <div class="specimen-state">
+              <span class="state-name">Disabled</span>
+              <span class="sample-button primary disabled" aria-hidden="true">Save changes</span>
+            </div>
+          </article>
+
+          <article class="tier">
+            <h2>Secondary</h2>
+            <code>.ui-button--secondary</code>
+            <div class="specimen-state">
+              <span class="state-name">常态 / Check models</span>
+              <span class="sample-button secondary" aria-hidden="true">Check models</span>
+            </div>
+            <div class="specimen-state">
+              <span class="state-name">Hover preview / brighter border</span>
+              <span class="sample-button secondary preview-hover" aria-hidden="true">Check models</span>
+            </div>
+            <div class="specimen-state">
+              <span class="state-name">Disabled</span>
+              <span class="sample-button secondary disabled" aria-hidden="true">Check models</span>
+            </div>
+          </article>
+
+          <article class="tier">
+            <h2>Danger-tint</h2>
+            <code>.ui-button--danger</code>
+            <div class="specimen-state">
+              <span class="state-name">常态 / Remove</span>
+              <span class="sample-button danger-tint" aria-hidden="true">Remove</span>
+            </div>
+            <div class="specimen-state">
+              <span class="state-name">Hover preview / tint retained</span>
+              <span class="sample-button danger-tint preview-hover" aria-hidden="true">Remove</span>
+            </div>
+            <div class="specimen-state">
+              <span class="state-name">Disabled</span>
+              <span class="sample-button danger-tint disabled" aria-hidden="true">Remove</span>
+            </div>
+          </article>
+
+          <article class="tier">
+            <h2>Danger-solid</h2>
+            <code>.ui-button--danger-solid</code>
+            <div class="specimen-state">
+              <span class="state-name">常态 / Delete key</span>
+              <span class="sample-button danger-solid" aria-hidden="true">Delete key</span>
+            </div>
+            <div class="specimen-state">
+              <span class="state-name">Hover preview / confirm only</span>
+              <span class="sample-button danger-solid preview-hover" aria-hidden="true">Delete key</span>
+            </div>
+            <div class="specimen-state">
+              <span class="state-name">Disabled</span>
+              <span class="sample-button danger-solid disabled" aria-hidden="true">Delete key</span>
+            </div>
+          </article>
+
+          <article class="tier">
+            <h2>Add</h2>
+            <code>.models-provider-add</code>
+            <div class="specimen-state">
+              <span class="state-name">常态 / Add provider</span>
+              <span class="sample-button add" aria-hidden="true">Add provider</span>
+            </div>
+            <div class="specimen-state">
+              <span class="state-name">Hover preview / dashed edge</span>
+              <span class="sample-button add preview-hover" aria-hidden="true">Add provider</span>
+            </div>
+            <div class="specimen-state">
+              <span class="state-name">Disabled</span>
+              <span class="sample-button add disabled" aria-hidden="true">Add provider</span>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <div class="prototype-note">
+        <span><strong>静态视觉样例</strong> · 样例无点击行为，不会保存、移除或连接任何数据。</span>
+        <span>hover preview 为可评审的固定状态；实际键盘 focus 另按主题 `--focus-ring-width` / `--accent-glow` 验收。</span>
+      </div>
+    </main>
+  </body>
+</html>

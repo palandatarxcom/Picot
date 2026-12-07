@@ -99,6 +99,6 @@ export function formatTurnDuration(ms) {
 }
 
 /** Rail label: delegates to the shared process-group summary (spec P1.1). */
-export function summarizeTurnRail(stepCount, toolCallCount) {
-  return summarizeProcessGroup(stepCount, toolCallCount);
+export function summarizeTurnRail(stepCount, toolCallCount, durationMs = null) {
+  return summarizeProcessGroup(stepCount, toolCallCount, durationMs);
 }

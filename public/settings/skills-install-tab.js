@@ -338,13 +338,13 @@ export function setupSkillsInstallTab({
         }),
         el("button", {
           type: "button",
-          class: "skills-install-confirm",
+          class: "skills-install-confirm dialog-pill dialog-pill--primary",
           text: t("settings.installSkills.confirm"),
           onClick: () => void install(),
         }),
         el("button", {
           type: "button",
-          class: "skills-install-cancel",
+          class: "skills-install-cancel dialog-pill",
           text: t("settings.installSkills.cancel"),
           onClick: cancelConfirmation,
         }),
@@ -367,7 +367,7 @@ export function setupSkillsInstallTab({
         }),
         el("button", {
           type: "button",
-          class: "skills-install-close",
+          class: "skills-install-close ui-button ui-button--secondary",
           text: t("settings.installSkills.close"),
           disabled: installing ? true : undefined,
           onClick: close,
@@ -413,7 +413,7 @@ export function setupSkillsInstallTab({
         content.push(
           el("button", {
             type: "button",
-            class: "skills-install-done",
+            class: "skills-install-done ui-button ui-button--secondary",
             text: t("settings.installSkills.done"),
             onClick: close,
           }),
@@ -424,7 +424,7 @@ export function setupSkillsInstallTab({
         content.push(
           el("button", {
             type: "button",
-            class: "skills-install-review",
+            class: "skills-install-review ui-button ui-button--primary",
             text: installing
               ? t("settings.installSkills.installing")
               : t("settings.installSkills.review"),

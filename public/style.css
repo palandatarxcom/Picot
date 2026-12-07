@@ -1239,25 +1239,26 @@ html.macos-overlay .sidebar-header {
 .sidebar-confirm-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.35);
+  /* Dialog reference backdrop (quota reset). Above Quick Chat (9000): its
+     discard/close confirmations render here, and a confirm underneath the
+     chat would never be seen or answered. */
+  background: rgba(0, 0, 0, 0.45);
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 1102;
-  padding: var(--space-5);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  z-index: 9100;
+  padding: var(--space-4);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
 }
 
 .sidebar-confirm-dialog {
   width: min(420px, 100%);
-  background: var(--bg-frosted);
-  backdrop-filter: blur(var(--blur-heavy)) saturate(1.5);
-  -webkit-backdrop-filter: blur(var(--blur-heavy)) saturate(1.5);
+  background: var(--bg-solid);
   border: 1px solid var(--border-hover);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-lg), var(--shadow-inset);
-  padding: var(--space-6);
+  border-radius: var(--dialog-radius);
+  box-shadow: var(--dialog-shadow);
+  padding: var(--space-4);
   animation: sidebarConfirmIn 0.18s var(--ease);
 }
 
@@ -1285,30 +1286,47 @@ html.macos-overlay .sidebar-header {
 }
 
 .sidebar-confirm-actions button {
+  /* The look is the dialog-pill family; the semantic classes
+     (.sidebar-confirm-no/-yes) stay as test hooks. */
   border: none;
-  background: var(--accent);
-  color: #fff;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-pill);
   padding: var(--space-2) var(--space-4);
   cursor: pointer;
-  font-size: var(--font-size-md);
+  font: inherit;
+  font-weight: 600;
+  white-space: nowrap;
   transition:
-    background var(--duration) var(--ease),
+    background-color var(--duration) var(--ease),
+    border-color var(--duration) var(--ease),
     color var(--duration) var(--ease);
 }
 
-.sidebar-confirm-actions button:hover {
-  filter: brightness(1.08);
+.sidebar-confirm-actions .sidebar-confirm-no {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-primary);
 }
 
-.sidebar-confirm-actions .sidebar-confirm-no {
-  background: var(--bg-glass);
-  color: var(--text-primary);
-  border: 1px solid var(--border);
+.sidebar-confirm-actions .sidebar-confirm-no:hover:not(:disabled) {
+  background-color: var(--bg-glass-hover);
+  border-color: var(--border-bright);
 }
 
 .sidebar-confirm-actions .sidebar-confirm-yes {
-  background: #ef4444;
+  background: var(--accent);
+  color: var(--bg-solid);
+}
+
+.sidebar-confirm-actions .sidebar-confirm-yes:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--accent) 90%, var(--bg-solid));
+}
+
+.sidebar-confirm-actions .sidebar-confirm-yes.danger {
+  background: var(--error);
+}
+
+.sidebar-confirm-actions .sidebar-confirm-yes.danger:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--error) 90%, var(--bg-solid));
 }
 
 .workspace-delete-confirm-dialog {
@@ -2695,6 +2713,9 @@ html.macos-overlay .settings-drag-region {
 }
 .settings-tab.active {
   display: block;
+  /* Caps at the 800px min window width (main.rs min_inner_size) plus headroom. */
+  max-width: 840px;
+  margin: 0 auto;
 }
 
 /* Settings > Subagents: the page reuses the Extensions package-manager shell
@@ -2852,6 +2873,15 @@ html.macos-overlay .settings-drag-region {
   cursor: not-allowed;
 }
 
+/* Detail-card dropdowns share the extension/MCP select skin; the input rules
+   above stay untouched because the class also styles text inputs. */
+.subagents-view select.subagents-override-input {
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-md);
+  background: var(--bg-glass);
+  font-size: var(--font-size-md);
+}
+
 /* Host bytes, unparsed: monospace, wrapping anywhere, capped and scrollable. */
 .subagents-view .subagents-raw {
   margin: 0;
@@ -2922,6 +2952,8 @@ html.macos-overlay .settings-drag-region {
   background: transparent;
   color: var(--text-secondary);
   font: inherit;
+  /* Sub-tab tier: the extensions/skills/MCP scope tabs run at sm. */
+  font-size: var(--font-size-sm);
   cursor: pointer;
 }
 
@@ -3327,11 +3359,13 @@ html.macos-overlay .settings-drag-region {
 .quota-refresh-btn,
 .quota-reset-btn {
   padding: var(--space-1) var(--space-2);
+  min-height: var(--control-height-sm);
   border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
   background: var(--bg-glass);
   color: var(--text-primary);
   font: inherit;
+  font-size: var(--font-size-sm);
   cursor: pointer;
   transition: background var(--duration) var(--ease);
 }
@@ -3647,9 +3681,9 @@ html.macos-overlay .settings-drag-region {
 
 .settings-extension-status.is-error {
   padding: var(--space-2) var(--space-2);
-  color: #991b1b;
-  background: rgba(239, 68, 68, 0.1);
-  border: 1px solid rgba(239, 68, 68, 0.35);
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--error) 35%, transparent);
   border-radius: var(--radius-sm);
   overflow: visible;
   text-overflow: clip;
@@ -3731,6 +3765,12 @@ html.macos-overlay .settings-drag-region {
 .pkg-browse-pill.active {
   color: var(--accent-text);
   background: var(--accent-subtle);
+  border-color: var(--accent);
+}
+
+.pkg-browse-pill.active:hover:not(:disabled) {
+  color: var(--accent-text);
+  background-color: color-mix(in srgb, var(--accent) 14%, transparent);
   border-color: var(--accent);
 }
 
@@ -3858,7 +3898,13 @@ html.macos-overlay .settings-drag-region {
 .pkg-browse-page-btn.is-active {
   background: var(--accent);
   border-color: var(--accent);
-  color: var(--accent-fg, #fff);
+  color: var(--bg-solid);
+}
+
+.pkg-browse-page-btn.is-active:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--accent) 90%, var(--bg-solid));
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--text-primary));
+  color: var(--bg-solid);
 }
 
 .pkg-browse-page-btn:disabled {
@@ -4011,13 +4057,16 @@ html.macos-overlay .settings-drag-region {
     border-color var(--duration) var(--ease);
 }
 
-.api-key-row-actions button:hover {
-  border-color: var(--accent, #4caf50);
+.api-key-row-actions button.danger {
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+  border-color: color-mix(in srgb, var(--error) 40%, transparent);
+  color: var(--error);
 }
 
-.api-key-row-actions button.danger:hover {
-  border-color: #e53935;
-  color: #e53935;
+.api-key-row-actions button.danger:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--error) 20%, transparent);
+  border-color: var(--error);
+  color: var(--error);
 }
 
 .api-model-list {
@@ -4113,11 +4162,11 @@ html.macos-overlay .settings-drag-region {
 }
 
 .api-model-health-dot.healthy {
-  background: #2fb344;
+  background: var(--success);
 }
 
 .api-model-health-dot.unhealthy {
-  background: #e53935;
+  background: var(--error);
 }
 
 .api-model-health-dot.checking {
@@ -4259,7 +4308,7 @@ html.macos-overlay .settings-drag-region {
 
 .api-key-editor input:focus {
   outline: none;
-  border-color: var(--accent, #4caf50);
+  border-color: var(--accent);
 }
 
 .api-key-editor-actions {
@@ -4270,7 +4319,7 @@ html.macos-overlay .settings-drag-region {
 
 .api-key-editor-error {
   font-size: var(--font-size-sm);
-  color: #e53935;
+  color: var(--error);
 }
 
 .settings-label {
@@ -4294,11 +4343,12 @@ html.macos-overlay .settings-drag-region {
 
 .settings-language-select,
 .settings-terminal-theme-select,
-.settings-preview-theme-select {
+.settings-preview-theme-select,
+.settings-markdown-theme-select {
   width: min(220px, 48%);
 }
 
-.settings-terminal-number {
+.settings-number {
   width: 96px;
   padding: var(--space-1) var(--space-2);
   background: var(--bg-glass-strong);
@@ -4309,7 +4359,7 @@ html.macos-overlay .settings-drag-region {
   text-align: right;
 }
 
-.settings-terminal-number:focus {
+.settings-number:focus {
   outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-glow);
@@ -4370,6 +4420,46 @@ html.macos-overlay .settings-drag-region {
 .settings-value-btn:hover {
   background: var(--bg-glass-hover);
   border-color: var(--border-hover);
+}
+
+/* ── Unified Settings button contract (secondary tier) ────────────────
+   One visual definition for every neutral action button, applied via a
+   grouped selector instead of per-page copies. Structure (padding,
+   radius, size, layout) stays in each component rule; this block owns
+   background, border, text color and the hover contract: border
+   highlight + glass deepen. Variants are excluded and own their tiers. */
+.settings-panel .settings-value-btn:not(.is-danger):not(.is-primary),
+.settings-panel .btn-primary:not(.ui-button),
+.api-key-row-actions button:not(.danger),
+.api-model-check-visible,
+.config-editor-cancel,
+.quota-refresh-btn,
+.quota-reset-btn,
+.mcp-legacy-migrate,
+.skills-rescan,
+.pkg-browse-link,
+.pkg-browse-pill,
+.pkg-browse-page-btn {
+  background: var(--bg-glass);
+  border-color: var(--border);
+  color: var(--text-primary);
+}
+
+.settings-panel .settings-value-btn:not(.is-danger):not(.is-primary):hover:not(:disabled),
+.settings-panel .btn-primary:not(.ui-button):hover:not(:disabled),
+.api-key-row-actions button:not(.danger):hover:not(:disabled),
+.api-model-check-visible:hover:not(:disabled),
+.config-editor-cancel:hover:not(:disabled),
+.quota-refresh-btn:hover:not(:disabled),
+.quota-reset-btn:hover:not(:disabled),
+.mcp-legacy-migrate:hover:not(:disabled),
+.skills-rescan:hover:not(:disabled),
+.pkg-browse-link:hover:not(:disabled),
+.pkg-browse-pill:not(.active):hover:not(:disabled),
+.pkg-browse-page-btn:not(.is-active):hover:not(:disabled) {
+  background-color: var(--bg-glass-hover);
+  border-color: var(--border-bright);
+  color: var(--text-primary);
 }
 
 /* Thinking effort: compact Faster↔Smarter segmented slider */
@@ -4476,15 +4566,15 @@ html.macos-overlay .settings-drag-region {
 }
 
 .settings-static-value[data-tone="ok"] {
-  color: var(--accent-success, #4ade80);
+  color: var(--success);
 }
 
 .settings-static-value[data-tone="warn"] {
-  color: var(--accent-warning, #f59e0b);
+  color: var(--warning);
 }
 
 .settings-static-value[data-tone="error"] {
-  color: var(--accent-danger, #ef4444);
+  color: var(--error);
 }
 
 @media (max-width: 920px) {
@@ -4736,77 +4826,25 @@ html.macos-overlay .settings-drag-region {
   }
 }
 
-/* ═══════════════════════════════════════════════════════
-   Config Editor Modal
-   ═══════════════════════════════════════════════════════ */
-
-.config-editor-overlay {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.4);
-  z-index: 1100;
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-}
-
-.config-editor-overlay.hidden {
-  display: none;
-}
-
-.config-editor-modal {
-  position: fixed;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  background: var(--bg-frosted);
-  backdrop-filter: blur(var(--blur-heavy)) saturate(1.6);
-  -webkit-backdrop-filter: blur(var(--blur-heavy)) saturate(1.6);
-  border: 1px solid var(--border-hover);
-  border-radius: var(--radius-lg);
-  z-index: 1101;
-  width: min(680px, 92vw);
-  max-height: 80vh;
-  display: flex;
-  flex-direction: column;
-  box-shadow: var(--shadow-lg), var(--shadow-inset);
-  animation: sheetIn 0.25s var(--ease);
-}
-
-.config-editor-modal.hidden {
-  display: none;
-}
-
-.config-editor-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  padding: var(--space-5) var(--space-5) 0;
-  flex-shrink: 0;
-}
-
-.config-editor-title-group {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-}
-
-.config-editor-title-group h3 {
+/* Config editor primitives, reused by the inline configuration editors.
+   The standalone config-editor modal was removed: nothing opened it after
+   configuration moved inline. */
+.config-editor-cancel {
+  padding: var(--space-2) var(--space-4);
+  background: var(--bg-glass);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
   font-size: var(--font-size-md);
+  cursor: pointer;
+  transition:
+    background var(--duration) var(--ease),
+    color var(--duration) var(--ease),
+    border-color var(--duration) var(--ease);
 }
 
-.config-editor-path {
-  font-size: var(--font-size-sm);
-  color: var(--text-dim);
-  word-break: break-all;
-}
-
-.config-editor-body {
-  flex: 1;
-  min-height: 0;
-  padding: var(--space-3) var(--space-5);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
+.config-editor-cancel:hover {
+  background: var(--bg-glass-hover);
+  color: var(--text-primary);
 }
 
 .config-editor-textarea {
@@ -4826,59 +4864,17 @@ html.macos-overlay .settings-drag-region {
   transition: border-color var(--duration) var(--ease);
 }
 
-.config-editor-textarea:focus {
-  border-color: var(--accent);
-}
-
 .config-editor-error {
   font-size: var(--font-size-sm);
-  color: #e05050;
+  color: var(--error);
   padding: var(--space-1-5) var(--space-2);
-  background: rgba(224, 80, 80, 0.1);
-  border: 1px solid rgba(224, 80, 80, 0.25);
+  background: color-mix(in srgb, var(--error) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--error) 25%, transparent);
   border-radius: var(--radius);
 }
 
-.config-editor-error[data-tone="ok"] {
-  color: var(--accent-success, #4caf50);
-  background: var(--bg-glass);
-  border-color: var(--border);
-}
-
-.config-editor-error[data-tone="error"] {
-  color: #e05050;
-  background: rgba(224, 80, 80, 0.1);
-  border-color: rgba(224, 80, 80, 0.25);
-}
-
-.config-editor-error.hidden {
-  display: none;
-}
-
-.config-editor-footer {
-  display: flex;
-  justify-content: flex-end;
-  gap: var(--space-2);
-  padding: 0 var(--space-5) var(--space-5);
-  flex-shrink: 0;
-}
-
-.config-editor-cancel {
-  padding: var(--space-2) var(--space-4);
-  background: var(--bg-glass);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  font-size: var(--font-size-md);
-  cursor: pointer;
-  transition:
-    background var(--duration) var(--ease),
-    color var(--duration) var(--ease),
-    border-color var(--duration) var(--ease);
-}
-
-.config-editor-cancel:hover {
-  background: var(--bg-glass-hover);
-  color: var(--text-primary);
+.config-editor-textarea:focus {
+  border-color: var(--accent);
 }
 
 /* Theme grid */
@@ -5398,32 +5394,78 @@ html.macos-overlay .settings-drag-region {
 }
 
 /* Markdown */
+/* Theme variables are consumed only under `.file-markdown-preview`: the
+   `--md-*` declarations live on that element, so the chat rules below keep
+   plain Picot literals and cannot pick a theme up by accident. */
+.file-markdown-preview p,
 .message.assistant .message-content p {
   margin-bottom: 8px;
 }
+.file-markdown-preview p {
+  margin-bottom: var(--md-para-gap, 8px);
+}
+.file-markdown-preview p:last-child,
 .message.assistant .message-content p:last-child {
   margin-bottom: 0;
 }
+.file-markdown-preview em,
 .message.assistant .message-content em {
   font-style: italic;
 }
+/* Theme hooks: the fallbacks are today's Picot values. */
+.file-markdown-preview em {
+  text-decoration: var(--md-em-decoration, none);
+}
+.file-markdown-preview strong {
+  color: var(--md-strong-color, inherit);
+}
+.file-markdown-preview a,
 .message.assistant .message-content a {
   color: var(--accent-text);
   text-decoration: none;
   border-bottom: 1px solid var(--accent-subtle);
 }
+.file-markdown-preview a {
+  color: var(--md-link-color, var(--accent-text));
+  border-bottom: var(--md-link-underline, 1px solid var(--accent-subtle));
+}
+.file-markdown-preview a:hover,
 .message.assistant .message-content a:hover {
   border-color: var(--accent-text);
 }
+/* The universal reset strips UA list padding; without the restore, outside
+   list markers overflow the ol box and get clipped by the preview's left
+   edge (the 28px gutter strip), cutting numbers in half. */
+.file-markdown-preview ul,
+.file-markdown-preview ol,
 .message.assistant .message-content ul,
 .message.assistant .message-content ol {
   margin: 6px 0;
   padding-left: var(--space-5);
 }
+.file-markdown-preview ul,
+.file-markdown-preview ol {
+  margin: var(--md-list-margin, 6px 0);
+}
+/* Bullet hook for the whitey square list. The default must not set
+   list-style-type at all: a forced `disc` flattens the UA's nested
+   disc/circle/square markers. Only whitey declares the variable, so the
+   declaration is scoped to that theme; `revert` cannot be a var() fallback
+   (a CSS-wide keyword from a substitution is invalid at computed-value time). */
+html[data-markdown-theme="whitey"] .file-markdown-preview ul {
+  list-style-type: var(--md-list-style-type);
+}
+.file-markdown-preview li,
 .message.assistant .message-content li {
   margin-bottom: 3px;
 }
+.file-markdown-preview li {
+  margin-bottom: var(--md-li-gap, 3px);
+}
 
+.file-markdown-preview h1,
+.file-markdown-preview h2,
+.file-markdown-preview h3,
 .message.assistant .message-content h1,
 .message.assistant .message-content h2,
 .message.assistant .message-content h3 {
@@ -5432,43 +5474,90 @@ html.macos-overlay .settings-drag-region {
   letter-spacing: -0.02em;
 }
 
+.file-markdown-preview h1,
 .message.assistant .message-content h1 {
   font-size: var(--font-size-lg);
 }
+.file-markdown-preview h2,
 .message.assistant .message-content h2 {
   font-size: var(--font-size-lg);
 }
+.file-markdown-preview h3,
 .message.assistant .message-content h3 {
   font-size: var(--font-size-md);
 }
+/* The preview body follows the Appearance preview font size while the chat
+   body is fixed, so preview headings must scale in em or a large preview
+   setting makes h1 smaller than the paragraph text. */
+.file-markdown-preview h1 {
+  font-size: 1.6em;
+  /* Theme hooks: fallbacks (none / 0) keep the Picot look identical. */
+  border-bottom: var(--md-h1-rule, none);
+  padding-bottom: var(--md-h1-pad, 0);
+}
+.file-markdown-preview h2 {
+  font-size: 1.3em;
+  border-bottom: var(--md-h2-rule, none);
+  padding-bottom: var(--md-h2-pad, 0);
+}
+.file-markdown-preview h3 {
+  font-size: 1.1em;
+}
 
+.file-markdown-preview hr,
 .message.assistant .message-content hr {
   border: none;
   border-top: 1px solid var(--border);
   margin: 12px 0;
 }
+.file-markdown-preview hr {
+  border-top: var(--md-hr-rule, 1px solid var(--border));
+}
 
+/* biome-ignore lint/style/noDescendingSpecificity: chat and preview blockquotes live in disjoint DOM scopes; the user-bubble rule above never competes for the same element. */
+.file-markdown-preview blockquote,
 .message.assistant .message-content blockquote {
   border-left: 2px solid var(--accent);
+  background: transparent;
   padding-left: var(--space-3);
   margin: 8px 0;
   font-style: italic;
 }
+/* biome-ignore lint/style/noDescendingSpecificity: chat and preview blockquotes live in disjoint DOM scopes; the rule above never applies to a preview blockquote. */
+.file-markdown-preview blockquote {
+  border-left: var(--md-quote-rule, 2px solid var(--accent));
+  background: var(--md-quote-bg, transparent);
+  padding-left: var(--md-quote-pad, var(--space-3));
+  margin: var(--md-quote-margin, 8px 0);
+  font-style: var(--md-quote-style, italic);
+}
 
 /* Tables */
+.file-markdown-preview .table-wrapper,
 .message.assistant .message-content .table-wrapper {
   overflow-x: auto;
   margin: 8px 0;
   border-radius: var(--radius-md);
   border: 1px solid var(--border);
 }
+.file-markdown-preview .table-wrapper {
+  border-radius: var(--md-table-radius, var(--radius-md));
+  border: var(--md-table-frame, 1px solid var(--border));
+}
 
+.file-markdown-preview table,
 .message.assistant .message-content table {
   width: 100%;
   border-collapse: collapse;
   font-size: var(--font-size-md);
 }
+.file-markdown-preview table {
+  /* Was a fixed 14px; em keeps it equal at the normal size and lets the
+     Appearance Markdown font size scale the table body. */
+  font-size: 1em;
+}
 
+.file-markdown-preview th,
 .message.assistant .message-content th {
   background: var(--bg-glass-strong);
   font-size: var(--font-size-sm);
@@ -5478,33 +5567,56 @@ html.macos-overlay .settings-drag-region {
   border-bottom: 1px solid var(--border-hover);
   white-space: nowrap;
 }
+.file-markdown-preview th {
+  background: var(--md-table-head-bg, var(--bg-glass-strong));
+  /* 12px at the normal 14px preview size, and scales with it. */
+  font-size: 0.857em;
+  text-transform: var(--md-table-head-transform, uppercase);
+  letter-spacing: var(--md-table-head-tracking, 0.03em);
+  border: var(--md-cell-frame, none);
+  border-bottom: var(--md-table-head-rule, 1px solid var(--border-hover));
+  text-decoration: var(--md-table-head-decoration, none);
+}
 
+.file-markdown-preview td,
 .message.assistant .message-content td {
   padding: var(--space-1-5) var(--space-3);
   border-bottom: 1px solid var(--border);
   color: var(--text-primary);
 }
+.file-markdown-preview td {
+  padding: var(--md-cell-pad, var(--space-1-5) var(--space-3));
+  /* A whole-grid frame (han) needs `border` declared before the row rule
+     below, which still owns the bottom edge. */
+  border: var(--md-cell-frame, none);
+  border-bottom: var(--md-table-row-rule, 1px solid var(--border));
+}
 
+.file-markdown-preview tr:last-child td,
 .message.assistant .message-content tr:last-child td {
   border-bottom: none;
 }
 
+.file-markdown-preview tr:hover td,
 .message.assistant .message-content tr:hover td {
   background: var(--bg-glass);
 }
 
 /* Task lists */
+.file-markdown-preview .task-list,
 .message.assistant .message-content .task-list {
   list-style: none;
   padding-left: 0;
 }
 
+.file-markdown-preview .task-list-item,
 .message.assistant .message-content .task-list-item {
   display: flex;
   align-items: baseline;
   gap: var(--space-1-5);
 }
 
+.file-markdown-preview .task-list-item input[type="checkbox"],
 .message.assistant .message-content .task-list-item input[type="checkbox"] {
   appearance: none;
   -webkit-appearance: none;
@@ -5518,11 +5630,13 @@ html.macos-overlay .settings-drag-region {
   top: 2px;
 }
 
+.file-markdown-preview .task-list-item input[type="checkbox"]:checked,
 .message.assistant .message-content .task-list-item input[type="checkbox"]:checked {
   background: var(--accent);
   border-color: var(--accent);
 }
 
+.file-markdown-preview .task-list-item input[type="checkbox"]:checked::after,
 .message.assistant .message-content .task-list-item input[type="checkbox"]:checked::after {
   content: "✓";
   color: white;
@@ -5534,11 +5648,394 @@ html.macos-overlay .settings-drag-region {
 }
 
 /* Inline images */
+.file-markdown-preview .inline-image,
 .message.assistant .message-content .inline-image {
   max-width: 100%;
   border-radius: var(--radius-md);
   margin: 6px 0;
   border: 1px solid var(--border);
+}
+
+/* Struck-through text — the chat renderer emits no <del>/<s>. */
+.file-markdown-preview del,
+.file-markdown-preview s {
+  opacity: 0.7;
+}
+
+/* Footnotes, math, and unresolved images — file preview only; the chat
+   renderer produces none of these. */
+.file-markdown-preview .footnotes-sep {
+  margin: var(--space-5) 0 var(--space-3);
+}
+
+.file-markdown-preview .footnotes-list {
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+}
+
+.file-markdown-preview .footnote-backref {
+  border-bottom: none;
+  text-decoration: none;
+}
+
+.file-markdown-preview .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  margin: var(--space-3) 0;
+  padding: var(--space-1) 0;
+}
+
+.file-markdown-preview .file-markdown-image-missing {
+  display: inline-block;
+  padding: var(--space-1-5) var(--space-3);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+/* Mermaid fences: `pre.mermaid` holds escaped source until the lazy bundle
+   replaces it with an <svg>; `.mermaid-error` is the per-block failure text. */
+.file-markdown-preview pre.mermaid {
+  display: flex;
+  justify-content: center;
+  margin: var(--space-3) 0;
+  padding: 0;
+  border: none;
+  background: none;
+  font-family: inherit;
+  white-space: normal;
+}
+
+.file-markdown-preview pre.mermaid svg {
+  max-width: 100%;
+  height: auto;
+}
+
+.file-markdown-preview pre.mermaid-error {
+  margin: var(--space-3) 0;
+  padding: var(--space-3);
+  border: 1px dashed var(--error, #f87171);
+  border-radius: var(--radius-sm);
+  color: var(--error, #f87171);
+  font-size: var(--font-size-sm);
+  white-space: pre-wrap;
+}
+
+/* ═══════════════════════════════════════════════════════
+   Markdown preview themes — `data-markdown-theme`
+   One block per id in public/preview-themes.js. Each block only declares
+   `--md-*` variables; the preview rules above consume them with today's Picot
+   values as fallbacks, so an absent attribute renders exactly what the preview
+   rendered before themes existed. Colours ride the Picot tokens, so light/dark
+   still follow the active Picot theme; no font is bundled — every stack ends
+   in a system face plus the Picot CJK fallback.
+   han / whitey / turing were read off the same-named themes in the upstream
+   editor theme gallery, which ship no licence: no upstream text is reproduced
+   here — only layout, sizes and decoration ideas, re-expressed against Picot
+   tokens and the `--md-*` hooks.
+   ═══════════════════════════════════════════════════════ */
+
+/* GitHub-style: compact rhythm, rules under h1/h2, hairline tables. */
+html[data-markdown-theme="github"] .file-markdown-preview {
+  --md-font-family:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", "Picot CJK", sans-serif;
+  --md-line-height: 1.5;
+  --md-para-gap: var(--space-2);
+  --md-h1: 2em;
+  --md-h2: 1.5em;
+  --md-h3: 1.25em;
+  --md-heading-weight: 700;
+  --md-h1-rule: 1px solid var(--border);
+  --md-h1-pad: var(--space-1);
+  --md-h2-rule: 1px solid var(--border);
+  --md-h2-pad: var(--space-0-5);
+  --md-li-gap: var(--space-0-5);
+  --md-quote-rule: 3px solid var(--border-bright);
+  --md-quote-style: normal;
+  --md-table-radius: 0;
+  --md-table-head-bg: var(--bg-glass);
+  --md-table-head-transform: none;
+  --md-table-head-tracking: 0;
+  /* Borderless grey chip: the Picot accent inline code and its 1px border
+     both go away, so inline code reads as a verbatim mark, not a link. */
+  --md-inline-code-bg: var(--bg-glass);
+  --md-inline-code-color: var(--text-primary);
+  --md-inline-code-rule: none;
+  --md-inline-code-radius: var(--radius-xs);
+  --md-inline-code-size: 0.9em;
+  --md-code-bg: var(--bg-glass);
+  --md-code-rule: 1px solid var(--border);
+  --md-code-radius: var(--radius-sm);
+}
+
+/* Obsidian-style: wide leading, much larger h1, roomier lists, a quote that
+   reads as a block of its own. */
+html[data-markdown-theme="obsidian"] .file-markdown-preview {
+  --md-line-height: 1.75;
+  --md-para-gap: var(--space-4);
+  --md-list-margin: var(--space-2) 0;
+  --md-li-gap: var(--space-1-5);
+  --md-h1: 2.2em;
+  --md-h2: 1.45em;
+  --md-h3: 1.2em;
+  --md-heading-weight: 700;
+  --md-h1-rule: 1px solid var(--border);
+  --md-h1-pad: var(--space-1);
+  --md-quote-rule: 4px solid var(--accent);
+  --md-quote-bg: var(--bg-glass-strong);
+  --md-quote-pad: var(--space-4);
+  --md-quote-style: normal;
+  --md-table-radius: var(--radius-sm);
+  --md-table-head-bg: transparent;
+  --md-table-head-transform: none;
+  --md-table-head-tracking: 0;
+  --md-inline-code-bg: var(--accent-subtle);
+  --md-inline-code-rule: none;
+  --md-code-bg: var(--bg-glass);
+}
+
+/* Serif (newsprint feel): serif body, calm rules, airy paragraphs, tinted
+   quotes, borderless code panels. */
+html[data-markdown-theme="serif"] .file-markdown-preview {
+  --md-font-family: Charter, Georgia, "Noto Serif CJK SC", "Songti SC", "Picot CJK", serif;
+  --md-line-height: 1.65;
+  --md-para-gap: 1em;
+  --md-h1: 2em;
+  --md-h2: 1.35em;
+  --md-h3: 1.125em;
+  --md-heading-weight: 600;
+  --md-h1-rule: 1px solid var(--border);
+  --md-h1-pad: var(--space-1);
+  --md-h2-rule: 1px solid var(--border);
+  --md-h2-pad: var(--space-0-5);
+  --md-quote-rule: 2px solid var(--border-bright);
+  --md-quote-bg: var(--bg-glass);
+  --md-quote-style: normal;
+  --md-table-radius: 0;
+  --md-table-head-bg: transparent;
+  --md-table-head-transform: none;
+  --md-table-head-tracking: 0;
+  --md-inline-code-bg: var(--bg-glass);
+  --md-inline-code-rule: none;
+  --md-code-bg: var(--bg-glass);
+  --md-code-rule: 1px solid transparent;
+  --md-code-radius: var(--radius-xs);
+}
+
+/* Notion-style. Design values derived from "notion-style" for Typora
+   (notion-style-light.css / notion-style-dark.css):
+     Copyright (C) 2024-2025 cayxc, modified by s1m4ne in 2025.
+     Licensed under the Apache License, Version 2.0 —
+     http://www.apache.org/licenses/LICENSE-2.0
+   The full license text ships as public/vendor/notion-style-theme.LICENSE
+   (index: MARKDOWN-VENDOR.md). Changes here: the Typora `#write` selectors are
+   replaced by the `data-markdown-theme` scope and `--md-*` variables, colours
+   are mapped onto Picot tokens (no hex copies), and no font file from the
+   original theme is used. */
+html[data-markdown-theme="notion"] .file-markdown-preview {
+  --md-line-height: 1.5;
+  --md-para-gap: var(--space-4);
+  --md-list-margin: var(--space-2) 0;
+  --md-li-gap: var(--space-1);
+  --md-h1: 1.875em;
+  --md-h2: 1.5em;
+  --md-h3: 1.25em;
+  --md-heading-weight: 700;
+  --md-hr-rule: 1px solid var(--border);
+  --md-quote-rule: 3px solid var(--text-dim);
+  --md-quote-style: normal;
+  --md-table-radius: 0;
+  --md-table-head-bg: transparent;
+  --md-table-head-transform: none;
+  --md-table-head-tracking: 0;
+  /* Notion's red inline code, expressed with the Picot error token. */
+  --md-inline-code-color: var(--error);
+  --md-inline-code-rule: none;
+  --md-inline-code-radius: var(--radius-xs);
+  --md-code-bg: var(--bg-glass-strong);
+  --md-code-rule: 1px solid transparent;
+  --md-code-radius: var(--radius-xs);
+}
+
+/* han (Chinese book): Songti headings over a PingFang body, a double rule
+   under the h1, a tight heading rhythm, fully ruled tables. */
+html[data-markdown-theme="han"] .file-markdown-preview {
+  --md-font-family: "PingFang SC", "Microsoft YaHei", "Picot CJK", sans-serif;
+  --md-heading-font-family: "Songti SC", "Noto Serif CJK SC", "SimSun", serif;
+  --md-line-height: 1.7;
+  --md-para-gap: var(--space-3);
+  --md-h1: 2.4em;
+  --md-h2: 1.8em;
+  --md-h3: 1.6em;
+  --md-heading-weight: 600;
+  --md-heading-line-height: 1.35;
+  --md-heading-margin-top: 1.2em;
+  --md-heading-margin-bottom: 0.4em;
+  --md-h1-rule: 3px double var(--border);
+  --md-h1-pad: var(--space-2);
+  --md-quote-rule: 3px solid var(--border-bright);
+  --md-quote-bg: var(--bg-glass);
+  --md-quote-style: normal;
+  --md-table-radius: 0;
+  --md-table-frame: 1px solid var(--border);
+  --md-table-head-bg: var(--bg-glass);
+  --md-table-head-transform: none;
+  --md-table-head-tracking: 0;
+  --md-cell-frame: 1px solid var(--border);
+  --md-cell-pad: 0.5em 1em;
+  --md-inline-code-bg: var(--bg-glass);
+  --md-inline-code-rule: none;
+  --md-code-bg: var(--bg-glass);
+}
+
+/* whitey (western paper book): Palatino body, centred normal-weight headings,
+   a short centred rule under the h2, square bullets. */
+html[data-markdown-theme="whitey"] .file-markdown-preview {
+  --md-font-family:
+    Palatino, "Palatino Linotype", Charter, Georgia, "Songti SC", "Picot CJK", serif;
+  --md-line-height: 1.53;
+  --md-para-gap: var(--space-3);
+  --md-h1: 3em;
+  --md-h2: 2em;
+  --md-h3: 1.5em;
+  --md-heading-weight: 400;
+  --md-heading-line-height: 1.2;
+  --md-heading-margin-top: 1.6em;
+  --md-heading-margin-bottom: 0.6em;
+  --md-h1-align: center;
+  --md-h2-align: center;
+  --md-h3-align: center;
+  --md-h3-style: italic;
+  /* The empty string is what makes the ::after box exist at all. */
+  --md-h2-after-content: "";
+  --md-h2-after-rule: 1px solid var(--border);
+  --md-quote-rule: 1px solid var(--border);
+  --md-quote-style: normal;
+  --md-table-radius: 0;
+  --md-table-head-bg: transparent;
+  --md-table-head-transform: none;
+  --md-table-head-tracking: 0;
+  --md-list-style-type: square;
+  /* A paper-white code panel would glare on a dark Picot theme, so the panel
+     rides the glass tint instead of a literal white. */
+  --md-code-bg: var(--bg-glass);
+  --md-code-rule: 1px solid var(--border);
+  --md-code-radius: 0;
+}
+
+/* turing (typewriter terminal): monospace body, body-sized headings, numbered
+   h2/h3, underlined lower levels, a ruled code block. */
+html[data-markdown-theme="turing"] .file-markdown-preview {
+  --md-font-family: "SF Mono", Menlo, Consolas, "Picot Mono Nerd", "Picot CJK", monospace;
+  --md-line-height: 1.6;
+  --md-para-gap: var(--space-3);
+  --md-h1: 1em;
+  --md-h2: 1em;
+  --md-h3: 1em;
+  --md-heading-weight: 700;
+  --md-heading-margin-top: 1.6em;
+  --md-heading-margin-bottom: 0.6em;
+  --md-h1-align: center;
+  --md-h1-transform: uppercase;
+  --md-h2-decoration: underline;
+  --md-h3-decoration: underline;
+  --md-h2-counter: counter(h2) ". ";
+  --md-h3-counter: counter(h2) "." counter(h3) ". ";
+  --md-em-decoration: underline;
+  /* The upstream emphasis colour is a near-black blue that disappears on a
+     dark Picot theme; the accent token carries the same emphasis and follows
+     light/dark. em keeps its italic and strong its bold — the upstream
+     font-style reset drops the only cue for emphasis in plain text. */
+  --md-strong-color: var(--accent-text);
+  --md-quote-rule: 2px solid var(--accent-text);
+  --md-quote-margin: var(--space-4) var(--space-5);
+  --md-quote-style: normal;
+  --md-table-radius: 0;
+  --md-table-head-bg: transparent;
+  --md-table-head-transform: none;
+  --md-table-head-tracking: 0;
+  --md-table-head-decoration: underline;
+  --md-inline-code-bg: transparent;
+  --md-inline-code-rule: 1px solid var(--border);
+  --md-code-bg: transparent;
+  --md-code-rule: none;
+  --md-code-radius: 0;
+  --md-code-shadow: inset 2px 0 0 var(--text-primary);
+}
+
+/* turing's heading numbers: the counter scopes live here, the printed text
+   comes from the --md-h2-counter / --md-h3-counter variables above. */
+html[data-markdown-theme="turing"] .file-markdown-preview {
+  counter-reset: h2;
+}
+
+html[data-markdown-theme="turing"] .file-markdown-preview h2 {
+  counter-reset: h3;
+  counter-increment: h2;
+}
+
+html[data-markdown-theme="turing"] .file-markdown-preview h3 {
+  counter-increment: h3;
+}
+
+/* Outer font family and heading weight only apply off the default theme, so
+   the Picot preview keeps the shared chat/preview face untouched. */
+html[data-markdown-theme] .file-markdown-preview {
+  font-family: var(--md-font-family);
+}
+
+/* Heading typography beyond size. Every hook falls back to the value the
+   preview rules above already produce, so a theme names only what it changes. */
+html[data-markdown-theme] .file-markdown-preview h1,
+html[data-markdown-theme] .file-markdown-preview h2,
+html[data-markdown-theme] .file-markdown-preview h3 {
+  font-weight: var(--md-heading-weight, bold);
+  font-family: var(--md-heading-font-family, inherit);
+  line-height: var(--md-heading-line-height, inherit);
+  margin-top: var(--md-heading-margin-top, 14px);
+  margin-bottom: var(--md-heading-margin-bottom, 6px);
+}
+
+/* Heading sizes stay em multiples of the preview body so the Appearance
+   Markdown font size keeps scaling them (see markdown-heading-scale.test.js). */
+html[data-markdown-theme] .file-markdown-preview h1 {
+  font-size: var(--md-h1, 1.6em);
+  text-align: var(--md-h1-align, inherit);
+  text-transform: var(--md-h1-transform, inherit);
+}
+
+html[data-markdown-theme] .file-markdown-preview h2 {
+  font-size: var(--md-h2, 1.3em);
+  text-align: var(--md-h2-align, inherit);
+  text-decoration: var(--md-h2-decoration, none);
+}
+
+html[data-markdown-theme] .file-markdown-preview h3 {
+  font-size: var(--md-h3, 1.1em);
+  text-align: var(--md-h3-align, inherit);
+  text-decoration: var(--md-h3-decoration, none);
+  font-style: var(--md-h3-style, inherit);
+}
+
+/* A short rule centred under the h2 (whitey). `content` defaults to none, so
+   the box never renders for a theme that leaves these unset; the width and
+   margins default to whitey's own because no other theme uses the hook. */
+html[data-markdown-theme] .file-markdown-preview h2::after {
+  content: var(--md-h2-after-content, none);
+  display: block;
+  width: var(--md-h2-after-width, 100px);
+  margin: var(--md-h2-after-margin, 0.3em auto 0);
+  border-bottom: var(--md-h2-after-rule, none);
+}
+
+/* Heading numbers (turing); the counters themselves are scoped in its block. */
+html[data-markdown-theme] .file-markdown-preview h2::before {
+  content: var(--md-h2-counter, none);
+}
+
+html[data-markdown-theme] .file-markdown-preview h3::before {
+  content: var(--md-h3-counter, none);
 }
 
 /* ═══════════════════════════════════════════════════════
@@ -5557,6 +6054,14 @@ html.macos-overlay .settings-drag-region {
   border: 1px solid var(--border);
   background: rgba(0, 0, 0, 0.25);
   backdrop-filter: blur(12px);
+}
+.file-markdown-preview .code-block-wrapper {
+  border-radius: var(--md-code-radius, var(--radius));
+  border: var(--md-code-rule, 1px solid var(--border));
+  background: var(--md-code-bg, rgba(0, 0, 0, 0.25));
+  /* turing draws its left rule with an inset shadow: a single border
+     shorthand cannot express one-side-only. */
+  box-shadow: var(--md-code-shadow, none);
 }
 
 :root[data-theme="clean"] .code-block-wrapper,
@@ -5606,6 +6111,10 @@ pre {
   border: none;
   border-radius: 0;
 }
+.file-markdown-preview pre {
+  /* 12px at the normal 14px preview size, and scales with it. */
+  font-size: var(--md-pre-size, 0.857em);
+}
 
 .code-block-wrapper pre {
   max-width: 100%;
@@ -5631,6 +6140,14 @@ code {
   border-radius: var(--radius-sm);
   font-size: 0.88em;
   color: var(--accent-text);
+}
+/* biome-ignore lint/style/noDescendingSpecificity: preview half of the bare `code` rule above; :where() keeps the specificity identical so the `pre code` resets still win inside a fenced block. */
+:where(.file-markdown-preview) code {
+  background: var(--md-inline-code-bg, var(--bg-glass-strong));
+  border: var(--md-inline-code-rule, 1px solid var(--border));
+  border-radius: var(--md-inline-code-radius, var(--radius-sm));
+  font-size: var(--md-inline-code-size, 0.88em);
+  color: var(--md-inline-code-color, var(--accent-text));
 }
 
 /* Code role (spec P4): code blocks and inline code stop inheriting the chat
@@ -5828,6 +6345,25 @@ body.hide-thinking .thinking-block {
   text-align: left;
 }
 
+/* Inline so the path keeps .tool-args-preview's ellipsis truncation. */
+.tool-file-ref > .file-type-icon {
+  margin-right: var(--space-1);
+  vertical-align: middle;
+}
+
+/* Path + its menu trigger. The trigger is a sibling, not a child: a button
+   inside a button is unreachable by keyboard. */
+.tool-file-ref-group {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.tool-file-ref-menu:focus-visible {
+  opacity: 1;
+}
+
 /* Per-turn written-file chips under the final assistant message. */
 /* ── Turn files card (2026-09-19 spec): thinking-block shell, one row per
    written file with frozen git badges and +N -M stats ── */
@@ -5961,6 +6497,10 @@ body.hide-thinking .thinking-block {
   white-space: nowrap;
   direction: rtl; /* long paths keep their tail (filename) visible */
   text-align: left;
+}
+
+.turn-files-row > .file-type-icon {
+  flex: none;
 }
 
 .turn-files-stats {
@@ -6852,26 +7392,27 @@ body.hide-thinking .thinking-block {
 }
 
 /* Primary button — dialog action buttons get their own secondary/primary
-   dialect below (unified with sidebar-confirm and file-preview dialogs). */
-.btn-primary {
-  padding: var(--space-2) var(--space-5);
-  background: var(--accent);
-  color: white;
-  border: none;
+   dialect below (unified with sidebar-confirm and file-preview dialogs).
+   md tier (button-spec §2): 14px / 32px control height / 0 12px padding. */
+/* Page-level .btn-primary inside the Settings overlay is secondary (glass,
+   compact) — geometry only, since the unified secondary block owns colour and
+   hover. The config-editor dialog instance also carries .ui-button and keeps
+   the solid md contract from the design-system primitives. */
+.settings-panel .btn-primary:not(.ui-button) {
+  padding: var(--space-1) var(--space-2);
+  min-height: var(--control-height-sm);
+  border: 1px solid var(--border);
   border-radius: var(--radius-md);
+  font-size: var(--font-size-sm);
   cursor: pointer;
   transition:
     background var(--duration) var(--ease),
-    box-shadow var(--duration) var(--ease),
+    border-color var(--duration) var(--ease),
     color var(--duration) var(--ease);
-  font-size: var(--font-size-md);
 }
 
-.btn-primary:hover:not(:disabled) {
-  filter: brightness(1.1);
-}
 .btn-primary:disabled {
-  opacity: 0.35;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -6906,14 +7447,15 @@ body.hide-thinking .thinking-block {
 #dialog-container {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.35);
+  /* Dialog reference backdrop (quota reset). */
+  background: rgba(0, 0, 0, 0.45);
   display: flex;
   align-items: center;
   justify-content: center;
   z-index: 1000;
   animation: fadeIn 0.15s;
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
 }
 
 @keyframes fadeIn {
@@ -6926,17 +7468,15 @@ body.hide-thinking .thinking-block {
 }
 
 .dialog {
-  background: var(--bg-frosted);
-  backdrop-filter: blur(var(--blur-heavy)) saturate(1.5);
-  -webkit-backdrop-filter: blur(var(--blur-heavy)) saturate(1.5);
+  background: var(--bg-solid);
   border: 1px solid var(--border-hover);
-  border-radius: var(--radius-lg);
-  padding: var(--space-8);
+  border-radius: var(--dialog-radius);
+  padding: var(--space-6);
   max-width: 420px;
   width: 90%;
   max-height: min(80vh, 720px);
   overflow-y: auto;
-  box-shadow: var(--shadow-lg), var(--shadow-inset);
+  box-shadow: var(--dialog-shadow);
   animation: sheetIn 0.3s var(--ease);
 }
 
@@ -7135,51 +7675,117 @@ details.sg-section > summary {
   justify-content: flex-end;
 }
 
+/* ── Dialog pill buttons (reference: the quota reset dialog) ───────────
+   The shape every confirm/input dialog converges on: a pill, the body
+   font, 600 weight on the filled action. Neutral is an outlined
+   transparent pill; the filled variants follow the button-spec tiers
+   (primary = accent fill, danger-solid = error fill with the dark surface
+   as foreground, since the error fill is light in every shipped theme). */
+.dialog-pill {
+  flex: 0 0 auto;
+  min-height: var(--control-height-md);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--duration) var(--ease),
+    border-color var(--duration) var(--ease),
+    color var(--duration) var(--ease);
+}
+.dialog-pill:hover:not(:disabled) {
+  background-color: var(--bg-glass-hover);
+  border-color: var(--border-bright);
+  color: var(--text-primary);
+}
+.dialog-pill--primary {
+  padding: var(--space-2) var(--space-4);
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--bg-solid);
+  font-weight: 600;
+}
+.dialog-pill--primary:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--accent) 90%, var(--bg-solid));
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--text-primary));
+  color: var(--bg-solid);
+}
+.dialog-pill--danger {
+  padding: var(--space-2) var(--space-4);
+  border-color: var(--error);
+  background: var(--error);
+  color: var(--bg-solid);
+  font-weight: 600;
+}
+.dialog-pill--danger:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--error) 90%, var(--bg-solid));
+  border-color: color-mix(in srgb, var(--error) 55%, var(--bg-solid));
+  color: var(--bg-solid);
+}
+.dialog-pill:disabled {
+  opacity: var(--disabled-opacity);
+  cursor: not-allowed;
+}
+.dialog-pill:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 /* Secondary (cancel) / primary (confirm) dialect shared by dialogs.js
    confirm dialogs, extension questionnaires and the git-panel dialogs.
    Sizing matches .questionnaire-actions button. */
 .dialog-actions button {
   min-height: var(--control-height-md);
-  padding: 0 var(--space-4);
-  border-radius: var(--radius-md);
-  font-size: var(--font-size-md);
-  font-family: inherit;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  white-space: nowrap;
   cursor: pointer;
   transition:
-    background var(--duration) var(--ease),
+    background-color var(--duration) var(--ease),
     color var(--duration) var(--ease),
-    border-color var(--duration) var(--ease),
-    filter var(--duration) var(--ease);
+    border-color var(--duration) var(--ease);
 }
 
-.dialog-actions .dialog-cancel,
-.dialog-actions .dialog-no {
-  border: 1px solid var(--border);
-  background: var(--bg-glass);
+.dialog-actions button:hover:not(:disabled) {
+  background-color: var(--bg-glass-hover);
+  border-color: var(--border-bright);
   color: var(--text-primary);
 }
 
-.dialog-actions .dialog-cancel:hover:not(:disabled),
-.dialog-actions .dialog-no:hover:not(:disabled) {
-  background: var(--bg-glass-hover);
+.dialog-actions .dialog-cancel,
+.dialog-actions .dialog-no,
+.dialog-actions .dialog-yes,
+.dialog-actions .dialog-submit,
+.dialog-actions .dialog-save {
+  font-weight: 600;
 }
 
 .dialog-actions .dialog-yes,
 .dialog-actions .dialog-submit,
 .dialog-actions .dialog-save {
-  border: none;
+  border-color: var(--accent);
   background: var(--accent);
-  color: #fff;
+  color: var(--bg-solid);
 }
 
 .dialog-actions .dialog-yes:hover:not(:disabled),
 .dialog-actions .dialog-submit:hover:not(:disabled),
 .dialog-actions .dialog-save:hover:not(:disabled) {
-  filter: brightness(1.1);
+  background-color: color-mix(in srgb, var(--accent) 90%, var(--bg-solid));
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--text-primary));
+  color: var(--bg-solid);
 }
 
 .dialog-actions button:disabled {
-  opacity: 0.35;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -8294,48 +8900,50 @@ details.sg-section > summary {
 .git-confirm-dialog-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.5);
+  /* Same backdrop as the quota reset dialog (the dialog reference style). */
+  background: rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
   display: flex;
   align-items: center;
   justify-content: center;
+  padding: var(--space-4);
   z-index: 10000;
 }
+/* Dialog reference style (quota reset): solid surface, large radius, deep
+   shadow. Width stays 420px as in the reference. */
 .git-confirm-dialog {
-  background: var(--bg-frosted, #1e1e2e);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  padding: 1.5rem;
-  width: min(90vw, 420px);
+  width: min(420px, 100%);
+  padding: var(--space-4);
+  border: 1px solid var(--border-hover);
+  border-radius: var(--dialog-radius);
+  background: var(--bg-solid);
+  box-shadow: var(--dialog-shadow);
   display: flex;
   flex-direction: column;
-  gap: 1rem;
+  gap: var(--space-3);
 }
 .git-confirm-message {
   margin: 0;
   color: var(--text-primary);
-  font-size: 0.875rem;
+  font-size: var(--font-size-md);
   line-height: 1.5;
 }
-.git-confirm-discard {
-  background: var(--danger, #ef4444);
-}
-.git-confirm-discard:hover:not(:disabled) {
-  filter: brightness(1.1);
-  background: var(--danger, #ef4444);
-}
-.git-confirm-discard:hover:not(:disabled) {
-  filter: brightness(1.1);
-  background: var(--danger, #ef4444);
-}
+/* .git-confirm-discard itself carries no rules: it is the test hook and the
+   semantic marker; the look is .dialog-pill--danger. */
 /* The daemon restart confirm: same modal shape as the git confirm dialog
    above, as a static body-level overlay hidden by attribute. */
 .daemon-restart-dialog-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.5);
+  /* Dialog reference backdrop (quota reset). */
+  background: rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
   display: flex;
   align-items: center;
   justify-content: center;
+  padding: var(--space-4);
   z-index: 10000;
 }
 /* display: flex overrides the UA [hidden] rule; keep attribute hiding working. */
@@ -8343,62 +8951,75 @@ details.sg-section > summary {
   display: none;
 }
 .daemon-restart-dialog {
-  background: var(--bg-frosted, #1e1e2e);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  padding: 1.5rem;
-  width: min(90vw, 420px);
+  width: min(420px, 100%);
+  padding: var(--space-4);
+  border: 1px solid var(--border-hover);
+  border-radius: var(--dialog-radius);
+  background: var(--bg-solid);
+  box-shadow: var(--dialog-shadow);
   display: flex;
   flex-direction: column;
-  gap: 1rem;
+  gap: var(--space-3);
 }
 .daemon-restart-dialog h3 {
   margin: 0;
-  font-size: 1rem;
+  font-size: var(--font-size-lg);
+  color: var(--text-primary);
 }
 .git-commit-dialog {
-  background: var(--bg-frosted, #1e1e2e);
-  border: 1px solid var(--border, #333);
-  border-radius: var(--radius-md);
-  padding: 1rem;
-  width: min(90vw, 560px);
+  width: min(560px, 100%);
+  padding: var(--space-4);
+  border: 1px solid var(--border-hover);
+  border-radius: var(--dialog-radius);
+  background: var(--bg-solid);
+  box-shadow: var(--dialog-shadow);
   display: flex;
   flex-direction: column;
-  gap: 0.75rem;
+  gap: var(--space-3);
 }
 .git-commit-dialog h3 {
   margin: 0;
-  font-size: 1rem;
+  font-size: var(--font-size-lg);
+  color: var(--text-primary);
 }
 .git-commit-textarea {
   width: 100%;
   min-height: 120px;
   resize: vertical;
   font-family: inherit;
-  font-size: 0.875rem;
-  padding: 0.5rem;
+  font-size: var(--font-size-md);
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-glass);
+  color: var(--text-primary);
   box-sizing: border-box;
+}
+.git-commit-textarea:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 var(--focus-ring-width) var(--accent-glow);
 }
 .git-commit-error,
 .git-commit-confirmation,
 .git-commit-warning {
-  font-size: 0.8125rem;
+  font-size: var(--font-size-sm);
   margin: 0;
 }
 .git-commit-error {
-  color: var(--danger, #e54);
+  color: var(--error);
 }
 .git-commit-confirmation {
-  padding: 0.5rem 0.75rem;
+  padding: var(--space-1-5) var(--space-3);
   border-radius: var(--radius-sm);
-  background: rgba(245, 158, 11, 0.15);
-  border-left: 3px solid #d97706;
-  color: #b45309;
+  background: color-mix(in srgb, var(--warning) 15%, transparent);
+  border-left: 3px solid var(--warning);
+  color: var(--warning);
   font-weight: 600;
 }
 .git-commit-warning {
-  color: var(--warning, #ed5);
-  padding: 0.5rem;
+  color: var(--warning);
+  padding: var(--space-2);
 }
 .git-group-actions {
   display: flex;
@@ -10227,28 +10848,18 @@ html.macos-overlay .file-preview-tabs-bar {
   margin-left: var(--file-preview-line-number-gutter);
   overflow: auto;
   padding: var(--space-4);
+  /* Code blocks read one step down from the preview body (12px at the normal
+     14px) and must keep scaling with it. Declared here, on the preview root,
+     so the attribute-free Picot look gets it too; a theme can override. */
+  --md-pre-size: 0.857em;
   /* Inherit reaches past the panel's forced-theme variable scope, so the
      text color must be pinned here: otherwise a forced dark preview keeps
      the light page theme's black text on the dark panel background. */
   color: var(--text-primary);
-  /* One step larger than the code editor, preserving the historical 14px vs
-     13px relationship; both follow the Appearance preview font size. */
-  font-size: calc(
-    var(--preview-font-size, 13px) +
-    1px
-  ); /* design-token-ignore: historical literal from private fork */
-  line-height: 1.6;
-}
-
-/* The universal reset strips UA list padding; without this the outside
-   list markers overflow the ol box and get clipped by the preview's left
-   edge (the 28px gutter strip), cutting numbers in half. Mirrors the
-   .message-content ol restoration rule. */
-/* biome-ignore lint/style/noDescendingSpecificity: chat-message lists and file-preview lists live in disjoint DOM scopes; the lower specificity here never loses to the message rule. */
-.file-markdown-preview ul,
-/* biome-ignore lint/style/noDescendingSpecificity: same disjoint-scope rationale as the ul selector above. */
-.file-markdown-preview ol {
-  padding-left: var(--space-5);
+  /* Markdown previews carry their own Appearance font size; the source-file
+     editor size no longer bleeds in. Fallback keeps the historical 14px. */
+  font-size: var(--markdown-font-size, var(--font-size-md));
+  line-height: var(--md-line-height, 1.6);
 }
 
 .message.assistant .message-content img,
@@ -10288,7 +10899,7 @@ html.macos-overlay .file-preview-tabs-bar {
   min-height: 0;
   border: 0;
   /* design-token-ignore: live HTML preview mimics a browser canvas */
-  background: #fff;
+  background: var(--bg-solid);
 }
 
 /* PDF preview */
@@ -10853,7 +11464,11 @@ html.macos-overlay .file-preview-tabs-bar {
 }
 .terminal-body .xterm {
   position: absolute;
-  inset: var(--space-1);
+  inset: 0;
+  /* Padding, not inset: FitAddon subtracts the element's own padding from its
+     parent's width, so the fitted grid matches the visible box exactly and no
+     edge column tucks under the container edge. */
+  padding: var(--space-1);
   overflow: hidden;
   background: var(--bg-solid);
 }
@@ -10983,6 +11598,14 @@ html.macos-overlay .file-preview-tabs-bar {
 
 .terminal-start-error {
   color: var(--danger, #e54);
+}
+
+/* Restoring a tab's screen: status text only, never a mask over the terminal. */
+.terminal-recovery-status {
+  padding: var(--space-1) var(--space-2);
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  border-bottom: 1px solid var(--border);
 }
 
 /* Terminal find bar — floats below the tab bar over the active terminal. */
@@ -11145,6 +11768,12 @@ html.macos-overlay .file-preview-tabs-bar {
   font-size: var(--font-size-xs);
 }
 
+/* The daemon Running-agents block reuses pkg-manager-layout but lives in a
+   scrolling settings tab; keep it a third shorter than the extensions pages. */
+#daemon-runtime-layout {
+  height: min(32rem, 48vh);
+}
+
 .daemon-runtime-row {
   display: flex;
   align-items: center;
@@ -11182,7 +11811,7 @@ html.macos-overlay .file-preview-tabs-bar {
   background: var(--accent);
 }
 .pkg-manager-status-dot.is-installed {
-  background: #f59e0b;
+  background: var(--warning);
 }
 .pkg-manager-status-dot.is-disabled {
   background: var(--text-dim);
@@ -11190,7 +11819,7 @@ html.macos-overlay .file-preview-tabs-bar {
 
 .pkg-manager-update-badge {
   flex: 0 0 auto;
-  color: var(--warning, #f59e0b);
+  color: var(--warning);
   font-weight: 600;
 }
 
@@ -11240,28 +11869,68 @@ html.macos-overlay .file-preview-tabs-bar {
 /* Community browse action buttons: install is the affirmative action (solid
    accent), uninstall is the danger ghost — the same vocabulary the Installed
    tab's Remove button uses. Fill weight and hue both carry the difference, so
-   the two states stay distinguishable without color. */
-.settings-value-btn.is-primary {
-  background: var(--accent);
-  border-color: transparent;
-  color: white;
+   the two states stay distinguishable without color. Sizing follows the
+   Primary md tier (button-spec §2); min-width:48px stays from the base. */
+/* Inside the Settings overlay, .is-primary is a legacy marker only: page-level
+   saves render as secondary (glass, compact) per product call. It carries no
+   solid rule anywhere else either; dialogs that need a filled action use the
+   .dialog-pill tiers. */
+.settings-panel .settings-value-btn.is-primary {
+  background: var(--bg-glass);
+  border-color: var(--border);
+  color: var(--text-primary);
+  padding: var(--space-1) var(--space-2);
+  min-height: var(--control-height-sm);
+  font-size: var(--font-size-sm);
 }
 
-.settings-value-btn.is-primary:hover:not(:disabled) {
-  filter: brightness(1.1);
+.settings-panel .settings-value-btn.is-primary:hover:not(:disabled) {
+  background-color: var(--bg-glass-hover);
+  border-color: var(--border-bright);
+  color: var(--text-primary);
 }
 
 .settings-value-btn.is-primary:disabled {
-  opacity: 0.4;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
+/* The config-editor dialog lives inside the Settings overlay but is a dialog:
+   its primary keeps the solid accent. */
+.settings-panel .btn-primary.ui-button {
+  padding: 0 var(--space-3);
+  min-height: var(--control-height-md);
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  color: var(--bg-solid);
+  font-size: var(--font-size-md);
+}
+
 .settings-value-btn.is-danger {
-  color: #ef4444;
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+  border-color: color-mix(in srgb, var(--error) 40%, transparent);
+  color: var(--error);
 }
 
 .settings-value-btn.is-danger:hover:not(:disabled) {
-  border-color: #ef4444;
+  background-color: color-mix(in srgb, var(--error) 20%, transparent);
+  border-color: var(--error);
+  color: var(--error);
+}
+
+/* "Stop anyway" is the irreversible-action confirm: solid danger, not
+   primary. The ID keeps the decision local to this button; the element
+   still carries its settings-value-btn classes for layout. */
+#btn-daemon-stop-confirm {
+  background: var(--error);
+  border-color: var(--error);
+  color: var(--bg-solid);
+}
+
+#btn-daemon-stop-confirm:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--error) 90%, var(--bg-solid));
+  border-color: color-mix(in srgb, var(--error) 55%, var(--bg-solid));
+  color: var(--bg-solid);
 }
 
 /* Disabled manager buttons must look disabled: the shared settings-value-btn base
@@ -11459,6 +12128,25 @@ html.macos-overlay .file-preview-tabs-bar {
   margin-left: 1rem;
 }
 
+/* Confirm step of the Skills install flow: an in-flow block with modal
+   semantics (focus trap + inert body), so it wears the dialog surface. */
+.skills-install-confirmation {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--border-hover);
+  border-radius: var(--dialog-radius);
+  background: var(--bg-solid);
+  box-shadow: var(--dialog-shadow);
+}
+.skills-install-confirmation-title {
+  margin: 0;
+  font-size: var(--font-size-lg);
+  color: var(--text-primary);
+}
+
 .skills-install-confirm {
   margin-top: 0.75rem;
 }
@@ -11536,7 +12224,7 @@ html.macos-overlay .file-preview-tabs-bar {
   display: flex;
   gap: var(--space-2);
   padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--warn, #e8b85d);
+  border: 1px solid var(--warning);
   border-radius: var(--radius-md);
   background: var(--accent-subtle);
   color: var(--text-primary);
@@ -11551,17 +12239,6 @@ html.macos-overlay .file-preview-tabs-bar {
   margin-block: var(--space-2);
   color: var(--text-secondary);
   font-size: var(--font-size-sm);
-}
-/* The package card's tri-state control is a tag-shaped button: same pill as
-   the discovered tab's group status, no button chrome. */
-button.skills-group-status {
-  background: transparent;
-  font: inherit;
-  cursor: pointer;
-}
-button.skills-group-status:disabled {
-  cursor: default;
-  opacity: 0.6;
 }
 .skills-scope-meta code,
 .skills-custom-rule {
@@ -11581,7 +12258,7 @@ button.skills-group-status:disabled {
   gap: var(--space-1);
 }
 .skills-diagnostic {
-  color: var(--danger, #e7a3a3);
+  color: var(--error);
   font-size: var(--font-size-sm);
 }
 .skills-loading,
@@ -11651,19 +12328,20 @@ button.skills-group-status:disabled {
   font-size: var(--font-size-sm);
   white-space: nowrap;
 }
+/* Every state reads as the same information badge: the pill reports status,
+   it is not a control, so no state gets an accent-coloured frame. */
 .skills-group-status.all-on {
-  color: var(--accent-text);
-  border-color: var(--accent);
+  color: var(--text-secondary);
 }
 .skills-group-status.all-off {
   color: var(--text-dim);
 }
 .skills-group-status.mixed {
-  color: var(--warn, #e8b85d);
+  color: var(--warning);
 }
 .skills-ambiguous-note {
   grid-column: 1 / -1;
-  color: var(--warn, #e8b85d);
+  color: var(--warning);
   font-size: var(--font-size-sm);
 }
 .skills-group-listing {
@@ -11714,6 +12392,13 @@ button.skills-group-status:disabled {
   white-space: nowrap;
 }
 /* design-token-ignore: toggle track geometry mirrors the provider-card visibility switch */
+/* The global `input:focus-visible { outline: none }` assumes every input has a
+   component-level focus style; the switch needs one to be keyboard-visible. */
+.skills-switch:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .skills-switch {
   appearance: none;
   position: relative;
@@ -11749,7 +12434,7 @@ button.skills-group-status:disabled {
 }
 .skills-switch:checked::after {
   left: 18px;
-  background: #fff;
+  background: var(--bg-solid);
 }
 .skills-switch:indeterminate {
   border-color: var(--border-hover);
@@ -11770,6 +12455,16 @@ button.skills-group-status:disabled {
   .skills-skill-row {
     grid-template-columns: minmax(0, 1fr) max-content;
   }
+}
+
+/* MCP: the tab row, scope description and counter line sit directly in the
+   settings-body flex column, whose 20px gap stacked with the help margin put
+   ~32px of air around each line — the Subagents page runs a 12px rhythm. */
+.settings-tab[data-settings-panel="mcp"] .settings-body {
+  gap: var(--space-3);
+}
+.settings-tab[data-settings-panel="mcp"] .settings-help {
+  margin-bottom: 0;
 }
 
 /* Skills page: sourceRoot section */
@@ -11920,8 +12615,9 @@ button.skills-group-status:disabled {
 }
 
 /* Skills page: package "Enable all" affordance and shared candidate-path
-   line. The enable-all group spans the group header's trailing columns so it
-   lines up with the Discovered tab's right-aligned switch. */
+   line. The trailing header slot holds the same read-only status pill as the
+   Discovered tab plus an sm secondary action button, spanning the group
+   header's last columns so it lines up with the Discovered tab's layout. */
 .skills-group-enable-all {
   grid-column: 3 / -1;
   display: flex;
@@ -12871,4 +13567,25 @@ dialog.tabs-modal::backdrop {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   padding: var(--space-2) var(--space-3);
+}
+
+/* ── Selection actions: floating Copy / Add to chat bar ─────────────── */
+
+.selection-actions {
+  position: fixed;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1);
+  background: var(--bg-frosted);
+  backdrop-filter: blur(var(--blur));
+  border: 1px solid var(--border-bright);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+}
+
+/* Success flash only; the button styling itself is the .ui-button primitive. */
+.selection-actions .copied {
+  color: var(--success);
 }

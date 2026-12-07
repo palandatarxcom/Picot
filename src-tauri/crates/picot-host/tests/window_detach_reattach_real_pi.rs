@@ -136,6 +136,13 @@ fn child_was_reaped(pid: u32) -> bool {
     result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
 }
 
+/// Windows has no waitpid: the child counts as reaped once the OS no longer
+/// reports the pid as alive (handles dropped after `workspace_close`).
+#[cfg(not(unix))]
+fn child_was_reaped(pid: u32) -> bool {
+    !child_supervision::pid_is_alive(pid)
+}
+
 async fn send_json(socket: &mut Client, frame: Value) {
     socket
         .send(Message::Text(frame.to_string()))

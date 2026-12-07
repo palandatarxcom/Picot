@@ -102,6 +102,8 @@ Provide credentials with `pi /login` inside any workspace, shell-exported provid
 - Image attachments — paste, drag & drop, or button
 - Inline **diff viewer** for edit tool calls (red/green lines)
 - Tool-call cards and **thinking blocks** rendered live, each with its own token cost
+- **Thinking timeline rail** — each thinking block renders as a collapsible rail step with per-step durations
+- **Selection toolbar** — highlight assistant text to copy it or send it straight back to the chat
 - Copy any message with one click
 - Scroll-to-bottom button with unread indicator
 - **Message queuing** — type while the agent is working; messages queue as pills and auto-send when ready
@@ -120,7 +122,7 @@ Provide credentials with `pi /login` inside any workspace, shell-exported provid
 ### ⚡ Temporary chats
 
 - **Side Chat** keeps tools available in an isolated, unsaved Pi process for the current workspace; open up to five as tabs alongside file tabs in the right panel.
-- **Quick Chat** is a single non-modal, tool-free, unsaved chat. Open it from the icon directly after the sidebar search field.
+- **Quick Chat** is a single non-modal, tool-free, unsaved chat. Open it from the icon directly after the sidebar search field — it works on the landing page too, model selection included, and tucks itself away (dialog and chip) while Settings is open, coming back untouched afterwards.
 - Both use the same model selector, thinking-level control, voice input, and icon controls as the primary chat. They are available only in authenticated desktop windows, never through mobile or LAN access.
 
 ---
@@ -214,6 +216,7 @@ Provide credentials with `pi /login` inside any workspace, shell-exported provid
 
 - Real xterm.js terminal rooted at the workspace directory (`Ctrl+``)
 - Multiple tabs, resizable panel, and restore-on-reopen
+- **Crash-safe output** — terminal output is checkpointed and recovered, and exited tabs stay open showing their exit code
 - Runs alongside the chat — no window switching to check a build
 
 ---
@@ -274,6 +277,7 @@ Provide credentials with `pi /login` inside any workspace, shell-exported provid
 - Native macOS title bar overlay integration
 - **Window dragging** from the header area — feels like a native app
 - **Language** — switch the live interface between English, Simplified Chinese, or the system preference
+- **Markdown preview themes** — han / whitey / Turing typography sets plus a preview font-size control
 
 <p align="center">
   <img width="1200" alt="Settings → General with theme swatches, agent options, and updates" src="docs/images/settings-general.webp" />

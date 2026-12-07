@@ -172,6 +172,8 @@
     "typeMessageFollowUpHint": ", ⌥/Alt+Enter encola durante la ejecución"
   },
   "tools": {
+    "copyPath": "Copiar ruta",
+    "fileActions": "Acciones del archivo",
     "copyOutput": "Copiar salida",
     "openInPreview": "Abrir en vista previa",
     "streaming": "ejecutando",
@@ -264,7 +266,8 @@
       },
       "closeAll": "Cerrar todas las pestañas",
       "hide": "Ocultar panel",
-      "closeTab": "Cerrar pestaña"
+      "closeTab": "Cerrar pestaña",
+      "mermaidError": "No se pudo renderizar el diagrama:"
     },
     "unsaved": {
       "title": "Cambios sin guardar",
@@ -524,8 +527,12 @@
     "attachedImage": "Imagen adjunta",
     "copyMessage": "Copiar mensaje",
     "thinking": "Pensando",
+    "thinkingSummary": "Resumen del pensamiento",
+    "thinkingStep": "Paso {n}",
+
     "copy": "Copiar",
     "copied": "¡Copiado!",
+    "addToChat": "Añadir al chat",
     "responseTime": "Tiempo de respuesta",
     "processDetails": "Detalles del proceso",
     "processStep": "{count} paso",
@@ -574,8 +581,11 @@
     "gitBashMissing": "No se encontró Git for Windows. Instálalo o elige otro perfil.",
     "statusCreating": "Iniciando…",
     "statusExited": "Terminado",
+    "exitedWith": "El shell terminó (código {{code}})",
     "statusFailed": "Error al iniciar",
     "statusRestarted": "Reiniciado tras relanzar la app",
+    "recovering": "Restaurando terminal…",
+    "recoveryFailed": "Error al restaurar el terminal: {{message}}",
     "remoteAttaching": "Conectando la terminal…",
     "remoteUnavailableProtocol": "Este host no puede vincular la terminal al espacio de trabajo de esta página. Actualiza el host y recarga.",
     "remoteUnavailableRuntime": "Esta sesión no tiene un runtime activo, así que la terminal no está disponible.",
@@ -591,6 +601,10 @@
     "searchPrevious": "Coincidencia anterior",
     "searchNext": "Coincidencia siguiente",
     "searchClose": "Cerrar barra de búsqueda"
+  },
+  "chatFind": {
+    "placeholder": "Buscar en la conversación",
+    "noResults": "Sin resultados"
   },
   "landing": {
     "hint": "Selecciona una sesión en la barra lateral para empezar, o pulsa el + de un espacio de trabajo para iniciar una nueva.",
@@ -653,9 +667,6 @@
     "refreshSessions": "Actualizar sesiones",
     "settings": "Ajustes",
     "updateAvailable": "Actualización disponible",
-    "extensionUpdates": "Actualizar ext.",
-    "extensionUpdatesAvailable": "Actualizaciones de extensiones disponibles",
-    "extensionOpenInSettings": "Abrir actualizaciones de extensiones en configuración",
     "update": "Actualizar",
     "pinned": "FIJADO",
     "projects": "PROYECTOS",
@@ -1077,6 +1088,7 @@
     "appearance": "Apariencia",
     "agent": "Agente",
     "subagents": {
+      "discardConfirm": "¿Descartar los cambios sin guardar de los subagentes de este proyecto?",
       "title": "Subagentes",
       "scopes": {
         "global": "Global",
@@ -1426,6 +1438,19 @@
         "dark": "Oscuro"
       }
     },
+    "markdownPreview": {
+      "title": "Vista previa de Markdown",
+      "theme": "Tema de vista previa de Markdown",
+      "themeDescription": "Tipografía de las vistas previas de archivos Markdown; claro y oscuro siguen a Picot.",
+      "themeDefault": "Picot (predeterminado)",
+      "themeNames": {
+        "han": "Han",
+        "whitey": "Papel blanco",
+        "turing": "Máquina de escribir"
+      },
+      "fontSize": "Tamaño de fuente",
+      "fontSizeDescription": "Tamaño del texto en las vistas previas de archivos Markdown."
+    },
     "chat": {
       "title": "Chat",
       "fontSize": "Tamaño de fuente",
@@ -1721,6 +1746,22 @@
       "tools": "Herramientas",
       "cost": "Costo",
       "date": "Fecha"
+    },
+    "timing": {
+      "dowTitle": "Por día de la semana",
+      "todTitle": "Por franja horaria",
+      "afterMidnight": "Madrugada (0–5)",
+      "morning": "Mañana (6–11)",
+      "afternoon": "Tarde (12–16)",
+      "evening": "Noche (17–21)",
+      "night": "Noche tardía (22–23)"
+    },
+    "modelTable": {
+      "model": "Modelo",
+      "sessions": "Sesiones",
+      "cost": "Coste",
+      "costPerSession": "Coste/sesión",
+      "share": "Proporción"
     },
     "modelTokens": "{input} entrada · {output} salida",
     "projectSessions": "{count} sesiones",

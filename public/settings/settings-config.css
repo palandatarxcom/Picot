@@ -30,25 +30,7 @@
 }
 
 .models-config-layout {
-  display: grid;
-  grid-template-columns: minmax(180px, 28%) minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr);
-  min-height: 420px;
-  max-height: min(560px, 65vh);
-  overflow: hidden;
-  background: var(--bg-glass);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-}
-
-.models-config-sidebar {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  padding: var(--space-2) var(--space-1-5);
-  background: var(--bg-glass-strong, var(--bg-glass));
-  border-right: 1px solid var(--border);
+  height: min(32rem, 48vh);
 }
 
 .models-provider-list {
@@ -67,16 +49,15 @@
   color: var(--text-primary);
   text-align: left;
   background: transparent;
-  border: 0;
-  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
   cursor: pointer;
 }
 
 .models-provider-item {
   gap: var(--space-2);
   padding: var(--space-2);
-  font-size: var(--font-size-md);
-  font-weight: 600;
+  font-size: var(--font-size-sm);
 }
 
 .models-provider-item span,
@@ -110,11 +91,16 @@
 
 .models-provider-item:hover,
 .models-model-item:hover,
-.models-model-add:hover,
+.models-model-add:hover {
+  color: var(--text-primary);
+  background: var(--bg-glass);
+}
+
 .models-provider-item.selected,
 .models-model-item.selected {
   color: var(--text-primary);
-  background: var(--bg-glass);
+  border-color: var(--border-hover);
+  background: var(--bg-glass-hover);
 }
 
 .models-provider-item:focus-visible,
@@ -146,14 +132,6 @@
   border-top: 1px solid var(--border);
 }
 
-.models-config-main {
-  min-width: 0;
-  min-height: 0;
-  padding: var(--space-4);
-  color: var(--text-primary);
-  overflow-y: auto;
-}
-
 .models-config-main h3 {
   margin: 0 0 var(--space-2);
   font-size: var(--font-size-xl);
@@ -163,13 +141,8 @@
   color: var(--text-dim);
 }
 
-.provider-manager-card {
-  border: 0;
-  background: transparent;
-}
-
-.provider-manager-card-header {
-  padding: 0 0 var(--space-4);
+.models-config-main .provider-manager-card {
+  border-radius: var(--radius-md);
 }
 
 .provider-manager-model-list {
@@ -217,18 +190,6 @@
 
 .models-config-layout + .models-config-source {
   margin-top: var(--space-3);
-}
-
-@media (max-width: 650px) {
-  .models-config-layout {
-    grid-template-columns: 1fr;
-  }
-
-  .models-config-sidebar {
-    max-height: 240px;
-    border-right: 0;
-    border-bottom: 1px solid var(--border);
-  }
 }
 
 .settings-config-actions {
@@ -313,18 +274,22 @@
   z-index: 1000;
   display: grid;
   place-items: center;
-  padding: var(--space-6);
-  background: rgb(0 0 0 / 55%);
+  padding: var(--space-4);
+  /* Dialog reference backdrop (quota reset). */
+  background: rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
 }
+/* Dialog reference surface; the 860px grid width is the picker's own. */
 .provider-picker-dialog {
   width: min(860px, 100%);
   max-height: min(720px, 90vh);
   overflow: auto;
-  padding: var(--space-6);
-  background: var(--bg-primary, #fff);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  box-shadow: 0 24px 80px rgb(0 0 0 / 30%);
+  padding: var(--space-4);
+  background: var(--bg-solid);
+  border: 1px solid var(--border-hover);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
 }
 .provider-picker-head {
   display: flex;
@@ -372,17 +337,20 @@
   z-index: 1000;
   display: grid;
   place-items: center;
-  padding: var(--space-6);
-  background: rgb(0 0 0 / 55%);
+  padding: var(--space-4);
+  /* Dialog reference backdrop (quota reset). */
+  background: rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
 }
 .oauth-login-dialog {
   width: min(440px, 100%);
   box-sizing: border-box;
-  padding: var(--space-5);
-  background: var(--bg-primary, #fff);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  box-shadow: 0 24px 80px rgb(0 0 0 / 30%);
+  padding: var(--space-4);
+  background: var(--bg-solid);
+  border: 1px solid var(--border-hover);
+  border-radius: var(--dialog-radius);
+  box-shadow: var(--dialog-shadow);
   display: grid;
   gap: var(--space-3);
 }
@@ -427,14 +395,6 @@
   margin-top: var(--space-2);
 }
 
-/* OAuth CTAs keep their accent fill on hover; the generic ui-button hover
-   swaps in --bg-glass-hover, which reads as a disabled state on primary
-   sign-in actions. */
-.oauth-login-cta:hover:not(:disabled),
-.oauth-login-dialog [data-action="oauth-open-browser"]:hover:not(:disabled) {
-  background-color: var(--accent);
-  border-color: var(--accent);
-}
 .provider-picker-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -450,15 +410,18 @@
   letter-spacing: 0.1em;
   text-transform: uppercase;
 }
+/* Dialog reference surface. box-sizing lives here now: the setup builder
+   used to repeat the whole skin inline just to add it. */
 .provider-setup-dialog {
   width: min(560px, 100%);
   max-height: 90vh;
   overflow: auto;
-  padding: var(--space-6);
-  background: var(--bg-primary, #fff);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  box-shadow: 0 24px 80px rgb(0 0 0 / 30%);
+  box-sizing: border-box;
+  padding: var(--space-4);
+  background: var(--bg-solid);
+  border: 1px solid var(--border-hover);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
 }
 .provider-setup-note {
   /* design-token-ignore: ported from origin/main provider picker literals */
@@ -476,7 +439,7 @@
   padding: 14px;
   /* design-token-ignore: ported from origin/main provider picker literals */
   border-radius: 8px;
-  background: var(--bg-glass-strong, #eee);
+  background: var(--bg-glass-strong);
   color: var(--text-primary);
 }
 .provider-setup-form {
@@ -527,7 +490,7 @@
     transform 0.15s;
 }
 .provider-picker-card:hover {
-  border-color: var(--accent, #4f7cff);
+  border-color: var(--accent);
   transform: translateY(-1px);
 }
 .provider-picker-card strong,
@@ -545,7 +508,7 @@
   height: 40px;
   flex: 0 0 40px;
   border-radius: var(--radius-md);
-  background: var(--bg-glass-strong, #eee);
+  background: var(--bg-glass-strong);
   color: var(--text-primary);
   font-size: var(--font-size-sm);
   font-weight: 700;
@@ -635,29 +598,6 @@
   flex-shrink: 0;
 }
 
-.api-key-row-actions button {
-  padding: var(--space-1) var(--space-2);
-  background: var(--bg-glass-strong, var(--bg-glass));
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  color: var(--text-primary);
-  font-size: var(--font-size-sm);
-  cursor: pointer;
-  transition:
-    background var(--duration) var(--ease),
-    color var(--duration) var(--ease),
-    border-color var(--duration) var(--ease);
-}
-
-.api-key-row-actions button:hover {
-  border-color: var(--accent, #4caf50);
-}
-
-.api-key-row-actions button.danger:hover {
-  border-color: #e53935;
-  color: #e53935;
-}
-
 .api-model-list {
   width: 100%;
   display: flex;
@@ -678,21 +618,6 @@
   opacity: 0;
   pointer-events: none;
   border-top-color: transparent;
-}
-
-.api-model-check-visible {
-  padding: var(--space-1) var(--space-2);
-  background: var(--bg-glass-strong, var(--bg-glass));
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  color: var(--text-primary);
-  font-size: var(--font-size-sm);
-  cursor: pointer;
-}
-
-.api-model-check-visible:disabled {
-  cursor: not-allowed;
-  opacity: 0.5;
 }
 
 .api-model-row {
@@ -751,11 +676,11 @@
 }
 
 .api-model-health-dot.healthy {
-  background: #2fb344;
+  background: var(--success);
 }
 
 .api-model-health-dot.unhealthy {
-  background: #e53935;
+  background: var(--error);
 }
 
 .api-model-health-dot.checking {
@@ -863,43 +788,6 @@
   opacity: 0.5;
 }
 
-.api-key-editor {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
-  background: var(--bg-glass);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-}
-
-.api-key-editor input {
-  width: 100%;
-  padding: var(--space-1-5) var(--space-2);
-  background: var(--bg-glass-strong);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  color: var(--text-primary);
-  font-size: var(--font-size-sm);
-  box-sizing: border-box;
-}
-
-.api-key-editor input:focus {
-  outline: none;
-  border-color: var(--accent, #4caf50);
-}
-
-.api-key-editor-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: var(--space-1-5);
-}
-
-.api-key-editor-error {
-  font-size: var(--font-size-sm);
-  color: #e53935;
-}
-
 @media (max-width: 920px) {
   .settings-config-meta {
     flex-direction: column;
@@ -950,167 +838,6 @@
   }
 }
 
-/* ═══════════════════════════════════════════════════════
-   Config Editor Modal
-   ═══════════════════════════════════════════════════════ */
-
-.config-editor-overlay {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.4);
-  z-index: 1100;
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-}
-
-.config-editor-overlay.hidden {
-  display: none;
-}
-
-.config-editor-modal {
-  position: fixed;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  background: var(--bg-frosted);
-  backdrop-filter: blur(var(--blur-heavy)) saturate(1.6);
-  -webkit-backdrop-filter: blur(var(--blur-heavy)) saturate(1.6);
-  border: 1px solid var(--border-hover);
-  border-radius: var(--radius-lg);
-  z-index: 1101;
-  width: min(680px, 92vw);
-  max-height: 80vh;
-  display: flex;
-  flex-direction: column;
-  box-shadow: var(--shadow-lg), var(--shadow-inset);
-  animation: sheetIn 0.25s var(--ease);
-}
-
-.config-editor-modal.hidden {
-  display: none;
-}
-
-.config-editor-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  padding: var(--space-5) var(--space-5) 0;
-  flex-shrink: 0;
-}
-
-.config-editor-title-group {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-}
-
-.config-editor-title-group h3 {
-  font-size: var(--font-size-md);
-}
-
-.config-editor-path {
-  font-size: var(--font-size-sm);
-  color: var(--text-dim);
-  word-break: break-all;
-}
-
-.config-editor-body {
-  flex: 1;
-  min-height: 0;
-  padding: var(--space-3) var(--space-5);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-}
-
-.config-editor-textarea {
-  flex: 1;
-  min-height: 280px;
-  width: 100%;
-  box-sizing: border-box;
-  padding: var(--space-3) var(--space-3);
-  background: var(--bg-glass);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  color: var(--text-primary);
-  font-size: var(--font-size-sm);
-  line-height: 1.6;
-  resize: vertical;
-  outline: none;
-  transition: border-color var(--duration) var(--ease);
-}
-
-.config-editor-textarea:focus {
-  border-color: var(--accent);
-}
-
-.config-editor-error {
-  font-size: var(--font-size-sm);
-  color: #e05050;
-  padding: var(--space-1-5) var(--space-2);
-  background: rgba(224, 80, 80, 0.1);
-  border: 1px solid rgba(224, 80, 80, 0.25);
-  border-radius: var(--radius);
-}
-
-.config-editor-error[data-tone="ok"] {
-  color: var(--accent-success, #4caf50);
-  background: var(--bg-glass);
-  border-color: var(--border);
-}
-
-.config-editor-error[data-tone="error"] {
-  color: #e05050;
-  background: rgba(224, 80, 80, 0.1);
-  border-color: rgba(224, 80, 80, 0.25);
-}
-
-.config-editor-error.hidden {
-  display: none;
-}
-
-.config-editor-footer {
-  display: flex;
-  justify-content: flex-end;
-  gap: var(--space-2);
-  padding: 0 var(--space-5) var(--space-5);
-  flex-shrink: 0;
-}
-
-.btn-primary,
-.dialog-actions button {
-  padding: var(--space-2) var(--space-5);
-  background: var(--accent);
-  color: white;
-  border: none;
-  border-radius: var(--radius-md);
-  cursor: pointer;
-  transition:
-    background var(--duration) var(--ease),
-    box-shadow var(--duration) var(--ease),
-    color var(--duration) var(--ease);
-  font-size: var(--font-size-md);
-}
-
-.btn-primary:hover:not(:disabled),
-.dialog-actions button:hover:not(:disabled) {
-  filter: brightness(1.1);
-}
-.btn-primary:disabled,
-.dialog-actions button:disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
-}
-
-@keyframes fadeIn {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
-
 /* MCP settings page — tab strip and master/detail reuse the extensions
    page classes (.extensions-page-tab*, .pkg-manager-*); only MCP-specific
    form and badge styles live here. */
@@ -1143,13 +870,14 @@
   color: var(--text-primary);
   cursor: pointer;
 }
-.mcp-legacy-migrate:hover {
-  background: var(--bg-glass-hover);
+.mcp-legacy-migrate:hover:not(:disabled) {
+  background-color: var(--bg-glass-hover);
+  border-color: var(--border-bright);
 }
 
 .mcp-group-error {
   font-size: var(--font-size-xs);
-  color: var(--danger, #c0392b);
+  color: var(--error);
   padding: var(--space-1) var(--space-2);
 }
 
@@ -1197,7 +925,7 @@
 .mcp-entry-raw {
   margin: 0 0 var(--space-3) 0;
   padding: var(--space-3);
-  background: var(--bg-secondary, rgba(127, 127, 127, 0.08));
+  background: var(--bg-glass);
   border-radius: var(--radius-md);
   overflow-x: auto;
   font-size: var(--font-size-sm);
@@ -1228,35 +956,49 @@
   padding: var(--space-1) var(--space-2);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  background: var(--bg-primary, transparent);
+  background: var(--bg-glass);
   color: inherit;
   font-size: var(--font-size-md);
 }
 
 .mcp-btn {
-  padding: var(--space-1) var(--space-3);
+  padding: var(--space-1) var(--space-2);
+  min-height: var(--control-height-sm);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: transparent;
   color: inherit;
   cursor: pointer;
-  font-size: var(--font-size-md);
+  font-size: var(--font-size-sm);
   align-self: flex-start;
 }
 
-.mcp-btn:hover {
-  background: var(--bg-secondary, rgba(127, 127, 127, 0.12));
+.mcp-btn:hover:not(.mcp-btn-danger):not(:disabled) {
+  background: var(--bg-glass-hover);
+  border-color: var(--border-hover);
 }
 
 .mcp-btn-primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: white;
+  background: var(--bg-glass);
+  border-color: var(--border);
+  color: var(--text-primary);
+}
+
+.mcp-btn-primary:disabled {
+  opacity: var(--disabled-opacity);
+  cursor: not-allowed;
 }
 
 .mcp-btn-danger {
-  color: var(--danger, #c0392b);
-  margin-bottom: var(--space-3);
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+  border-color: color-mix(in srgb, var(--error) 40%, transparent);
+  color: var(--error);
+}
+
+.mcp-btn-danger:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--error) 20%, transparent);
+  border-color: var(--error);
+  color: var(--error);
 }
 
 /* Package extension settings (advisor, fff) — mounted under the package
@@ -1300,7 +1042,7 @@
   padding: var(--space-1) var(--space-2);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  background: var(--bg-primary, transparent);
+  background: var(--bg-glass);
   color: inherit;
   font-size: var(--font-size-md);
 }
@@ -1371,7 +1113,7 @@
 
 .pkg-ext-error {
   font-size: var(--font-size-sm);
-  color: var(--danger, #c0392b);
+  color: var(--error);
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
@@ -1380,12 +1122,18 @@
 
 .pkg-ext-btn-danger {
   padding: var(--space-1) var(--space-3);
-  border: 1px solid var(--border);
+  border: 1px solid color-mix(in srgb, var(--error) 40%, transparent);
   border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--danger, #c0392b);
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+  color: var(--error);
   cursor: pointer;
   font-size: var(--font-size-md);
+}
+
+.pkg-ext-btn-danger:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--error) 20%, transparent);
+  border-color: var(--error);
+  color: var(--error);
 }
 
 .pkg-ext-advanced {
@@ -1415,4 +1163,11 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
+}
+
+@media (max-width: 760px) {
+  .models-config-layout {
+    height: auto;
+    min-height: 0;
+  }
 }

@@ -60,32 +60,50 @@ function renderShell(target) {
           </div>
 
           <div class="infobar-section-row">
-            <div class="infobar-panel is-active" id="usage-models">
+            <div class="infobar-panel is-active" id="usage-dow">
               <div class="infobar-cost-block">
                 <div class="infobar-subsection-head">
-                  <h3>${escapeHtml(t("cost.models"))}</h3>
+                  <h3>${escapeHtml(t("cost.timing.dowTitle"))}</h3>
                 </div>
-                <div class="infobar-rank-list" id="infobar-models-list"></div>
+                <div id="infobar-dow-panel"></div>
               </div>
             </div>
 
-            <div class="infobar-right-col">
-              <div class="infobar-panel is-active" id="usage-tool-cost">
-                <div class="infobar-cost-block">
-                  <div class="infobar-subsection-head">
-                    <h3>${escapeHtml(t("cost.toolCost"))}</h3>
-                  </div>
-                  <div id="infobar-tool-cost-panel"></div>
+            <div class="infobar-panel is-active" id="usage-timing">
+              <div class="infobar-cost-block">
+                <div class="infobar-subsection-head">
+                  <h3>${escapeHtml(t("cost.timing.todTitle"))}</h3>
                 </div>
+                <div id="infobar-tod-panel"></div>
               </div>
+            </div>
+          </div>
 
-              <div class="infobar-panel is-active" id="usage-projects">
-                <div class="infobar-cost-block">
-                  <div class="infobar-subsection-head">
-                    <h3>${escapeHtml(t("cost.projects"))}</h3>
-                  </div>
-                  <div class="infobar-rank-list" id="infobar-projects-list"></div>
+          <div class="infobar-panel is-active" id="usage-models">
+            <div class="infobar-cost-block">
+              <div class="infobar-subsection-head">
+                <h3>${escapeHtml(t("cost.models"))}</h3>
+              </div>
+              <div class="infobar-rank-list" id="infobar-models-list"></div>
+            </div>
+          </div>
+
+          <div class="infobar-section-row">
+            <div class="infobar-panel is-active" id="usage-tool-cost">
+              <div class="infobar-cost-block">
+                <div class="infobar-subsection-head">
+                  <h3>${escapeHtml(t("cost.toolCost"))}</h3>
                 </div>
+                <div id="infobar-tool-cost-panel"></div>
+              </div>
+            </div>
+
+            <div class="infobar-panel is-active" id="usage-projects">
+              <div class="infobar-cost-block">
+                <div class="infobar-subsection-head">
+                  <h3>${escapeHtml(t("cost.projects"))}</h3>
+                </div>
+                <div class="infobar-rank-list" id="infobar-projects-list"></div>
               </div>
             </div>
           </div>

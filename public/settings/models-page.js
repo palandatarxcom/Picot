@@ -166,13 +166,13 @@ export function setupModelsPage({
     // 认证部分维持 master-detail：左侧 configured provider 列表，
     // 右侧选中 provider 的模型卡片。
     const layout = document.createElement("div");
-    layout.className = "models-config-layout";
+    layout.className = "models-config-layout pkg-manager-layout";
     const sidebar = document.createElement("aside");
-    sidebar.className = "models-config-sidebar";
+    sidebar.className = "models-config-sidebar pkg-manager-groups";
     const list = document.createElement("div");
     list.className = "models-provider-list";
     const main = document.createElement("section");
-    main.className = "models-config-main";
+    main.className = "models-config-main pkg-manager-detail";
 
     for (const provider of configuredProviders) {
       const item = document.createElement("button");
@@ -233,7 +233,7 @@ export function setupModelsPage({
       card.appendChild(title);
       const loginBtn = document.createElement("button");
       loginBtn.type = "button";
-      loginBtn.className = "ui-button ui-button--primary oauth-login-cta";
+      loginBtn.className = "ui-button ui-button--secondary ui-button--sm oauth-login-cta";
       loginBtn.textContent = t("settings.models.oauth.signInWithChatGPT");
       loginBtn.addEventListener("click", () => startOAuthLogin());
       card.appendChild(loginBtn);
@@ -360,17 +360,6 @@ export function setupModelsPage({
     backdrop.className = "provider-picker-backdrop";
     const dialog = document.createElement("div");
     dialog.className = "provider-setup-dialog";
-    Object.assign(dialog.style, {
-      width: "min(560px, 100%)",
-      maxHeight: "90vh",
-      overflow: "auto",
-      boxSizing: "border-box",
-      padding: "24px",
-      background: "var(--bg-primary, #fff)",
-      border: "1px solid var(--border)",
-      borderRadius: "16px",
-      boxShadow: "0 24px 80px rgb(0 0 0 / 30%)",
-    });
     const head = document.createElement("div");
     head.className = "provider-picker-head";
     const heading = document.createElement("div");
@@ -439,11 +428,11 @@ export function setupModelsPage({
     const actions = document.createElement("div");
     actions.className = "provider-setup-actions";
     const cancel = document.createElement("button");
-    cancel.className = "ui-button ui-button--secondary";
+    cancel.className = "dialog-pill";
     cancel.textContent = t("settings.providers.cancel");
     cancel.onclick = () => backdrop.remove();
     const save = document.createElement("button");
-    save.className = "ui-button ui-button--primary";
+    save.className = "dialog-pill dialog-pill--primary";
     save.textContent = t("settings.providers.saveProvider");
     actions.append(cancel, save);
     dialog.appendChild(actions);
@@ -1065,20 +1054,20 @@ export function setupModelsPage({
     if (!layout) {
       layout = document.createElement("div");
       layout.id = "models-config-layout";
-      layout.className = "models-config-layout";
       const host =
         inlineModelsSave?.closest(".settings-section") ||
         apiKeysContainer.parentNode ||
         document.body;
       host.appendChild(layout);
     }
+    layout.className = "models-config-layout pkg-manager-layout";
     layout.replaceChildren();
     const sidebar = document.createElement("aside");
-    sidebar.className = "models-config-sidebar";
+    sidebar.className = "models-config-sidebar pkg-manager-groups";
     const list = document.createElement("div");
     list.className = "models-provider-list";
     const main = document.createElement("section");
-    main.className = "models-config-main";
+    main.className = "models-config-main pkg-manager-detail";
 
     const sync = () => {
       inlineModelsTextarea.value = JSON.stringify(parsed, null, 2);
@@ -1333,6 +1322,11 @@ export function setupModelsPage({
     for (const [label, key, placeholder] of bindings) {
       const input = createModelsInput(model[key], placeholder);
       if (key === "contextWindow" || key === "maxTokens") input.type = "number";
+      // Number fields share the Settings-wide numeric style instead of the
+      // form's full-width text style.
+      if (key === "contextWindow" || key === "maxTokens") {
+        input.className = "settings-number";
+      }
       input.addEventListener("input", () => {
         const value = input.value.trim();
         model[key] = value

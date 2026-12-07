@@ -247,10 +247,96 @@ async fn recv_json(client: &mut MockClientSocket, shared: &[u8; 32]) -> Value {
     serde_json::from_str(&text).expect("session frames are JSON")
 }
 
+/// Windows cannot delete a directory while any handle into it is open, and a
+/// just-stopped server keeps its metadata-store handles for a short window
+/// after `stop()` returns. Retry across that window so the race never fails a
+/// test, while a genuine handle leak still panics once the budget runs out.
+fn remove_fixture(temp: std::path::PathBuf) {
+    for attempt in 0..50u32 {
+        match std::fs::remove_dir_all(&temp) {
+            Ok(()) => return,
+            Err(error) if attempt < 49 => {
+                // ERROR_SHARING_VIOLATION surfaces as kind Uncategorized on
+                // Windows; retry any transient error until the budget runs out.
+                let _ = error;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(error) => {
+                let mut held = Vec::new();
+                if let Ok(entries) = std::fs::read_dir(&temp) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        let attempt = if path.is_dir() {
+                            std::fs::remove_dir_all(&path)
+                        } else {
+                            std::fs::remove_file(&path)
+                        };
+                        if let Err(held_error) = attempt {
+                            held.push(format!("{} ({held_error})", path.display()));
+                        }
+                    }
+                }
+                panic!(
+                    "failed to remove fixture {}: {error}; still held: {held:?}",
+                    temp.display()
+                )
+            }
+        }
+    }
+}
+
+/// Wait until the host's listener stops accepting, so teardown does not race a
+/// still-bound socket on Windows.
+async fn wait_listener_gone(origin: &str) {
+    let target = origin.trim_start_matches("http://").to_string();
+    for _ in 0..100 {
+        match tokio::net::TcpStream::connect(&target).await {
+            Ok(stream) => drop(stream),
+            Err(_) => return,
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("listener at {target} still accepting after the shutdown budget");
+}
+
+/// Whether the `default` terminal profile these fixtures create can actually
+/// resolve on this host. On Windows that profile is Git Bash, an optional
+/// install; the fixtures drive a real bash (`printf`, `pwd`), so a machine
+/// without it skips them rather than failing on a missing shell.
+fn default_shell_available() -> bool {
+    #[cfg(windows)]
+    {
+        picot_host::terminal_profiles::resolve_windows_profile(
+            picot_host::terminal_profiles::ShellProfileId::Default,
+            &picot_host::terminal_profiles::SystemShellProbe,
+        )
+        .is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
 async fn teardown(e2e: E2e) {
-    e2e.transport.stop().await;
-    e2e.host.stop();
-    fs::remove_dir_all(e2e.temp).unwrap();
+    // Windows cannot delete the fixture while any Arc into its metadata store
+    // is alive: drop everything E2e owns (host state, transport, relay) before
+    // the removal. Callers' client sockets must already be closed for the
+    // server-side session tasks to release their own clones.
+    let E2e {
+        relay,
+        host,
+        transport,
+        temp,
+        ..
+    } = e2e;
+    let origin = host.origin().to_string();
+    transport.stop().await;
+    host.stop();
+    wait_listener_gone(&origin).await;
+    drop(relay);
+    drop(host);
+    remove_fixture(temp);
 }
 
 /// Poll until the daemon reports `want` live sessions of `device`.
@@ -774,7 +860,10 @@ async fn plaintext_over_the_physical_cap_closes_the_connection() {
         "the boundary pair differs only after decryption"
     );
     client.send_text(&wire_over).await;
-    client.expect_close().await;
+    // The boundary pair is ~22 MB on the wire: the 5 s default can lapse while
+    // the oversized frame is still in flight on a slower host, and the contract
+    // here is the close, not its latency.
+    client.expect_close_within(Duration::from_secs(120)).await;
 
     teardown(e2e).await;
 }
@@ -1264,6 +1353,9 @@ struct OutputAcks<'a> {
     pending: Option<String>,
     /// Newest watermark seen while an ack was in flight.
     latest: Option<(String, u64, u64)>,
+    /// Delivery epoch the current batches belong to. An ack releases transport
+    /// credit for one epoch only, so it must carry the epoch the host sent.
+    epoch: Option<u64>,
 }
 
 impl<'a> OutputAcks<'a> {
@@ -1280,6 +1372,7 @@ impl<'a> OutputAcks<'a> {
             acknowledged: 0,
             pending: None,
             latest: None,
+            epoch: None,
         }
     }
 
@@ -1334,6 +1427,9 @@ impl<'a> OutputAcks<'a> {
         if let Some(value) = payload["dataBase64"].as_str() {
             output.extend_from_slice(&pty_unb64(value));
         }
+        if let Some(epoch) = payload["deliveryEpoch"].as_u64() {
+            self.epoch = Some(epoch);
+        }
         if !self.ack {
             return false;
         }
@@ -1372,6 +1468,9 @@ impl<'a> OutputAcks<'a> {
             "terminalId": terminal_id,
             "generation": generation,
             "sequence": sequence,
+            "deliveryEpoch": self
+                .epoch
+                .expect("an output batch carries the delivery epoch its ack releases"),
         });
         e2ee_client::send_sealed(client, shared, &ack.to_string()).await;
         self.pending = Some(request_id);
@@ -1525,6 +1624,10 @@ async fn pty_expect_output_with(
 /// fixture in `relay_navigation_admission.rs`.
 #[tokio::test]
 async fn a_same_instance_generation_rebind_stops_admitting_the_page_binding() {
+    if !default_shell_available() {
+        eprintln!("skipped: no default shell (Git Bash) on this host");
+        return;
+    }
     let _serial = serial_guard().await;
     let e2e = pty_setup("rebind").await;
     let (mut client, shared, ack) = pty_hello(&e2e).await;
@@ -1603,6 +1706,10 @@ async fn a_same_instance_generation_rebind_stops_admitting_the_page_binding() {
 // removes that starvation without weakening any assertion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_terminal_runs_real_pty_in_the_device_workspace() {
+    if !default_shell_available() {
+        eprintln!("skipped: no default shell (Git Bash) on this host");
+        return;
+    }
     let _serial = serial_guard().await;
     let e2e = pty_setup("main").await;
     let (mut client, shared, ack) = pty_hello(&e2e).await;
@@ -1637,6 +1744,21 @@ async fn remote_terminal_runs_real_pty_in_the_device_workspace() {
     assert_eq!(created["type"], "terminal_created", "{created}");
     let terminal_id = created["terminalId"].as_str().unwrap().to_string();
     let generation = created["generation"].as_u64().unwrap();
+
+    // The page re-lists after a create: that listed response opens the delivery
+    // epoch which bounds how much output the viewer may hold unparsed.
+    let relisted = pty_command(
+        &mut client,
+        &shared,
+        e2e.frame("pty-list-2", json!({ "type": "terminal_list" })),
+        &mut output,
+    )
+    .await;
+    assert_eq!(relisted["type"], "terminal_listed", "{relisted}");
+    assert!(
+        relisted["tabs"][0]["deliveryEpoch"].as_u64().is_some(),
+        "the listed response starts a delivery epoch: {relisted}"
+    );
 
     // Every batch is acknowledged inline and each ack reply is checked, so the
     // retained journal advances instead of replaying (no skippable branch).
@@ -1784,7 +1906,7 @@ async fn remote_terminal_runs_real_pty_in_the_device_workspace() {
         100,
         "the burst delivered {} numbered line(s): {:?}",
         high_lines.len(),
-        &high_text.chars().take(300).collect::<String>()
+        high_text.chars().take(300).collect::<String>()
     );
     for index in 1..=100usize {
         assert!(
@@ -1946,6 +2068,13 @@ async fn remote_terminal_runs_real_pty_in_the_device_workspace() {
     assert_ne!(reopened_id, terminal_id, "a reopen is a new terminal");
     let reopened_generation = reopened["generation"].as_u64().unwrap();
     output.clear();
+    // Same re-list-after-create the app performs, so the reopened PTY has a
+    // delivery epoch to push through.
+    let mut reopen_list = replacement_frame.clone();
+    reopen_list["requestId"] = json!("pty-reopen-list");
+    reopen_list["payload"] = json!({ "type": "terminal_list" });
+    let reopen_listed = pty_command(&mut second, &shared, reopen_list, &mut output).await;
+    assert_eq!(reopen_listed["type"], "terminal_listed", "{reopen_listed}");
     let mut reopen_input = replacement_frame.clone();
     reopen_input["requestId"] = json!("pty-reopen-input");
     reopen_input["payload"] = json!({

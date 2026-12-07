@@ -47,7 +47,6 @@ import { planFollowUpSend, planSteeringSend } from "./composer-follow-up.js";
 import { setupComposerImageAttachments } from "./composer-image-attachments.js";
 import { setupComposerPasteOffload } from "./composer-paste-offload.js";
 import { EphemeralChatView } from "./ephemeral-chat-view.js";
-import { setupExtensionUpdateIndicator } from "./extension-update-indicator.js";
 import {
   createFilePreviewFollow,
   isSubagentTool,
@@ -87,7 +86,11 @@ import {
   reconcileRenderPreferences,
   saveUserRenderPreference,
 } from "./preferences-client.js";
-import { renderPreviewThemeOptions } from "./preview-themes.js";
+import {
+  normalizeMarkdownThemeId,
+  renderMarkdownThemeOptions,
+  renderPreviewThemeOptions,
+} from "./preview-themes.js";
 import { QuickChatDialog } from "./quick-chat-dialog.js";
 import { RemoteTerminalAttachment } from "./remote-terminal-attachment.js";
 import { resolvePreparedRuntimeTarget } from "./session/in-place-runtime-target.js";
@@ -177,17 +180,14 @@ import { TerminalClient } from "./terminal-client.js";
 import { loadTerminalFont, TERMINAL_FONT_FAMILY, TERMINAL_FONT_STACK } from "./terminal-font.js";
 import { formatTerminalStartError, TerminalPanel } from "./terminal-panel.js";
 import { TerminalSearch } from "./terminal-search.js";
-import {
-  encodeBase64 as encodeTerminalBase64,
-  resolveTerminalTheme,
-  TerminalTab,
-} from "./terminal-tab.js";
+import { resolveTerminalTheme, TerminalTab } from "./terminal-tab.js";
 import { applyTheme, getCurrentTheme, themes } from "./themes.js";
 import { createHostFileMentionSearch, setupAtFileMention } from "./ui/at-file-mention.js";
 import {
   BackgroundQuestionnaireStore,
   BLOCKING_UI_METHODS,
 } from "./ui/background-questionnaire-store.js";
+import { ChatFind } from "./ui/chat-find.js";
 import { guardComposerArrowInsertion } from "./ui/composer-caret-guard.js";
 import { createTriggerRouter } from "./ui/composer-triggers.js";
 import { repaintContextViz, setupContextViz } from "./ui/context-viz.js";
@@ -207,9 +207,12 @@ import { QuestionnaireCard } from "./ui/questionnaire-card.js";
 import { isRpivTodoCommandNotify, RpivTodoMirrorPanel } from "./ui/rpiv-todo-mirror.js";
 import { SafetyGuardDialog } from "./ui/safety-guard-dialog.js";
 import { setupScrollbarAutoHide } from "./ui/scrollbar-auto-hide.js";
+import { insertSelectionAtCaret, setupSelectionActions } from "./ui/selection-actions.js";
 import { setupSessionSearchDialog } from "./ui/session-search-dialog.js";
 import { setupSkillSlashCommand } from "./ui/skill-slash-command.js";
+import { SubagentActivityPoller } from "./ui/subagent-activity-poller.js";
 import { SubagentAsyncMirrorPanel } from "./ui/subagent-async-mirror.js";
+import { createThinkingBlockTracker } from "./ui/thinking-blocks.js";
 import { ToolCardRenderer } from "./ui/tool-card.js";
 import { createTurnSection } from "./ui/turn.js";
 import { mountTurnFilesCard, renderTurnFilesCard } from "./ui/turn-files-card.js";
@@ -655,6 +658,12 @@ const configGateway = new ConfigGateway({
   getTarget: getSettingsRuntimeTarget,
   waitUntilReady: configReadiness.waitUntilReady,
 });
+// Background task rows borrow the same runtime adapter: `picot-subagent-activity`
+// is an extension command, so this poll costs no model turn and no history write.
+const subagentActivityPoller = new SubagentActivityPoller({
+  runtime: settingsRuntime,
+  getTarget: getSettingsRuntimeTarget,
+});
 // OAuth login flows share the config transport; their __picotOauth frames
 // must be consumed before the config gateway sees them (design §5 M3).
 const oauthGateway = createOauthGateway({
@@ -1071,6 +1080,10 @@ if (convNavTooltip.parentElement && convNavTooltip.parentElement !== document.bo
 }
 const mainContainer = document.querySelector(".main");
 const headerEl = document.querySelector(".header");
+// In-conversation find (Cmd/Ctrl+F). The module owns the bar, the shortcut and
+// the match Ranges; it no-ops on engines without the CSS Custom Highlight API.
+const chatFind = new ChatFind({ host: mainContainer, scope: messagesElement });
+chatFind.mount();
 const inputAreaEl = document.querySelector(".input-area");
 const settingsDragRegion = document.getElementById("settings-drag-region");
 
@@ -1139,8 +1152,11 @@ widgetMirrorRegistry.registerRenderer({
 widgetMirrorRegistry.registerRenderer({
   widgetKey: "subagent-async",
   toolNames: [],
-  createPanel: ({ container, widgetPlacement }) =>
-    new SubagentAsyncMirrorPanel({ container, widgetPlacement }),
+  createPanel: ({ container, widgetPlacement }) => {
+    const panel = new SubagentAsyncMirrorPanel({ container, widgetPlacement });
+    subagentActivityPoller.attach(panel);
+    return panel;
+  },
 });
 
 async function requestTodoClear() {
@@ -1643,6 +1659,8 @@ const savedAppearance = loadAppearanceCookie();
 let chatFontSizeLevel = savedAppearance.chatFontSize;
 let previewFontSizeLevel = savedAppearance.previewFontSize;
 let previewThemeMode = savedAppearance.previewTheme;
+let markdownThemeMode = normalizeMarkdownThemeId(savedAppearance.markdownTheme);
+let markdownFontSizeLevel = savedAppearance.markdownFontSize;
 let terminalFontSizeLevel = savedAppearance.terminalFontSize;
 // The inline bootstrap already set the CSS variables pre-paint; re-apply here
 // so the CodeMirror highlight palette matches before any editor is created.
@@ -1663,6 +1681,9 @@ let terminalSmoothScrollDuration = normalizeSmoothScrollDuration(
   savedAppearance.terminalSmoothScrollDuration,
 );
 const terminalClient = new TerminalClient({
+  // Per-tab recovery presentation lives in the panel; the client owns the gates.
+  onRecoveryState: (terminalId, state, message) =>
+    terminalPanel.setRecoveryState(terminalId, state, message),
   send: (envelope) => {
     if (wsClient.ws && wsClient.ws.readyState === WebSocket.OPEN) {
       try {
@@ -1734,35 +1755,13 @@ const terminalPanel = new TerminalPanel({
         profileId,
       }),
     focusTab: (id) => terminalClient.tabs.get(id)?.tab?.focus?.(),
-    refitTab: (id) => terminalClient.tabs.get(id)?.tab?.refit?.(),
+    refitTab: (id) => terminalClient.refitTab(id),
     refitAll: () => {
-      for (const entry of terminalClient.tabs.values()) entry.tab?.refit?.();
+      for (const id of terminalClient.tabs.keys()) void terminalClient.refitTab(id);
     },
     setPanelHeight: (height) =>
       terminalClient.command({ type: "terminal_set_panel_height", heightPx: height }),
-    checkpointAll: async () => {
-      const pending = [];
-      for (const [id, entry] of terminalClient.tabs) {
-        const serialized = entry.tab.serializeForCheckpoint?.(2000);
-        if (!serialized) continue;
-        pending.push(
-          terminalClient.sendAndAwait(
-            {
-              type: "terminal_checkpoint",
-              terminalId: id,
-              generation: entry.generation,
-              watermark: entry.lastAppliedSequence,
-              snapshotBase64: encodeTerminalBase64(new TextEncoder().encode(serialized)),
-            },
-            (msg) => msg.type === "terminal_checkpoint_acked" && msg.terminalId === id,
-          ),
-        );
-      }
-      const results = await Promise.all(pending);
-      if (results.some((result) => result === null)) {
-        throw new Error("terminal checkpoint timed out");
-      }
-    },
+    checkpointAll: () => terminalClient.checkpointAll(),
     closeAll: async () => {
       const ids = [...terminalClient.tabs.keys()];
       // Await each host-acknowledged close (terminal_closed) instead of polling
@@ -1889,9 +1888,17 @@ wsClient.addEventListener("terminalEvent", (event) => {
     if (payload.type === "terminal_output") {
       terminalClient.applyOutput(payload);
       terminalPanel.markActivity(payload.terminalId);
+    } else if (payload.type === "terminal_journal_resync") {
+      // The host dropped a frame for this owner (transport lag) or the viewer
+      // fell behind the delivery window: re-list once per burst. The notice
+      // carries no terminal identity, so the list is this workspace's own.
+      terminalClient.handleResync(payload);
     } else if (payload.type === "terminal_exited" || payload.type === "terminal_failed") {
-      terminalClient.removeTab(payload.terminalId, payload.generation);
-      terminalClient.command({ type: "terminal_list" });
+      // Spec: preserve output and the exit code, offer Restart and Close. Keep
+      // the tab; only the input gate closes. Restart replaces the generation.
+      const code = Number(payload.exitCode);
+      terminalClient.markExited(payload.terminalId, payload.generation, code);
+      terminalPanel.markExited(payload.terminalId, code);
     }
     return;
   }
@@ -1905,23 +1912,41 @@ wsClient.addEventListener("terminalEvent", (event) => {
     // A list that does not belong to the current attachment attempt (or that
     // arrives after invalidation) must not rebuild tabs or enable input.
     if (remoteTerminal && !remoteTerminal.acceptListed(msg)) return;
-    terminalClient.applyListed(msg);
-    terminalPanel.setTabs(
-      (msg.tabs || []).map((tab) => ({
-        terminalId: tab.terminalId,
-        generation: tab.generation,
-        label: tab.label,
-        profileId: tab.profileId,
-        status: tab.status,
-        historyGap: tab.historyGap,
-        failReason: tab.failReason,
-      })),
-    );
-    if (Number.isFinite(msg.panelHeightPx)) {
-      terminalPanel.setHeight(msg.panelHeightPx);
-    }
-    // Ready only after the authoritative list is the local projection (R2).
-    remoteTerminal?.listedApplied(msg);
+    // Replay is asynchronous: the attachment completes only after every listed
+    // tab parsed its fixed replay target, and only if the attempt is still the
+    // current one. A stale completion is inert by epoch.
+    const epoch = terminalClient.epoch;
+    const apply = async (listed) => {
+      await terminalClient.applyListed(listed);
+      if (epoch !== terminalClient.epoch) return;
+      terminalPanel.setTabs(
+        (listed.tabs || []).map((tab) => ({
+          terminalId: tab.terminalId,
+          generation: tab.generation,
+          label: tab.label,
+          profileId: tab.profileId,
+          status: tab.status,
+          historyGap: tab.historyGap,
+          failReason: tab.failReason,
+          exitCode: tab.exitCode ?? null,
+        })),
+      );
+      if (Number.isFinite(listed.panelHeightPx)) {
+        terminalPanel.setHeight(listed.panelHeightPx);
+      }
+    };
+    const recovery = remoteTerminal
+      ? remoteTerminal.applyAuthoritativeList(msg, apply)
+      : apply(msg);
+    void recovery.catch((error) => {
+      if (epoch !== terminalClient.epoch) return;
+      // Read the active tab at failure time; no active tab is a panel-level alert.
+      terminalPanel.setRecoveryState(
+        terminalPanel.activeTerminalId,
+        "error",
+        String(error?.message || error),
+      );
+    });
   } else if (
     msg.type === "terminal_created" ||
     msg.type === "terminal_restarted" ||
@@ -1961,7 +1986,10 @@ wsClient.addEventListener("terminalCommandFailed", (event) => {
   ) {
     terminalPanel.showStartError?.(formatTerminalStartError(message));
   }
-  terminalClient.requestList();
+  // A rejected checkpoint must not re-list: the client owns the retry (halved
+  // scrollback), and a list resets and replays every tab — a visible flash —
+  // which used to loop once per second on a persistently rejected checkpoint.
+  if (commandType !== "terminal_checkpoint") terminalClient.requestList();
 });
 mountTerminalPanelIfNative();
 
@@ -3184,6 +3212,7 @@ wsClient.addEventListener("runtimeEvent", (e) => {
   // the config gateway or chat rendering; config responses follow.
   if (oauthGateway.consumeFrame(frame)) return;
   if (consumeConfigResponseFrame(configGateway, frame)) return;
+  if (subagentActivityPoller.consumeFrame(frame)) return;
   // Fired for foreground AND background runtimes: a task that finishes while
   // its window is not focused is exactly the case an OS notification covers.
   // Runs after the consume gates so OAuth/config envelopes never pair here.
@@ -3791,6 +3820,9 @@ let pendingUserKey = null; // runtime key the bubble was rendered under
 let pendingPromptPreview = ""; // prompt text for the turn registry at open
 let turnRailSteps = 0;
 let turnRailToolCalls = 0;
+// Live thinking blocks of the OPEN assistant message, one per content block
+// (thinking → tool_use → thinking inside one message stays two blocks).
+const thinkingBlocks = createThinkingBlockTracker();
 
 function runtimeKeyOf(target) {
   if (!target?.workspaceId || !target?.sessionId) return "route";
@@ -3822,7 +3854,13 @@ function closeLiveTurn({ settled = false } = {}) {
     // with no duration rather than leaving a live spinner behind.
     activeTurn.status.setSettled(null);
   }
-  activeTurn.rail.setLabel(summarizeTurnRail(turnRailSteps, turnRailToolCalls));
+  activeTurn.rail.setLabel(
+    summarizeTurnRail(
+      turnRailSteps,
+      turnRailToolCalls,
+      resolveTurnDurationMs({ startedAt: activeTurnStartedAt, completedAt: Date.now() }),
+    ),
+  );
   activeTurn.rail.setDisclosure(false);
   activeTurn.status.destroy();
   activeTurn = null;
@@ -3843,6 +3881,9 @@ function turnProducedNothing(turn) {
 function openLiveTurn(event = null, { deferElapsed = false } = {}) {
   if (!TURNS_RENDERING) return;
   closeLiveTurn();
+  // A new turn streams its own thinking blocks: an adopted turn can resume
+  // mid-message, so the previous turn's blocks must not leak into it.
+  thinkingBlocks.reset();
   // Adoption (a session returning to the front mid-run) has no known start:
   // Pi never re-emits agent_start, so the clock waits for the first live output
   // instead of counting from the moment we mounted the turn.
@@ -4089,11 +4130,18 @@ async function appendTurnFilesCard() {
 
 let currentStreamingThinking = "";
 
+// Rail thinking rows whose segment is still streaming. A key leaves the set
+// when its segment ends (first non-thinking event of the message, or
+// message_end) and the row collapses to a summary; clearing the set keeps a row
+// the reader re-opened open.
+const openThinkingKeys = new Set();
+
 function handleMessageStart(message) {
   startAdoptedTurnClock();
   if (message.role === "assistant") {
     currentStreamingText = "";
     currentStreamingThinking = "";
+    thinkingBlocks.reset();
     // P1: a live turn's new assistant segment opens in the answer slot.
     currentStreamingElement = messageRenderer.renderAssistantMessage(
       { content: "" },
@@ -4172,18 +4220,11 @@ function getAssistantText(message) {
     .join("\n");
 }
 
-function getAssistantThinking(message) {
-  if (!Array.isArray(message?.content)) return "";
-  return message.content
-    .filter((block) => block.type === "thinking")
-    .map((block) => block.thinking || "")
-    .join("\n");
-}
-
 function ensureStreamingAssistantElement(message = null) {
   if (currentStreamingElement) return currentStreamingElement;
   currentStreamingText = getAssistantText(message);
-  currentStreamingThinking = getAssistantThinking(message);
+  const thinkingRows = thinkingBlocks.apply({ message });
+  currentStreamingThinking = thinkingBlocks.text();
   // P1: with a live turn open, the assistant segment renders into the turn's
   // answer slot; demotion moves it into the rail when a tool call follows.
   const turnHost = activeTurn?.answer?.host ?? null;
@@ -4194,12 +4235,12 @@ function ensureStreamingAssistantElement(message = null) {
     turnHost,
   );
   currentStreamingStartedAt = Date.now();
-  if (currentStreamingThinking) {
-    if (activeTurn) {
-      messageRenderer.renderStreamingThinkingInto(activeTurn.rail.host, currentStreamingThinking);
-    } else {
-      messageRenderer.updateStreamingThinking(currentStreamingElement, currentStreamingThinking);
+  if (activeTurn) {
+    for (const row of thinkingRows) {
+      messageRenderer.renderStreamingThinkingInto(activeTurn.rail.host, row.text, row.key);
     }
+  } else if (currentStreamingThinking) {
+    messageRenderer.updateStreamingThinking(currentStreamingElement, currentStreamingThinking);
   }
   if (currentStreamingText) {
     messageRenderer.updateStreamingMessage(currentStreamingElement, currentStreamingText);
@@ -4215,19 +4256,38 @@ function handleMessageUpdate(event) {
   }
 
   if (assistantMessageEvent.type === "thinking_delta") {
-    currentStreamingThinking =
-      getAssistantThinking(message) || currentStreamingThinking + assistantMessageEvent.delta;
+    // P1: thinking renders into the rail, never inside .message-content — one
+    // row per thinking content block, so the separate reasoning segments of a
+    // turn stay separate rows instead of merging into the first one.
+    const thinkingRows = thinkingBlocks.apply({
+      delta: assistantMessageEvent.delta,
+      contentIndex: assistantMessageEvent.contentIndex,
+      message,
+    });
+    currentStreamingThinking = thinkingBlocks.text();
     if (activeTurn) {
-      // P1: thinking renders into the rail, never inside .message-content.
-      messageRenderer.renderStreamingThinkingInto(activeTurn.rail.host, currentStreamingThinking);
+      for (const row of thinkingRows) {
+        openThinkingKeys.add(row.key);
+        messageRenderer.renderStreamingThinkingInto(activeTurn.rail.host, row.text, row.key);
+      }
     } else if (currentStreamingElement) {
       messageRenderer.updateStreamingThinking(currentStreamingElement, currentStreamingThinking);
     }
-  } else if (assistantMessageEvent.type === "text_delta") {
-    currentStreamingText =
-      getAssistantText(message) || currentStreamingText + assistantMessageEvent.delta;
-    if (currentStreamingElement) {
-      messageRenderer.updateStreamingMessage(currentStreamingElement, currentStreamingText);
+  } else {
+    // Any other event of this message ends the streaming reasoning segment: its
+    // rail row collapses to a summary (the reader can re-open it). The keys are
+    // forgotten here, so a re-opened row is not collapsed again by the next
+    // text delta.
+    if (openThinkingKeys.size > 0) {
+      messageRenderer.collapseRailThinking(activeTurn?.rail.host ?? null, openThinkingKeys);
+      openThinkingKeys.clear();
+    }
+    if (assistantMessageEvent.type === "text_delta") {
+      currentStreamingText =
+        getAssistantText(message) || currentStreamingText + assistantMessageEvent.delta;
+      if (currentStreamingElement) {
+        messageRenderer.updateStreamingMessage(currentStreamingElement, currentStreamingText);
+      }
     }
   }
 }
@@ -4268,6 +4328,17 @@ function handleMessageEnd(message, eventSessionFile = null, entryId = null) {
   }
   if (!currentStreamingElement && message?.role === "assistant") {
     ensureStreamingAssistantElement(message);
+  }
+  if (message?.role === "assistant" && activeTurn) {
+    // The final message is authoritative for its thinking blocks — reconcile
+    // the rail rows with it so the live turn reads like the history render.
+    for (const row of thinkingBlocks.apply({ message })) {
+      messageRenderer.renderStreamingThinkingInto(activeTurn.rail.host, row.text, row.key);
+    }
+    // The message is finished: every reasoning segment of it is a summary row
+    // now, whatever event ordering brought the turn here.
+    messageRenderer.collapseRailThinking(activeTurn.rail.host);
+    openThinkingKeys.clear();
   }
   if (currentStreamingElement) {
     // Pass usage info for cost display
@@ -4516,6 +4587,14 @@ messageInput.addEventListener("input", () => {
   messageInput.style.height = "auto";
   messageInput.style.height = `${Math.min(messageInput.scrollHeight, 160)}px`;
   scheduleDraftSave();
+});
+
+// Floating Copy / Add to chat bar for selections in answers and tool output.
+// The module owns the bar; this layer only lands the piece in the composer
+// draft (never sends) — its "input" event drives resize, draft save and send state.
+setupSelectionActions({ container: messagesElement });
+document.addEventListener("selection-insert", (event) => {
+  insertSelectionAtCaret(messageInput, event.detail?.text);
 });
 
 // ═══════════════════════════════════════
@@ -7422,6 +7501,23 @@ function historyTurnWrites(messages, start, end, toolResults, workspaceRoot) {
   return writes;
 }
 
+/** History rail rows: thinking renders as its own .thinking-block directly on
+ *  the rail, the same DOM shape the live stream mounts — never nested in a
+ *  demoted .message wrapper. */
+function renderHistoryThinkingBlocks(blocks, targetContainer, keyPrefix) {
+  let count = 0;
+  for (const [index, block] of blocks.entries()) {
+    if (block?.type !== "thinking") continue;
+    messageRenderer.renderHistoryThinkingInto(
+      targetContainer,
+      block.thinking ?? "",
+      `${keyPrefix}-${index}`,
+    );
+    count += 1;
+  }
+  return count;
+}
+
 function renderHistoryToolCallBlocks(blocks, toolResults, targetContainer) {
   let count = 0;
   for (const block of blocks) {
@@ -7667,15 +7763,23 @@ function renderSessionHistory(entries, { searchQuery = "", leafId = null } = {})
 
       if (i === finalAssistantIdx) {
         const { processBlocks, answerBlocks } = splitFinalAssistantBlocks(msg.content);
-        if (processBlocks.some((b) => b.type === "text" || b.type === "thinking")) {
-          const el = messageRenderer.renderAssistantMessage(
-            { content: processBlocks, usage: msg.usage },
-            false,
-            true,
-            ensureGroup().host,
-            /* suppressToolbar */ true,
-          );
-          if (el) stepCount += 1;
+        // Thinking is its own rail row now: only the text blocks go through the
+        // demoted .message wrapper. The rail is still created lazily — a turn
+        // with no process steps keeps its (empty, hidden) rail wrapper.
+        const processText = processBlocks.filter((b) => b?.type === "text");
+        if (processText.length > 0 || processBlocks.some((b) => b?.type === "thinking")) {
+          const railHost = ensureGroup().host;
+          stepCount += renderHistoryThinkingBlocks(processBlocks, railHost, `hist-${i}`);
+          if (processText.length > 0) {
+            const el = messageRenderer.renderAssistantMessage(
+              { content: processText, usage: msg.usage },
+              false,
+              true,
+              railHost,
+              /* suppressToolbar */ true,
+            );
+            if (el) stepCount += 1;
+          }
         }
         if (processBlocks.some((b) => b.type === "toolCall")) {
           toolCallCount += renderHistoryToolCallBlocks(
@@ -7721,19 +7825,23 @@ function renderSessionHistory(entries, { searchQuery = "", leafId = null } = {})
           lastUsage = msg.usage;
         }
       } else {
-        const el = messageRenderer.renderAssistantMessage(
-          msg,
-          false,
-          true,
-          ensureGroup().host,
-          /* suppressToolbar */ true,
-        );
-        if (el) stepCount += 1;
-        toolCallCount += renderHistoryToolCallBlocks(
-          msg.content ?? [],
-          toolResults,
-          group?.host ?? ensureGroup().host,
-        );
+        const railHost = ensureGroup().host;
+        const blocks = Array.isArray(msg.content) ? msg.content : null;
+        if (blocks) stepCount += renderHistoryThinkingBlocks(blocks, railHost, `hist-${i}`);
+        const textBlocks = blocks ? blocks.filter((b) => b?.type !== "thinking") : null;
+        // A message without text (thinking-only or tool-call-only) adds no row
+        // of its own now: its thinking is already a rail row above.
+        if (!textBlocks || textBlocks.some((b) => b?.type === "text")) {
+          const el = messageRenderer.renderAssistantMessage(
+            blocks ? { ...msg, content: textBlocks } : msg,
+            false,
+            true,
+            railHost,
+            /* suppressToolbar */ true,
+          );
+          if (el) stepCount += 1;
+        }
+        toolCallCount += renderHistoryToolCallBlocks(blocks ?? [], toolResults, railHost);
       }
     }
 
@@ -8215,15 +8323,22 @@ const settingsTabs = Array.from(document.querySelectorAll(".settings-tab"));
 const themeGrid = document.getElementById("theme-grid");
 const languageSelect = document.getElementById("settings-language-select");
 const previewThemeSelect = document.getElementById("settings-preview-theme-select");
+const markdownThemeSelect = document.getElementById("settings-markdown-theme-select");
 const terminalThemeSelect = document.getElementById("settings-terminal-theme-select");
-// Three font-size sliders (chat / preview / terminal) share the thinking-effort
-// segmented-control markup; each is a radiogroup with a sliding thumb.
+// Four font-size sliders (chat / source preview / Markdown preview / terminal)
+// share the thinking-effort segmented-control markup; each is a radiogroup with
+// a sliding thumb.
 const fontSizeControls = [
   { prefix: "settings-chat-font-size", get: () => chatFontSizeLevel, set: setChatFontSizeLevel },
   {
     prefix: "settings-preview-font-size",
     get: () => previewFontSizeLevel,
     set: setPreviewFontSizeLevel,
+  },
+  {
+    prefix: "settings-markdown-font-size",
+    get: () => markdownFontSizeLevel,
+    set: setMarkdownFontSizeLevel,
   },
   {
     prefix: "settings-terminal-font-size",
@@ -8259,6 +8374,7 @@ const subagentsPage = setupSubagentsTab({
   container: document.getElementById("settings-subagents"),
   transport,
   configGateway,
+  confirmDiscard: (message) => showDomConfirm(message, { danger: true }),
   getWorkspaceIdentity: () => {
     const workspaceId = wsClient.getRuntimeTarget()?.workspaceId;
     return workspaceId && gitClient.generation != null
@@ -8276,7 +8392,15 @@ const environmentPage = setupEnvironmentPage({
 
 function selectSettingsTab(tabKey = "general") {
   const targetTabKey = tabKey === "auth" ? "configuration" : tabKey;
-  if (targetTabKey !== "subagents" && !subagentsPage.leave()) return false;
+  if (targetTabKey !== "subagents" && !subagentsPage.leave()) {
+    // A project-scope Subagents draft is in the way: ask asynchronously and
+    // re-enter on confirm. Callers see `false` as "not switched (yet)", so the
+    // hash only updates once the switch really happened.
+    void subagentsPage.confirmLeave().then((ok) => {
+      if (ok) selectSettingsTab(tabKey);
+    });
+    return false;
+  }
   if (targetTabKey !== "environment") environmentPage.leave();
   // The daemon section polls only while it is the visible page (T10): the
   // status can change under us (a crash, a restart from another window), so the
@@ -8456,11 +8580,6 @@ wsClient.addEventListener("hostCapabilities", () => {
   const showEphemeral = nativeAvailable();
   document.getElementById("side-chat-btn")?.classList.toggle("hidden", !showEphemeral);
   document.getElementById("quick-chat-btn")?.classList.toggle("hidden", !showEphemeral);
-  if (showEphemeral) {
-    // The indicator's check feeds packageManager via onUpdates; the Installed
-    // list itself stays lazy and first loads when Settings opens.
-    void extensionUpdateIndicator?.refresh();
-  }
   // Registry rows require authenticated host capability. Native startup
   // refreshes exactly once here, after the hello handshake.
   void refreshInitialSidebar();
@@ -9847,6 +9966,16 @@ async function reconcilePreferencesOnce() {
         apply: (value) => setPreviewThemeMode(value),
       },
       {
+        key: PREFERENCE_KEYS.markdownFontSize,
+        readCache: () => markdownFontSizeLevel,
+        apply: (value) => setMarkdownFontSizeLevel(value),
+      },
+      {
+        key: PREFERENCE_KEYS.markdownTheme,
+        readCache: () => markdownThemeMode,
+        apply: (value) => setMarkdownThemeMode(value),
+      },
+      {
         key: PREFERENCE_KEYS.terminalFontSize,
         readCache: () => terminalFontSizeLevel,
         apply: (value) => setTerminalFontSizeLevel(value),
@@ -10031,7 +10160,9 @@ function applyAppearanceDom() {
   applyAppearanceToDom({
     chatFontSize: chatFontSizeLevel,
     previewFontSize: previewFontSizeLevel,
+    markdownFontSize: markdownFontSizeLevel,
     previewTheme: previewThemeMode,
+    markdownTheme: markdownThemeMode,
     picotThemeIsDark,
   });
   // The editor takes the theme id itself: named themes pin their own chrome,
@@ -10073,6 +10204,20 @@ function setPreviewThemeMode(mode) {
   applyAppearanceDom();
 }
 
+function setMarkdownFontSizeLevel(level) {
+  markdownFontSizeLevel = normalizeFontLevel(level);
+  saveAppearanceCookie({ markdownFontSize: markdownFontSizeLevel });
+  persistAppearancePreference(PREFERENCE_KEYS.markdownFontSize, markdownFontSizeLevel);
+  applyAppearanceDom();
+}
+
+function setMarkdownThemeMode(mode) {
+  markdownThemeMode = normalizeMarkdownThemeId(mode);
+  saveAppearanceCookie({ markdownTheme: markdownThemeMode });
+  persistAppearancePreference(PREFERENCE_KEYS.markdownTheme, markdownThemeMode);
+  applyAppearanceDom();
+}
+
 function setTerminalFontSizeLevel(level) {
   terminalFontSizeLevel = normalizeFontLevel(level);
   terminalFontSize = TERMINAL_FONT_SIZE_PX[terminalFontSizeLevel];
@@ -10106,6 +10251,7 @@ function buildAppearanceSelectors() {
     selected: previewThemeMode,
     t,
   });
+  renderMarkdownThemeOptions({ select: markdownThemeSelect, selected: markdownThemeMode, t });
 }
 
 function buildTerminalThemeSelector() {
@@ -10200,6 +10346,10 @@ function handleTerminalWebglToggle() {
 
 terminalThemeSelect?.addEventListener("change", handleTerminalThemeChange);
 previewThemeSelect?.addEventListener("change", handlePreviewThemeChange);
+
+markdownThemeSelect?.addEventListener("change", (event) => {
+  setMarkdownThemeMode(event.currentTarget.value);
+});
 // Font-size sliders: click a dot to pick that level; the setter persists and
 // applies, then the control re-renders thumb + label.
 for (const control of fontSizeControls) {
@@ -10227,6 +10377,7 @@ onLocaleChange(() => {
   refreshGitBranch();
   repaintContextViz();
   terminalSearch.applyLocale();
+  chatFind.applyLocale();
 });
 
 function normalizeSettingsTabKey(tabKey) {
@@ -10266,6 +10417,9 @@ async function openSettings(tabKey = "general", options = {}) {
   // The panel owns the on-demand config runtime for as long as it is open.
   leaseSettingsRuntime();
   settingsPanel.classList.remove("hidden");
+  // Settings owns the whole window: the Quick Chat surface (and its chip) would
+  // otherwise float above it — both sit on z-index 9000 against the panel's 260.
+  quickChatDialog.suspendForOverlay();
   messagesContainer.style.display = "none";
   document.querySelector(".input-area").style.display = "none";
   document.querySelector(".mode-link:first-child")?.classList.remove("active");
@@ -10325,11 +10479,17 @@ async function openSettings(tabKey = "general", options = {}) {
 }
 
 function closeSettings(options = {}) {
-  if (!subagentsPage.leave()) return;
+  if (!subagentsPage.leave()) {
+    void subagentsPage.confirmLeave().then((ok) => {
+      if (ok) closeSettings(options);
+    });
+    return;
+  }
   daemonSection.leave();
   if (options.clearHash !== false) clearSettingsHash();
   settingsPanel.classList.add("hidden");
   releaseSettingsRuntime();
+  quickChatDialog.resumeAfterOverlay();
   messagesContainer.style.display = "";
   document.querySelector(".input-area").style.display = "";
   document.querySelector(".mode-link:first-child")?.classList.add("active");
@@ -10542,16 +10702,7 @@ packageManager = setupPackageManager({
   transport,
   nativeAvailable,
   t,
-  onUpdatesChecked: (count) => extensionUpdateIndicator.setCount(count),
   configGateway: settingsConfigGateway,
-});
-const extensionUpdateIndicator = setupExtensionUpdateIndicator({
-  transport,
-  nativeAvailable,
-  t,
-  buttonEl: document.getElementById("sidebar-extension-update-btn"),
-  onOpen: () => void openSettings("extensions"),
-  onUpdates: (updates) => packageManager?.applyUpdateStates(updates),
 });
 extensionsTabs = setupExtensionsTabShell({
   tabs: document.querySelectorAll("[data-extensions-tab]"),

@@ -80,7 +80,23 @@ fn git_dirs(manifest_dir: &str) -> Option<(PathBuf, PathBuf)> {
 fn src_tauri_dir() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let joined = manifest_dir.join("..").join("..");
-    std::fs::canonicalize(&joined).unwrap_or(joined)
+    std::fs::canonicalize(&joined)
+        .map(|canonical| strip_verbatim_prefix(&canonical.to_string_lossy()))
+        .unwrap_or(joined)
+}
+
+/// Strip a Windows verbatim prefix (`\\`, `\\?\UNC\`). Rust's canonicalize
+/// returns extended-length paths, but a verbatim path rejects `.` and `..`
+/// components and forward-slash separators — which the dev-mode resource
+/// lookups and test fixtures that consume `PICOT_SRC_TAURI_DIR` rely on.
+fn strip_verbatim_prefix(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        PathBuf::from(path)
+    }
 }
 
 fn build_id() -> String {

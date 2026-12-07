@@ -144,8 +144,16 @@ the "main window first, ephemeral dispatch isolated" precedent):
   `tool_execution_start` within the same turn the open text segment is **demoted** into the
   rail (one element move, at most once per segment) — that is the live expression of
   `classifyTurnSegments`. `handleMessageStart` opens a new segment for each assistant message.
-- Thinking (live and finalized) renders **into the rail**, never inside `.message-content`.
   `updateStreamingThinking`'s `contentDiv.prepend(thinkingDiv)` is removed.
+  **One rail row per thinking content block.** A turn's reasoning arrives as several
+  blocks (a second assistant message after a tool call, or an interleaved-thinking model
+  emitting thinking → tool_use → thinking inside one message). Each block is its own
+  `.thinking-block` row, in arrival order — the same granularity the history render
+  produces, where every thinking block of a message becomes its own block. The live
+  rail therefore never merges two reasoning segments into one row. `public/ui/thinking-blocks.js`
+  owns the block tracking (content index → text, reconciled against the authoritative
+  assistant message), and `renderStreamingThinkingInto(host, text, blockKey)` addresses
+  one row by that key.
 - Tool cards land in the rail. `ToolCardRenderer.createToolCard()` gains the same optional
   `targetContainer` parameter its history sibling `createHistoryCard()` already has;
   `app.js` passes `turn.rail.host`. No change to `updateToolCard` /

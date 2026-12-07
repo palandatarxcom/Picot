@@ -336,6 +336,10 @@ async fn prepare_serves_a_readded_workspace_whose_old_runtime_survives() {
 /// every retry into "a workspace transition is already in progress" until
 /// something else clears it. Field symptom: the 3rd/4th workspace needing
 /// two clicks.
+// The premise (chmod 000 breaks the stub spawn) only exists on unix; on
+// Windows the unmodified stub spawns fine and the test would assert a
+// failure that cannot happen.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_prepare_does_not_strand_the_transition() {
     let fixture = Fixture::boot().await;
@@ -354,13 +358,12 @@ async fn a_failed_prepare_does_not_strand_the_transition() {
     let owner = fixture.live_owner("native-workspace-a");
 
     // Break the stub Pi so `runtimes.spawn` fails AFTER the transition began.
+    // The whole test is already unix-gated; `stub` lives in the function scope
+    // so the restore below can see it (each `#[cfg(unix)]` block compiled its
+    // own scope, and the restore could not name the variable).
+    use std::os::unix::fs::PermissionsExt;
     let stub = fixture._temp.path().join("pi").join("pi");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o000))
-            .expect("stub breaks");
-    }
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o000)).expect("stub breaks");
 
     let first = fixture
         .dispatch_as(
@@ -377,12 +380,7 @@ async fn a_failed_prepare_does_not_strand_the_transition() {
 
     // Restore the stub: the immediate retry must succeed. With a stranded
     // transition it would answer "already in progress" instead.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
-            .expect("stub restored");
-    }
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("stub restored");
     let second = fixture
         .dispatch_as(
             &owner,

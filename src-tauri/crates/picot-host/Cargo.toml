@@ -30,8 +30,8 @@ tokio-native-tls = "0.3"
 
 # Phase 1 (plan D1, Dr. Lin decision 4): no `tauri` dependency here, directly or
 # transitively. scripts/check-daemon-no-tauri.js enforces this in `bun run test`.
-# Host dependencies stay target-gated exactly as they were in the app package
-# (macOS-first scope, plan D9); un-gating for Windows is a separate follow-up.
+# Host dependencies are portable: only `libc` (unix) and the Windows process-tree
+# bindings stay target-gated.
 [dependencies]
 anydoc = "=0.2.4"
 serde = { version = "1", features = ["derive"] }
@@ -40,7 +40,6 @@ tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", features = ["json"] }
 dirs = "5"
 log = "0.4"
-fix-path-env = { git = "https://github.com/tauri-apps/fix-path-env-rs" }
 sha2 = "0.10"
 hmac = "0.12"
 # `url` is the crate the app framework's URL type re-exports; linking it
@@ -50,7 +49,8 @@ hmac = "0.12"
 url = "2"
 async-trait = "0.1"
 
-[target.'cfg(target_os = "macos")'.dependencies]
+# Portable host-stack dependencies: the daemon is the only runtime on every
+# platform, so these are no longer macOS-gated. `libc` stays unix-only.
 futures-util = "0.3"
 # `native-tls` is mandatory for the relay dial (spec 2026-10-17-relay-phase2
 # §2.5 R3): the default build has no TLS backend and cannot reach the company
@@ -81,8 +81,10 @@ rand = "0.8"
 subtle = "2"
 tempfile = "3"
 portable-pty = "0.9"
-libc = "0.2"
 notify-rust = "4"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_JobObjects", "Win32_System_Threading", "Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }

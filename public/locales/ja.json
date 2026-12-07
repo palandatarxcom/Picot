@@ -172,6 +172,8 @@
     "typeMessageFollowUpHint": "、実行中は ⌥/Alt+Enter でキュー"
   },
   "tools": {
+    "copyPath": "パスをコピー",
+    "fileActions": "ファイル操作",
     "copyOutput": "出力をコピー",
     "openInPreview": "プレビューで開く",
     "streaming": "実行中",
@@ -264,7 +266,8 @@
       },
       "closeAll": "すべてのタブを閉じる",
       "hide": "パネルを非表示",
-      "closeTab": "タブを閉じる"
+      "closeTab": "タブを閉じる",
+      "mermaidError": "図のレンダリングに失敗しました:"
     },
     "unsaved": {
       "title": "未保存の変更",
@@ -524,8 +527,12 @@
     "attachedImage": "添付画像",
     "copyMessage": "メッセージをコピー",
     "thinking": "考え中",
+    "thinkingSummary": "思考のまとめ",
+    "thinkingStep": "ステップ {n}",
+
     "copy": "コピー",
     "copied": "コピーしました！",
+    "addToChat": "チャットに追加",
     "responseTime": "応答時間",
     "processDetails": "プロセス詳細",
     "processStep": "{count} ステップ",
@@ -574,8 +581,11 @@
     "gitBashMissing": "Git for Windowsが見つかりませんでした。インストールするか別のプロファイルを選択してください。",
     "statusCreating": "起動中…",
     "statusExited": "終了しました",
+    "exitedWith": "シェルが終了しました（コード {{code}}）",
     "statusFailed": "起動に失敗しました",
     "statusRestarted": "アプリ再起動後に再起動しました",
+    "recovering": "ターミナルを復元中…",
+    "recoveryFailed": "ターミナルの復元に失敗しました: {{message}}",
     "remoteAttaching": "ターミナルに接続中…",
     "remoteUnavailableProtocol": "このホストはターミナルをこのページのワークスペースに結び付けられません。ホストを更新して再読み込みしてください。",
     "remoteUnavailableRuntime": "このセッションには実行中のランタイムがないため、ターミナルは利用できません。",
@@ -591,6 +601,10 @@
     "searchPrevious": "前の一致",
     "searchNext": "次の一致",
     "searchClose": "検索バーを閉じる"
+  },
+  "chatFind": {
+    "placeholder": "会話内を検索",
+    "noResults": "該当なし"
   },
   "landing": {
     "hint": "サイドバーからセッションを選ぶか、ワークスペースの + をクリックして新しいセッションを開始してください。",
@@ -653,9 +667,6 @@
     "refreshSessions": "セッションを更新",
     "settings": "設定",
     "updateAvailable": "アップデートが利用可能",
-    "extensionUpdates": "拡張を更新",
-    "extensionUpdatesAvailable": "拡張機能の更新があります",
-    "extensionOpenInSettings": "設定で拡張機能の更新を開く",
     "update": "更新",
     "pinned": "ピン留め",
     "projects": "プロジェクト",
@@ -1077,6 +1088,7 @@
     "appearance": "外観",
     "agent": "エージェント",
     "subagents": {
+      "discardConfirm": "このプロジェクトのサブエージェントへの未保存の変更を破棄しますか？",
       "title": "サブエージェント",
       "scopes": {
         "global": "グローバル",
@@ -1426,6 +1438,19 @@
         "dark": "ダーク"
       }
     },
+    "markdownPreview": {
+      "title": "Markdown プレビュー",
+      "theme": "Markdown プレビューテーマ",
+      "themeDescription": "Markdown ファイルプレビューの組版。ライト / ダークは Picot に従います。",
+      "themeDefault": "Picot（既定）",
+      "themeNames": {
+        "han": "漢風",
+        "whitey": "紙白",
+        "turing": "タイプライター"
+      },
+      "fontSize": "フォントサイズ",
+      "fontSizeDescription": "Markdown ファイルプレビューの文字サイズ。"
+    },
     "chat": {
       "title": "チャット",
       "fontSize": "フォントサイズ",
@@ -1721,6 +1746,22 @@
       "tools": "ツール",
       "cost": "コスト",
       "date": "日付"
+    },
+    "timing": {
+      "dowTitle": "曜日別",
+      "todTitle": "時間帯別",
+      "afterMidnight": "深夜 (0–5)",
+      "morning": "午前 (6–11)",
+      "afternoon": "午後 (12–16)",
+      "evening": "夜 (17–21)",
+      "night": "深夜 (22–23)"
+    },
+    "modelTable": {
+      "model": "モデル",
+      "sessions": "セッション",
+      "cost": "コスト",
+      "costPerSession": "コスト/セッション",
+      "share": "占有率"
     },
     "modelTokens": "{input}入力 · {output}出力",
     "projectSessions": "{count}件のセッション",

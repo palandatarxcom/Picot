@@ -1431,14 +1431,22 @@ mod tests {
         );
         let untrusted = build_skill_inventory(&opts("project", &cwd, &agent_dir, &home, false));
         assert_eq!(untrusted["trusted"], false);
+        // On Windows %TEMP% sits under the real user home, so ancestor
+        // discovery can legitimately surface the machine's own .agents/skills
+        // as extra project-scope roots; the trust semantics this test pins down
+        // live in the fixture's own skill.
+        fn fixture_skill(inventory: &Value) -> Vec<&Value> {
+            inventory["roots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|root| root["children"].as_array().unwrap())
+                .filter(|child| child["kind"] == "skill" && child["name"] == "proj")
+                .collect()
+        }
+        assert!(fixture_skill(&untrusted).is_empty());
         let trusted = build_skill_inventory(&opts("project", &cwd, &agent_dir, &home, true));
-        let skills: Vec<&Value> = trusted["roots"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .flat_map(|root| root["children"].as_array().unwrap())
-            .filter(|child| child["kind"] == "skill")
-            .collect();
+        let skills = fixture_skill(&trusted);
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0]["scope"], "project");
     }

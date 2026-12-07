@@ -4,6 +4,8 @@
 
 import { t } from "./i18n.js";
 import { createIcon, setButtonIcon } from "./icons.js";
+import { toExitCode } from "./terminal-client.js";
+import { showDomConfirm } from "./ui/dom-confirm.js";
 
 const MIN_HEIGHT_PX = 160;
 const DEFAULT_HEIGHT_RATIO = 0.3;
@@ -25,9 +27,13 @@ export function formatTerminalStartError(message) {
  * probe. It never holds owner/root/port/capability — those stay host-owned.
  */
 export class TerminalPanel {
-  constructor({ native, client, subscribeLocale, getAvailableHeight } = {}) {
+  constructor({ native, client, subscribeLocale, getAvailableHeight, confirm = null } = {}) {
     this.native = Boolean(native);
     this.client = client;
+    // Injected for tests; production falls back to the DOM confirm, because
+    // window.confirm is silently false inside the Tauri WebView and would make
+    // a running tab impossible to close.
+    this.confirm = confirm ?? ((message) => showDomConfirm(message, { danger: true }));
     this.getAvailableHeight = getAvailableHeight || (() => 800);
     this.expanded = false;
     this.heightPx = null;
@@ -49,6 +55,8 @@ export class TerminalPanel {
     this.availabilityMessage = "";
     this.availabilityRetryLabel = "";
     this.activityByTab = new Set();
+    /** terminalId -> { state: "loading" | "error", message } for the active tab. */
+    this.recoveryByTab = new Map();
     this.tabContainers = new Map();
     this.tabButtons = new Map();
     this._restartNoticeShown = false;
@@ -370,15 +378,54 @@ export class TerminalPanel {
     }
     this._renderTabBar();
     this._updateToggleAffordance();
+    // Recovery state belongs to the tabs the host currently reports.
+    const liveIds = new Set(this.tabs.map((tab) => tab.terminalId));
+    for (const id of [...this.recoveryByTab.keys()]) {
+      if (!liveIds.has(id)) this.recoveryByTab.delete(id);
+    }
     const failed = this.tabs.find((tab) => tab.status === "failed" && tab.failReason);
     if (failed) {
       this.showStartError(formatTerminalStartError(failed.failReason));
     } else {
       this.clearStartError();
     }
+    this._renderExited();
     if (this.tabs.length === 0 && this.expanded) {
       this.collapse();
     }
+  }
+
+  /**
+   * The host reports this tab's PTY exited. Keep the tab (spec: preserve output
+   * and exit code, offer Restart and Close); surface a status line on the body
+   * and stop the activity dot. Restart/close stay on the tab bar.
+   */
+  markExited(terminalId, exitCode = null) {
+    const tab = this.tabs.find((candidate) => candidate.terminalId === terminalId);
+    if (!tab) return;
+    tab.status = "exited";
+    tab.exitCode = toExitCode(exitCode);
+    this.activityByTab.delete(terminalId);
+    this._renderTabBar();
+    this._renderExited();
+  }
+
+  /** Show/refresh the exited status line for the active tab. */
+  _renderExited() {
+    this.bodyEl?.querySelector("[data-terminal-exited]")?.remove();
+    if (!this.bodyEl) return;
+    const active = this.activeTerminalId;
+    const tab = active ? this.tabs.find((candidate) => candidate.terminalId === active) : null;
+    if (tab?.status !== "exited") return;
+    const el = document.createElement("div");
+    el.className = "terminal-recovery-status";
+    el.dataset.terminalExited = "";
+    el.setAttribute("role", "status");
+    el.textContent =
+      tab.exitCode === null || tab.exitCode === undefined
+        ? t("terminal.statusExited")
+        : t("terminal.exitedWith", { code: tab.exitCode });
+    this.bodyEl.prepend(el);
   }
 
   /**
@@ -391,9 +438,62 @@ export class TerminalPanel {
     this.tabs = [];
     this.activeTerminalId = null;
     this.activityByTab.clear();
+    this.recoveryByTab.clear();
     this._renderTabBar();
     this._updateToggleAffordance();
+    this._renderRecovery();
+    this.bodyEl?.querySelector("[data-terminal-exited]")?.remove();
     this.clearStartError();
+  }
+
+  /**
+   * Per-tab recovery presentation (loading / error). A tab that is ready carries
+   * no entry; errors are orthogonal to the loading overlay so a failure is never
+   * hidden behind it.
+   */
+  setRecoveryState(terminalId, state, message = "") {
+    if (!terminalId) {
+      // No active tab to attribute the state to: panel-level alert only.
+      if (state === "error") this.showStartError(message || t("terminal.recoveryFailed"));
+      return;
+    }
+    if (state === "ready") this.recoveryByTab.delete(terminalId);
+    else this.recoveryByTab.set(terminalId, { state, message });
+    this._renderRecovery();
+  }
+
+  /** Render the active tab's recovery state (status = loading, alert = error). */
+  _renderRecovery() {
+    this.bodyEl?.querySelector("[data-terminal-recovery]")?.remove();
+    if (!this.bodyEl) return;
+    const active = this.activeTerminalId;
+    const entry = active ? this.recoveryByTab.get(active) : null;
+    if (!entry) return;
+    const el = document.createElement("div");
+    el.dataset.terminalRecovery = entry.state;
+    if (entry.state === "error") {
+      el.className = "terminal-start-error";
+      el.setAttribute("role", "alert");
+      const text = document.createElement("span");
+      text.dataset.terminalRecoveryMessage = "";
+      // Plain text with the host/renderer message; no HTML assembly.
+      text.textContent = entry.message
+        ? t("terminal.recoveryFailed", { message: entry.message })
+        : t("terminal.recoveryFailed");
+      el.appendChild(text);
+      const tab = this.tabs.find((candidate) => candidate.terminalId === active);
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.dataset.terminalRecoveryRetry = "";
+      retry.textContent = t("terminal.retry");
+      retry.addEventListener("click", () => this.client?.restart?.(active, tab?.generation));
+      el.appendChild(retry);
+    } else {
+      el.className = "terminal-recovery-status";
+      el.setAttribute("role", "status");
+      el.textContent = t("terminal.recovering");
+    }
+    this.bodyEl.prepend(el);
   }
 
   /** Surface a host-side start failure inside the open panel. */
@@ -469,12 +569,17 @@ export class TerminalPanel {
       close.type = "button";
       close.className = "terminal-tab-close";
       setButtonIcon(close, "x", { size: 12 });
-      close.setAttribute("aria-label", "Close terminal tab");
+      close.setAttribute("aria-label", t("terminal.closeTab"));
       close.addEventListener("click", (event) => {
         event.stopPropagation();
         const live = tab.status === "running" || tab.status === "creating";
-        if (live && !window.confirm(`Close ${tab.label || "terminal"}?`)) return;
-        this.client?.close?.(tab.terminalId, tab.generation);
+        if (!live) {
+          this.client?.close?.(tab.terminalId, tab.generation);
+          return;
+        }
+        void this.confirm(t("terminal.closeConfirmBody")).then((ok) => {
+          if (ok) this.client?.close?.(tab.terminalId, tab.generation);
+        });
       });
       const restart = document.createElement("button");
       restart.type = "button";
@@ -511,6 +616,7 @@ export class TerminalPanel {
       btn.parentElement?.classList.toggle("active", active);
     }
     this._applyActiveContainer();
+    this._renderRecovery();
     // The newly-shown xterm must refit to its container and take focus so the
     // user's keystrokes reach it.
     this.client?.refitTab?.(terminalId);

@@ -526,10 +526,38 @@ fn lock_exclusive_nonblocking(file: &File) -> Result<bool, String> {
 }
 
 #[cfg(not(unix))]
-fn lock_exclusive_nonblocking(_file: &File) -> Result<bool, String> {
-    // Phase 1 is macOS-first (plan D9): Windows sidecar build + validation is a
-    // tracked follow-up, so an honest refusal beats a silent no-op lock.
-    Err("single-instance locking is not implemented on this target yet".to_string())
+fn lock_exclusive_nonblocking(file: &File) -> Result<bool, String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    // One byte at offset zero, the same region every daemon locks. A failure to
+    // install the lock is the single-instance signal (`ERROR_LOCK_VIOLATION`),
+    // everything else is a real error.
+    // windows-sys 0.59's OVERLAPPED has no Default impl; LockFileEx reads a
+    // zeroed structure for a synchronous byte-range lock.
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        LockFileEx(
+            file.as_raw_handle() as HANDLE,
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    };
+    if ok != 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error().map(|code| code as u32) {
+        Some(ERROR_LOCK_VIOLATION) => Ok(false),
+        _ => Err(format!("cannot lock the instance file: {error}")),
+    }
 }
 
 /// True when `file`'s descriptor still refers to the file at `path` (the
@@ -660,14 +688,18 @@ mod tests {
             0,
             "group/other bits must never be set on the temp file (mode was {mode:o})"
         );
-        assert_eq!(
-            mode_of(&path) & 0o077,
-            0,
-            "the published file is owner-only too"
-        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                mode_of(&path) & 0o077,
+                0,
+                "the published file is owner-only too"
+            );
+        }
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_data_directory_is_owner_only() {
         let temp = tempfile::tempdir().unwrap();
         let data_dir = temp.path().join("data");
@@ -819,7 +851,10 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(released, "the lock is released when the holder drops");
-        assert_eq!(mode_of(&path) & 0o077, 0, "the lock file is owner-only");
+        #[cfg(unix)]
+        {
+            assert_eq!(mode_of(&path) & 0o077, 0, "the lock file is owner-only");
+        }
     }
 
     #[test]
@@ -887,8 +922,11 @@ mod tests {
             r#"{"someAppSetting":true}"#,
             "the published bytes are the encoded document"
         );
-        assert_eq!(mode_of(&path), 0o600, "the document is owner-only");
-        assert_eq!(mode_of(&dir), 0o700, "the parent directory is owner-only");
+        #[cfg(unix)]
+        {
+            assert_eq!(mode_of(&path), 0o600, "the document is owner-only");
+            assert_eq!(mode_of(&dir), 0o700, "the parent directory is owner-only");
+        }
         let leftovers: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
