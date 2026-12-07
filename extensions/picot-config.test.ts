@@ -324,6 +324,125 @@ describe("picot config default settings operations", () => {
     ).resolves.toEqual({ ok: false, error: "enabled must be a boolean" });
   });
 });
+describe("picot config subagents default operations", () => {
+  it("reports an absent key as not set with effective false", async () => {
+    const { home, handlePicotConfig } = await loadConfigWithTempHome();
+    const settingsPath = join(home, ".pi", "agent", "settings.json");
+    mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+
+    writeFileSync(settingsPath, JSON.stringify({}), "utf8");
+    await expect(handlePicotConfig("subagents.config.get", {}, {})).resolves.toEqual({
+      ok: true,
+      data: { value: null, effective: false, path: settingsPath },
+    });
+  });
+
+  it("reads an existing true value", async () => {
+    const { home, handlePicotConfig } = await loadConfigWithTempHome();
+    const settingsPath = join(home, ".pi", "agent", "settings.json");
+    mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+    writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        subagents: {
+          defaultInheritGlobalContext: true,
+          agentOverrides: { scout: { model: "p/m" } },
+        },
+      }),
+      "utf8",
+    );
+    await expect(handlePicotConfig("subagents.config.get", {}, {})).resolves.toEqual({
+      ok: true,
+      data: { value: true, effective: true, path: settingsPath },
+    });
+  });
+
+  it("enables by creating the subagents object and keeps unrelated settings", async () => {
+    const { home, handlePicotConfig } = await loadConfigWithTempHome();
+    const settingsPath = join(home, ".pi", "agent", "settings.json");
+    mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+    writeFileSync(settingsPath, JSON.stringify({ defaultModel: "m" }), "utf8");
+
+    await expect(handlePicotConfig("subagents.config.set", { enabled: true }, {})).resolves.toEqual(
+      {
+        ok: true,
+        data: { value: true, effective: true, path: settingsPath },
+      },
+    );
+    expect(JSON.parse(readFileSync(settingsPath, "utf8"))).toEqual({
+      defaultModel: "m",
+      subagents: { defaultInheritGlobalContext: true },
+    });
+  });
+
+  it("disables by removing the key and drops an emptied subagents object", async () => {
+    const { home, handlePicotConfig } = await loadConfigWithTempHome();
+    const settingsPath = join(home, ".pi", "agent", "settings.json");
+    mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+    writeFileSync(
+      settingsPath,
+      JSON.stringify({ subagents: { defaultInheritGlobalContext: true } }),
+      "utf8",
+    );
+
+    await expect(
+      handlePicotConfig("subagents.config.set", { enabled: false }, {}),
+    ).resolves.toEqual({
+      ok: true,
+      data: { value: null, effective: false, path: settingsPath },
+    });
+    expect(JSON.parse(readFileSync(settingsPath, "utf8"))).toEqual({});
+  });
+
+  it("keeps sibling agentOverrides when disabling", async () => {
+    const { home, handlePicotConfig } = await loadConfigWithTempHome();
+    const settingsPath = join(home, ".pi", "agent", "settings.json");
+    mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+    writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        subagents: {
+          defaultInheritGlobalContext: true,
+          agentOverrides: { scout: { model: "p/m" } },
+        },
+      }),
+      "utf8",
+    );
+
+    await handlePicotConfig("subagents.config.set", { enabled: false }, {});
+    expect(JSON.parse(readFileSync(settingsPath, "utf8"))).toEqual({
+      subagents: { agentOverrides: { scout: { model: "p/m" } } },
+    });
+  });
+
+  it("rejects set with a non-boolean enabled", async () => {
+    const { handlePicotConfig } = await loadConfigWithTempHome();
+    await expect(
+      handlePicotConfig("subagents.config.set", { enabled: "yes" }, {}),
+    ).resolves.toEqual({ ok: false, error: "enabled must be a boolean" });
+  });
+
+  it("refuses a non-object settings.subagents instead of overwriting it", async () => {
+    const { home, handlePicotConfig } = await loadConfigWithTempHome();
+    const settingsPath = join(home, ".pi", "agent", "settings.json");
+    mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+    writeFileSync(settingsPath, JSON.stringify({ subagents: "oops" }), "utf8");
+
+    const error = expect.stringContaining("must be an object");
+    await expect(handlePicotConfig("subagents.config.get", {}, {})).resolves.toEqual({
+      ok: false,
+      error,
+    });
+    await expect(handlePicotConfig("subagents.config.set", { enabled: true }, {})).resolves.toEqual(
+      {
+        ok: false,
+        error,
+      },
+    );
+    expect(JSON.parse(readFileSync(settingsPath, "utf8"))).toEqual({ subagents: "oops" });
+  });
+});
+
 describe("picot config skills operations", () => {
   it("lists and mutates global skills through the config command bridge", async () => {
     const { home, handlePicotConfig } = await loadConfigWithTempHome();

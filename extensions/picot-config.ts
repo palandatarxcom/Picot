@@ -1107,6 +1107,41 @@ async function setDefaultCodemode(enabled: unknown) {
   return { enabled, path: AGENT_CONFIG_PATH };
 }
 
+// pi-subagents 默认开关：subagents.defaultInheritGlobalContext（用户级，
+// pi-subagents docs/models.md "global-context-default"）。缺键 = 关，所以关
+// 态直接删键，与 setDefaultCodemode 的"清空即删"约定一致。
+function subagentsObject(settings: Record<string, unknown>): Record<string, unknown> | null {
+  const raw = settings.subagents;
+  if (raw === undefined) return null;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw))
+    throw new Error("settings.subagents must be an object; fix ~/.pi/agent/settings.json by hand");
+  return raw as Record<string, unknown>;
+}
+
+function getSubagentsInheritGlobalContext() {
+  const settings = readSettingsObject(AGENT_CONFIG_PATH);
+  const value = subagentsObject(settings)?.defaultInheritGlobalContext;
+  return {
+    value: typeof value === "boolean" ? value : null,
+    effective: value === true,
+    path: AGENT_CONFIG_PATH,
+  };
+}
+
+async function setSubagentsInheritGlobalContext(enabled: unknown) {
+  if (typeof enabled !== "boolean") throw new Error("enabled must be a boolean");
+  await withSettingsLock(AGENT_CONFIG_PATH, () => {
+    const settings = readSettingsObject(AGENT_CONFIG_PATH);
+    const subagents = subagentsObject(settings) ?? {};
+    if (enabled) subagents.defaultInheritGlobalContext = true;
+    else delete subagents.defaultInheritGlobalContext;
+    if (Object.keys(subagents).length > 0) settings.subagents = subagents;
+    else delete settings.subagents;
+    writeSettingsObject(AGENT_CONFIG_PATH, settings);
+  });
+  return getSubagentsInheritGlobalContext();
+}
+
 function asString(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
@@ -1714,6 +1749,9 @@ export async function handlePicotConfig(
       case "get_default_codemode":
         return { ok: true, data: getDefaultCodemode() };
 
+      case "subagents.config.get":
+        return { ok: true, data: getSubagentsInheritGlobalContext() };
+
       case "mcp_list_servers":
         return { ok: true, data: listMcpServers(mcpContext(ctx)) };
 
@@ -1774,6 +1812,9 @@ export async function handlePicotConfig(
 
       case "set_default_codemode":
         return { ok: true, data: await setDefaultCodemode(params.enabled) };
+
+      case "subagents.config.set":
+        return { ok: true, data: await setSubagentsInheritGlobalContext(params.enabled) };
 
       case "write_models_config": {
         const content = params.content;

@@ -4382,6 +4382,32 @@ html.macos-overlay .settings-drag-region {
   background: white;
 }
 
+.subagents-view .subagents-inherit-global {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+}
+
+.subagents-view .subagents-inherit-global .settings-toggle {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.subagents-view .subagents-inherit-global-copy {
+  min-width: 0;
+}
+
+.subagents-view .subagents-inherit-global-label {
+  display: block;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+.subagents-view .subagents-inherit-global-copy .settings-help {
+  margin: 0;
+}
+
 .settings-value-btn {
   padding: var(--space-1) var(--space-2);
   min-width: 48px;
