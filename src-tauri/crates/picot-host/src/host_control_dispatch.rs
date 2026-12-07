@@ -1943,6 +1943,25 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                 .to_string());
                         }
                         let session_file = session_path.as_deref().map(std::path::Path::new);
+                        if session_file.is_some() && !force_new_session {
+                            let data = host_data::HostDataPlane::new(metadata.clone())
+                                .with_session_root(session_root_for_host("Session unavailable")?);
+                            for target in runtimes.running_targets().into_iter().filter(|target| {
+                                target.workspace_id == workspace_id
+                                    && runtimes.session_file_for(target).is_none()
+                            }) {
+                                if let Err(error) = runtimes
+                                    .refresh_unproven_session_file(&target, |path| {
+                                        data.canonical_session_file(path)
+                                    })
+                                    .await
+                                {
+                                    log::warn!(
+                                        "[picot-native] session identity probe failed: {error}"
+                                    );
+                                }
+                            }
+                        }
                         let existing = match plan_prepare_reuse(
                             &runtimes,
                             &owner_registry,

@@ -3781,7 +3781,11 @@ async fn dispatch(
                             .record_pi_session_bucket(&live_target.workspace_id, session_file);
                         if let Some(session_path) = state.data.canonical_session_file(session_file)
                         {
-                            let _ = state.runtimes.note_session_file(&live_target, session_path);
+                            let _ = state.runtimes.confirm_session_file_migration(
+                                &live_target,
+                                &operation_id,
+                                session_path,
+                            );
                         }
                     }
                 }

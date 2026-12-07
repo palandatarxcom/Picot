@@ -2147,9 +2147,8 @@ impl NativePiManager {
         if let Some(ticket) = ticket.as_ref() {
             // The probe only verifies the binding; it must never stall the
             // caller's receipt, so it is capped well below the request timeout.
-            // The binding is committed by the host's existing probe path
-            // (`note_session_file`), which runs right after this response and
-            // carries the instance identity. A second `get_state` here would
+            // The binding is committed by the host's follow-up probe using
+            // the operation id. A second `get_state` here would
             // consume the reply that path depends on, so the migration stays
             // open until evidence arrives (or forever, fail closed).
             let _ = ticket;
@@ -3295,16 +3294,96 @@ impl NativePiManager {
         self.set_session_file_unlocked(target, session_file)
     }
 
+    /// Probe an unproven runtime while excluding concurrent identity changes.
+    pub async fn refresh_unproven_session_file(
+        &self,
+        target: &RuntimeTarget,
+        validate: impl FnOnce(&str) -> Option<PathBuf>,
+    ) -> Result<(), String> {
+        let ticket = {
+            let _admission = self
+                .inner
+                .admission
+                .lock()
+                .map_err(|_| "Runtime admission lock poisoned".to_string())?;
+            if live_target(&self.inner, &target.instance_id).as_ref() != Some(target) {
+                return Err("Native runtime session identity has changed".to_string());
+            }
+            self.begin_file_migration_locked(target, "unproven-file-probe")?
+        };
+        let response = self
+            .request(
+                target,
+                serde_json::json!({"type": "get_state"}),
+                None,
+                Duration::from_secs(2),
+            )
+            .await;
+        let file = response
+            .as_ref()
+            .ok()
+            .and_then(|value| value.pointer("/data/sessionFile"))
+            .and_then(Value::as_str)
+            .and_then(validate);
+        let _admission = self
+            .inner
+            .admission
+            .lock()
+            .map_err(|_| "Runtime admission lock poisoned".to_string())?;
+        match file {
+            Some(file) => self.commit_file_migration_locked(target, &ticket, Some(file)),
+            None => {
+                self.abort_file_migration_locked(&ticket)?;
+                Err("runtime session file could not be verified".to_string())
+            }
+        }
+    }
+
+    /// Complete only the migration associated with the operation that was probed.
+    pub fn confirm_session_file_migration(
+        &self,
+        target: &RuntimeTarget,
+        operation_id: &str,
+        session_file: PathBuf,
+    ) -> Result<(), String> {
+        let _admission = self
+            .inner
+            .admission
+            .lock()
+            .map_err(|_| "Runtime admission lock poisoned".to_string())?;
+        let ticket = {
+            let migrations = self
+                .inner
+                .file_migrations
+                .lock()
+                .map_err(|_| "File migration lock poisoned".to_string())?;
+            let entry = migrations
+                .get(&target.instance_id)
+                .filter(|entry| entry.operation_id == operation_id)
+                .ok_or_else(|| "file migration ticket is stale".to_string())?;
+            MigrationTicket {
+                instance_id: target.instance_id.clone(),
+                file_epoch: entry.file_epoch,
+                operation_id: entry.operation_id.clone(),
+            }
+        };
+        self.commit_file_migration_locked(target, &ticket, Some(session_file))
+    }
+
     /// Write the retained session file; the caller holds the admission.
     fn set_session_file_unlocked(
         &self,
         target: &RuntimeTarget,
         session_file: PathBuf,
     ) -> Result<(), String> {
-        // A probe that proves this instance's file also resolves its pending
-        // identity migration: evidence commits the ticket, never a timer.
-        if let Ok(mut migrations) = self.inner.file_migrations.lock() {
-            migrations.remove(&target.instance_id);
+        if self
+            .inner
+            .file_migrations
+            .lock()
+            .map_err(|_| "File migration lock poisoned".to_string())?
+            .contains_key(&target.instance_id)
+        {
+            return Err("a session identity change is in flight".to_string());
         }
         let runtimes = self
             .inner
@@ -5313,6 +5392,86 @@ mod tests {
 
         // An older ticket cannot commit after a newer binding exists.
         manager.stop(&target).unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_unproven_runtime_after_session_file_is_created() {
+        let manager = NativePiManager::in_memory(8);
+        let target =
+            RuntimeTarget::with_owner("ws", "session-temporary", "instance-a", "owner-a", 0);
+        let mut fake = manager.register_in_memory(target.clone()).unwrap();
+        let file =
+            std::env::temp_dir().join(format!("picot-refresh-{}.jsonl", uuid::Uuid::new_v4()));
+        std::fs::write(&file, "{\"type\":\"session\",\"id\":\"persisted\"}\n").unwrap();
+        let canonical = file.canonicalize().unwrap();
+        let registry = crate::window_owner::WindowOwnerRegistry::default();
+        assert_eq!(
+            crate::host_control_dispatch::plan_prepare_reuse(
+                &manager,
+                &registry,
+                "ws",
+                "owner-a",
+                Some("persisted"),
+                false,
+                Some(&canonical),
+            ),
+            crate::host_control_dispatch::PrepareReuse::Unproven
+        );
+        let expected = canonical.clone();
+        let worker = {
+            let manager = manager.clone();
+            let target = target.clone();
+            tokio::spawn(async move {
+                manager
+                    .refresh_unproven_session_file(&target, |path| {
+                        let file = std::fs::canonicalize(path).ok()?;
+                        (file == expected).then_some(file)
+                    })
+                    .await
+            })
+        };
+        let request = fake.read_request().await.unwrap();
+        assert_eq!(request["type"], "get_state");
+        fake.write_frame(json!({"id": request["id"], "type": "response", "command": "get_state", "success": true, "data": {"sessionFile": canonical}})).await.unwrap();
+        worker.await.unwrap().unwrap();
+        assert_eq!(manager.session_file_for(&target), Some(canonical.clone()));
+        assert_eq!(
+            crate::host_control_dispatch::plan_prepare_reuse(
+                &manager,
+                &registry,
+                "ws",
+                "owner-a",
+                Some("persisted"),
+                false,
+                Some(&canonical),
+            ),
+            crate::host_control_dispatch::PrepareReuse::Rebind(target)
+        );
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_file_observation_does_not_resolve_an_inflight_migration() {
+        let manager = NativePiManager::in_memory(8);
+        let target = RuntimeTarget::new("ws", "session-a", "instance-a");
+        let _fake = manager.register_in_memory(target.clone()).unwrap();
+        let file = std::env::temp_dir().join(format!(
+            "picot-stale-observation-{}.jsonl",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&file, "{\"type\":\"session\",\"id\":\"a\"}\n").unwrap();
+        let canonical = file.canonicalize().unwrap();
+        {
+            let _admission = manager.inner.admission.lock().unwrap();
+            manager
+                .begin_file_migration_locked(&target, "operation-1")
+                .unwrap();
+        }
+        let observation = manager.note_session_file(&target, canonical);
+        let migration_remains = manager.has_unknown_file_migration().unwrap();
+        std::fs::remove_file(file).unwrap();
+        assert!(observation.is_err());
+        assert!(migration_remains);
     }
 
     /// B2: the LEGACY `request()` entry point is guarded too. A fork sent through
