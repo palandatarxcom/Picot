@@ -76,11 +76,13 @@
   border-radius: var(--radius) var(--radius) 0 0;
 }
 
-/* One dot per step, centred on the spine: the row's content starts 20px in, the
-   dot is 8px wide, so its left edge sits at -17px to put the dot's centre on the
-   spine's centre (7px in). Grey and contentless on purpose — a step's state is
-   told by its own text (tool card pill, thinking label), never by the dot. */
-.process-details-body > *::before {
+/* One dot per tool/thinking step, centred on the spine: the row's content starts
+   20px in, the dot is 8px wide, so its left edge sits at -17px to put the dot's
+   centre on the spine's centre (7px in). Grey and contentless on purpose — a
+   step's state is told by its own text (tool card pill, thinking label), never
+   by the dot. Model text demoted onto the rail hangs off the spine unmarked. */
+.process-details-body > .thinking-block::before,
+.process-details-body > .tool-card::before {
   content: "";
   position: absolute;
   left: -17px;
