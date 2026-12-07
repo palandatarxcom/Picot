@@ -79,6 +79,31 @@ describe("openModelDropdownMenu", () => {
     expect(onPick).toHaveBeenCalledWith(expect.objectContaining({ id: "gpt-4o" }));
   });
 
+  // WKWebView turns an unconsumed arrow keyDown into insertText carrying the
+  // legacy C0 code (U+001C–U+001F); the filter box must not accumulate them.
+  it("blocks arrow-key C0 characters before they land in the filter box", () => {
+    const { menu } = setup({ models: [{ id: "m", provider: "p" }] });
+    const search = menu.querySelector(".model-dropdown-search");
+    for (const data of ["\u001c", "\u001f"]) {
+      const event = new InputEvent("beforeinput", {
+        inputType: "insertText",
+        data,
+        bubbles: true,
+        cancelable: true,
+      });
+      search.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+    }
+  });
+
+  it("strips an arrow-key C0 character that bypasses beforeinput", () => {
+    const { menu } = setup({ models: [{ id: "m", provider: "p" }] });
+    const search = menu.querySelector(".model-dropdown-search");
+    search.value = "cla\u001c";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(search.value).toBe("cla");
+  });
+
   it("Escape in the search box closes via the caller's close hook", () => {
     const { menu, close } = setup({ models: [{ id: "m", provider: "p" }] });
     menu

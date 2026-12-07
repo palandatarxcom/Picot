@@ -3,6 +3,7 @@
 // ABOUTME: stay visually and behaviorally identical (search, scoped sections,
 // ABOUTME: star toggle, empty state).
 
+import { guardComposerArrowInsertion } from "../ui/composer-caret-guard.js";
 import { splitModelsByScope } from "./selection.js";
 
 /**
@@ -38,6 +39,9 @@ export function openModelDropdownMenu({
   search.className = "model-dropdown-search";
   search.placeholder = t("models.searchPlaceholder");
   search.type = "text";
+  // The menu is rebuilt through replaceChildren() on every open, so the guard
+  // listeners die with this node; no explicit teardown is needed.
+  guardComposerArrowInsertion(search);
   menu.appendChild(search);
 
   const itemsContainer = doc.createElement("div");

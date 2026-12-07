@@ -185,6 +185,30 @@ describe("open session dialog", () => {
     expect(rows()).toHaveLength(1);
   });
 
+  // WKWebView turns an unconsumed arrow keyDown into insertText carrying the
+  // legacy C0 code (U+001C–U+001F); the search field must not accumulate them.
+  test("blocks arrow-key C0 characters before they land in the search field", async () => {
+    await openDialog({ sessions: [session(1, { name: "Alpha" })] });
+    for (const data of ["\u001c", "\u001f"]) {
+      const event = new InputEvent("beforeinput", {
+        inputType: "insertText",
+        data,
+        bubbles: true,
+        cancelable: true,
+      });
+      search().dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+    }
+  });
+
+  test("strips an arrow-key C0 character that bypasses beforeinput", async () => {
+    await openDialog({ sessions: [session(1, { name: "Alpha" })] });
+    search().value = "Al\u001c";
+    search().dispatchEvent(new Event("input", { bubbles: true }));
+    await Promise.resolve();
+    expect(search().value).toBe("Al");
+  });
+
   test("load more pages past 30 matches", async () => {
     const sessions = Array.from({ length: 45 }, (_, index) =>
       session(index, { name: `S${index}` }),

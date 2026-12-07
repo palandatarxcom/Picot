@@ -5,6 +5,7 @@
 import { createIcon } from "../icons.js";
 import { manageModalDialog } from "../settings/skills-modal.js";
 import { formatSessionTime } from "../sidebar/build-session-item.js";
+import { guardComposerArrowInsertion } from "../ui/composer-caret-guard.js";
 
 export const OPEN_PAGE_SIZE = 20;
 const MAX_NAME_CODE_POINTS = 200;
@@ -175,6 +176,9 @@ export function createOpenSessionDialog({
     input.className = "tabs-open-search";
     input.placeholder = t("tabs.openSearchPlaceholder");
     input.setAttribute("aria-label", t("tabs.openSearchPlaceholder"));
+    // The dialog is rebuilt per open() and removed on drop(), so the guard
+    // listeners die with this node; no explicit teardown is needed.
+    guardComposerArrowInsertion(input);
     input.addEventListener("input", () => {
       state.query = input.value;
       state.page = 1;
