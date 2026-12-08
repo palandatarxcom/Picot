@@ -5,12 +5,13 @@ import { resolve } from "node:path";
 import { describe, expect, test } from "vitest";
 
 const stylesheet = readFileSync(resolve("public/ui/process-details.css"), "utf8");
+const globalStylesheet = readFileSync(resolve("public/style.css"), "utf8");
 
-function ruleBody(selector) {
+function ruleBody(selector, source = stylesheet) {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   // The formatter wraps long selectors across lines, so match any whitespace.
   const pattern = escaped.replaceAll(/\s+/g, "\\s+");
-  const match = stylesheet.match(new RegExp(`${pattern}\\s*\\{([^}]*)\\}`));
+  const match = source.match(new RegExp(`${pattern}\\s*\\{([^}]*)\\}`));
   return (match?.[1] ?? "").replaceAll(/\/\*[\s\S]*?\*\//g, "");
 }
 
@@ -54,9 +55,23 @@ describe("process rail timeline", () => {
     const rows = ruleBody(".process-details-body > *");
     expect(rows).toContain("position: relative");
     expect(rows).toContain("overflow: visible");
-    // The toggle's hover fill would otherwise square the card's top corners.
-    const toggle = ruleBody(".process-details-body .thinking-toggle");
-    expect(toggle).toContain("border-radius: var(--radius) var(--radius) 0 0");
+  });
+
+  test("rail rows drop the header hover fill the lifted clip can no longer round", () => {
+    // Un-clipped rows would show the hover fills as squares over the card's
+    // rounded corners; the card's own border highlight carries the feedback.
+    const railHover = ruleBody(
+      ".process-details-body .thinking-toggle:hover, .process-details-body .tool-card-header:hover",
+    );
+    expect(railHover).toContain("background: transparent");
+
+    // Flat (non-rail) rendering still clips, so the global fills stay.
+    expect(ruleBody(".thinking-toggle:hover", globalStylesheet)).toContain(
+      "background: var(--bg-glass-hover)",
+    );
+    expect(ruleBody(".tool-card-header:hover", globalStylesheet)).toContain(
+      "background: var(--bg-glass-hover)",
+    );
   });
 
   test("every tool and thinking step's dot is one plain grey marker on the spine", () => {
