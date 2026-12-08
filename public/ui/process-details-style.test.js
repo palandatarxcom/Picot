@@ -57,13 +57,20 @@ describe("process rail timeline", () => {
     expect(rows).toContain("overflow: visible");
   });
 
-  test("rail rows drop the header hover fill the lifted clip can no longer round", () => {
-    // Un-clipped rows would show the hover fills as squares over the card's
-    // rounded corners; the card's own border highlight carries the feedback.
-    const railHover = ruleBody(
-      ".process-details-body .thinking-toggle:hover, .process-details-body .tool-card-header:hover",
+  test("rail rows keep the hover fill but round it like the card", () => {
+    // Un-clipped rows no longer get their fill cut by the card's rounded
+    // corners, so the fill carries the card's radius itself: full radius where
+    // the row is the whole card, top corners only where it is the card's top
+    // band. The fill colour comes from the global hover rules.
+    expect(ruleBody(".process-details-body .thinking-toggle:hover")).toContain(
+      "border-radius: var(--radius);",
     );
-    expect(railHover).toContain("background: transparent");
+    expect(ruleBody(".process-details-body .thinking-toggle.expanded:hover")).toContain(
+      "border-radius: var(--radius) var(--radius) 0 0",
+    );
+    expect(ruleBody(".process-details-body .tool-card-header:hover")).toContain(
+      "border-radius: var(--radius) var(--radius) 0 0",
+    );
 
     // Flat (non-rail) rendering still clips, so the global fills stay.
     expect(ruleBody(".thinking-toggle:hover", globalStylesheet)).toContain(
