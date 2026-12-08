@@ -1264,6 +1264,13 @@ let infoTreeSeq = 0;
 // runtime get_entries attempt (a timeout-sized wait per refresh) and go
 // straight to the budget-windowed disk source (Dr. Lin 2026-12-07).
 const oversizedTreeSessions = new Set();
+// What counts as frame-limit evidence: an explicit frame/payload rejection,
+// or a FULL timeout — the observed shape of pi dropping an oversized reply
+// (the frame never arrives, the request only ends via the timer). Quick RPC
+// failures (spawn raced, transient unavailability) are NOT evidence and
+// must keep retrying the live source (架构狮 2026-12-07).
+const isTreeFrameLimitError = (text) =>
+  /frame exceeded|payload|too large|protocol limit/i.test(text) || /timed out/i.test(text);
 let lastRenderedWelcomeWorkspacePath = null;
 let foregroundWorkspacePath = "";
 function logSessionRoute(label, details = {}) {
@@ -2686,12 +2693,12 @@ async function refreshInfoTree() {
         session: target.sessionId,
         at: Date.now(),
       };
-      // The live attempt died at the transport level (frame limit / RPC
-      // failure) while the budget-windowed disk read succeeded: the tree
-      // cannot cross the live frames, so later refreshes skip the runtime
-      // source entirely. Our own empty-entries throw (fresh spawn) is not
-      // a transport failure and must not mark the session.
-      if (runtimeError && !String(runtimeError?.message ?? "").includes("returned no entries")) {
+      // The live attempt died on frame-limit evidence (explicit rejection
+      // or a full timeout) while the budget-windowed disk read succeeded:
+      // the tree cannot cross the live frames, so later refreshes skip the
+      // runtime source entirely. Quick RPC failures and fresh-spawn empty
+      // entries keep retrying the live source.
+      if (runtimeError && isTreeFrameLimitError(String(runtimeError?.message ?? ""))) {
         oversizedTreeSessions.add(target.sessionId);
       }
       infoPanel.updateTree({
@@ -2713,10 +2720,10 @@ async function refreshInfoTree() {
       infoPanel.updateTree({ entries: [], leafId: null });
       return;
     }
-    // A payload-limit rejection means the tree cannot cross the frames at
-    // all: remember the session so later refreshes skip the runtime
+    // Frame-limit evidence on either source means the tree cannot cross
+    // the frames: remember the session so later refreshes skip the runtime
     // attempt instead of re-paying it every refresh.
-    if (/payload|too large|protocol limit/i.test(fileText)) {
+    if (isTreeFrameLimitError(runtimeText) || isTreeFrameLimitError(fileText)) {
       oversizedTreeSessions.add(target.sessionId);
     }
     // History exists but is unreadable (e.g. corrupt after compaction):

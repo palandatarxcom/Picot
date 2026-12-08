@@ -766,6 +766,89 @@ test("a live frame-limit rejection downgrades to disk and skips later live attem
   }
 });
 
+test("a transient live failure downgrades to disk but keeps trying the live source", async () => {
+  // 架构狮 P2 re-review: a quick RPC failure (spawn raced, transient
+  // unavailability) is NOT a frame limit. The panel downgrades to the disk
+  // tree for this refresh, and the next refresh must still attempt the
+  // live source.
+  FakeWebSocket.getEntriesReject = "Prepared session runtime is unavailable";
+  FakeWebSocket.treeData = {
+    entries: [
+      {
+        type: "message",
+        id: "t1",
+        parentId: null,
+        message: { role: "user", content: [{ type: "text", text: "transient disk tree" }] },
+      },
+    ],
+    leafId: "t1",
+  };
+  try {
+    await import("./app.js?tree-transient-live");
+    const socket = FakeWebSocket.instances.at(-1);
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => {
+      expect(document.getElementById("info-panel")?.textContent).toContain("transient disk tree");
+    });
+    const getEntries = () =>
+      socket.sent.filter(
+        (frame) => frame.type === "runtime_request" && frame.command?.type === "get_entries",
+      );
+    const afterFirst = getEntries().length;
+    expect(afterFirst).toBeGreaterThanOrEqual(1);
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => {
+      expect(getEntries().length).toBeGreaterThan(afterFirst);
+    });
+  } finally {
+    FakeWebSocket.getEntriesReject = null;
+    FakeWebSocket.treeData = null;
+  }
+});
+
+test("a full live timeout downgrades to disk and skips later live attempts", async () => {
+  // The observed shape of a frame-dropped live tree (pi drops the oversized
+  // reply, the pending request never resolves): a full client timeout.
+  // That is the frame-limit signal, so the session is marked and later
+  // refreshes go straight to disk. The text is rejected instantly here to
+  // keep the test fast; the production path waits out the timer first.
+  FakeWebSocket.getEntriesReject = 'Runtime command "get_entries" timed out';
+  FakeWebSocket.treeData = {
+    entries: [
+      {
+        type: "message",
+        id: "o1",
+        parentId: null,
+        message: { role: "user", content: [{ type: "text", text: "timeout disk tree" }] },
+      },
+    ],
+    leafId: "o1",
+  };
+  try {
+    await import("./app.js?tree-timeout-downgrade");
+    const socket = FakeWebSocket.instances.at(-1);
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => {
+      expect(document.getElementById("info-panel")?.textContent).toContain("timeout disk tree");
+    });
+    const getEntries = () =>
+      socket.sent.filter(
+        (frame) => frame.type === "runtime_request" && frame.command?.type === "get_entries",
+      );
+    expect(getEntries().length).toBeGreaterThanOrEqual(1);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    socket.sent.length = 0;
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => {
+      expect(document.getElementById("info-panel")?.textContent).toContain("timeout disk tree");
+    });
+    expect(getEntries().length).toBe(0);
+  } finally {
+    FakeWebSocket.getEntriesReject = null;
+    FakeWebSocket.treeData = null;
+  }
+});
+
 test("disk history is fetched once at startup, not re-fetched per sync", async () => {
   FakeWebSocket.diskMessages = [
     { role: "user", entryId: "f1", content: [{ type: "text", text: "fetch once question" }] },
