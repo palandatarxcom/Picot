@@ -170,6 +170,9 @@ body.landing-mode #landing {
   letter-spacing: -0.015em;
   color: var(--text-primary);
   text-align: center;
+  /* Center the max-width box itself in plain-block parents (e.g. .welcome);
+     no-op under .landing's flex align-items:center. */
+  margin-inline: auto;
 }
 .landing-slogan-line {
   display: block;
