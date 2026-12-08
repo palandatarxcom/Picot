@@ -1,6 +1,5 @@
 {
   "app": {
-    "welcome": "Bienvenido a Picot",
     "welcomeHint": "Escribe un mensaje abajo para comenzar a chatear con Pi, o selecciona una sesión en la barra lateral.",
     "currentWorkspace": "Espacio de trabajo actual:"
   },

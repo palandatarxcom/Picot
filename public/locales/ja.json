@@ -1,6 +1,5 @@
 {
   "app": {
-    "welcome": "Picotへようこそ",
     "welcomeHint": "下にメッセージを入力してPiとチャットを始めるか、サイドバーからセッションを選択してください。",
     "currentWorkspace": "現在のワークスペース："
   },
