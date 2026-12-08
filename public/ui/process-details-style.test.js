@@ -68,9 +68,18 @@ describe("process rail timeline", () => {
     expect(ruleBody(".process-details-body .thinking-toggle.expanded:hover")).toContain(
       "border-radius: var(--radius) var(--radius) 0 0",
     );
+    // A tool card's header has no state class of its own, so the collapsed case
+    // is the default: the header is the whole card and takes the full radius.
     expect(ruleBody(".process-details-body .tool-card-header:hover")).toContain(
-      "border-radius: var(--radius) var(--radius) 0 0",
+      "border-radius: var(--radius);",
     );
+    // Expanded, the body pushes the header back to the card's top band; :has()
+    // reads that from the body's own class.
+    expect(
+      ruleBody(
+        ".process-details-body .tool-card:has(.tool-card-body.expanded) .tool-card-header:hover",
+      ),
+    ).toContain("border-radius: var(--radius) var(--radius) 0 0");
 
     // Flat (non-rail) rendering still clips, so the global fills stay.
     expect(ruleBody(".thinking-toggle:hover", globalStylesheet)).toContain(
