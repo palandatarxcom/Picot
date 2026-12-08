@@ -1,6 +1,5 @@
 {
   "app": {
-    "welcome": "欢迎使用 Picot",
     "welcomeHint": "在下方输入消息开始与 Pi 对话，或从侧边栏选择一个会话。",
     "currentWorkspace": "当前工作区："
   },

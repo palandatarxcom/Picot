@@ -104,6 +104,28 @@ function fullTimestampTitle(timestampMs) {
   )}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+// Same three-path Palan mark as the landing hero in public/index.html.
+const PI_LOGO_PATHS = [
+  ["#00A0E9", "M165.29 165.29H517.36V400H400V282.65H165.29Z"],
+  ["#6EB92B", "M165.29 282.65H282.65V400H400V517.36H282.65V634.72H165.29Z"],
+  ["#F08200", "M517.36 400H634.72V634.72H517.36Z"],
+];
+
+function createPiLogoMark() {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("class", "pi-logo-mark");
+  svg.setAttribute("viewBox", "0 0 800 800");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("focusable", "false");
+  for (const [fill, d] of PI_LOGO_PATHS) {
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("fill", fill);
+    path.setAttribute("d", d);
+    svg.appendChild(path);
+  }
+  return svg;
+}
+
 export class MessageRenderer {
   /**
    * @param {Element} container
@@ -213,16 +235,10 @@ export class MessageRenderer {
     const welcome = document.createElement("div");
     welcome.className = "welcome";
 
-    const icon = document.createElement("div");
-    icon.className = "welcome-icon";
-    const logo = document.createElement("img");
-    logo.src = "icons/logo-dark.svg";
-    logo.alt = "Picot logo";
-    logo.className = "tau-icon-welcome";
-    icon.appendChild(logo);
-    welcome.appendChild(icon);
-
-    welcome.appendChild(this._textElement("p", t("app.welcome")));
+    welcome.appendChild(createPiLogoMark());
+    // Deliberately not an i18n key: every locale shows this same English
+    // sentence, matching the landing tagline.
+    welcome.appendChild(this._textElement("p", "Let's build something great", "landing-slogan"));
     welcome.appendChild(this._textElement("p", t("app.welcomeHint"), "hint"));
     if (workspacePath) {
       const workspace = document.createElement("p");

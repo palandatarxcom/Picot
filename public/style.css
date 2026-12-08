@@ -497,12 +497,6 @@ html.macos-overlay .sidebar-header {
   border-radius: var(--radius-sm);
 }
 
-.tau-icon-welcome {
-  width: 64px;
-  height: 64px;
-  border-radius: var(--radius);
-}
-
 .mode-link:hover {
   background: var(--bg-glass-hover);
 }
@@ -5208,18 +5202,10 @@ html.macos-overlay .settings-drag-region {
   animation: fadeIn 0.5s var(--ease);
 }
 
-.welcome-icon {
-  font-size: var(--font-size-2xl);
-  opacity: 0.25;
-  font-weight: 200;
-}
-
-.welcome p {
-  margin-bottom: 4px;
-  font-size: var(--font-size-lg);
-}
-
+/* The welcome hero reuses the landing tagline (.landing-slogan) and the
+   landing mark (.pi-logo-mark) unchanged, so both screens read identically. */
 .welcome .hint {
+  margin-bottom: 4px;
   font-size: var(--font-size-md);
   color: var(--text-dim);
   font-weight: 400;
