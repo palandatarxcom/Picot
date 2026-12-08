@@ -2686,6 +2686,14 @@ async function refreshInfoTree() {
         session: target.sessionId,
         at: Date.now(),
       };
+      // The live attempt died at the transport level (frame limit / RPC
+      // failure) while the budget-windowed disk read succeeded: the tree
+      // cannot cross the live frames, so later refreshes skip the runtime
+      // source entirely. Our own empty-entries throw (fresh spawn) is not
+      // a transport failure and must not mark the session.
+      if (runtimeError && !String(runtimeError?.message ?? "").includes("returned no entries")) {
+        oversizedTreeSessions.add(target.sessionId);
+      }
       infoPanel.updateTree({
         entries,
         leafId: response?.tree?.leafId ?? null,
@@ -2694,6 +2702,9 @@ async function refreshInfoTree() {
     }
     throw new Error("read_session_tree returned no entries");
   } catch (fileError) {
+    // A stale refresh's late failure must never touch what a newer refresh
+    // already painted (架构狮 P2 2026-12-07).
+    if (seq !== infoTreeSeq) return;
     // A session with neither a live tree nor a file (brand-new chat) has
     // no tree anywhere: an empty panel, not a warning per sync.
     const runtimeText = String(runtimeError?.message ?? runtimeError ?? "");
