@@ -5,12 +5,13 @@ import { resolve } from "node:path";
 import { describe, expect, test } from "vitest";
 
 const stylesheet = readFileSync(resolve("public/ui/process-details.css"), "utf8");
+const globalStylesheet = readFileSync(resolve("public/style.css"), "utf8");
 
-function ruleBody(selector) {
+function ruleBody(selector, source = stylesheet) {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   // The formatter wraps long selectors across lines, so match any whitespace.
   const pattern = escaped.replaceAll(/\s+/g, "\\s+");
-  const match = stylesheet.match(new RegExp(`${pattern}\\s*\\{([^}]*)\\}`));
+  const match = source.match(new RegExp(`${pattern}\\s*\\{([^}]*)\\}`));
   return (match?.[1] ?? "").replaceAll(/\/\*[\s\S]*?\*\//g, "");
 }
 
@@ -54,9 +55,39 @@ describe("process rail timeline", () => {
     const rows = ruleBody(".process-details-body > *");
     expect(rows).toContain("position: relative");
     expect(rows).toContain("overflow: visible");
-    // The toggle's hover fill would otherwise square the card's top corners.
-    const toggle = ruleBody(".process-details-body .thinking-toggle");
-    expect(toggle).toContain("border-radius: var(--radius) var(--radius) 0 0");
+  });
+
+  test("rail rows keep the hover fill but round it like the card", () => {
+    // Un-clipped rows no longer get their fill cut by the card's rounded
+    // corners, so the fill carries the card's radius itself: full radius where
+    // the row is the whole card, top corners only where it is the card's top
+    // band. The fill colour comes from the global hover rules.
+    expect(ruleBody(".process-details-body .thinking-toggle:hover")).toContain(
+      "border-radius: var(--radius);",
+    );
+    expect(ruleBody(".process-details-body .thinking-toggle.expanded:hover")).toContain(
+      "border-radius: var(--radius) var(--radius) 0 0",
+    );
+    // A tool card's header has no state class of its own, so the collapsed case
+    // is the default: the header is the whole card and takes the full radius.
+    expect(ruleBody(".process-details-body .tool-card-header:hover")).toContain(
+      "border-radius: var(--radius);",
+    );
+    // Expanded, the body pushes the header back to the card's top band; :has()
+    // reads that from the body's own class.
+    expect(
+      ruleBody(
+        ".process-details-body .tool-card:has(.tool-card-body.expanded) .tool-card-header:hover",
+      ),
+    ).toContain("border-radius: var(--radius) var(--radius) 0 0");
+
+    // Flat (non-rail) rendering still clips, so the global fills stay.
+    expect(ruleBody(".thinking-toggle:hover", globalStylesheet)).toContain(
+      "background: var(--bg-glass-hover)",
+    );
+    expect(ruleBody(".tool-card-header:hover", globalStylesheet)).toContain(
+      "background: var(--bg-glass-hover)",
+    );
   });
 
   test("every tool and thinking step's dot is one plain grey marker on the spine", () => {
