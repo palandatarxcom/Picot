@@ -534,12 +534,15 @@ export function createOpenSessionDialog({
     actions.className = "tabs-modal-actions";
     const cancel = document.createElement("button");
     cancel.type = "button";
-    cancel.className = "tabs-modal-quiet";
+    cancel.className = "ui-button ui-button--secondary";
     cancel.dataset.action = "delete-cancel";
     cancel.textContent = t("tabs.dialogCancel");
     const confirm = document.createElement("button");
     confirm.type = "button";
-    confirm.className = "tabs-modal-danger";
+    // Permanent delete is an irreversible confirm: the unified button
+    // system reserves Danger-solid for exactly this final action
+    // (docs/button-spec.md §4.1).
+    confirm.className = "ui-button ui-button--danger-solid";
     confirm.dataset.action = "delete-confirm";
     confirm.textContent = t("tabs.deleteConfirmAction");
     actions.append(cancel, confirm);

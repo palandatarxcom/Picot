@@ -13452,27 +13452,13 @@ dialog.tabs-modal::backdrop {
 }
 .tabs-modal-quiet,
 .tabs-modal-primary,
-.tabs-modal-danger {
-  padding: var(--space-1) var(--space-2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text-primary);
-  font-size: var(--font-size-sm);
-  cursor: pointer;
-}
 .tabs-modal-primary {
   border-color: var(--accent);
   background: var(--accent);
   color: var(--bg-solid);
 }
-.tabs-modal-danger {
-  border-color: var(--danger, #f87171);
-  color: var(--danger, #f87171);
-}
 .tabs-modal-quiet:hover,
-.tabs-modal-primary:hover,
-.tabs-modal-danger:hover {
+.tabs-modal-primary:hover {
   border-color: var(--border-bright);
 }
 .tabs-open-header {
@@ -13573,7 +13559,12 @@ dialog.tabs-modal::backdrop {
   font-size: var(--font-size-sm);
 }
 .tabs-open-error {
-  color: var(--text-primary);
+  /* Delete refusals and activation failures are errors, not body copy
+     (Dr. Lin 2026-12-09): the slot reads in the error colour. */
+  color: var(--error);
+  border: 1px solid color-mix(in srgb, var(--error) 40%, transparent);
+  border-radius: var(--radius-sm);
+  padding: var(--space-2) var(--space-3);
 }
 /* A partial history read is a warning, never "no history": it stays visible
    above the rows that did load. */

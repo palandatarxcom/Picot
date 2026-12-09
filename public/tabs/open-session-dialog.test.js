@@ -469,6 +469,19 @@ describe("permanent delete is its own confirm modal", () => {
     expect(document.activeElement).toBe(document.querySelector('[data-action="delete"]'));
   });
 
+  test("the delete confirmation buttons use the unified button system", async () => {
+    await openDelete();
+    const confirm = document.querySelector('[data-action="delete-confirm"]');
+    const cancel = document.querySelector('[data-action="delete-cancel"]');
+    // The delete dialog's final action is an irreversible confirm: the
+    // unified system gives it Danger-solid (button-spec §4.1), and the
+    // cancel rides the Secondary variant — not the legacy tabs-modal pair.
+    expect(confirm.classList.contains("ui-button")).toBe(true);
+    expect(confirm.classList.contains("ui-button--danger-solid")).toBe(true);
+    expect(cancel.classList.contains("ui-button--secondary")).toBe(true);
+    document.querySelector('[data-action="delete-cancel"]').click();
+  });
+
   test("confirming deletes that one session file and drops the row", async () => {
     const { deleteSession } = await openDelete([session(1), session(2)]);
     document.querySelector('[data-action="delete-confirm"]').click();

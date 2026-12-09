@@ -195,6 +195,16 @@ describe("session-row streaming/unread dots", () => {
     );
   });
 
+  test("style.css renders the open-session error slot as an error, not plain text", () => {
+    // Dr. Lin 2026-12-09: delete refusals ("cannot verify a running
+    // session's file") read as ordinary black text — the slot must carry
+    // the error colour.
+    const css = readFileSync(join(process.cwd(), "public", "style.css"), "utf8");
+    const at = css.indexOf(".tabs-open-error {");
+    expect(at).toBeGreaterThan(-1);
+    expect(css.slice(at, css.indexOf("}", at))).toContain("var(--error");
+  });
+
   test("style.css keeps the same scheme on the tab lights and paints nothing by default", () => {
     const css = readFileSync(join(process.cwd(), "public", "style.css"), "utf8");
     const rule = (selector) => {
