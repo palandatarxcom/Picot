@@ -1,6 +1,8 @@
 // ABOUTME: Renders Daemon runtime master-detail with stable runtime selection.
 // ABOUTME: Reads JSONL session names per workspace, rejecting stale or hidden-page results.
 
+import { displayNativePath, normalizeLocalPath } from "../workspace/path-utils.js";
+
 export const runtimeKey = (agent) =>
   JSON.stringify([agent?.workspaceId, agent?.sessionId, agent?.instanceId]);
 
@@ -8,13 +10,18 @@ export const runtimeKey = (agent) =>
  * A workspace heading has to stay recognisable inside one narrow column, so a
  * deep absolute path keeps its last two segments and ellipsises the rest. The
  * full path stays available as the heading's tooltip.
+ * The registry's canonical roots are Rust `canonicalize` output — Windows
+ * verbatim `\\?\E:\...` — so the label normalizes first and renders in the
+ * platform's native separators.
  */
-export function workspaceLabel(path) {
-  const text = typeof path === "string" ? path.trim() : "";
-  if (!text) return "";
-  const segments = text.split("/").filter(Boolean);
-  if (!text.startsWith("/") || segments.length <= 2) return text;
-  return `…/${segments.slice(-2).join("/")}`;
+export function workspaceLabel(path, { platform } = {}) {
+  const normalized = normalizeLocalPath(typeof path === "string" ? path.trim() : "");
+  if (!normalized) return "";
+  const segments = normalized.split("/").filter(Boolean);
+  if (!normalized.startsWith("/") || segments.length <= 2) {
+    return displayNativePath(normalized, { platform });
+  }
+  return `…/${displayNativePath(segments.slice(-2).join("/"), { platform })}`;
 }
 
 export function setupDaemonRuntimes({
@@ -77,7 +84,7 @@ export function setupDaemonRuntimes({
       "session-id": agent.sessionId,
       workspace: agent.workspaceId,
       state: stateLabel(agent.state),
-      cwd: agent.cwd,
+      cwd: displayNativePath(agent.cwd) || null,
     })) {
       field(key).textContent = value ?? "—";
     }
@@ -115,7 +122,7 @@ export function setupDaemonRuntimes({
         heading.style.whiteSpace = "normal";
         heading.style.overflowWrap = "anywhere";
         const workspace = workspaceAgents[0];
-        const fullPath = workspace.cwd || workspace.workspaceId || "";
+        const fullPath = displayNativePath(workspace.cwd || workspace.workspaceId || "");
         heading.textContent = workspaceLabel(fullPath) || "—";
         heading.title = fullPath;
         nodes.push(heading);
