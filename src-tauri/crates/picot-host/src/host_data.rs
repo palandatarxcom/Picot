@@ -4193,6 +4193,9 @@ mod tests {
             .exists());
     }
 
+    // The permanent-delete control op no longer passes `true` here: its guard
+    // now names exactly the files it can prove occupied. The data plane keeps
+    // the capability for any future caller that truly cannot answer.
     #[test]
     fn delete_session_permanent_refuses_every_path_when_liveness_is_indeterminate() {
         let nonce = SystemTime::now()

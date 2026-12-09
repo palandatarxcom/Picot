@@ -1201,43 +1201,20 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                             .collect::<Vec<_>>();
                         // Whole-daemon live protection, taken under the runtime
                         // admission so no stop/rebind/session-bind can land
-                        // between the snapshot and the unlink. Each live target
-                        // contributes its HOST-VERIFIED file; a runtime whose
-                        // file cannot be proven makes the whole request
-                        // indeterminate, and an irreversible unlink must then
-                        // refuse rather than guess.
+                        // between the snapshot and the unlink. Only files the
+                        // host can prove occupied are protected: an unverified
+                        // runtime or an unresolved identity migration no longer
+                        // refuses every path, because one runtime whose file is
+                        // unknown must not freeze deletion across the daemon.
                         let mut result = runtimes
-                            .with_delete_guard(|live, claims, unresolved_migration| {
-                                let mut running = Vec::new();
-                                // An in-flight identity change makes the file set
-                                // unknown, which is exactly "cannot prove".
-                                let mut indeterminate = unresolved_migration;
-                                for (target, verified) in live {
-                                    match verified.clone().or_else(|| {
-                                        data.session_file_path(
-                                            &target.workspace_id,
-                                            &target.session_id,
-                                        )
-                                    }) {
-                                        Some(path) => {
-                                            running.push(path.to_string_lossy().into_owned());
-                                        }
-                                        None => indeterminate = true,
-                                    }
-                                }
-                                // A claim survives `stop` until the process tree
-                                // is confirmed dead, so a closing runtime keeps
-                                // its file protected too.
-                                for claimed in claims {
-                                    let claimed = claimed.to_string_lossy().into_owned();
-                                    if !running.contains(&claimed) {
-                                        running.push(claimed);
-                                    }
-                                }
+                            .with_delete_guard(|live, claims, _unresolved_migration| {
+                                let running = protected_session_files(live, claims);
+                                // Liveness is never "indeterminate" here: the
+                                // list above names exactly what is occupied.
                                 data.delete_session_permanent(
                                     &allowed_paths,
                                     &running,
-                                    indeterminate,
+                                    false,
                                     &identities,
                                 )
                             })
@@ -3393,6 +3370,34 @@ fn reject_contradictory_prepare(
         return Err("forceNewSession and sessionPath are mutually exclusive".to_string());
     }
     Ok(())
+}
+
+/// The files a permanent delete must leave alone: each live runtime's
+/// HOST-VERIFIED file, plus every claim (a claim survives `stop` until the
+/// process tree is confirmed dead, so a closing runtime keeps its file
+/// protected too).
+///
+/// A runtime whose file the host cannot verify contributes nothing: resolving a
+/// path by session id only shows where a session *would* live, not that this
+/// runtime holds it, and an unresolved identity migration says nothing about
+/// any other file. Protecting on either basis froze unrelated deletions.
+pub(crate) fn protected_session_files(
+    live: &[(RuntimeTarget, Option<PathBuf>)],
+    claims: &[PathBuf],
+) -> Vec<String> {
+    let mut running = Vec::new();
+    for (_, verified) in live {
+        if let Some(path) = verified {
+            running.push(path.to_string_lossy().into_owned());
+        }
+    }
+    for claimed in claims {
+        let claimed = claimed.to_string_lossy().into_owned();
+        if !running.contains(&claimed) {
+            running.push(claimed);
+        }
+    }
+    running
 }
 
 pub fn filter_session_delete_paths(

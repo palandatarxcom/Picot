@@ -3532,8 +3532,10 @@ impl NativePiManager {
             })
             .collect::<Vec<_>>();
         let claims = self.claimed_session_files()?;
-        // An unresolved identity migration means some runtime's file is
-        // unknown: no permanent delete may proceed.
+        // The unresolved-migration flag is surfaced to callers for their own
+        // policies; since the 2026-12-09 guard narrowing, the permanent
+        // delete control op no longer freezes unrelated deletes on it — it
+        // protects only verified files and claims.
         let unresolved = self.has_unknown_file_migration()?;
         Ok(dispatch(&live, &claims, unresolved))
     }
@@ -5410,19 +5412,49 @@ exit /b 1
             );
         }
 
-        // Permanent delete: the guard reports "cannot prove" and the row is kept.
-        let mut delete_refused = false;
-        manager
-            .with_delete_guard(|live, claims, unresolved| {
-                delete_refused = unresolved;
-                assert!(!live.is_empty());
-                assert!(claims.contains(&canonical));
+        // Permanent delete protects what the host can prove occupied: the
+        // disputed claim is refused, while an unrelated file in the same
+        // request is still deleted — an unresolved migration must not freeze
+        // the whole request.
+        let unrelated = root.join("unrelated.jsonl");
+        std::fs::write(&unrelated, "{\"type\":\"session\",\"id\":\"b\"}\n").unwrap();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::metadata_store::MetadataStore::open(&root.join("metadata.sqlite")).unwrap(),
+        ));
+        let data = HostDataPlane::new(store).with_session_root(root.clone());
+        let paths = vec![
+            canonical.to_string_lossy().into_owned(),
+            unrelated.to_string_lossy().into_owned(),
+        ];
+        let identities = paths
+            .iter()
+            .filter_map(|path| {
+                HostDataPlane::session_file_identity(std::path::Path::new(path))
+                    .map(|(dev, ino)| (path.clone(), dev, ino))
             })
+            .collect::<Vec<_>>();
+        let mut unresolved_seen = false;
+        let result = manager
+            .with_delete_guard(|live, claims, unresolved| {
+                unresolved_seen = unresolved;
+                let running = crate::host_control_dispatch::protected_session_files(live, claims);
+                // `false`: the guard named what is occupied, so the request is
+                // never indeterminate.
+                data.delete_session_permanent(&paths, &running, false, &identities)
+            })
+            .unwrap()
             .unwrap();
-        assert!(
-            delete_refused,
-            "an unresolved migration makes deletion unprovable"
+        assert!(unresolved_seen, "the migration is still unresolved");
+        assert_eq!(
+            result["deleted"], 1,
+            "only the file no runtime holds is deleted"
         );
+        assert_eq!(result["running"].as_array().unwrap().len(), 1);
+        assert!(
+            canonical.is_file(),
+            "the disputed claim file is still refused"
+        );
+        assert!(!unrelated.exists(), "an unrelated file is not frozen");
 
         // Spawn of an existing history is refused while the migration is open.
         let cwd = temp_launch_dir("migration-spawn");
@@ -5561,14 +5593,42 @@ exit /b 1
             "a dispatched identity change stays occupied"
         );
 
+        // Permanent delete protects the runtime's claim, not the whole request:
+        // an unrelated file in the same call is still deleted.
+        let unrelated = root.join("unrelated.jsonl");
+        std::fs::write(&unrelated, "{\"type\":\"session\",\"id\":\"b\"}\n").unwrap();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::metadata_store::MetadataStore::open(&root.join("metadata.sqlite")).unwrap(),
+        ));
+        let data = HostDataPlane::new(store).with_session_root(root.clone());
+        let paths = vec![
+            canonical.to_string_lossy().into_owned(),
+            unrelated.to_string_lossy().into_owned(),
+        ];
+        let identities = paths
+            .iter()
+            .filter_map(|path| {
+                HostDataPlane::session_file_identity(std::path::Path::new(path))
+                    .map(|(dev, ino)| (path.clone(), dev, ino))
+            })
+            .collect::<Vec<_>>();
         let mut unresolved_seen = false;
-        manager
-            .with_delete_guard(|_live, _claims, unresolved| unresolved_seen = unresolved)
+        let result = manager
+            .with_delete_guard(|live, claims, unresolved| {
+                unresolved_seen = unresolved;
+                let running = crate::host_control_dispatch::protected_session_files(live, claims);
+                data.delete_session_permanent(&paths, &running, false, &identities)
+            })
+            .unwrap()
             .unwrap();
+        assert!(unresolved_seen, "the migration is still unresolved");
+        assert_eq!(result["deleted"], 1, "the unclaimed file is still deleted");
+        assert_eq!(result["running"].as_array().unwrap().len(), 1);
         assert!(
-            unresolved_seen,
-            "deletion is unprovable during the migration"
+            canonical.is_file(),
+            "the runtime's file is protected without freezing the request"
         );
+        assert!(!unrelated.exists());
 
         // Opening an existing history is refused until the migration resolves.
         let cwd = temp_launch_dir("legacy-open");
@@ -6509,26 +6569,19 @@ exit /b 1
         let data = HostDataPlane::new(store).with_session_root(root.join("sessions"));
 
         let result = manager
-            .with_live_session_files(|live| {
-                let mut running = Vec::new();
-                let mut indeterminate = false;
-                for (live_target, verified) in live {
-                    match verified.clone().or_else(|| {
-                        data.session_file_path(&live_target.workspace_id, &live_target.session_id)
-                    }) {
-                        Some(path) => running.push(path.to_string_lossy().into_owned()),
-                        None => indeterminate = true,
-                    }
-                }
+            .with_delete_guard(|live, claims, _unresolved| {
+                let running = crate::host_control_dispatch::protected_session_files(live, claims);
                 let proof = (
                     canonical.to_string_lossy().into_owned(),
                     HostDataPlane::session_file_identity(&canonical).unwrap().0,
                     HostDataPlane::session_file_identity(&canonical).unwrap().1,
                 );
+                // `false`: the guarded list names the live file, so the request
+                // is never indeterminate.
                 data.delete_session_permanent(
                     &[canonical.to_string_lossy().into_owned()],
                     &running,
-                    indeterminate,
+                    false,
                     &[proof],
                 )
             })
