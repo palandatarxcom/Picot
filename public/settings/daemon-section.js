@@ -4,6 +4,7 @@
 
 import { t as i18n, onLocaleChange } from "../i18n.js";
 import { bindDialogEscape } from "../ui/dialog-escape.js";
+import { displayNativePath } from "../workspace/path-utils.js";
 import { runtimeKey, setupDaemonRuntimes } from "./daemon-runtimes.js";
 import { setupDeviceManage } from "./device-manage.js";
 import { setupPairDeviceSection } from "./pair-device-section.js";
@@ -282,7 +283,9 @@ export function setupDaemonSection({
 
   /** A row's identity line: workspace root (or id) and session id. */
   function agentLabel(agent) {
-    const workspace = agent?.cwd || agent?.workspaceId || "—";
+    // Registry roots are Rust canonicalize output; strip the Windows verbatim
+    // prefix and render native separators the same way the master list does.
+    const workspace = (agent?.cwd && displayNativePath(agent.cwd)) || agent?.workspaceId || "—";
     const session = agent?.sessionId ? String(agent.sessionId) : "";
     return session ? `${workspace} · ${session}` : String(workspace);
   }
