@@ -4068,6 +4068,22 @@ test("a mirrored project's composer sends nothing, steer and follow-up included"
   expect(promptFrames(socket)).toHaveLength(sent);
 });
 
+test("a mirrored project's composer stays guarded after the run settles", async () => {
+  await import("./app.js?tabs-desktop-mirror-input-guard-idle");
+  const socket = await bootSending();
+  socket.event(FG_TARGET, { type: "agent_start" });
+  socket.reply(mirrorTakeOver());
+  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).not.toBeNull());
+  socket.event(FG_TARGET, { type: "agent_settled" });
+  await idle(200);
+  const input = typeInto("idle mirror write");
+  input.disabled = false;
+  pressEnter(input);
+  await idle(300);
+  expect(promptFrames(socket)).toHaveLength(0);
+  expect(input.value).toBe("idle mirror write");
+});
+
 test("a mirrored project's queued follow-up does not drain on an idle snapshot", async () => {
   await import("./app.js?tabs-desktop-mirror-drain-guard");
   const socket = await bootSending();
