@@ -3938,3 +3938,30 @@ test("clicking a mirrored tab takes the project back", async () => {
   });
   expect(document.getElementById("message-input").disabled).toBe(false);
 });
+
+test("the banner's take-back button runs the same select as a tab click", async () => {
+  await import("./app.js?tabs-desktop-mirror-take-back-button");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  socket.reply({
+    type: "project_control_changed",
+    workspaceId: W1_ID,
+    sessionId: "s1",
+    fromOwner: "native-workspace-w1-uuid",
+    toOwner: "native-workspace-w1-uuid-2",
+  });
+  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).not.toBeNull());
+  const preparesBefore = socket.frames("workspace_target_prepare").length;
+
+  // Design §6: tab click, project row click and the banner button are the same
+  // take-back. The banner is this window's only control while its group is
+  // mirrored, so the button must issue the select itself.
+  document.querySelector(".tabs-take-back").click();
+
+  await vi.waitFor(() =>
+    expect(socket.frames("workspace_target_prepare").length).toBeGreaterThan(preparesBefore),
+  );
+  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).toBeNull(), {
+    timeout: 3000,
+  });
+});

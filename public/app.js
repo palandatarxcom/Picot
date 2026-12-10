@@ -9628,7 +9628,6 @@ async function initSessionTabs() {
       // §7: a project another window took over stays on screen, read-only,
       // with the banner's take-back as the way out.
       mirrored: controller.isProjectMirror(controller.currentWorkspaceId()),
-      onTakeBack: () => void activate(view.activeSessionId),
     });
     // P5/P7a: a project with no open tab shows its static empty state; the
     // chat surface and composer stay out of the way instead of offering a
@@ -9890,6 +9889,12 @@ async function initSessionTabs() {
     onClose: (sessionId) => void close(sessionId),
     onOpen: openDialog,
     onNew: () => void newTab(),
+    // §6: the banner's take-back IS a tab click, on the session the mirrored
+    // group shows — read at click time, since the view moves between renders.
+    onTakeBack: () => {
+      const sessionId = controller.view().activeSessionId;
+      if (sessionId) void activate(sessionId);
+    },
   });
   const emptyState = createChatEmptyState({
     root: emptyRoot,
