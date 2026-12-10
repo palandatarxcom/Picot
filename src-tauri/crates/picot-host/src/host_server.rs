@@ -1973,7 +1973,9 @@ pub(crate) async fn run_session<S, E>(
 
     let mut runtime_events = state.runtimes.subscribe();
     let mut host_events = state.host_events.subscribe();
-    let mut subscriptions = HashSet::new();
+    // Instance ids: the runtime's stable identity, which a take-over
+    // (owner/generation move) leaves intact.
+    let mut subscriptions: HashSet<String> = HashSet::new();
     let client_context = state
         .router
         .lock()
@@ -2330,7 +2332,11 @@ pub(crate) async fn run_session<S, E>(
                                     },
                                 );
                                 if let Some(target) = target.filter(|target| desktop_owner && runtime_target_is_live(&state, target)) {
-                                subscriptions.insert(target.clone());
+                                // Subscriptions key on the runtime's stable identity.
+                                // A take-over moves owner and generation but never
+                                // the instance, and the stream a window is already
+                                // watching must survive that move (design §7).
+                                subscriptions.insert(target.instance_id.clone());
                                 // Pending blocking dialogs replay only to the
                                 // subscriber whose workspace generation still matches
                                 // (upstream extension_ui_requires_owner semantics).
@@ -2463,7 +2469,7 @@ pub(crate) async fn run_session<S, E>(
             }
             event = runtime_events.recv() => {
                 match event {
-                    Ok(event) if subscriptions.contains(&event.target) => {
+                    Ok(event) if subscriptions.contains(&event.target.instance_id) => {
                         // Blocking dialogs stay scoped to the authorize_target-passing
                         // subscriber (upstream extension_ui_requires_owner): a page
                         // viewing another workspace never pops the old workspace's
@@ -11314,5 +11320,119 @@ mod tests {
 
         fixture.host.stop();
         remove_temp_dir(&fixture.temp);
+    }
+
+    /// (d) A take-over never severs the subscription a window already holds
+    /// (design §7): the runtime keeps its instance identity while owner and
+    /// generation move, so the event stream the deposed window subscribed to
+    /// has to keep flowing to it.
+    #[tokio::test]
+    async fn a_take_over_keeps_the_existing_subscription_streaming() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("picot-host-mirror-sub-{nonce}"));
+        let public = temp.join("public");
+        fs::create_dir_all(&public).unwrap();
+        fs::create_dir_all(temp.join("ws")).unwrap();
+        fs::write(public.join("index.html"), "Picot").unwrap();
+        let metadata = Arc::new(Mutex::new(
+            MetadataStore::open(&temp.join("picot.sqlite3")).unwrap(),
+        ));
+        let (row, _added) = metadata
+            .lock()
+            .unwrap()
+            .add_workspace(&temp.join("ws"))
+            .unwrap();
+        let workspace_id = row.workspace_id;
+        let auth = Arc::new(Mutex::new(RemoteAuth::new(Arc::clone(&metadata))));
+        let runtimes = NativePiManager::new(8);
+        let registry = Arc::new(crate::window_owner::WindowOwnerRegistry::default());
+        let root = temp.join("ws").canonicalize().unwrap();
+        let (deposed_owner, deposed_capability) = registry
+            .create_owner_with_workspace(
+                "window-a".into(),
+                root.clone(),
+                0,
+                "http://127.0.0.1:1".into(),
+                Some(workspace_id.clone()),
+                crate::window_owner::TemporaryKind::DefaultStartup,
+            )
+            .unwrap();
+        // No responder task: this test only needs the runtime's event stream.
+        let mut fake = runtimes
+            .register_in_memory(RuntimeTarget::with_owner(
+                workspace_id.clone(),
+                "session-a",
+                "instance-a",
+                deposed_owner.as_str(),
+                0,
+            ))
+            .unwrap();
+        let host = HostServer::start(public, runtimes, auth, metadata)
+            .await
+            .unwrap();
+        host.set_owner_registry(Arc::clone(&registry));
+        let (holder_owner, _holder_capability) = registry
+            .create_owner_with_workspace(
+                "window-b".into(),
+                root,
+                0,
+                "http://127.0.0.1:1".into(),
+                Some(workspace_id.clone()),
+                crate::window_owner::TemporaryKind::DefaultStartup,
+            )
+            .unwrap();
+
+        // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket -- test connects only to HostServer's loopback origin
+        let ws_url = host.origin().replace("http://", "ws://") + "/v2/ws";
+        let (mut deposed, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        ws_send(
+            &mut deposed,
+            json!({
+                "type": "hello", "protocolVersion": 2, "clientType": "desktop",
+                "clientId": "client-a", "desktopCapability": deposed_capability
+            }),
+        )
+        .await;
+        assert_eq!(ws_next(&mut deposed).await["type"], "hello_ack");
+        // Subscribe while this window still holds the runtime.
+        ws_send(
+            &mut deposed,
+            json!({
+                "type": "runtime_subscribe", "requestId": "sub-before-take-over",
+                "target": {
+                    "workspaceId": workspace_id, "sessionId": "session-a",
+                    "instanceId": "instance-a"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(ws_next(&mut deposed).await["type"], "runtime_subscribed");
+
+        // The holder takes the runtime over: same instance, new owner+generation.
+        assert!(host.native_manager().take_over_runtime_owner(
+            deposed_owner.as_str(),
+            holder_owner.as_str(),
+            &workspace_id,
+            "session-a",
+            1,
+        ));
+
+        // Ordinary activity keeps reaching the window that was already
+        // subscribed: the subscription outlives the binding it was made under.
+        fake.write_frame(json!({ "type": "agent_start" }))
+            .await
+            .unwrap();
+        let event = ws_next(&mut deposed).await;
+        assert_eq!(
+            event["event"]["type"], "agent_start",
+            "a take-over must not sever the existing subscription: {event}"
+        );
+        assert_eq!(event["target"]["instanceId"], "instance-a");
+
+        host.stop();
+        remove_temp_dir(&temp);
     }
 }
