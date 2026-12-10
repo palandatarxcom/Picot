@@ -131,7 +131,8 @@
     "scoped": "スコープ済みモデル",
     "allEnabled": "すべての有効なモデル",
     "addScoped": "スコープ済みモデルに追加",
-    "removeScoped": "スコープ済みモデルから削除"
+    "removeScoped": "スコープ済みモデルから削除",
+    "historicalNotice": "前回読み取った一覧です。実行環境の応答を待っています。"
   },
   "queue": {
     "steering": "誘導",

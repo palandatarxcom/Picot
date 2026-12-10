@@ -131,7 +131,8 @@
     "scoped": "范围模型",
     "allEnabled": "全部已启用模型",
     "addScoped": "添加到范围模型",
-    "removeScoped": "从范围模型移除"
+    "removeScoped": "从范围模型移除",
+    "historicalNotice": "上次读取到的列表——正在等待运行时返回最新结果。"
   },
   "queue": {
     "steering": "转向",

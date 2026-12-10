@@ -70,6 +70,7 @@ import { processImageFile, processImagePayload } from "./image-attachments.js";
 import { InfoPanel } from "./info-panel.js";
 import { setupLanQr } from "./lan-qr.js";
 import { createLiveRuntimeSubscriptions } from "./live-runtime-subscriptions.js";
+import { previewModels, readCatalogCache, writeCatalogCache } from "./models/catalog-cache.js";
 import { getLastModel, setLastModel } from "./models/last-model-store.js";
 import { openModelDropdownMenu } from "./models/model-dropdown.js";
 import {
@@ -5374,6 +5375,9 @@ let visibleModels = [];
 let modelsCatalogUnavailable = false;
 let hasLoadedAvailableModels = false;
 let didAutoOpenEmptyModelsDropdown = false;
+// Refresh hook for the currently open model dropdown: the live catalog can land
+// while a historical (cache-painted) menu is on screen.
+let modelDropdownRefresh = null;
 let currentThinkingLevel = "off";
 let currentDefaultThinkingLevel = "medium";
 
@@ -5402,11 +5406,12 @@ function updateOnboardingUI() {
 }
 
 async function filterConfiguredModels(models) {
+  // Stamped before the read: a slower reply must not replace a newer one.
+  const requestedAt = Date.now();
   try {
-    const visible = filterModelsByCatalogVisibility(
-      models,
-      await configGateway.call("list_model_catalog"),
-    );
+    const catalog = await configGateway.call("list_model_catalog");
+    const visible = filterModelsByCatalogVisibility(models, catalog);
+    if (catalog?.ok) writeCatalogCache(catalog.data?.providers, { requestedAt });
     modelsCatalogUnavailable = false;
     return visible;
   } catch (error) {
@@ -5416,6 +5421,16 @@ async function filterConfiguredModels(models) {
     modelsCatalogUnavailable = true;
     return [];
   }
+}
+
+/**
+ * Rows from the last live catalog, or [] once a live list has arrived. Display
+ * only: nothing here feeds availableModels/visibleModels, so a fallback
+ * set_model, onboarding, or an inherited model can never come from the cache.
+ */
+function previewCatalogModels() {
+  if (hasLoadedAvailableModels) return [];
+  return previewModels(readCatalogCache());
 }
 
 async function fetchModelInfo() {
@@ -5485,6 +5500,9 @@ async function fetchModelInfo() {
   } finally {
     updateModelLabel();
     updateUI();
+    // The rows a historical menu painted are no longer the best knowledge once
+    // the live list has landed; re-render instead of waiting for a reopen.
+    if (hasLoadedAvailableModels) modelDropdownRefresh?.({ modelsStale: false });
     maybeAutoOpenEmptyModelsDropdown();
   }
 }
@@ -5517,11 +5535,18 @@ function toggleModelDropdown() {
 }
 
 function openModelDropdown() {
-  openModelDropdownMenu({
+  // Before the first live list arrives, the cached rows stand in for the
+  // catalog. They are historical: the dropdown renders them unpickable, and
+  // nothing else in the composer reads them.
+  const previewingModels = previewCatalogModels();
+  const controller = openModelDropdownMenu({
     doc: document,
     dropdown: modelDropdown,
     menu: modelDropdownMenu,
-    loadModels: () => visibleModels,
+    // Read through the live flag: once the runtime answers, the cached rows
+    // must stop standing in for the catalog even in an already-open menu.
+    loadModels: () => (hasLoadedAvailableModels ? visibleModels : previewingModels),
+    modelsStale: previewingModels.length > 0,
     isSelected: (m) =>
       isSelectedModel(m, { provider: currentModelProvider, modelId: currentModelId }),
     onPick: async (m) => {
@@ -5562,11 +5587,13 @@ function openModelDropdown() {
     close: closeModelDropdown,
     t,
   });
+  modelDropdownRefresh = controller?.refresh ?? null;
 }
 
 function closeModelDropdown() {
   modelDropdownMenu.classList.add("hidden");
   modelDropdown.classList.remove("open");
+  modelDropdownRefresh = null;
 }
 
 modelDropdownBtn.addEventListener("click", toggleModelDropdown);
