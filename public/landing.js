@@ -1214,7 +1214,7 @@ let landingQuotaPanel = null;
   const { quotaLocaleBundle } = await import("./cost/quota-locale.js");
   landingQuotaPanel = createProviderQuotaPanel(
     {
-      container: () => document.getElementById("settings-provider-quota"),
+      container: () => globalThis.document?.getElementById("settings-provider-quota") ?? null,
       gateway: landingConfig.configGateway,
       dataTransport: transport,
     },
