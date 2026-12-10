@@ -3875,7 +3875,7 @@ dependencies = [
 
 [[package]]
 name = "picot"
-version = "0.6.0"
+version = "0.6.3"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3906,7 +3906,7 @@ dependencies = [
 
 [[package]]
 name = "picot-daemon"
-version = "0.6.0"
+version = "0.6.3"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -3922,7 +3922,7 @@ dependencies = [
 
 [[package]]
 name = "picot-host"
-version = "0.6.0"
+version = "0.6.3"
 dependencies = [
  "anydoc",
  "async-trait",

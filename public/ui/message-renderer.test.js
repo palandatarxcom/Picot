@@ -10,8 +10,8 @@ import {
 const enMessages = {
   messages: {
     copyMessage: "Copy message",
-    thinking: "Thinking",
-    thinkingSummary: "Thinking summary",
+    thinking: "Thinking in progress",
+    thinkingSummary: "Reasoning summary",
     thinkingStep: "Step {n}",
     attachedImage: "Attached image",
     copy: "Copy",
@@ -31,7 +31,7 @@ const zhMessages = {
   messages: {
     copyMessage: "复制消息",
     thinking: "思考中",
-    thinkingSummary: "思考总结",
+    thinkingSummary: "推理总结",
     thinkingStep: "步骤 {n}",
     attachedImage: "附件图片",
     copy: "复制",
@@ -324,11 +324,11 @@ describe("MessageRenderer locale change", () => {
     );
     const labelEl = el.querySelector(".thinking-label-text");
     // A legacy in-content block is a finished segment: summary, not thinking.
-    expect(labelEl.textContent).toBe("Thinking summary");
+    expect(labelEl.textContent).toBe("Reasoning summary");
 
     await setLocale("zh");
 
-    expect(labelEl.textContent).toBe("思考总结");
+    expect(labelEl.textContent).toBe("推理总结");
   });
 
   describe("rail thinking labels", () => {
@@ -342,24 +342,26 @@ describe("MessageRenderer locale change", () => {
 
     it("labels a still-streaming rail row as thinking", () => {
       railRenderer.renderStreamingThinkingInto(railContainer, "pondering", "0");
-      expect(railContainer.querySelector(".thinking-label-text").textContent).toBe("Thinking");
+      expect(railContainer.querySelector(".thinking-label-text").textContent).toBe(
+        "Thinking in progress",
+      );
     });
 
     it("switches to the summary label when the segment collapses", () => {
       railRenderer.renderStreamingThinkingInto(railContainer, "pondering", "0");
       railRenderer.collapseRailThinking(railContainer);
       const label = railContainer.querySelector(".thinking-label-text");
-      expect(label.textContent).toBe("Thinking summary");
+      expect(label.textContent).toBe("Reasoning summary");
 
       // Re-opening by hand is reading a finished segment: the label stays.
       railContainer.querySelector(".thinking-toggle").click();
-      expect(label.textContent).toBe("Thinking summary");
+      expect(label.textContent).toBe("Reasoning summary");
     });
 
     it("labels a history rail row as a summary", () => {
       railRenderer.renderHistoryThinkingInto(railContainer, "pondering", "0");
       const label = railContainer.querySelector(".thinking-label-text");
-      expect(label.textContent).toBe("Thinking summary");
+      expect(label.textContent).toBe("Reasoning summary");
     });
 
     it("keeps each row's label across a locale change", async () => {
@@ -371,7 +373,7 @@ describe("MessageRenderer locale change", () => {
       const labels = [...railContainer.querySelectorAll(".thinking-label-text")].map(
         (el) => el.textContent,
       );
-      expect(labels).toEqual(["思考中", "思考总结"]);
+      expect(labels).toEqual(["思考中", "推理总结"]);
     });
   });
 
@@ -463,12 +465,17 @@ describe("MessageRenderer locale change", () => {
   it("re-renders welcome on locale change when .welcome exists", async () => {
     renderer.renderWelcome({ workspacePath: "/home/user/project" });
     expect(container.querySelector(".welcome")).not.toBeNull();
-    expect(container.textContent).toContain("Welcome to Picot");
+    expect(container.querySelector(".welcome .pi-logo-mark path")).not.toBeNull();
+    expect(container.textContent).toContain("Type a message...");
 
     await setLocale("zh");
 
     expect(container.querySelector(".welcome")).not.toBeNull();
-    expect(container.textContent).toContain("欢迎使用 Picot");
+    expect(container.textContent).toContain("输入消息...");
+    // The hero slogan is deliberately English in every locale.
+    expect(container.querySelector(".welcome .landing-slogan").textContent).toBe(
+      "Let's build something great",
+    );
   });
 
   it("does not re-render streaming content on locale change and preserves _streamingRawText", async () => {
@@ -493,7 +500,10 @@ describe("MessageRenderer teardown", () => {
     renderer.clear();
     renderer.renderWelcome({});
     await setLocale("zh");
-    expect(container.querySelector(".welcome p").textContent).toBe("欢迎使用 Picot");
+    expect(container.querySelector(".welcome .hint").textContent).toBe("输入消息...");
+    expect(container.querySelector(".welcome .landing-slogan").textContent).toBe(
+      "Let's build something great",
+    );
   });
 
   it("destroy() stops locale re-renders, removes the scroll listener, and is idempotent", async () => {
@@ -501,15 +511,15 @@ describe("MessageRenderer teardown", () => {
     const removeSpy = vi.spyOn(container, "removeEventListener");
     const renderer = new MessageRenderer(container);
     renderer.renderWelcome({});
-    const welcomeP = container.querySelector(".welcome p");
-    expect(welcomeP.textContent).toBe("Welcome to Picot");
+    const welcomeP = container.querySelector(".welcome .landing-slogan");
+    expect(welcomeP.textContent).toBe("Let's build something great");
 
     renderer.destroy();
     expect(() => renderer.destroy()).not.toThrow();
     expect(removeSpy).toHaveBeenCalled();
     // No re-render after destroy: the welcome stays English.
     await setLocale("zh");
-    expect(welcomeP.textContent).toBe("Welcome to Picot");
+    expect(welcomeP.textContent).toBe("Let's build something great");
   });
 });
 

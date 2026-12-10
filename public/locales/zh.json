@@ -1,6 +1,5 @@
 {
   "app": {
-    "welcome": "欢迎使用 Picot",
     "welcomeHint": "在下方输入消息开始与 Pi 对话，或从侧边栏选择一个会话。",
     "currentWorkspace": "当前工作区："
   },
@@ -526,7 +525,7 @@
     "attachedImage": "附加图片",
     "copyMessage": "复制消息",
     "thinking": "思考中",
-    "thinkingSummary": "思考总结",
+    "thinkingSummary": "推理总结",
     "thinkingStep": "步骤 {n}",
 
     "copy": "复制",
@@ -1181,6 +1180,10 @@
       "scopeDescription": {
         "global": "管理全局自定义子代理，以及从全局扩展包发现的子代理。自定义定义文件位于 ~/.pi/agent/agents；配置覆盖写入 ~/.pi/agent/settings.json。",
         "project": "管理当前项目的自定义子代理，以及从项目扩展包发现的子代理。自定义定义文件位于 <cwd>/.pi/agents；配置覆盖写入 <cwd>/.pi/settings.json。"
+      },
+      "inheritGlobal": {
+        "label": "继承全局上下文",
+        "hint": "用户级默认：子代理同时接收全局上下文文件（~/.pi/agent/AGENTS.md）。代理级显式设置仍然优先。新会话生效。"
       }
     },
     "updates": "更新",

@@ -545,14 +545,19 @@
             <!-- Messages Container -->
             <div class="messages" id="messages">
               <div class="welcome">
-                <div class="welcome-icon">
-                  <img
-                    src="icons/logo-dark.svg"
-                    alt="Picot logo"
-                    class="tau-icon-welcome"
-                  />
-                </div>
-                <p data-i18n="app.welcome">Welcome to Picot</p>
+                <svg
+                  class="pi-logo-mark"
+                  viewBox="0 0 800 800"
+                  aria-hidden="true"
+                  focusable="false"
+                >
+                  <path fill="#00A0E9" d="M165.29 165.29H517.36V400H400V282.65H165.29Z"></path>
+                  <path fill="#6EB92B" d="M165.29 282.65H282.65V400H400V517.36H282.65V634.72H165.29Z"></path>
+                  <path fill="#F08200" d="M517.36 400H634.72V634.72H517.36Z"></path>
+                </svg>
+                <!-- Deliberately not an i18n key: every locale shows this same
+                     English sentence, matching the landing tagline. -->
+                <p class="landing-slogan">Let's build something great</p>
                 <p class="hint" data-i18n="app.welcomeHint">
                   Type a message below to start chatting with Pi, or select a
                   session from the sidebar.

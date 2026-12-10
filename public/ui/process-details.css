@@ -70,17 +70,38 @@
   overflow: visible;
 }
 
-/* Compensates the clip the rows just gave up: the toggle's hover fill would
-   otherwise square off the card's rounded top corners. */
-.process-details-body .thinking-toggle {
+/* Rail rows are un-clipped (overflow: visible for the spine dots), so the hover
+   fill is no longer cut by the card's rounded corners and has to carry the
+   card's own radius. A collapsed thinking toggle or tool card header is the
+   whole card, so it takes the full radius; their expanded forms are only the
+   card's top band, so they round just the top. The fill colour itself comes from
+   the global hover rules. */
+.process-details-body .thinking-toggle:hover {
+  border-radius: var(--radius);
+}
+
+.process-details-body .thinking-toggle.expanded:hover {
   border-radius: var(--radius) var(--radius) 0 0;
 }
 
-/* One dot per step, centred on the spine: the row's content starts 20px in, the
-   dot is 8px wide, so its left edge sits at -17px to put the dot's centre on the
-   spine's centre (7px in). Grey and contentless on purpose — a step's state is
-   told by its own text (tool card pill, thinking label), never by the dot. */
-.process-details-body > *::before {
+.process-details-body .tool-card-header:hover {
+  border-radius: var(--radius);
+}
+
+/* Expanded body pushes the header back to the card's top band. :has() keeps the
+   header's own DOM stateless; browsers without :has() degrade to the full-radius
+   fill, which reads fine on an expanded card. */
+.process-details-body .tool-card:has(.tool-card-body.expanded) .tool-card-header:hover {
+  border-radius: var(--radius) var(--radius) 0 0;
+}
+
+/* One dot per tool/thinking step, centred on the spine: the row's content starts
+   20px in, the dot is 8px wide, so its left edge sits at -17px to put the dot's
+   centre on the spine's centre (7px in). Grey and contentless on purpose — a
+   step's state is told by its own text (tool card pill, thinking label), never
+   by the dot. Model text demoted onto the rail hangs off the spine unmarked. */
+.process-details-body > .thinking-block::before,
+.process-details-body > .tool-card::before {
   content: "";
   position: absolute;
   left: -17px;

@@ -118,6 +118,8 @@ export function setupSubagentsTab({
   let mode = "detail";
   let notice = "";
   let saving = false;
+  // 用户级 pi-subagents 默认开关的缓存值；null = 未加载（行禁用）。
+  let inheritGlobal = null;
   const drafts = new Map();
   const draftKey = (id) => `${identityKey}:${active}:${id}`;
   const getDraft = (id) => drafts.get(draftKey(id)) || {};
@@ -179,6 +181,39 @@ export function setupSubagentsTab({
       raw = null;
     }
     render();
+  }
+
+  async function refreshInheritGlobal() {
+    if (!configGateway) return;
+    try {
+      const result = await configGateway.call("subagents.config.get");
+      if (result?.ok) inheritGlobal = result.data?.effective === true;
+    } catch {
+      // 保留 null：config runtime 不可用时该行保持禁用，不打断整页。
+    }
+  }
+
+  async function writeInheritGlobal(next) {
+    if (!configGateway || inheritGlobal === null || saving) return;
+    saving = true;
+    render();
+    const request = token;
+    try {
+      const result = await configGateway.call("subagents.config.set", { enabled: next });
+      if (request !== token || !visible) return;
+      if (result?.ok) {
+        inheritGlobal = result.data?.effective === true;
+        notice = t("settings.subagents.detail.saved");
+      } else {
+        notice = String(result?.error || result);
+      }
+    } catch (failure) {
+      if (request !== token || !visible) return;
+      notice = String(failure?.message || failure);
+    } finally {
+      saving = false;
+      if (visible) render();
+    }
   }
 
   function render() {
@@ -250,6 +285,25 @@ export function setupSubagentsTab({
     }
     // Scope description (PM copy) above the sub-tab segmented control.
     frame.append(text("p", "settings-help", t(`settings.subagents.scopeDescription.${active}`)));
+    // 全局默认开关只属于 global 作用域（键在用户级 settings.json），放在两个
+    // 内页签（定义/包）上方；无 configGateway 的挂载点不渲染。
+    if (configGateway && active === "global") {
+      const row = text("div", "subagents-inherit-global", "");
+      const toggle = text("button", `settings-toggle${inheritGlobal ? " on" : ""}`, "");
+      toggle.type = "button";
+      toggle.setAttribute("aria-label", t("settings.subagents.inheritGlobal.label"));
+      toggle.setAttribute("aria-pressed", String(inheritGlobal === true));
+      toggle.disabled = inheritGlobal === null || saving;
+      toggle.addEventListener("click", () => void writeInheritGlobal(inheritGlobal !== true));
+      row.append(toggle);
+      const copy = text("div", "subagents-inherit-global-copy", "");
+      copy.append(
+        text("span", "subagents-inherit-global-label", t("settings.subagents.inheritGlobal.label")),
+        text("p", "settings-help", t("settings.subagents.inheritGlobal.hint")),
+      );
+      row.append(copy);
+      frame.append(row);
+    }
     frame.append(subTabRow);
     // Counter line between the sub-tab row and the master/detail layout,
     // mirroring the Skills page's list-count placement.
@@ -843,6 +897,9 @@ export function setupSubagentsTab({
           if (visible) render();
         })
         .catch(() => {});
+      void refreshInheritGlobal().then(() => {
+        if (visible) render();
+      });
       await load();
     },
     /** True while a project-scope draft would be lost by leaving. */

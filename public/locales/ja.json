@@ -1,6 +1,5 @@
 {
   "app": {
-    "welcome": "Picotへようこそ",
     "welcomeHint": "下にメッセージを入力してPiとチャットを始めるか、サイドバーからセッションを選択してください。",
     "currentWorkspace": "現在のワークスペース："
   },
@@ -526,7 +525,7 @@
     "attachedImage": "添付画像",
     "copyMessage": "メッセージをコピー",
     "thinking": "考え中",
-    "thinkingSummary": "思考のまとめ",
+    "thinkingSummary": "推論のまとめ",
     "thinkingStep": "ステップ {n}",
 
     "copy": "コピー",
@@ -1181,6 +1180,10 @@
       "scopeDescription": {
         "global": "グローバルのカスタムサブエージェントと、グローバル拡張パッケージから検出されたサブエージェントを管理します。カスタム定義は ~/.pi/agent/agents に、設定のオーバーライドは ~/.pi/agent/settings.json に保存されます。",
         "project": "現在のプロジェクトのカスタムサブエージェントと、プロジェクト拡張パッケージから検出されたサブエージェントを管理します。カスタム定義は <cwd>/.pi/agents に、設定のオーバーライドは <cwd>/.pi/settings.json に保存されます。"
+      },
+      "inheritGlobal": {
+        "label": "グローバルコンテキストを継承",
+        "hint": "ユーザーレベルのデフォルト：サブエージェントもグローバルコンテキストファイル（~/.pi/agent/AGENTS.md）を受け取ります。エージェントごとの明示的な設定が優先されます。新しいセッションで有効。"
       }
     },
     "updates": "アップデート",

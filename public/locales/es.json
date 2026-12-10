@@ -1,6 +1,5 @@
 {
   "app": {
-    "welcome": "Bienvenido a Picot",
     "welcomeHint": "Escribe un mensaje abajo para comenzar a chatear con Pi, o selecciona una sesión en la barra lateral.",
     "currentWorkspace": "Espacio de trabajo actual:"
   },
@@ -526,7 +525,7 @@
     "attachedImage": "Imagen adjunta",
     "copyMessage": "Copiar mensaje",
     "thinking": "Pensando",
-    "thinkingSummary": "Resumen del pensamiento",
+    "thinkingSummary": "Resumen del razonamiento",
     "thinkingStep": "Paso {n}",
 
     "copy": "Copiar",
@@ -1181,6 +1180,10 @@
       "scopeDescription": {
         "global": "Gestiona subagentes personalizados globales y subagentes descubiertos desde paquetes de extensión globales. Las definiciones personalizadas están en ~/.pi/agent/agents; las anulaciones de configuración se guardan en ~/.pi/agent/settings.json.",
         "project": "Gestiona subagentes personalizados del proyecto actual y subagentes descubiertos desde paquetes de extensión del proyecto. Las definiciones personalizadas están en <cwd>/.pi/agents; las anulaciones se guardan en <cwd>/.pi/settings.json."
+      },
+      "inheritGlobal": {
+        "label": "Heredar contexto global",
+        "hint": "Valor predeterminado a nivel de usuario: los subagentes también reciben el archivo de contexto global (~/.pi/agent/AGENTS.md). La configuración explícita por agente sigue teniendo prioridad. Surte efecto en sesiones nuevas."
       }
     },
     "updates": "Actualizaciones",
