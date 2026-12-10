@@ -381,14 +381,19 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                             .to_string(),
                                     )
                                 }
-                                PrepareReuse::Blocked(target) => {
-                                    // A live holder keeps its runtime: focus
-                                    // semantics instead of a second spawn
-                                    // (§6.2). §6.3: the focus is real — a
-                                    // failure only re-checks the holder
-                                    // (alive → retryable error; detached →
-                                    // rebind takeover); never a fallback
-                                    // spawn past a live holder (MW-2).
+                                PrepareReuse::Blocked(target) | PrepareReuse::TakeOver(target) => {
+                                    // A live holder keeps its runtime here: this
+                                    // window-creation entry still resolves it
+                                    // with focus semantics (§6.2/§6.3) instead
+                                    // of a second spawn. §6.3: the focus is
+                                    // real — a failure only re-checks the
+                                    // holder (alive → retryable error; detached
+                                    // → rebind takeover); never a fallback
+                                    // spawn past a live holder (MW-2). The
+                                    // session-select entry is where take-over
+                                    // lives (design §5/§6); opening a NEW window
+                                    // onto the holder's project is a separate
+                                    // flow, unchanged by this task.
                                     return blocked_focus_or_reattach(
                                         &runtimes,
                                         &owner_registry,
@@ -462,12 +467,12 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                             // so a failed spawn usually means a concurrent
                             // open won the race. Re-decide with the minted
                             // owner still held: a now-live holder gets the
-                            // Blocked answer — the same §6.3 focus semantics
-                            // (real focus + failure re-check) as the
-                            // pre-decided Blocked arm; any other failure
-                            // stands.
+                            // same §6.3 focus semantics (real focus + failure
+                            // re-check) as the pre-decided live-holder arm;
+                            // any other failure stands.
                             if let Some(session_id) = persisted_session_id.as_deref() {
-                                if let PrepareReuse::Blocked(blocked) = plan_prepare_reuse(
+                                if let PrepareReuse::Blocked(blocked)
+                                | PrepareReuse::TakeOver(blocked) = plan_prepare_reuse(
                                     &runtimes,
                                     &owner_registry,
                                     &workspace_id,
@@ -1907,14 +1912,12 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         // Explicit new-session requests always get a new runtime.
                         // A runtime whose owner the app relinquished (destroyed
                         // window, dead attachment) is reattached to this owner
-                        // below; a *live* owner's runtime is never stolen (plan
-                        // D11/T7) — the holder's window is focused instead
-                        // (multi-window §6.3). This entry has no mint: the
-                        // requester IS this window's owner, so a focused-away
-                        // answer leaves every registry record untouched, and a
-                        // holder that detached mid-focus falls through to the
-                        // rebind flow below (the same one a direct Rebind
-                        // answer takes).
+                        // below; a *live* owner's runtime is taken over (design
+                        // §5/§6: the last select wins) — the deposed window is
+                        // told through `project_control_changed` and keeps
+                        // read-only visibility. Either way exactly one writable
+                        // binding remains. This entry has no mint: the requester
+                        // IS this window's owner.
                         if session_path.is_some() && runtimes.has_unknown_file_migration()? {
                             return Err("a session identity change is in flight; retry the open"
                                 .to_string());
@@ -1939,7 +1942,7 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                 }
                             }
                         }
-                        let existing = match plan_prepare_reuse(
+                        let (existing, takeover) = match plan_prepare_reuse(
                             &runtimes,
                             &owner_registry,
                             &workspace_id,
@@ -1948,7 +1951,7 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                             force_new_session,
                             session_file,
                         ) {
-                            PrepareReuse::Spawn => None,
+                            PrepareReuse::Spawn => (None, false),
                             // Fail closed rather than risk a second writer for
                             // a history whose current holder is unproven.
                             PrepareReuse::Unproven => {
@@ -1957,31 +1960,18 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                         .to_string(),
                                 )
                             }
-                            PrepareReuse::Rebind(target) => Some(target),
+                            PrepareReuse::Rebind(target) => (Some(target), false),
+                            // A live holder: the requester takes control. The
+                            // transition/commit flow below is shared with the
+                            // reattach arm, so the take-over is the same atomic
+                            // owner+generation move, plus the broadcast that
+                            // flips the deposed window to a mirror.
+                            PrepareReuse::TakeOver(target) => (Some(target), true),
                             PrepareReuse::Blocked(blocked) => {
-                                match focus_blocked_holder(
-                                    &owner_registry,
-                                    app_surface.as_ref(),
-                                    &blocked,
-                                )
-                                .await
-                                {
-                                    FocusBlocked::Focused => {
-                                        log::info!(
-                                            "[picot-native] workspace_target_prepare: focused the existing window for session {} of workspace {}",
-                                            blocked.session_id,
-                                            blocked.workspace_id
-                                        );
-                                        return Ok(serde_json::json!({
-                                            "classification": if same_cwd { "same" } else { "cross" },
-                                            "focusedExisting": true,
-                                            "workspaceId": blocked.workspace_id,
-                                            "sessionId": blocked.session_id,
-                                        }));
-                                    }
-                                    FocusBlocked::Retryable(error) => return Err(error),
-                                    FocusBlocked::HolderDetached => Some(blocked),
-                                }
+                                return Err(format!(
+                                    "session {} has no owning window to take over from",
+                                    blocked.session_id
+                                ))
                             }
                         };
 
@@ -2029,24 +2019,58 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                     }
                                     gen
                                 };
-                                // Reattach (T7): the runtime the app reclaimed
-                                // changes hands — owner *and* generation move
-                                // together, or the reused runtime would be
-                                // rejected by the commit sweep below.
+                                // The runtime changes hands — owner *and*
+                                // generation move together, or the reused
+                                // runtime would be rejected by the commit sweep
+                                // below. A detached holder is reattached (T7); a
+                                // live one is taken over (design §5).
                                 match previous_owner.as_deref() {
                                     Some(from) if from != owner.as_str() => {
-                                        if !runtimes.rebind_runtime_owner(
-                                            from,
-                                            owner.as_str(),
-                                            &existing.workspace_id,
-                                            &existing.session_id,
-                                            generation,
-                                        ) {
+                                        let rebound = if takeover {
+                                            runtimes.take_over_runtime_owner(
+                                                from,
+                                                owner.as_str(),
+                                                &existing.workspace_id,
+                                                &existing.session_id,
+                                                generation,
+                                            )
+                                        } else {
+                                            runtimes.rebind_runtime_owner(
+                                                from,
+                                                owner.as_str(),
+                                                &existing.workspace_id,
+                                                &existing.session_id,
+                                                generation,
+                                            )
+                                        };
+                                        if !rebound {
                                             let _ = owner_registry
                                                 .cancel_workspace_transition(&owner, generation);
-                                            return Err(
+                                            return Err(if takeover {
+                                                "the session runtime could not be taken over"
+                                                    .to_string()
+                                            } else {
                                                 "the reclaimed session runtime could not be reattached"
-                                                    .to_string(),
+                                                    .to_string()
+                                            });
+                                        }
+                                        if takeover {
+                                            // The deposed window flips to a
+                                            // mirror: it cannot act on the
+                                            // runtime, only watch it, until it
+                                            // selects the project again (design
+                                            // §6/§7 — last select wins).
+                                            host_events.broadcast_native_event(serde_json::json!({
+                                                "type": "project_control_changed",
+                                                "workspaceId": existing.workspace_id,
+                                                "sessionId": existing.session_id,
+                                                "fromOwner": from,
+                                                "toOwner": owner.as_str(),
+                                            }));
+                                            log::info!(
+                                                "[picot-native] workspace_target_prepare: took over session {} of workspace {} from {from}",
+                                                existing.session_id,
+                                                existing.workspace_id
                                             );
                                         }
                                     }
@@ -3090,8 +3114,12 @@ pub enum PrepareReuse {
     /// Reuse this runtime, rebinding it to the requesting owner first when the
     /// current owner is not the requester.
     Rebind(RuntimeTarget),
-    /// Another owner holds this session and is still live: a second writable
-    /// binding is refused (the app's existing-window path).
+    /// Another owner holds this session and is still live: the requester takes
+    /// it over (design §5/§6 — the last select wins, the deposed window keeps
+    /// read-only visibility). One writable binding is preserved by moving it,
+    /// never by adding a second one.
+    TakeOver(RuntimeTarget),
+    /// No owner to displace (a legacy/anonymous runtime): the refusal stands.
     Blocked(RuntimeTarget),
     /// A live runtime in this workspace exists but the host cannot prove which
     /// session file it writes, and the caller asked to open a specific file.
@@ -3106,7 +3134,7 @@ pub enum PrepareReuse {
 /// - same owner: reuse, exactly as before;
 /// - a *previously detached* owner (window destroyed) or a *dead attachment's*
 ///   owner: reuse and rebind — this is B1/D11, the runtime the app reclaimed;
-/// - a live attachment's runtime: refuse (never a second writable binding).
+/// - a live attachment's runtime: take it over (single writer moves owner).
 ///
 /// An explicit-new-session request never reuses anything. When no persisted
 /// session is named ("open workspace", no session selected) the match stays
@@ -3183,7 +3211,11 @@ pub fn plan_prepare_reuse(
         {
             PrepareReuse::Rebind(target)
         }
-        _ => PrepareReuse::Blocked(target),
+        // A live window holds it: the requester becomes the controller
+        // (design §5/§6), so the decision is a hand-over, not a refusal.
+        Some(_) => PrepareReuse::TakeOver(target),
+        // Nothing to hand over from; the caller's existing refusal stands.
+        None => PrepareReuse::Blocked(target),
     }
 }
 
@@ -3683,7 +3715,7 @@ async fn device_target_prepare(
             let generation = live.workspace_generation;
             (live, generation, None)
         }
-        PrepareReuse::Blocked(_) => {
+        PrepareReuse::Blocked(_) | PrepareReuse::TakeOver(_) => {
             return Err("that session is running for another owner".to_string());
         }
         PrepareReuse::Spawn => {
@@ -4503,14 +4535,39 @@ mod prepare_reuse_tests {
         assert_eq!(decision, PrepareReuse::Spawn);
     }
 
-    /// A live holder that is not the requester and not reattachable blocks.
+    /// A live holder that is not the requester hands the runtime over instead
+    /// of refusing: the last select wins (design §5/§6). The single writer is
+    /// preserved by moving it, never by adding a second binding.
     #[tokio::test]
-    async fn a_live_foreign_holder_blocks_the_same_file() {
+    async fn a_live_foreign_holder_is_taken_over() {
         let manager = NativePiManager::in_memory(8);
         let registry = WindowOwnerRegistry::default();
         let file = temp_session_file("blocked");
         let target =
             RuntimeTarget::with_owner("ws-1", "session-provisional", "instance-1", "owner-b", 7);
+        let _fake = manager.register_in_memory(target.clone()).unwrap();
+        manager.note_session_file(&target, file.clone()).unwrap();
+
+        let decision = plan_prepare_reuse(
+            &manager,
+            &registry,
+            "ws-1",
+            "owner-a",
+            Some("header-id"),
+            false,
+            Some(&file),
+        );
+        assert_eq!(decision, PrepareReuse::TakeOver(target));
+    }
+
+    /// No owner to take over from (a legacy/anonymous runtime): the refusal
+    /// stands, because a hand-over needs a holder to move it away from.
+    #[tokio::test]
+    async fn an_ownerless_runtime_still_blocks_the_open() {
+        let manager = NativePiManager::in_memory(8);
+        let registry = WindowOwnerRegistry::default();
+        let file = temp_session_file("ownerless");
+        let target = RuntimeTarget::new("ws-1", "session-provisional", "instance-1");
         let _fake = manager.register_in_memory(target.clone()).unwrap();
         manager.note_session_file(&target, file.clone()).unwrap();
 

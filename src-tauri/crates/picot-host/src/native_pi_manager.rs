@@ -2847,6 +2847,34 @@ impl NativePiManager {
         )) {
             return false;
         }
+        self.rebind_runtime_owner_inner(from_owner, to_owner, workspace_id, session_id, generation)
+    }
+
+    /// Take-over counterpart of [`Self::rebind_runtime_owner`]: the same atomic
+    /// identity move for a runtime whose previous owner is a **live** window
+    /// (design §4/§5 — the last select wins, and the deposed window stays
+    /// attached as a read-only mirror). The live/detached distinction is the
+    /// only difference: bookkeeping, admission and the coordinator-first order
+    /// are shared, so a take-over cannot drift from a reattach.
+    pub fn take_over_runtime_owner(
+        &self,
+        from_owner: &str,
+        to_owner: &str,
+        workspace_id: &str,
+        session_id: &str,
+        generation: u64,
+    ) -> bool {
+        self.rebind_runtime_owner_inner(from_owner, to_owner, workspace_id, session_id, generation)
+    }
+
+    fn rebind_runtime_owner_inner(
+        &self,
+        from_owner: &str,
+        to_owner: &str,
+        workspace_id: &str,
+        session_id: &str,
+        generation: u64,
+    ) -> bool {
         // Identity mutation shares the terminal admission guard (plan §5, B2):
         // a dispatch admitted under the old identity must finish before the
         // owner/generation the page captured can change, and a stop that won the

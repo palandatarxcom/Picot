@@ -21,7 +21,7 @@ use picot_host::daemon::app_surface::{AppSurface, PaneOp, SurfaceProgress};
 use picot_host::daemon::{DaemonConfig, DaemonState};
 use picot_host::ephemeral_registry::EphemeralKind;
 use picot_host::host_control::{ClientClass, ProgressSink, VerifiedClientContext};
-use picot_host::host_control_dispatch::{host_control_dispatch, plan_prepare_reuse, PrepareReuse};
+use picot_host::host_control_dispatch::host_control_dispatch;
 use picot_host::native_pi_manager::{
     NativeCleanupResources, NativeLaunchSpec, NativeRuntimeType, ReadinessPolicy,
 };
@@ -724,13 +724,12 @@ async fn detach_and_reopen_in_one_live_app_rebinds_the_same_runtime_instance() {
     );
     fixture.teardown().await;
 }
-
 // ---------------------------------------------------------------------------
-// (c) a live owner's session is never stolen
+// (c) a live holder is taken over: last select wins, the runtime does not move
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_second_live_owner_cannot_claim_a_running_session() {
+async fn a_second_live_window_takes_over_the_running_session() {
     let fixture = Fixture::boot().await;
     let (mut socket, _welcome) = fixture.attach().await;
     let label = format!("native-workspace-{}", fixture.workspace_id);
@@ -741,6 +740,7 @@ async fn a_second_live_owner_cannot_claim_a_running_session() {
         "saved",
         &owner,
     );
+    let pid_before = fixture.state.runtimes.pid_for(&resident).expect("pid");
 
     // A second live window for the same workspace.
     let (other_owner, _other_capability) = fixture
@@ -748,44 +748,11 @@ async fn a_second_live_owner_cannot_claim_a_running_session() {
         .await;
     assert_ne!(other_owner, owner);
 
-    // The reuse decision refuses: a live owner's runtime is not reattachable.
-    assert_eq!(
-        plan_prepare_reuse(
-            &fixture.state.runtimes,
-            &fixture.state.owner_registry,
-            &fixture.workspace_id,
-            other_owner.as_str(),
-            Some("saved"),
-            false,
-            None,
-        ),
-        PrepareReuse::Blocked(resident.clone())
-    );
-    assert!(
-        !fixture.state.runtimes.rebind_runtime_owner(
-            owner.as_str(),
-            other_owner.as_str(),
-            &fixture.workspace_id,
-            "saved",
-            7,
-        ),
-        "a live owner's runtime is never rebound away"
-    );
-    assert_eq!(
-        fixture
-            .state
-            .runtimes
-            .target_for_session_id("saved")
-            .and_then(|target| target.owner_id),
-        Some(owner.as_str().to_string()),
-        "the original owner keeps the single writable binding"
-    );
-
-    // And the op refuses instead of creating a second binding for the
-    // session: multi-window §6.3 made the refusal a real focus attempt on the
-    // holder's window — this fixture's surface fails every call and the holder
-    // stays live, so the refusal is the retryable focus error.
-    let denied = fixture
+    // Design §5/§6: selecting a live holder's project in another window takes
+    // control. The last select wins; the runtime is handed over, never focused
+    // away and never restarted.
+    let mut events = fixture.state.host_events.subscribe_for_tests();
+    let prepared = fixture
         .dispatch(
             &fixture.native_ctx(&other_owner),
             "workspace_target_prepare",
@@ -795,10 +762,30 @@ async fn a_second_live_owner_cannot_claim_a_running_session() {
             }),
         )
         .await
-        .expect_err("preparing a live owner's session must be refused");
+        .expect("a second window takes the project over");
+    assert_eq!(prepared["targetSessionId"], "saved", "{prepared}");
     assert!(
-        denied.starts_with("focus_window_failed"),
-        "the refusal is the retryable focus error, never a second binding: {denied}"
+        prepared.get("focusedExisting").is_none(),
+        "take-over answers with the prepared target, never a focus bounce: {prepared}"
+    );
+    let generation = prepared["transitionGeneration"]
+        .as_u64()
+        .expect("generation");
+    let taken = fixture
+        .state
+        .runtimes
+        .target_for_session_id("saved")
+        .expect("the session runtime survives the take-over");
+    assert_eq!(
+        taken.instance_id, resident.instance_id,
+        "take-over hands the same runtime over; it never restarts the session"
+    );
+    assert_eq!(taken.owner_id.as_deref(), Some(other_owner.as_str()));
+    assert_eq!(taken.workspace_generation, generation);
+    assert_eq!(
+        fixture.state.runtimes.pid_for(&taken),
+        Some(pid_before),
+        "the running turn's process is untouched"
     );
     assert_eq!(
         fixture
@@ -811,6 +798,25 @@ async fn a_second_live_owner_cannot_claim_a_running_session() {
         1,
         "exactly one writable binding exists for the session"
     );
+
+    // The deposed window learns it lost control, with both ends named.
+    let mut control_event = None;
+    for _ in 0..64 {
+        match tokio::time::timeout(Duration::from_secs(5), events.recv()).await {
+            Ok(Ok(event)) => {
+                if event.value["type"] == "project_control_changed" {
+                    control_event = Some(event.value);
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    let control_event = control_event.expect("the take-over is broadcast to the windows");
+    assert_eq!(control_event["workspaceId"], fixture.workspace_id);
+    assert_eq!(control_event["sessionId"], "saved");
+    assert_eq!(control_event["fromOwner"], owner.as_str());
+    assert_eq!(control_event["toOwner"], other_owner.as_str());
     fixture.teardown().await;
 }
 
