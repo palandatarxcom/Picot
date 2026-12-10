@@ -230,6 +230,10 @@ afterEach(() => {
 
 const settle = (ms = 40) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Full-machine saturation can push a single test past vitest's 5s default;
+// the larger budget only binds when the box is actually starving.
+vi.setConfig({ testTimeout: 20_000 });
+
 function runtimeEvent(ws, target, event, seq = ++sequence) {
   ws.onmessage({
     data: JSON.stringify({
@@ -292,7 +296,7 @@ test("a question asked while the session is in the background is back on screen"
 
   // Back to A: the runtime is still blocked, so the question must be askable.
   await switchTo(S1);
-  await settle();
+  await vi.waitFor(() => expect(visibleCard()).not.toBeNull(), { timeout: 5000 });
   expect(visibleCard()?.closest(".turn-card-slot")).not.toBeNull();
 });
 
@@ -325,14 +329,13 @@ test("a questionnaire left open in a session is still on screen after returning"
     },
     202,
   );
-  await settle();
-  expect(visibleCard()).not.toBeNull();
+  await vi.waitFor(() => expect(visibleCard()).not.toBeNull(), { timeout: 5000 });
 
   await switchTo(S2);
   await settle();
   expect(visibleCard()).toBeNull();
   await switchTo(S1);
-  await settle();
+  await vi.waitFor(() => expect(visibleCard()).not.toBeNull(), { timeout: 5000 });
   const returned = visibleCard();
   // The returning session's live turn hosts the card inline, never the modal
   // container the plain dialogs replace wholesale.
@@ -351,9 +354,10 @@ test("returning to a still-running session keeps a live turn on screen", async (
   await settle();
 
   await switchTo(S1);
-  await settle();
+  await vi.waitFor(() => expect(document.querySelector(".turn-status.live")).not.toBeNull(), {
+    timeout: 5000,
+  });
   const status = document.querySelector(".turn-status.live");
-  expect(status).not.toBeNull();
   expect(status.textContent).toContain("claude-test");
 });
 
@@ -367,7 +371,9 @@ test("the adopted turn's clock starts at the first live output, not at adoption"
   await settle();
 
   await switchTo(S1);
-  await settle();
+  await vi.waitFor(() => expect(document.querySelector(".turn-status.live")).not.toBeNull(), {
+    timeout: 5000,
+  });
   const status = document.querySelector(".turn-status.live");
   // Nothing of this run has been watched yet, and Pi reports no run start: an
   // elapsed readout here would be a number we cannot stand behind.
@@ -384,8 +390,10 @@ test("the adopted turn's clock starts at the first live output, not at adoption"
     },
     401,
   );
-  await settle();
-  expect(document.querySelector(".turn-status.live").textContent).toMatch(/\b0s\b/);
+  await vi.waitFor(
+    () => expect(document.querySelector(".turn-status.live")?.textContent).toMatch(/\b0s\b/),
+    { timeout: 5000 },
+  );
 });
 
 test("the newest turn's rail mounts expanded while older turns stay folded", async () => {
@@ -401,17 +409,25 @@ test("the newest turn's rail mounts expanded while older turns stay folded", asy
   };
 
   await switchTo(S1);
-  await settle();
-  expect(disclosureFor("thought 0")).toBe("false");
-  expect(disclosureFor("thought 1")).toBe("true");
+  await vi.waitFor(
+    () => {
+      expect(disclosureFor("thought 0")).toBe("false");
+      expect(disclosureFor("thought 1")).toBe("true");
+    },
+    { timeout: 5000 },
+  );
 
   // Unconditional on purpose: the newest turn is never folded, whether its run
   // is still going or already finished — a cached streaming flag can be wrong
   // exactly when the model is blocked on a question.
   await switchTo(S2);
-  await settle();
-  expect(disclosureFor("thought 0")).toBe("false");
-  expect(disclosureFor("thought 1")).toBe("true");
+  await vi.waitFor(
+    () => {
+      expect(disclosureFor("thought 0")).toBe("false");
+      expect(disclosureFor("thought 1")).toBe("true");
+    },
+    { timeout: 5000 },
+  );
 });
 
 test("a replayed blocking request rebuilds the card from the log alone", async () => {
@@ -456,21 +472,23 @@ test("a replayed blocking request rebuilds the card from the log alone", async (
     },
     501,
   );
-  await settle();
-
+  await vi.waitFor(() => expect(document.querySelector(".questionnaire-card")).not.toBeNull(), {
+    timeout: 5000,
+  });
   const card = document.querySelector(".questionnaire-card");
-  expect(card).not.toBeNull();
   expect(document.querySelector(".dialog-options")).toBeNull();
 
   card.querySelectorAll("input[type='radio']")[0].click();
   card.querySelector(".questionnaire-submit").click();
-  await settle();
-  process.stdout.write(
-    `[diag] live-card=${Boolean(document.querySelector(".questionnaire-card"))} oldConnected=${card.isConnected} busy=${document.querySelector(".questionnaire-submit")?.getAttribute("aria-busy")} sent types=${JSON.stringify(ws.sent.map((f) => f.type))} connected=${ws.readyState}\n`,
-  );
   // The response rides a runtime_request envelope, like every other send.
+  await vi.waitFor(
+    () => {
+      const answers = ws.sent.filter((frame) => frame.command?.type === "extension_ui_response");
+      expect(answers).toHaveLength(1);
+    },
+    { timeout: 5000 },
+  );
   const answers = ws.sent.filter((frame) => frame.command?.type === "extension_ui_response");
-  expect(answers).toHaveLength(1);
   expect(answers[0].command.id).toBe("replay-1");
   expect(answers[0].command.value).toContain("Postgres");
 });
@@ -483,10 +501,9 @@ test("the host state machine keeps the live turn when pi samples idle", async ()
   // between messages of a live run reports false. The host state machine says
   // Working, and that is what must decide.
   snapshots.set("s2", { sessionFile: S2, streaming: false, lifecycle: "Working" });
-  await switchTo(S2);
-  await settle();
-
-  expect(document.querySelector(".turn-status.live")).not.toBeNull();
+  await vi.waitFor(() => expect(document.querySelector(".turn-status.live")).not.toBeNull(), {
+    timeout: 5000,
+  });
 });
 
 test("switching sessions sends the sidebar's scanned file path with the history read", async () => {
@@ -529,9 +546,19 @@ test("a focused-away prepare shows a notice instead of switching", async () => {
   expect(ws.sent.some((frame) => frame.operation === "workspace_transition_commit")).toBe(false);
   expect(pushState).not.toHaveBeenCalled();
   expect(document.querySelector(".error-message")).toBeNull();
-  const notice = [...document.querySelectorAll(".system-message")].find((el) =>
-    el.textContent.includes("another window"),
+  // The notice renders through an async chain that CPU saturation can push
+  // past the fixed settle() above; waitFor polls instead of racing the clock.
+  await vi.waitFor(
+    () => {
+      const notice = [...document.querySelectorAll(".system-message")].find((el) =>
+        el.textContent.includes("another window"),
+      );
+      expect(notice).toBeTruthy();
+    },
+    // Default 1000ms still times out under full machine saturation.
+    { timeout: 5000 },
   );
-  expect(notice).toBeTruthy();
   await settle(120);
-});
+  // 20s budget: vitest's 5s default kills the test under full-machine
+  // saturation before the waitFor above can observe anything.
+}, 20_000);

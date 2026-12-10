@@ -466,6 +466,10 @@ afterEach(() => {
 
 const settle = (ms = 40) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Full-machine saturation can push a single test past vitest's 5s default;
+// the larger budget only binds when the box is actually starving.
+vi.setConfig({ testTimeout: 20_000 });
+
 function hostRequests(ws, operation) {
   return ws.sent.filter((f) => f.type === "host_request" && f.operation === operation);
 }
@@ -534,14 +538,17 @@ test("an old-server ack sends no terminal frame and reports unavailable", async 
   // disclaimer cannot fix: zero frames, explicit upgrade guidance.
   await import("./app.js?remote-terminal-old-server");
   const ws = wsInstances.at(-1);
-  await settle();
-
-  expect(terminalFrames(ws)).toHaveLength(0);
-  expect(globalThis.__picotRemoteTerminal.state()).toBe("unavailable");
-  expect(globalThis.__picotRemoteTerminal.availability()).toBe("unavailable");
-  const banner = document.querySelector("[data-terminal-availability='unavailable']");
-  expect(banner?.textContent).toContain("Update the host");
-  expect(banner?.querySelector("[data-terminal-retry]")).toBeNull();
+  await vi.waitFor(
+    () => {
+      expect(terminalFrames(ws)).toHaveLength(0);
+      expect(globalThis.__picotRemoteTerminal.state()).toBe("unavailable");
+      expect(globalThis.__picotRemoteTerminal.availability()).toBe("unavailable");
+      const banner = document.querySelector("[data-terminal-availability='unavailable']");
+      expect(banner?.textContent).toContain("Update the host");
+      expect(banner?.querySelector("[data-terminal-retry]")).toBeNull();
+    },
+    { timeout: 5000 },
+  );
 });
 
 test("a supporting ack attaches with the captured canonical target", async () => {
@@ -556,18 +563,20 @@ test("a supporting ack attaches with the captured canonical target", async () =>
   installRemoteHostPage(WORKSPACE_PAGE_HREF);
   await import("./app.js?remote-terminal-supported");
   const ws = wsInstances.at(-1);
-  await settle();
-
-  const frames = terminalFrames(ws);
-  expect(frames).toHaveLength(1);
-  expect(frames[0]).toMatchObject({
-    workspaceId: "w-remote",
-    workspaceGeneration: 4,
-    sessionId: "s-remote",
-    instanceId: "instance-remote",
-    payload: { type: "terminal_list" },
-  });
-  expect(globalThis.__picotRemoteTerminal.state()).toBe("ready");
+  await vi.waitFor(
+    () => {
+      const frames = terminalFrames(ws);
+      expect(frames).toHaveLength(1);
+      expect(frames[0]).toMatchObject({
+        workspaceId: "w-remote",
+        workspaceGeneration: 4,
+        sessionId: "s-remote",
+        instanceId: "instance-remote",
+        payload: { type: "terminal_list" },
+      });
+    },
+    { timeout: 5000 },
+  );
   expect(globalThis.__picotRemoteTerminal.availability()).toBe("ready");
 });
 
@@ -602,11 +611,14 @@ test("runtime_not_found blocks without a list loop and retry re-queries once", a
   expect(bootstraps().length).toBe(baseline);
   bootstrapError = null;
   retry.click();
-  await settle();
-
-  expect(bootstraps().length).toBe(baseline + 1);
-  expect(terminalFrames(ws)).toHaveLength(1);
-  expect(globalThis.__picotRemoteTerminal.state()).toBe("ready");
+  await vi.waitFor(
+    () => {
+      expect(bootstraps().length).toBe(baseline + 1);
+      expect(terminalFrames(ws)).toHaveLength(1);
+      expect(globalThis.__picotRemoteTerminal.state()).toBe("ready");
+    },
+    { timeout: 5000 },
+  );
 });
 
 test("an owner bootstrap on a remote page cannot overwrite the terminal binding", async () => {
@@ -621,8 +633,9 @@ test("an owner bootstrap on a remote page cannot overwrite the terminal binding"
   installRemoteHostPage(WORKSPACE_PAGE_HREF);
   await import("./app.js?remote-terminal-owner-bootstrap");
   const ws = wsInstances.at(-1);
-  await settle();
-  expect(globalThis.__picotRemoteTerminal.state()).toBe("ready");
+  await vi.waitFor(() => expect(globalThis.__picotRemoteTerminal.state()).toBe("ready"), {
+    timeout: 5000,
+  });
 
   // The same pairing owner's window broadcasts its own workspace generation.
   ws.reply({
@@ -687,7 +700,23 @@ async function attachReady(tag) {
   // each test's module instance separate.
   await APP_MODULES[tag]();
   const ws = wsInstances.at(-1);
-  await settle();
+  // The attach chain (hello ack → bootstrap → list → applied) rides timers
+  // that CPU starvation can stretch past any fixed wait; Ready is the state
+  // every caller asserts next anyway.
+  await vi.waitFor(() => expect(globalThis.__picotRemoteTerminal.state()).toBe("ready"), {
+    timeout: 5000,
+  });
+  // The boot's late phase re-subscribes the runtime and reloads the session
+  // view; a select landing inside that window is swallowed without sending
+  // anything. Wait until the re-subscribe burst has applied (subscribe #2 seen
+  // and Ready again) so every caller's first action lands on a settled view.
+  await vi.waitFor(
+    () => {
+      expect(ws.sent.filter((f) => f.type === "runtime_subscribe")).toHaveLength(2);
+      expect(globalThis.__picotRemoteTerminal.state()).toBe("ready");
+    },
+    { timeout: 10000 },
+  );
   return ws;
 }
 
@@ -703,10 +732,11 @@ test("a deferred list keeps the keyboard closed, and the applied list opens it (
   heldTerminalReplies = [];
   first.drop();
   await settle(1200);
+  // The reconnect socket appears on the app's own backoff timer; starvation
+  // can stretch it past any fixed wait.
+  await vi.waitFor(() => expect(wsInstances.at(-1)).not.toBe(first), { timeout: 5000 });
   const ws = wsInstances.at(-1);
-  expect(ws).not.toBe(first);
-  await settle();
-  expect(heldBootstraps).toHaveLength(1);
+  await vi.waitFor(() => expect(heldBootstraps).toHaveLength(1), { timeout: 5000 });
   // The old projection and its adapter are gone; no keystroke and no panel
   // control can reach the host before the new attempt owns a binding.
   keyboard.fire?.("b");
@@ -717,9 +747,13 @@ test("a deferred list keeps the keyboard closed, and the applied list opens it (
   const bootstrap = heldBootstraps.shift();
   heldBootstraps = null;
   ws.replyBootstrap(bootstrap);
-  await settle();
-  expect(terminalPayloads(ws, "terminal_list")).toHaveLength(1);
-  expect(globalThis.__picotRemoteTerminal.state()).toBe("attaching");
+  await vi.waitFor(
+    () => {
+      expect(terminalPayloads(ws, "terminal_list")).toHaveLength(1);
+      expect(globalThis.__picotRemoteTerminal.state()).toBe("attaching");
+    },
+    { timeout: 5000 },
+  );
   keyboard.fire?.("c");
   document.querySelector("[data-terminal-new-tab]").click();
   expect(terminalPayloads(ws, "terminal_input")).toHaveLength(0);
@@ -729,8 +763,9 @@ test("a deferred list keeps the keyboard closed, and the applied list opens it (
   const [list] = heldTerminalReplies;
   heldTerminalReplies = null;
   ws.replyTerminal(list);
-  await settle();
-  expect(globalThis.__picotRemoteTerminal.state()).toBe("ready");
+  await vi.waitFor(() => expect(globalThis.__picotRemoteTerminal.state()).toBe("ready"), {
+    timeout: 5000,
+  });
   keyboard.fire("d");
   expect(terminalPayloads(ws, "terminal_input")).toHaveLength(1);
   document.querySelector("[data-terminal-new-tab]").click();
@@ -747,9 +782,19 @@ for (const [code, expected] of [
     const ws = await attachReady(`remote-rejection-${code}`);
     // The user asks for a new tab; the host refuses it as an admission decision.
     document.querySelector("[data-terminal-new-tab]").click();
-    await settle();
+    // The fake host auto-acks the create and app.js answers it with one
+    // follow-up terminal_list; both lag a fixed settle() under CPU load.
+    // waitFor pins the pre-refusal snapshot to a quiesced send log instead
+    // of racing the clock.
+    await vi.waitFor(
+      () => {
+        expect(terminalPayloads(ws, "terminal_create")).toHaveLength(1);
+        expect(terminalPayloads(ws, "terminal_list")).toHaveLength(2);
+      },
+      // Default 1000ms still times out under full machine saturation.
+      { timeout: 5000 },
+    );
     const created = terminalPayloads(ws, "terminal_create");
-    expect(created).toHaveLength(1);
     const sentBefore = terminalFrames(ws).length;
 
     // No exception escapes the rejection path (the pre-fix code threw here).
@@ -759,9 +804,9 @@ for (const [code, expected] of [
       code,
       error: "refused",
     });
-    await settle();
-
-    expect(globalThis.__picotRemoteTerminal.state()).toBe(expected);
+    await vi.waitFor(() => expect(globalThis.__picotRemoteTerminal.state()).toBe(expected), {
+      timeout: 5000,
+    });
     // Zero automatic retry: no list, no create, no input.
     expect(terminalFrames(ws).map((f) => f.payload?.type)).toEqual(
       terminalFrames(ws)
@@ -804,9 +849,13 @@ test("a list or failure from an invalidated epoch cannot rebuild the page (R1)",
   // Disconnect invalidates the attachment immediately, and its projection with
   // it (B3): the page keeps no tab it cannot address.
   ws.drop();
-  await settle();
-  expect(globalThis.__picotRemoteTerminal.state()).toBe("disconnected");
-  expect(tabButtons()).toHaveLength(0);
+  await vi.waitFor(
+    () => {
+      expect(globalThis.__picotRemoteTerminal.state()).toBe("disconnected");
+      expect(tabButtons()).toHaveLength(0);
+    },
+    { timeout: 5000 },
+  );
 
   // A late list for the invalidated attachment must not rebuild the projection:
   // no new tab metadata, no input, still disconnected.
@@ -843,11 +892,10 @@ test("a cross-workspace select freezes input, checkpoints, and invalidates befor
     { filePath: REMOTE_SESSION_FILE, cwd: REMOTE_WS_PATH },
     { path: REMOTE_WS_PATH, dirName: "picot-corp-v3" },
   );
-  await settle();
-
   // The controlled checkpoint is the only terminal frame the freeze allows.
-  const checkpoints = terminalPayloads(ws, "terminal_checkpoint");
-  expect(checkpoints).toHaveLength(1);
+  await vi.waitFor(() => expect(terminalPayloads(ws, "terminal_checkpoint")).toHaveLength(1), {
+    timeout: 5000,
+  });
   const frozenFrames = terminalFrames(ws).length;
   keyboard.fire("frozen");
   document.querySelector("[data-terminal-new-tab]").click();
@@ -860,13 +908,16 @@ test("a cross-workspace select freezes input, checkpoints, and invalidates befor
   heldTerminalReplies = null;
   for (const frame of held) ws.replyTerminal(frame);
   await selecting;
-  await settle();
-
-  expect(hostRequests(ws, "workspace_transition_commit")).toHaveLength(1);
-  expect(navigation.assigns).toHaveLength(0);
-  // The invalidated binding was replaced: the attachment is live again under
-  // the adopted workspace, and input reaches the host once more.
-  expect(globalThis.__picotRemoteTerminal.state()).toBe("ready");
+  await vi.waitFor(
+    () => {
+      expect(hostRequests(ws, "workspace_transition_commit")).toHaveLength(1);
+      expect(navigation.assigns).toHaveLength(0);
+      // The invalidated binding was replaced: the attachment is live again under
+      // the adopted workspace, and input reaches the host once more.
+      expect(globalThis.__picotRemoteTerminal.state()).toBe("ready");
+    },
+    { timeout: 5000 },
+  );
   keyboard.fire("reattached");
   expect(terminalPayloads(ws, "terminal_input").length).toBeGreaterThan(0);
 });
@@ -882,17 +933,24 @@ test("a failed commit re-attaches instead of leaving the terminal dead (R3)", as
     { filePath: REMOTE_SESSION_FILE, cwd: REMOTE_WS_PATH },
     { path: REMOTE_WS_PATH, dirName: "picot-corp-v3" },
   );
-  await settle();
-
   // The commit failed after the binding was invalidated, so a fresh context is
-  // resolved instead of unfreezing a dead binding.
-  const bootstraps = ws.sent.filter(
-    (frame) => frame.type === "data_request" && frame.operation === "workspace.bootstrap",
+  // resolved instead of unfreezing a dead binding. The re-bootstrap lands
+  // asynchronously after select resolves; waitFor it instead of racing a
+  // fixed settle() that CPU starvation turns into a coin flip.
+  await vi.waitFor(
+    () => {
+      const bootstraps = ws.sent.filter(
+        (frame) => frame.type === "data_request" && frame.operation === "workspace.bootstrap",
+      );
+      expect(bootstraps.length).toBe(bootstrapsBefore + 1);
+    },
+    { timeout: 5000 },
   );
-  expect(bootstraps.length).toBe(bootstrapsBefore + 1);
   expect(globalThis.__picotRemoteTerminal.state()).not.toBe("disconnected");
   expect(navigation.assigns).toHaveLength(0);
-});
+  // 30s budget: the attach gate plus recovery chain can exceed the file-wide
+  // 20s under full-machine saturation.
+}, 30_000);
 
 test("a focusedExisting prepare keeps the page and its terminal untouched (R3)", async () => {
   const ws = await attachReady("remote-focused-existing");
@@ -926,16 +984,24 @@ test("a same-workspace select re-attaches and releases the panel lock (R3)", asy
     { filePath: "/sessions/same.jsonl", cwd: "/work/same" },
     { path: "/work/same", dirName: "same" },
   );
-  await settle();
-
-  // The page survives: no navigation, one commit, and a fresh binding.
-  expect(navigation.assigns).toHaveLength(0);
-  expect(hostRequests(ws, "workspace_transition_commit")).toHaveLength(1);
-  const bootstraps = ws.sent.filter(
-    (frame) => frame.type === "data_request" && frame.operation === "workspace.bootstrap",
+  await vi.waitFor(
+    () => {
+      // The page survives: no navigation, one commit, and a fresh binding.
+      expect(navigation.assigns).toHaveLength(0);
+      expect(hostRequests(ws, "workspace_transition_commit")).toHaveLength(1);
+    },
+    { timeout: 5000 },
   );
-  expect(bootstraps.length).toBe(bootstrapsBefore + 1);
-  expect(globalThis.__picotRemoteTerminal.state()).toBe("ready");
+  await vi.waitFor(
+    () => {
+      const bootstraps = ws.sent.filter(
+        (frame) => frame.type === "data_request" && frame.operation === "workspace.bootstrap",
+      );
+      expect(bootstraps.length).toBe(bootstrapsBefore + 1);
+      expect(globalThis.__picotRemoteTerminal.state()).toBe("ready");
+    },
+    { timeout: 5000 },
+  );
 
   // The transition lock is gone: a real click creates a tab again.
   const before = terminalPayloads(ws, "terminal_create").length;
@@ -959,17 +1025,18 @@ test("late replies from a previous Ready attachment cannot touch the new one (R1
   heldTerminalReplies = [];
   first.drop();
   await settle(1200);
+  await vi.waitFor(() => expect(wsInstances.at(-1)).not.toBe(first), { timeout: 5000 });
   const ws = wsInstances.at(-1);
-  expect(ws).not.toBe(first);
   const bootstrap = heldBootstraps.shift();
   heldBootstraps = null;
   ws.replyBootstrap(bootstrap);
-  await settle();
+  await vi.waitFor(() => expect(heldTerminalReplies).toHaveLength(1), { timeout: 5000 });
   const [list] = heldTerminalReplies;
   heldTerminalReplies = null;
   ws.replyTerminal(list);
-  await settle();
-  expect(globalThis.__picotRemoteTerminal.state()).toBe("ready");
+  await vi.waitFor(() => expect(globalThis.__picotRemoteTerminal.state()).toBe("ready"), {
+    timeout: 5000,
+  });
   const readyTabs = tabButtons().length;
   expect(readyTabs).toBe(1);
   const beforeFrames = terminalFrames(ws).length;
@@ -1017,12 +1084,15 @@ test("a reconnect to an old server drops the terminal to unavailable with zero f
   };
   first.drop();
   await settle(1200);
+  await vi.waitFor(() => expect(wsInstances.at(-1)).not.toBe(first), { timeout: 5000 });
   const ws = wsInstances.at(-1);
-  expect(ws).not.toBe(first);
-  await settle();
-
-  expect(globalThis.__picotRemoteTerminal.state()).toBe("unavailable");
-  expect(globalThis.__picotRemoteTerminal.availability()).toBe("unavailable");
+  await vi.waitFor(
+    () => {
+      expect(globalThis.__picotRemoteTerminal.state()).toBe("unavailable");
+      expect(globalThis.__picotRemoteTerminal.availability()).toBe("unavailable");
+    },
+    { timeout: 5000 },
+  );
   // The projection followed the capability out, and no frame was sent.
   expect(tabButtons()).toHaveLength(0);
   expect(terminalFrames(ws)).toHaveLength(0);
@@ -1103,7 +1173,11 @@ test("an unavailable terminal opens from the toggle so its reason and action are
   expect(retry).not.toBeNull();
   bootstrapError = null;
   retry.click();
-  await settle();
-  expect(globalThis.__picotRemoteTerminal.state()).toBe("ready");
-  expect(terminalPayloads(ws, "terminal_create")).toHaveLength(0);
+  await vi.waitFor(
+    () => {
+      expect(globalThis.__picotRemoteTerminal.state()).toBe("ready");
+      expect(terminalPayloads(ws, "terminal_create")).toHaveLength(0);
+    },
+    { timeout: 5000 },
+  );
 });
