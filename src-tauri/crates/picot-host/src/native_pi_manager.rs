@@ -282,6 +282,13 @@ struct ManagedRuntime {
     /// stop needs no separate cleanup.
     mirrors: Mutex<std::collections::HashSet<String>>,
 }
+/// What an owner rebind does to the runtime's mirror set (design §7): a
+/// take-over displaces a live owner into it, a reattach does not.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MirrorUpdate {
+    KeepMirrors,
+    DeposeFromOwner,
+}
 
 /// Test barrier invoked from `stop` after its tombstone (see `stop_barrier`).
 #[cfg(test)]
@@ -328,6 +335,11 @@ struct NativePiManagerInner {
     /// admission: nothing can rebind the identity while it is parked there.
     #[cfg(test)]
     crash_barrier: Mutex<Option<CrashBarrier>>,
+    /// Test barrier that runs in a take-over between the identity move landing
+    /// and the mirror set being updated: the window a concurrent take-over must
+    /// not be able to enter.
+    #[cfg(test)]
+    take_over_barrier: Mutex<Option<TakeOverBarrier>>,
     cleanup_trace: Mutex<Vec<(String, NativeCleanupStage)>>,
     revoked_owners: Mutex<HashMap<String, u64>>,
     /// Host-produced run observations (never written by a WebView). The daemon
@@ -1008,6 +1020,23 @@ fn hold_crash_barrier(inner: &NativePiManagerInner, target: &RuntimeTarget) {
     }
 }
 
+/// Test barrier invoked by a take-over once its identity move landed and before
+/// the mirror set is updated (see `take_over_barrier`).
+#[cfg(test)]
+type TakeOverBarrier = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+fn hold_take_over_barrier(inner: &NativePiManagerInner) {
+    let barrier = inner
+        .take_over_barrier
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    if let Some(barrier) = barrier {
+        barrier();
+    }
+}
+
 impl NativePiManager {
     pub fn new(idempotency_capacity: usize) -> Self {
         let (events, _) = broadcast::channel(1024);
@@ -1032,6 +1061,8 @@ impl NativePiManager {
                 #[cfg(test)]
                 crash_barrier: Mutex::new(None),
                 cleanup_trace: Mutex::new(Vec::new()),
+                #[cfg(test)]
+                take_over_barrier: Mutex::new(None),
                 revoked_owners: Mutex::new(HashMap::new()),
                 pending_turns: Mutex::new(std::collections::HashSet::new()),
                 file_migrations: Mutex::new(HashMap::new()),
@@ -2631,6 +2662,12 @@ impl NativePiManager {
             *slot = barrier;
         }
     }
+    #[cfg(test)]
+    fn set_take_over_barrier(&self, barrier: Option<TakeOverBarrier>) {
+        if let Ok(mut slot) = self.inner.take_over_barrier.lock() {
+            *slot = barrier;
+        }
+    }
 
     pub fn cleanup_trace(&self) -> Vec<(String, NativeCleanupStage)> {
         self.inner
@@ -2854,15 +2891,24 @@ impl NativePiManager {
         )) {
             return false;
         }
-        self.rebind_runtime_owner_inner(from_owner, to_owner, workspace_id, session_id, generation)
+        self.rebind_runtime_owner_inner(
+            from_owner,
+            to_owner,
+            workspace_id,
+            session_id,
+            generation,
+            MirrorUpdate::KeepMirrors,
+        )
     }
 
     /// Take-over counterpart of [`Self::rebind_runtime_owner`]: the same atomic
     /// identity move for a runtime whose previous owner is a **live** window
     /// (design §4/§5 — the last select wins, and the deposed window stays
     /// attached as a read-only mirror). The live/detached distinction is the
-    /// only difference: bookkeeping, admission and the coordinator-first order
-    /// are shared, so a take-over cannot drift from a reattach.
+    /// difference: a take-over also records the owner it deposed in the mirror
+    /// set (design §7), inside the *same* admission as the identity move — a
+    /// second take-over landing between the two would go looking for an owner
+    /// that already moved on and lose the first displaced window.
     pub fn take_over_runtime_owner(
         &self,
         from_owner: &str,
@@ -2871,38 +2917,14 @@ impl NativePiManager {
         session_id: &str,
         generation: u64,
     ) -> bool {
-        if !self.rebind_runtime_owner_inner(
+        self.rebind_runtime_owner_inner(
             from_owner,
             to_owner,
             workspace_id,
             session_id,
             generation,
-        ) {
-            return false;
-        }
-        // The deposed window becomes a mirror of the runtime it lost, and a
-        // take-back swaps the roles (design §7): membership follows control.
-        let Ok(_admission) = self.inner.admission.lock() else {
-            return false;
-        };
-        let Ok(runtimes) = self.inner.runtimes.lock() else {
-            return false;
-        };
-        let runtime = runtimes.values().find(|runtime| {
-            runtime.target.lock().is_ok_and(|target| {
-                target.workspace_id == workspace_id
-                    && target.session_id == session_id
-                    && target.owner_id.as_deref() == Some(to_owner)
-            })
-        });
-        let Some(runtime) = runtime else {
-            return true;
-        };
-        if let Ok(mut mirrors) = runtime.mirrors.lock() {
-            mirrors.remove(to_owner);
-            mirrors.insert(from_owner.to_string());
-        }
-        true
+            MirrorUpdate::DeposeFromOwner,
+        )
     }
 
     /// Whether `owner` may still *watch* this runtime as a deposed window
@@ -2938,6 +2960,7 @@ impl NativePiManager {
         workspace_id: &str,
         session_id: &str,
         generation: u64,
+        mirror_update: MirrorUpdate,
     ) -> bool {
         // Identity mutation shares the terminal admission guard (plan §5, B2):
         // a dispatch admitted under the old identity must finish before the
@@ -2985,6 +3008,17 @@ impl NativePiManager {
         if let Some(runtime) = runtimes.get_mut(&current.instance_id) {
             if let Ok(mut target) = runtime.target.lock() {
                 *target = formal.clone();
+            }
+            if mirror_update == MirrorUpdate::DeposeFromOwner {
+                // The deposed window becomes a mirror of the runtime it lost,
+                // and a take-back swaps the roles (design §7): membership
+                // follows control. Same admission as the identity move above.
+                #[cfg(test)]
+                hold_take_over_barrier(&self.inner);
+                if let Ok(mut mirrors) = runtime.mirrors.lock() {
+                    mirrors.remove(to_owner);
+                    mirrors.insert(from_owner.to_string());
+                }
             }
         }
         drop(runtimes);
@@ -6945,5 +6979,87 @@ exit /b 1
         assert_eq!(manager.stop_workspace_verified("ws-unproven").unwrap(), 1);
         assert!(manager.inner.unproven_teardowns.lock().unwrap().is_empty());
         assert!(manager.running_targets().is_empty());
+    }
+
+    /// Design §7 mirror set: a take-over records the owner it displaced, so the
+    /// identity move and the mirror update have to be one admission. Three
+    /// windows interleaved — A→B lands, a complete B→C follows before A→B's
+    /// mirror update — must leave A in the set. Split across two admissions,
+    /// A→B's mirror update looks for an owner that already moved on and A is
+    /// silently lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interleaved_take_over_keeps_the_first_displaced_owner_as_a_mirror() {
+        let manager = NativePiManager::new(8);
+        let target =
+            RuntimeTarget::with_owner("workspace-a", "session-a", "instance-a", "owner-a", 0);
+        let _fake = manager.register_in_memory(target).unwrap();
+
+        // Park the first take-over where its identity move has landed but its
+        // mirror update has not run.
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let fired = std::sync::atomic::AtomicBool::new(false);
+        manager.set_take_over_barrier(Some(Arc::new(move || {
+            // One-shot: the second take-over must run its own path untouched.
+            if fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let _ = parked_tx.send(());
+            if let Ok(release) = release_rx.lock() {
+                let _ = release.recv_timeout(Duration::from_secs(10));
+            }
+        })));
+        let first = {
+            let manager = manager.clone();
+            std::thread::spawn(move || {
+                manager.take_over_runtime_owner("owner-a", "owner-b", "workspace-a", "session-a", 1)
+            })
+        };
+        parked_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first take-over must reach its identity-moved point");
+
+        // A second take-over, complete, started while the first is parked.
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
+        let second = {
+            let manager = manager.clone();
+            std::thread::spawn(move || {
+                let done = manager.take_over_runtime_owner(
+                    "owner-b",
+                    "owner-c",
+                    "workspace-a",
+                    "session-a",
+                    2,
+                );
+                let _ = done_tx.send(done);
+            })
+        };
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(500)).is_err(),
+            "a take-over must not land inside another take-over's identity move"
+        );
+
+        release_tx.send(()).expect("release the parked take-over");
+        assert!(first.join().unwrap(), "the first take-over succeeds");
+        second.join().unwrap();
+        assert!(
+            done_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the second take-over completes"),
+            "the second take-over succeeds"
+        );
+
+        let live = manager
+            .target_for_instance_id("instance-a")
+            .expect("the runtime is still live");
+        assert!(
+            manager.is_mirror(&live, "owner-a"),
+            "the first displaced owner stays a mirror: live={live:?}"
+        );
+        assert!(
+            manager.is_mirror(&live, "owner-b"),
+            "the second displaced owner is a mirror too: live={live:?}"
+        );
     }
 }
