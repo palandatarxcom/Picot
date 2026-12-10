@@ -497,16 +497,6 @@ class ModelPreferencesStore {
   }
 
   /**
-   * Visibility is opt-in: a model appears in the composer picker only after
-   * the user enabled it. Anything never toggled reads as hidden, so a provider
-   * whose key is configured no longer floods the picker with every model it
-   * lists (`available` only says the provider can run, not that it is wanted).
-   */
-  isVisible(provider: string, modelId: string): boolean {
-    return this.read().visibility[modelPreferenceKey(provider, modelId)] === true;
-  }
-
-  /**
    * Run once per preferences file when the opt-in flip ships. A file that
    * predates the flip belongs to a user whose picker showed every
    * never-toggled model by default: bulk-enable the currently available set
@@ -532,10 +522,6 @@ class ModelPreferencesStore {
     const prefs = this.read();
     prefs.visibility[modelPreferenceKey(provider, modelId)] = visible;
     this.write(prefs);
-  }
-
-  getHealth(provider: string, modelId: string): ModelHealth {
-    return normalizeModelHealth(this.read().health[modelPreferenceKey(provider, modelId)]);
   }
 
   setHealth(provider: string, modelId: string, health: ModelHealth): void {
@@ -606,6 +592,11 @@ async function buildModelCatalog(registry: CatalogRegistry, preferences: ModelPr
       .filter((model) => model.provider && model.id)
       .map((model) => modelPreferenceKey(model.provider as string, model.id as string)),
   );
+  // One snapshot per build, taken after the migration above so a legacy user's
+  // first catalog already carries their pre-flip defaults. Reading it here
+  // replaces two reads per model; it is deliberately not cached across builds,
+  // so the catalog TTL stays the only staleness window.
+  const prefs = preferences.read();
   const providerNames = Array.from(
     new Set(allModels.map((model) => model.provider).filter(Boolean)),
   ).sort() as string[];
@@ -629,14 +620,19 @@ async function buildModelCatalog(registry: CatalogRegistry, preferences: ModelPr
           .sort((a, b) => String(a.id).localeCompare(String(b.id)))
           .map((model) => {
             const modelId = model.id as string;
+            const key = modelPreferenceKey(providerName, modelId);
             return {
               provider: providerName,
               id: modelId,
               name: model.name,
               contextWindow: model.contextWindow,
-              available: availableKeys.has(modelPreferenceKey(providerName, modelId)),
-              visible: preferences.isVisible(providerName, modelId),
-              health: preferences.getHealth(providerName, modelId),
+              available: availableKeys.has(key),
+              // Visibility is opt-in: only an explicit `true` shows a model, so
+              // a configured provider cannot flood the picker with every model
+              // it lists (`available` says the provider can run, not that the
+              // model is wanted).
+              visible: prefs.visibility[key] === true,
+              health: normalizeModelHealth(prefs.health[key]),
             };
           }),
       };

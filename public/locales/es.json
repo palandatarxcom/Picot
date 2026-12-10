@@ -131,7 +131,8 @@
     "scoped": "Modelos con alcance",
     "allEnabled": "Todos los modelos habilitados",
     "addScoped": "Añadir a los modelos con alcance",
-    "removeScoped": "Quitar de los modelos con alcance"
+    "removeScoped": "Quitar de los modelos con alcance",
+    "historicalNotice": "Última lista conocida: esperando al entorno de ejecución."
   },
   "queue": {
     "steering": "Dirigir",

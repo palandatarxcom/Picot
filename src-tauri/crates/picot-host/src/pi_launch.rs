@@ -338,6 +338,7 @@ pub(crate) fn native_launch_spec_for(
     let bridge = resolve_picot_bridge_extension_path(static_dir)?;
     let mut secret_bytes = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut secret_bytes);
+    let agent_root = resolve_pi_agent_root()?;
     let spec = NativeLaunchSpec {
         binary,
         cwd: PathBuf::from(strip_verbatim_prefix(&cwd.to_string_lossy())),
@@ -346,7 +347,7 @@ pub(crate) fn native_launch_spec_for(
         extensions: vec![bridge],
         pi_version: locked_pi_version().to_owned(),
         path_env: build_augmented_path(),
-        agent_root: Some(resolve_pi_agent_root()?),
+        agent_root: Some(agent_root),
         static_dir: Some(static_dir.to_path_buf()),
         install_secret: Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret_bytes)),
         runtime_type,
@@ -664,6 +665,73 @@ mod launch_spec_tests {
                 Some(&session)
             )
             .is_err());
+        }
+    }
+    // ── Config runtime resource set ───────────────────────────────────────
+    //
+    // The landing Config runtime answers configuration ops and never runs a
+    // user turn, so it loads the bridge plus the four builtins and nothing
+    // discovered or configured (docs/settings.md: `--no-extensions` disables
+    // discovered, configured and built-in extensions; explicit `-e` still
+    // loads). `builtin:mcp`/`builtin:llama.cpp` keep the config plane's model
+    // registry and MCP support semantically equal to a full load.
+
+    fn extension_arguments(args: &[String]) -> Vec<String> {
+        args.windows(2)
+            .filter(|pair| pair[0] == "--extension")
+            .map(|pair| pair[1].clone())
+            .collect()
+    }
+
+    #[test]
+    fn config_runtime_loads_only_the_bridge_and_the_builtins() {
+        let description = spec_for(NativeRuntimeType::Config, None).command_description();
+        assert_eq!(
+            description.args.first().map(String::as_str),
+            Some("--no-extensions"),
+            "--no-extensions must come with the explicit user-package skip"
+        );
+        let extensions = extension_arguments(&description.args);
+        assert_eq!(
+            extensions.len(),
+            5,
+            "bridge + four builtins: {extensions:?}"
+        );
+        assert!(
+            extensions[0].ends_with("picot-bridge.mjs"),
+            "the bridge stays first: {extensions:?}"
+        );
+        assert_eq!(
+            &extensions[1..],
+            [
+                "builtin:mcp",
+                "builtin:llama.cpp",
+                "builtin:codemode",
+                "builtin:tool-search"
+            ]
+        );
+    }
+
+    #[test]
+    fn session_runtimes_keep_automatic_extension_discovery() {
+        let session = std::env::temp_dir().join("picot-launch-spec-discovery.jsonl");
+        std::fs::write(&session, b"").unwrap();
+        for (runtime_type, session_path) in [
+            (NativeRuntimeType::Primary, None),
+            (NativeRuntimeType::Dedicated, Some(session.as_path())),
+            (NativeRuntimeType::SideChat, None),
+            (NativeRuntimeType::QuickChat, None),
+            (NativeRuntimeType::Standby, None),
+            (NativeRuntimeType::SuperAgent, None),
+        ] {
+            let description = spec_for(runtime_type, session_path).command_description();
+            assert!(
+                !description.args.contains(&"--no-extensions".to_string()),
+                "{runtime_type:?} must keep discovered and configured extensions"
+            );
+            let extensions = extension_arguments(&description.args);
+            assert_eq!(extensions.len(), 1, "{runtime_type:?}: {extensions:?}");
+            assert!(extensions[0].ends_with("picot-bridge.mjs"));
         }
     }
 }

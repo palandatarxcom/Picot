@@ -2,6 +2,11 @@
 // ABOUTME: Refreshes the active model catalog after successful model configuration mutations.
 
 import { onLocaleChange, t } from "../i18n.js";
+import {
+  readCatalogCache,
+  setCachedModelVisibility,
+  writeCatalogCache,
+} from "../models/catalog-cache.js";
 import { showDomConfirm } from "../ui/dom-confirm.js";
 import { createModelsOAuthLoginDialog } from "./models-oauth-login.js";
 import {
@@ -81,27 +86,66 @@ export function setupModelsPage({
     rememberProviderExpansionState();
     const scrollContainer = options.preserveUi ? getSettingsScrollContainer() : null;
     const scrollTop = scrollContainer?.scrollTop ?? 0;
+    // Stamped before the read: a slower reply must not replace a newer one.
+    const requestedAt = Date.now();
+    const cached = readCatalogCache();
     if (!options.preserveUi) {
-      const loading = document.createElement("div");
-      loading.className = "settings-api-keys-loading";
-      loading.textContent = t("settings.loadingProviders");
-      apiKeysContainer.replaceChildren(loading);
+      if (cached?.providers.length) {
+        renderCachedCatalogPanel(cached);
+      } else {
+        const loading = document.createElement("div");
+        loading.className = "settings-api-keys-loading";
+        loading.textContent = t("settings.loadingProviders");
+        apiKeysContainer.replaceChildren(loading);
+      }
     }
     let data;
     try {
       data = await call("list_model_catalog");
     } catch (error) {
-      renderApiKeysPanelError(error?.message || t("settings.apiKeys.loadFailed"));
+      renderApiKeysPanelError(error?.message || t("settings.apiKeys.loadFailed"), cached);
       restoreScroll(scrollContainer, scrollTop);
       return;
     }
     if (!data?.ok || !Array.isArray(data.data?.providers)) {
-      renderApiKeysPanelError(data?.error || t("settings.apiKeys.loadFailed"));
+      renderApiKeysPanelError(data?.error || t("settings.apiKeys.loadFailed"), cached);
       restoreScroll(scrollContainer, scrollTop);
       return;
     }
+    writeCatalogCache(data.data.providers, { requestedAt });
     renderApiKeysPanel(data.data.providers);
     restoreScroll(scrollContainer, scrollTop);
+  }
+
+  /**
+   * Read-only first paint from the last live catalog. It carries no control on
+   * purpose: historical rows must not be able to write to the live config.
+   */
+  function renderCachedCatalogPanel(entry) {
+    apiKeysContainer.replaceChildren();
+    const notice = document.createElement("div");
+    notice.className = "settings-api-keys-notice";
+    notice.textContent = t("models.historicalNotice");
+    apiKeysContainer.appendChild(notice);
+    const list = document.createElement("div");
+    list.className = "models-provider-list";
+    for (const provider of entry.providers.filter((item) => item.configured)) {
+      const row = document.createElement("div");
+      row.className = "api-key-row";
+      row.dataset.provider = provider.provider;
+      const name = document.createElement("div");
+      name.className = "api-key-row-name";
+      name.textContent = provider.displayName || provider.provider;
+      const models = document.createElement("div");
+      models.className = "api-model-list";
+      models.textContent = provider.models
+        .filter((model) => model.visible)
+        .map((model) => model.name || model.id)
+        .join(", ");
+      row.append(name, models);
+      list.appendChild(row);
+    }
+    apiKeysContainer.appendChild(list);
   }
 
   function rememberProviderExpansionState() {
@@ -132,8 +176,11 @@ export function setupModelsPage({
     });
   }
 
-  function renderApiKeysPanelError(message) {
+  function renderApiKeysPanelError(message, cached = null) {
     apiKeysContainer.replaceChildren();
+    // A failed live read keeps the historical list visible instead of blanking
+    // the page; the notice above it already says the data is not current.
+    if (cached?.providers.length) renderCachedCatalogPanel(cached);
     const wrap = document.createElement("div");
     wrap.className = "settings-api-keys-empty";
     const msg = document.createElement("div");
@@ -686,6 +733,7 @@ export function setupModelsPage({
         modelId: row.dataset.modelId,
         visible,
       }).catch(() => null);
+      if (resp?.ok) setCachedModelVisibility(provider, row.dataset.modelId, visible);
       if (!resp?.ok) {
         if (visibilityButton) visibilityButton.disabled = false;
         for (const toggle of toggles) toggle.disabled = false;
@@ -740,6 +788,7 @@ export function setupModelsPage({
         visible: visibility.checked,
       }).catch(() => null);
       if (resp?.ok) {
+        setCachedModelVisibility(model.provider, model.id, visibility.checked);
         await onModelConfigurationChanged?.();
         await loadApiKeysPanel({ preserveUi: true });
       } else {
@@ -1513,7 +1562,9 @@ export function setupModelsPage({
     } catch {
       codexOAuthCapability = null;
     }
-    renderApiKeysPanel(catalogProviders);
+    // Only a loaded live catalog may repaint: a capability answer must not
+    // replace the cached first paint with an empty live panel.
+    if (catalogLoaded) renderApiKeysPanel(catalogProviders);
   }
 
   return {

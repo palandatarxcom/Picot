@@ -18,6 +18,8 @@ import { splitModelsByScope } from "./selection.js";
  * - `onPick(model)` fires on item click; closing the menu is the caller's job.
  * - `onOpenSettingsClick` powers the empty-state button when no model is
  *   available (e.g. no API keys configured).
+ * - `modelsStale` renders the rows as a historical list the runtime has not
+ *   confirmed yet: no pick, no pin, and an explicit notice.
  * - `close()` is invoked when the user presses Escape in the search box.
  */
 export function openModelDropdownMenu({
@@ -30,6 +32,7 @@ export function openModelDropdownMenu({
   configGateway = null,
   onOpenSettingsClick = null,
   modelsUnavailable = false,
+  modelsStale = false,
   close = null,
   t,
 }) {
@@ -46,7 +49,23 @@ export function openModelDropdownMenu({
 
   const itemsContainer = doc.createElement("div");
   itemsContainer.className = "model-dropdown-items";
+  // Living state: the live list can land while this menu is open, so the
+  // historical flag is not frozen at open time.
+  let stale = modelsStale;
+  const applyStale = () => {
+    const existing = menu.querySelector(".model-dropdown-stale-notice");
+    if (!stale) {
+      existing?.remove();
+      return;
+    }
+    if (existing) return;
+    const notice = doc.createElement("div");
+    notice.className = "model-dropdown-stale-notice";
+    notice.textContent = t("models.historicalNotice");
+    menu.insertBefore(notice, itemsContainer);
+  };
   menu.appendChild(itemsContainer);
+  applyStale();
 
   let scopedModelIds = [];
 
@@ -100,7 +119,7 @@ export function openModelDropdownMenu({
         ? `${(model.contextWindow / 1000).toFixed(0)}k`
         : "";
       el.append(name, context);
-      if (configGateway) {
+      if (configGateway && !stale) {
         const star = doc.createElement("button");
         star.type = "button";
         star.className = `model-dropdown-star${isScoped ? " active" : ""}`;
@@ -127,9 +146,14 @@ export function openModelDropdownMenu({
         });
         el.appendChild(star);
       }
-      el.addEventListener("click", () => {
-        onPick(model);
-      });
+      if (stale) {
+        el.setAttribute("aria-disabled", "true");
+        el.classList.add("model-dropdown-item-stale");
+      } else {
+        el.addEventListener("click", () => {
+          onPick(model);
+        });
+      }
       itemsContainer.appendChild(el);
     }
   };
@@ -185,6 +209,22 @@ export function openModelDropdownMenu({
 
   dropdown.classList.add("open");
   menu.classList.remove("hidden");
+  // Paint what the caller already holds before the scoped RPC is asked: the
+  // historical rows are the reason this menu can open on a cold start at all.
+  renderItems(search.value);
   void loadScoped();
   requestAnimationFrame(() => search.focus());
+  return {
+    /**
+     * Re-render from the caller's current models. `modelsStale` flips the
+     * historical treatment off once the live catalog has landed.
+     */
+    refresh: ({ modelsStale: nextStale } = {}) => {
+      if (typeof nextStale === "boolean") {
+        stale = nextStale;
+        applyStale();
+      }
+      renderItems(search.value);
+    },
+  };
 }

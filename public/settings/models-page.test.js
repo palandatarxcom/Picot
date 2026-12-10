@@ -4,6 +4,7 @@
 import { readFileSync } from "node:fs";
 import { JSDOM } from "jsdom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { readCatalogCache, writeCatalogCache } from "../models/catalog-cache.js";
 import { setupModelsPage } from "./models-page.js";
 
 describe("models provider editor", () => {
@@ -618,4 +619,184 @@ test("renders both Models master/detail shells with pkg-manager cards", () => {
   expect(modelsPageJs).toContain('layout.className = "models-config-layout pkg-manager-layout"');
   expect(modelsPageJs).toContain('sidebar.className = "models-config-sidebar pkg-manager-groups"');
   expect(modelsPageJs).toContain('main.className = "models-config-main pkg-manager-detail"');
+});
+
+describe("models catalog first paint from cache", () => {
+  // The catalog is answered by the Pi runtime, whose cold start is the whole
+  // wait. These cover the display-only first paint: it may shorten the empty
+  // state, never authorize a write, and never outlive a live answer.
+  const LIVE_PROVIDERS = [
+    {
+      provider: "anthropic",
+      displayName: "Anthropic",
+      configured: true,
+      source: "stored",
+      models: [
+        {
+          provider: "anthropic",
+          id: "claude-sonnet",
+          name: "Claude Sonnet",
+          contextWindow: 200000,
+          available: true,
+          visible: true,
+          health: { status: "healthy", latencyMs: 42 },
+        },
+      ],
+    },
+  ];
+
+  let dom;
+  let container;
+  let listModelCatalog;
+  let setModelVisibility;
+  let page;
+
+  beforeEach(() => {
+    globalThis.localStorage?.clear?.();
+    dom = new JSDOM(`
+      <div id="settings-api-keys"></div>
+      <span id="inline-models-path"></span>
+      <textarea id="inline-models-textarea"></textarea>
+      <div id="inline-models-error" class="hidden"></div>
+      <button id="inline-models-save">Save</button>
+      <button id="inline-models-insert-example">Example</button>
+      <a id="models-config-docs-link"></a>
+    `);
+    globalThis.window = dom.window;
+    globalThis.document = dom.window.document;
+    container = document.getElementById("settings-api-keys");
+    listModelCatalog = vi.fn();
+    setModelVisibility = vi.fn(async () => ({ ok: true, data: {} }));
+    const call = vi.fn(async (operation) => {
+      if (operation === "list_model_catalog") return listModelCatalog();
+      if (operation === "read_models_config") {
+        return { ok: true, data: { path: "/a/models.json", content: '{"providers":{}}' } };
+      }
+      if (operation === "set_model_visibility") return setModelVisibility();
+      throw new Error(`Unexpected operation: ${operation}`);
+    });
+    page = setupModelsPage({
+      configGateway: { call },
+      oauthGateway: { command: async () => ({ success: false }), subscribe: () => () => {} },
+      onModelConfigurationChanged: async () => {},
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    dom.window.close();
+    delete globalThis.window;
+    delete globalThis.document;
+    globalThis.localStorage?.clear?.();
+  });
+
+  function seedCache(providers = LIVE_PROVIDERS) {
+    expect(writeCatalogCache(providers, { requestedAt: 0 })).toBe(true);
+  }
+
+  function pendingLiveRead() {
+    let resolve;
+    let reject;
+    listModelCatalog.mockImplementation(
+      () =>
+        new Promise((res, rej) => {
+          resolve = res;
+          reject = rej;
+        }),
+    );
+    return { resolve: (value) => resolve(value), reject: (error) => reject(error) };
+  }
+
+  test("paints the cached catalog before the live read answers, with no control that could write", async () => {
+    seedCache();
+    const live = pendingLiveRead();
+    const activation = page.activate();
+
+    await vi.waitFor(() => {
+      expect(container.querySelector(".settings-api-keys-notice")).not.toBeNull();
+    });
+    expect(container.querySelector('.api-key-row[data-provider="anthropic"]')).not.toBeNull();
+    // A cached row must not offer anything that writes to the live config.
+    const cachedList = container.querySelector(".models-provider-list");
+    expect(cachedList.querySelectorAll("input, button")).toHaveLength(0);
+    expect(container.querySelector(".api-model-visibility-toggle")).toBeNull();
+    expect(setModelVisibility).not.toHaveBeenCalled();
+
+    live.resolve({ ok: true, data: { providers: LIVE_PROVIDERS } });
+    await activation;
+    // Live wins: the historical notice and the read-only rows are gone.
+    expect(container.querySelector(".settings-api-keys-notice")).toBeNull();
+    expect(container.querySelector(".api-model-visibility-toggle")).not.toBeNull();
+  });
+
+  test("stores the live catalog through the projection after a successful read", async () => {
+    listModelCatalog.mockResolvedValue({ ok: true, data: { providers: LIVE_PROVIDERS } });
+    await page.loadApiKeysPanel();
+
+    const cached = readCatalogCache();
+    expect(cached.providers).toHaveLength(1);
+    expect(cached.providers[0].models[0]).toEqual({
+      id: "claude-sonnet",
+      name: "Claude Sonnet",
+      contextWindow: 200000,
+      visible: true,
+      healthy: true,
+    });
+  });
+
+  test("keeps the cached paint, marked historical, when the live read fails", async () => {
+    seedCache();
+    const live = pendingLiveRead();
+    const load = page.loadApiKeysPanel();
+    await vi.waitFor(() => {
+      expect(container.querySelector(".settings-api-keys-notice")).not.toBeNull();
+    });
+    live.reject(new Error("bridge unavailable"));
+    await load;
+
+    expect(container.querySelector(".settings-api-keys-notice")).not.toBeNull();
+    expect(container.textContent).toContain("bridge unavailable");
+    // Still no way to act on historical data; only the retry leaves it.
+    expect(container.querySelector(".api-model-visibility-toggle")).toBeNull();
+    const retry = container.querySelector(".settings-api-keys-empty button");
+    expect(retry).not.toBeNull();
+
+    listModelCatalog.mockResolvedValue({ ok: true, data: { providers: LIVE_PROVIDERS } });
+    retry.click();
+    await vi.waitFor(() => {
+      expect(container.querySelector(".settings-api-keys-notice")).toBeNull();
+    });
+  });
+
+  test("mirrors a visibility write into the cache so the next paint keeps it", async () => {
+    // The follow-up live read fails, so only the mirror can keep the cache
+    // honest; otherwise the reload would mask a missing mirror.
+    listModelCatalog.mockResolvedValueOnce({ ok: true, data: { providers: LIVE_PROVIDERS } });
+    listModelCatalog.mockRejectedValue(new Error("bridge unavailable"));
+    await page.loadApiKeysPanel();
+
+    const toggle = container.querySelector(".api-model-visibility-toggle");
+    toggle.checked = false;
+    toggle.dispatchEvent(new dom.window.Event("change"));
+    await vi.waitFor(() => {
+      expect(setModelVisibility).toHaveBeenCalledTimes(1);
+    });
+    await vi.waitFor(() => {
+      expect(readCatalogCache().providers[0].models[0].visible).toBe(false);
+    });
+    // Let the failed reload finish before teardown drops the document.
+    await vi.waitFor(() => {
+      expect(container.querySelector(".settings-api-keys-empty")).not.toBeNull();
+    });
+  });
+
+  test("starts from the normal loading state when nothing is cached", async () => {
+    const live = pendingLiveRead();
+    const load = page.loadApiKeysPanel();
+    expect(container.querySelector(".settings-api-keys-loading")).not.toBeNull();
+    expect(container.querySelector(".settings-api-keys-notice")).toBeNull();
+    live.resolve({ ok: true, data: { providers: LIVE_PROVIDERS } });
+    await load;
+    expect(container.querySelector(".settings-api-keys-loading")).toBeNull();
+  });
 });
