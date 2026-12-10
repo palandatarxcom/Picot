@@ -187,6 +187,8 @@ class FakeWebSocket extends EventTarget {
           return;
         }
         response = { workspaceGeneration: 8 };
+      } else if (envelope.operation === "workspace_transition_cancel") {
+        response = { cancelled: true };
       }
       if (response) {
         this.reply({ type: "host_response", requestId: envelope.requestId, ok: true, response });

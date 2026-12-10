@@ -6621,8 +6621,9 @@ async function handleSessionSelectImpl(session, project) {
     // Cross-workspace selection keeps this document, same as the
     // same-workspace branch below: the workspace route shares this host's
     // origin, so prepare → commit → adopt in place replaces the navigation.
+    let prepared = null;
     try {
-      const prepared = await transport.prepareWorkspaceTarget(selectedWorkspacePath, {
+      prepared = await transport.prepareWorkspaceTarget(selectedWorkspacePath, {
         sessionPath: session.filePath,
         reuseExisting: Boolean(targetLiveInstance),
       });
@@ -6659,6 +6660,9 @@ async function handleSessionSelectImpl(session, project) {
       console.error("[Session route] workspace transition failed:", error);
       cancelTerminalTransition();
       cancelEphemeralWorkspaceTransition();
+      if (prepared?.transitionGeneration != null) {
+        await transport.cancelWorkspaceTransition(prepared.transitionGeneration).catch(() => {});
+      }
       messageRenderer.renderError(t("errors.failedToSwitchSession", { error }));
       return;
     }
@@ -6692,8 +6696,9 @@ async function handleSessionSelectImpl(session, project) {
   // target runtime in this document: no WebView reload, no extension bootstrap
   // warnings, and no flash before the snapshot atomically replaces history.
   if (tabbedRuntimeFlow() && session.filePath) {
+    let prepared = null;
     try {
-      const prepared = await transport.prepareWorkspaceTarget(selectedWorkspacePath, {
+      prepared = await transport.prepareWorkspaceTarget(selectedWorkspacePath, {
         sessionPath: session.filePath,
         reuseExisting: Boolean(targetLiveInstance),
       });
@@ -6718,6 +6723,9 @@ async function handleSessionSelectImpl(session, project) {
     } catch (error) {
       console.error("[Session route] runtime transition failed:", error);
       cancelTerminalTransition();
+      if (prepared?.transitionGeneration != null) {
+        await transport.cancelWorkspaceTransition(prepared.transitionGeneration).catch(() => {});
+      }
       messageRenderer.renderError(t("errors.failedToSwitchSession", { error }));
     }
     return;

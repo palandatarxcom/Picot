@@ -10,6 +10,9 @@ const enMessages = JSON.parse(readFileSync(join(process.cwd(), "public/locales/e
 
 const wsInstances = [];
 let sequence = 0;
+// When true, workspace_transition_commit replies with an error — lets a test
+// hold the prepare-success/commit-failure shape of a switch.
+let commitFails = false;
 
 const S2 = "/pi/sessions/w2/s2.jsonl";
 
@@ -140,6 +143,15 @@ class FakeWebSocket extends EventTarget {
               targetOrigin: `${globalThis.location.origin}/workspaces/w2/sessions/s2`,
             };
       } else if (envelope.operation === "workspace_transition_commit") {
+        if (commitFails) {
+          this.reply({
+            type: "host_response",
+            requestId: envelope.requestId,
+            ok: false,
+            error: "commit exploded",
+          });
+          return;
+        }
         response = {
           targetOrigin: `${globalThis.location.origin}/workspaces/w2/sessions/s2`,
           workspaceGeneration: 9,
@@ -155,6 +167,8 @@ class FakeWebSocket extends EventTarget {
         };
       } else if (envelope.operation === "workspace.remove") {
         response = { removed: true };
+      } else if (envelope.operation === "workspace_transition_cancel") {
+        response = { cancelled: true };
       }
       if (response) {
         this.reply({ type: "host_response", requestId: envelope.requestId, ok: true, response });
@@ -222,6 +236,32 @@ afterEach(() => {
 });
 
 const settle = (ms = 120) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("a failed commit cancels the prepared workspace transition", async () => {
+  // Regression (Windows field report 2026-12-09): a commit failure left the
+  // prepared transition pending forever, so every later switch in this
+  // window died on "a workspace transition is already in progress". The
+  // catch must cancel the generation it prepared.
+  commitFails = true;
+  try {
+    await import("./app.js?cross-commit-cancel");
+    const ws = wsInstances.at(-1);
+    await settle();
+    globalThis.__picotSessionView.setFileBrowserWorkspacePath("/w1");
+    await globalThis.__picotSessionView.select({ filePath: S2, cwd: "/w2" }, { path: "/w2" });
+    await settle();
+    const cancel = ws.sent.find(
+      (frame) =>
+        frame.type === "host_request" &&
+        frame.operation === "workspace_transition_cancel" &&
+        frame.args?.transitionGeneration === 7,
+    );
+    expect(cancel).toBeTruthy();
+    expect(document.getElementById("messages")?.textContent).toContain("Failed to switch session");
+  } finally {
+    commitFails = false;
+  }
+});
 
 test("cross-workspace select adopts the target in place instead of navigating", async () => {
   await import("./app.js?cross-inplace");
