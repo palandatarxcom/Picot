@@ -1,7 +1,27 @@
 # Model catalog load performance on Windows
 
-Date: 2026-12-10 ｜ Status: investigation only, no code change ｜ Scope: Windows 10/11 desktop
+Date: 2026-12-10 ｜ Status: investigation; proposals implemented, see "Update" ｜ Scope: Windows 10/11 desktop
 
+## Update (same day)
+
+All three proposals landed, plus the review fixes:
+
+- Proposal 3 (single prefs read per catalog build) and Proposal 1 (WebView
+  catalog cache with historical paint) are implemented; review found and
+  fixed two cache ordering/first-paint defects before acceptance.
+- Proposal 2(b) landed: Config runtime launches with `--no-extensions` plus
+  the explicit bridge and the four builtins (`mcp`, `llama.cpp`, `codemode`,
+  `tool-search`). Isolated-copy verification: catalog / settings / OAuth /
+  skills / MCP-CRUD op payloads identical to a fully loaded Config runtime;
+  mac spawn → first RPC median 1072 ms → 561 ms (n=8, −48%). Windows numbers
+  above are not re-measured.
+- Proposal 2(a) (`--no-lens` gate) was superseded and removed: with
+  `--no-extensions`, pi-lens never loads in the Config runtime, so the flag
+  is an `Unknown option` boot failure (confirmed empirically). Sections 2(a)
+  and 2(b) below are kept as the investigation record; 2(a)'s gate design no
+  longer applies.
+
+## Problem
 ## Problem
 
 On Windows, the model list is very slow to appear both in the session window
