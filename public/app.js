@@ -3330,13 +3330,20 @@ wsClient.addEventListener("runtimeSnapshot", (e) => {
   if (isBackgroundSnapshot) {
     const sessionFile = pi.sessionFile || snapshotTarget.sessionId;
     if (sessionFile) sidebar.setStreaming(sessionFile, Boolean(pi.isStreaming));
-    return;
+    // §7: the mirror subscription keeps delivering the taken project's stream.
+    // The take-over rebound the runtime, so its frames no longer match this
+    // window's binding; a mirrored project still paints the session it shows.
+    // Any other session keeps today's behaviour: a light, never the transcript.
+    if (!mirrorSnapshotForActiveTab(snapshotTarget)) return;
+  } else {
+    // First foreground snapshot proves the current runtime target is live:
+    // release its deferred configuration reads and fail-fast stale waiters. A
+    // promoted mirror frame proves nothing about this window's own binding.
+    configReadiness.noteForegroundSnapshot();
   }
-  // First foreground snapshot proves the current runtime target is live:
-  // release its deferred configuration reads and fail-fast stale waiters.
-  configReadiness.noteForegroundSnapshot();
   handleMirrorSync({
     ...pi,
+    mirrorRender: isBackgroundSnapshot === true,
     workspaceId: frame.target?.workspaceId,
     // The host state machine is the authority on "this run is going": it flips
     // to Working on agent_start and back to Idle on agent_end/agent_settled.
@@ -7078,6 +7085,9 @@ function handleMirrorSync(data) {
   const pendingSessionMatches =
     pendingMirrorSessionFile && pendingMirrorSessionFile === receivedSessionFile;
   const appliedForegroundSession =
+    // A promoted mirror frame is this project's own session by construction
+    // (`mirrorSnapshotForActiveTab` checked it), so it paints here too.
+    data.mirrorRender === true ||
     snapshotBelongsToCurrentRuntime ||
     pendingSessionMatches ||
     (!currentTarget && Boolean(receivedSessionFile));
@@ -8827,6 +8837,18 @@ function tabsProjectMirror() {
   return Boolean(sessionTabs?.isProjectMirror(tabsProjectRegistryId));
 }
 
+/**
+ * A frame for the session a mirrored project is showing (§7). The take-over
+ * rebound its runtime, so these frames arrive classified as background; only
+ * that session is promoted, never another session's stream.
+ */
+function mirrorSnapshotForActiveTab(target) {
+  const workspaceId = target?.workspaceId;
+  if (!workspaceId || !sessionTabs?.isProjectMirror(workspaceId)) return false;
+  if (sessionTabs.currentWorkspaceId() !== workspaceId) return false;
+  return Boolean(target.sessionId) && sessionTabs.view().activeSessionId === target.sessionId;
+}
+
 /** Leave the current project for landing (same host origin: already allowed). */
 function navigateToLanding() {
   try {
@@ -9478,7 +9500,11 @@ async function initSessionTabs() {
       const retrying = sessionTabs
         ?.view()
         .tabs.some((tab) => tab.sessionId === sessionId && tab.unavailable);
-      if (!retrying && currentTarget?.sessionId === sessionId) return;
+      // A mirrored project is not this window's to keep: selecting it is the
+      // take-back (§6), so the "already the foreground runtime" shortcut must
+      // not swallow it.
+      const takingBack = sessionTabs?.isProjectMirror(workspaceId) ?? false;
+      if (!retrying && !takingBack && currentTarget?.sessionId === sessionId) return;
       if (!sessionFile) throw new Error(t("tabs.notice.stateUnknown"));
       // A select can take control back from another window, and that take-over's
       // broadcast rides this same call: it must not read as a loss here.

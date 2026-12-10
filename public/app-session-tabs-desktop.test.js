@@ -3857,3 +3857,84 @@ test("a project another window took over becomes a read-only mirror", async () =
   expect(document.getElementById("message-input").disabled).toBe(true);
   expect(document.getElementById("send-btn").disabled).toBe(true);
 });
+
+test("a mirrored project keeps painting its session's live stream", async () => {
+  await import("./app.js?tabs-desktop-mirror-stream");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  socket.reply({
+    type: "project_control_changed",
+    workspaceId: W1_ID,
+    sessionId: "s1",
+    fromOwner: "native-workspace-w1-uuid",
+    toOwner: "native-workspace-w1-uuid-2",
+  });
+  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).not.toBeNull());
+
+  // The mirror subscription keeps delivering the taken project's stream. The
+  // take-over rebound the runtime, so the frame's instance no longer matches
+  // this window's binding and it classifies as background — a mirror must
+  // still paint it (design §7), while an unrelated session stays unpainted.
+  socket.reply({
+    type: "runtime_snapshot",
+    protocolVersion: 2,
+    sequence: 9001,
+    target: { workspaceId: W1_ID, sessionId: "s1", instanceId: "inst-after-takeover" },
+    state: {
+      lifecycle: "Working",
+      pi: {
+        sessionFile: S1,
+        isStreaming: true,
+        sessionId: "s1",
+        model: { provider: "anthropic", id: "claude-test" },
+      },
+      messages: [{ role: "assistant", content: [{ type: "text", text: "streamed into mirror" }] }],
+    },
+  });
+  await vi.waitFor(() => {
+    expect(document.getElementById("messages").textContent).toContain("streamed into mirror");
+  });
+
+  // Another project's session is not this window's transcript, mirrored or not.
+  socket.reply({
+    type: "runtime_snapshot",
+    protocolVersion: 2,
+    sequence: 9002,
+    target: { workspaceId: W2_ID, sessionId: "b1", instanceId: "inst-b1" },
+    state: {
+      lifecycle: "Working",
+      pi: { sessionFile: "/sessions/w2-b1.jsonl", isStreaming: true, sessionId: "b1" },
+      messages: [{ role: "assistant", content: [{ type: "text", text: "other project's run" }] }],
+    },
+  });
+  await idle(200);
+  expect(document.getElementById("messages").textContent).not.toContain("other project's run");
+});
+
+test("clicking a mirrored tab takes the project back", async () => {
+  await import("./app.js?tabs-desktop-mirror-take-back");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  socket.reply({
+    type: "project_control_changed",
+    workspaceId: W1_ID,
+    sessionId: "s1",
+    fromOwner: "native-workspace-w1-uuid",
+    toOwner: "native-workspace-w1-uuid-2",
+  });
+  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).not.toBeNull());
+  const preparesBefore = socket.frames("workspace_target_prepare").length;
+
+  // Selecting the mirrored project is the take-back (§6) — the ACTIVE tab
+  // included, whose runtime target this window still names.
+  document.querySelector('.chat-tab-item[data-session-id="s1"] .chat-tab').click();
+
+  await vi.waitFor(() =>
+    expect(socket.frames("workspace_target_prepare").length).toBeGreaterThan(preparesBefore),
+  );
+  // The host prepared this window's own target again, so it holds control.
+  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).toBeNull(), {
+    timeout: 3000,
+  });
+  expect(document.getElementById("message-input").disabled).toBe(false);
+});
