@@ -34,6 +34,9 @@ const harness = {
   // A registry read a test can hold open, to prove a late answer cannot take
   // over a project the user already switched to.
   workspaceListGate: null,
+  // A snapshot answer a test can hold open: the config gate opens on the first
+  // foreground snapshot, so a test about the gate must own that frame.
+  snapshotGate: null,
   // A bind the test can hold open, to prove a row action never runs against a
   // switch that has not landed yet.
   bindGate: null,
@@ -168,7 +171,7 @@ class FakeWebSocket extends EventTarget {
     }
     if (envelope.type === "runtime_snapshot_request") {
       const sessionId = envelope.target?.sessionId || "s1";
-      this.reply({
+      const frame = {
         type: "runtime_snapshot",
         protocolVersion: 2,
         requestId: envelope.requestId,
@@ -186,7 +189,11 @@ class FakeWebSocket extends EventTarget {
           },
           messages: harness.snapshotMessages[sessionId] ?? [],
         },
-      });
+      };
+      // A held answer leaves the config gate closed: readiness opens on the
+      // first foreground snapshot, so a test about that gate owns this frame.
+      if (harness.snapshotGate) harness.snapshotGate.then(() => this.reply(frame));
+      else this.reply(frame);
       return;
     }
     if (envelope.type === "data_request") {
@@ -633,6 +640,7 @@ beforeEach(async () => {
   harness.failPreparePaths = [];
   harness.failBindPaths = [];
   harness.workspaceListGate = null;
+  harness.snapshotGate = null;
   harness.bindGate = null;
   harness.pickPath = null;
   harness.addedWorkspace = null;
@@ -4098,4 +4106,47 @@ test("a mirrored project's queued follow-up does not drain on an idle snapshot",
   expect(promptFrames(socket)).toHaveLength(promptsBefore);
   // The item keeps its place for the take-back.
   expect(document.querySelectorAll(".queued-msg")).toHaveLength(1);
+});
+
+test("a mirrored project's frames never open the configuration gate", async () => {
+  // Hold every snapshot answer: the gate opens on the first foreground frame of
+  // the routing triple, and this test decides which frame may be that one.
+  let release = null;
+  harness.snapshotGate = new Promise((resolve) => {
+    release = resolve;
+  });
+  await import("./app.js?tabs-desktop-mirror-readiness");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+
+  // Opening another session of this project re-arms the gate: its deferred
+  // configuration reads now wait for a frame proving the NEW triple live.
+  document.querySelector('.chat-tab-item[data-session-id="s2"] .chat-tab').click();
+  await vi.waitFor(() => expect(window.location.pathname).toContain("/sessions/s2"), {
+    timeout: 3000,
+  });
+  await idle(100);
+  expect(globalThis.__picotSessionView.configReady()).toBe(false);
+
+  socket.reply(mirrorTakeOver());
+  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).not.toBeNull());
+
+  // A take-over rebinds owner and generation and leaves the triple intact, so
+  // this frame is byte-identical to a foreground one. Identity decides: the
+  // project is another window's mirror, and its frames prove nothing about the
+  // runtime this window would then address.
+  socket.reply({
+    type: "runtime_snapshot",
+    protocolVersion: 2,
+    sequence: 9102,
+    target: S2_TARGET,
+    state: {
+      lifecycle: "Idle",
+      pi: { sessionFile: S2, isStreaming: false, sessionId: "s2" },
+      messages: [],
+    },
+  });
+  await idle(300);
+  expect(globalThis.__picotSessionView.configReady()).toBe(false);
+  release();
 });

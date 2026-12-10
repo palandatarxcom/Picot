@@ -3283,11 +3283,22 @@ wsClient.addEventListener("controlResponse", (e) => {
     current &&
     detail.target.workspaceId === current.workspaceId &&
     detail.target.sessionId === current.sessionId &&
-    (detail.target.instanceId ?? "") === (current.instanceId ?? "")
+    (detail.target.instanceId ?? "") === (current.instanceId ?? "") &&
+    ownsRuntimeFrame(current)
   ) {
     configReadiness.noteForegroundSnapshot("runtime-response");
   }
 });
+
+/**
+ * Whether a runtime frame may count as evidence about THIS window's runtime. A
+ * take-over rebinds owner and generation but leaves the triple intact
+ * (host_server / native_pi_manager), so a deposed window's frames are
+ * byte-identical to foreground ones: identity decides, never the triple.
+ */
+function ownsRuntimeFrame(frameTarget) {
+  return !sessionTabs?.isProjectMirror(frameTarget?.workspaceId);
+}
 
 // Host-published task facts (spec §2.2.3), desktop windows only: the blocking
 // dialog COUNT (never a body), whether the session runs, the newest result
@@ -3335,10 +3346,13 @@ wsClient.addEventListener("runtimeSnapshot", (e) => {
     // window's binding; a mirrored project still paints the session it shows.
     // Any other session keeps today's behaviour: a light, never the transcript.
     if (!mirrorSnapshotForActiveTab(snapshotTarget)) return;
-  } else {
+  } else if (ownsRuntimeFrame(snapshotTarget)) {
     // First foreground snapshot proves the current runtime target is live:
-    // release its deferred configuration reads and fail-fast stale waiters. A
-    // promoted mirror frame proves nothing about this window's own binding.
+    // release its deferred configuration reads and fail-fast stale waiters.
+    // A take-over rebinds owner and generation but leaves the triple intact
+    // (host_server/native_pi_manager), so a deposed window's frames still LOOK
+    // foreground: identity decides, not the triple, and a mirrored project's
+    // frames prove nothing about the runtime this window would then address.
     configReadiness.noteForegroundSnapshot();
   }
   handleMirrorSync({
