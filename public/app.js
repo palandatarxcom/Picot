@@ -4945,8 +4945,18 @@ function subscribeToLiveRuntimeTargets() {
   void liveRuntimeSubscriptions.refresh();
 }
 
+/**
+ * §5/§7: another window owns the project on screen, so this composer may not
+ * act on it. The disabled input is a paint — every send path re-checks here,
+ * including after each await it holds the composer across.
+ */
+function mirroredComposer() {
+  return Boolean(sessionTabs?.isProjectMirror(sessionTabs.currentWorkspaceId()));
+}
+
 function sendMessage() {
   if (mainPasteOffload.isBusy()) return;
+  if (mirroredComposer()) return;
   if (!currentOnboardingState().canQuery) return;
   // The stopped session's runtime is gone and cannot be respawned by a send.
   if (sessionStoppedBanner.isStopped(activeUiSessionFile)) return;
@@ -5050,6 +5060,7 @@ function firstCommandToken(message) {
  */
 async function sendSteering() {
   if (mainPasteOffload.isBusy()) return;
+  if (mirroredComposer()) return;
   if (!currentOnboardingState().canQuery) return;
   if (promptDelivery.hasAwaiting(composerIdentity())) return;
   const message = messageInput.value.trim();
@@ -5061,6 +5072,9 @@ async function sendSteering() {
   // delivery record while it was in flight — dispatching here would deliver the
   // same steer twice.
   if (promptDelivery.hasAwaiting(composerIdentity())) return;
+  // A take-over can land during that probe: re-read the mirror state, or this
+  // window steers a runtime it no longer controls.
+  if (mirroredComposer()) return;
   const intent = planSteeringSend({ streaming: state.isStreaming, extensionCommand });
   if (intent === "direct") {
     sendMessage(); // not streaming (or fell idle between keypress and here)
@@ -5090,6 +5104,7 @@ async function sendSteering() {
 
 async function sendFollowUp() {
   if (mainPasteOffload.isBusy()) return;
+  if (mirroredComposer()) return;
   if (!currentOnboardingState().canQuery) return;
   if (promptDelivery.hasAwaiting(composerIdentity())) return;
   const message = messageInput.value.trim();
@@ -5099,6 +5114,7 @@ async function sendFollowUp() {
   const extensionCommand = token ? (await loadExtensionCommandNames()).has(token) : false;
   // Same in-flight window as sendSteering: re-check before dispatching.
   if (promptDelivery.hasAwaiting(composerIdentity())) return;
+  if (mirroredComposer()) return;
   if (planFollowUpSend({ streaming: state.isStreaming, extensionCommand }) === "direct") {
     // Idle (user intent is delivery) or an extension command (executes
     // immediately): the plain Enter path is the correct behavior.
@@ -5162,6 +5178,10 @@ function dispatchFollowUpItem(item, queueKey = sessionKeyForDialogs() ?? "") {
 /** Drain one queued follow-up once the run is authoritatively done. */
 function maybeDrainFollowUpQueue() {
   if (followUpDrainInFlight || state.isStreaming) return;
+  // §7: a mirrored project's run belongs to another window; its idle snapshot
+  // must not release this window's queue into that runtime. The items wait for
+  // the take-back.
+  if (mirroredComposer()) return;
   // A delivery still in flight owns the send slot; the item keeps its place
   // and the next settled signal retries the drain.
   if (promptDelivery.hasAwaiting(composerIdentity())) return;

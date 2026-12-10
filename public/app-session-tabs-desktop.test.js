@@ -69,6 +69,9 @@ const harness = {
   gitGenerationOffset: 0,
   // A host that cannot answer the per-project tab-count listing.
   failPreferenceList: false,
+  // Opt-in model list: without a model the onboarding gate refuses every send,
+  // so a test that exercises the send path asks for these first.
+  availableModels: null,
   // Runtimes that only exist AFTER an open commits: a session nobody has opened
   // has no runtime row in the live list yet.
   instancesOnCommit: [],
@@ -238,6 +241,14 @@ class FakeWebSocket extends EventTarget {
       return;
     }
     if (envelope.type === "runtime_request") {
+      if (harness.availableModels && envelope.command?.type === "get_available_models") {
+        this.reply({
+          type: "runtime_response",
+          requestId: envelope.requestId,
+          response: { success: true, data: { models: harness.availableModels } },
+        });
+        return;
+      }
       this.reply({
         type: "runtime_response",
         requestId: envelope.requestId,
@@ -617,6 +628,7 @@ beforeEach(async () => {
   harness.gitDelayMs = 0;
   harness.gitGenerationOffset = 0;
   harness.failPreferenceList = false;
+  harness.availableModels = null;
   harness.instancesOnCommit = [];
   harness.failPreparePaths = [];
   harness.failBindPaths = [];
@@ -3964,4 +3976,126 @@ test("the banner's take-back button runs the same select as a tab click", async 
   await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).toBeNull(), {
     timeout: 3000,
   });
+});
+
+/** Chat prompts this window sent (the config bridge rides the same command). */
+const promptFrames = (socket) =>
+  socket.sent.filter(
+    (frame) =>
+      frame.type === "runtime_request" &&
+      frame.command?.type === "prompt" &&
+      !String(frame.command.message ?? "").startsWith("/picot-config"),
+  );
+
+const typeInto = (text) => {
+  const input = document.getElementById("message-input");
+  input.value = text;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  return input;
+};
+
+const pressEnter = (input, init = {}) =>
+  input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, ...init }));
+
+const mirrorTakeOver = () => ({
+  type: "project_control_changed",
+  workspaceId: W1_ID,
+  sessionId: "s1",
+  fromOwner: "native-workspace-w1-uuid",
+  toOwner: "native-workspace-w1-uuid-2",
+});
+
+/** A composer that can send: the model list is what the onboarding gate needs. */
+async function bootSending() {
+  harness.availableModels = [{ provider: "anthropic", id: "claude-test", name: "Test model" }];
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  // The shell asks for the model list a second after the handshake; until it
+  // lands the onboarding gate refuses every send, which is not what this tests.
+  await vi.waitFor(
+    () => expect(socket.sent.some((f) => f.command?.type === "get_available_models")).toBe(true),
+    { timeout: 5000 },
+  );
+  await idle(100);
+  return socket;
+}
+
+test("a mirrored project's composer sends nothing, steer and follow-up included", async () => {
+  await import("./app.js?tabs-desktop-mirror-input-guard");
+  const socket = await bootSending();
+
+  // Control: this window's own project sends. Without it the assertions below
+  // could pass because nothing was ever sendable.
+  pressEnter(typeInto("my own project"));
+  await vi.waitFor(() => expect(promptFrames(socket)).toHaveLength(1));
+  const sent = promptFrames(socket).length;
+
+  // A live run on the mirrored session: the only state that steers or queues.
+  socket.event(FG_TARGET, { type: "agent_start" });
+  socket.reply(mirrorTakeOver());
+  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).not.toBeNull());
+  await vi.waitFor(() =>
+    expect(document.getElementById("send-caret-btn").classList.contains("hidden")).toBe(false),
+  );
+
+  // `disabled` is a paint, not the guard: the send path itself must refuse, or
+  // any programmatic Enter writes into the other window's runtime.
+  const input = typeInto("write into another window's run");
+  input.disabled = false;
+  pressEnter(input);
+  await idle(300);
+  expect(promptFrames(socket)).toHaveLength(sent);
+  expect(input.value).toBe("write into another window's run");
+
+  // Option/Alt+Enter queues a follow-up: a mirror must not even park it.
+  pressEnter(input, { altKey: true });
+  await idle(300);
+  expect(document.querySelectorAll(".queued-msg")).toHaveLength(0);
+  expect(promptFrames(socket)).toHaveLength(sent);
+
+  // The caret beside Send is the same follow-up entry.
+  document.getElementById("send-caret-btn").click();
+  await idle(300);
+  expect(document.querySelectorAll(".queued-msg")).toHaveLength(0);
+  expect(promptFrames(socket)).toHaveLength(sent);
+});
+
+test("a mirrored project's queued follow-up does not drain on an idle snapshot", async () => {
+  await import("./app.js?tabs-desktop-mirror-drain-guard");
+  const socket = await bootSending();
+  // Queued while this window still holds the project — the positive control
+  // that the queue is reachable at all.
+  socket.event(FG_TARGET, { type: "agent_start" });
+  await vi.waitFor(() =>
+    expect(document.getElementById("send-caret-btn").classList.contains("hidden")).toBe(false),
+  );
+  pressEnter(typeInto("queued while mine"), { altKey: true });
+  await vi.waitFor(() => expect(document.querySelectorAll(".queued-msg")).toHaveLength(1));
+  const promptsBefore = promptFrames(socket).length;
+
+  socket.reply(mirrorTakeOver());
+  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).not.toBeNull());
+  // The run ends — the mirror window watches its frames — and the idle snapshot
+  // below is what releases a local queue today.
+  socket.event(FG_TARGET, { type: "agent_end", messages: [], willRetry: false });
+  await idle(50);
+
+  // The mirror subscription keeps delivering the taken runtime's frames, and a
+  // take-over leaves the triple unchanged — an idle one must not release this
+  // window's queue into a runtime another window now owns.
+  socket.reply({
+    type: "runtime_snapshot",
+    protocolVersion: 2,
+    sequence: 9101,
+    target: FG_TARGET,
+    state: {
+      lifecycle: "Idle",
+      pi: { sessionFile: S1, isStreaming: false, sessionId: "s1" },
+      messages: [],
+    },
+  });
+  await idle(300);
+  expect(promptFrames(socket)).toHaveLength(promptsBefore);
+  // The item keeps its place for the take-back.
+  expect(document.querySelectorAll(".queued-msg")).toHaveLength(1);
 });
