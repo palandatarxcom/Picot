@@ -966,6 +966,14 @@ export class WebSocketClient extends EventTarget {
     // blocking-dialog COUNT, the running flag, the newest result version and
     // whether anyone viewed it. No dialog body ever rides these frames, and a
     // view confirmation arrives as one of them (there is no separate push).
+    // A take-over moved a project's control to another window (design §5): the
+    // host names both owners, so the deposed window flips to a read-only
+    // mirror on this fact alone. Broadcast to every window, requester included.
+    if (message.type === "project_control_changed") {
+      this.dispatchEvent(new CustomEvent("projectControlChanged", { detail: message }));
+      return;
+    }
+
     if (message.type === "session_task_fact") {
       this.dispatchEvent(new CustomEvent("taskFact", { detail: message }));
       return;

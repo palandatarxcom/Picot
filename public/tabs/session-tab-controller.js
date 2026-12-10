@@ -30,6 +30,10 @@ export function createSessionTabController({
   getCwd = () => null,
 }) {
   let current = null; // { workspaceId, cwd, doc, unavailable:Set<string> }
+  // Projects another window took over (design §5-§7): this window only watches
+  // them until it selects the project again. The take-over broadcast is the
+  // only writer; nothing here sniffs an error text for it.
+  const mirrorProjects = new Set();
   let activationGeneration = 0;
   let titles = new Map();
   let titleRevision = 0;
@@ -161,8 +165,18 @@ export function createSessionTabController({
     forget(workspaceId) {
       if (!current) return;
       if (workspaceId && current.workspaceId !== workspaceId) return;
+      mirrorProjects.delete(current.workspaceId);
       current = null;
       titles = new Map();
+    },
+    /** A project another window now controls: read-only mirror in this window. */
+    setProjectMirror(workspaceId, on) {
+      if (!workspaceId) return;
+      if (on) mirrorProjects.add(workspaceId);
+      else mirrorProjects.delete(workspaceId);
+    },
+    isProjectMirror(workspaceId) {
+      return Boolean(workspaceId) && mirrorProjects.has(workspaceId);
     },
     /** Ids of every open tab: the Open dialog hides exactly these. */
     openSessionIds() {

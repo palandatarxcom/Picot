@@ -24,7 +24,7 @@ const STATUS_STATE = {
  *   onNew: () => void,
  * }} options
  */
-export function createSessionTabBar({ root, t, onActivate, onClose, onOpen, onNew }) {
+export function createSessionTabBar({ root, t, onActivate, onClose, onOpen, onNew, onTakeBack }) {
   function actionButton(action, labelKey) {
     const button = document.createElement("button");
     button.type = "button";
@@ -52,7 +52,7 @@ export function createSessionTabBar({ root, t, onActivate, onClose, onOpen, onNe
     root.appendChild(empty);
   }
 
-  function renderTab({ tab, active, status, canClose }) {
+  function renderTab({ tab, active, status, canClose, mirrored }) {
     const item = document.createElement("div");
     item.className = "chat-tab-item";
     item.classList.toggle("active", active);
@@ -81,7 +81,9 @@ export function createSessionTabBar({ root, t, onActivate, onClose, onOpen, onNe
     const activate = () => {
       // An unavailable tab stays clickable: selecting it is the documented
       // retry after a failed restore, including when it is already active.
-      if (active && !tab.unavailable) return;
+      // A mirrored tab is a take-back (§6): the active one included, since
+      // clicking it is the user's way back to control.
+      if (active && !tab.unavailable && !mirrored) return;
       onActivate(tab.sessionId);
     };
     main.addEventListener("click", activate);
@@ -116,13 +118,35 @@ export function createSessionTabBar({ root, t, onActivate, onClose, onOpen, onNe
      *   activeSessionId: string|null,
      *   statusBySessionId: Record<string, "working"|"unread"|"failed"|"waiting"|"idle">,
      *   canClose?: boolean,
+     *   mirrored?: boolean,
      * }} view
      */
-    render({ tabs = [], activeSessionId = null, statusBySessionId = {}, canClose = true } = {}) {
+    render({
+      tabs = [],
+      activeSessionId = null,
+      statusBySessionId = {},
+      canClose = true,
+      mirrored = false,
+    } = {}) {
       root.textContent = "";
+      // The banner needs its own row above the tabs (style.css).
+      root.classList.toggle("mirrored", mirrored);
       if (tabs.length === 0) {
         renderEmpty();
         return;
+      }
+      // Design §7: a mirror says whose control it lost, and offers the way back.
+      if (mirrored) {
+        const banner = document.createElement("div");
+        banner.className = "tabs-mirror-banner";
+        banner.setAttribute("role", "status");
+        const text = document.createElement("span");
+        text.textContent = t("workspace.controlTakenOver");
+        const takeBack = actionButton("take-back", "workspace.takeBackControl");
+        takeBack.classList.add("tabs-take-back");
+        takeBack.addEventListener("click", () => onTakeBack?.());
+        banner.append(text, takeBack);
+        root.appendChild(banner);
       }
       const list = document.createElement("div");
       list.className = "chat-tab-list";
@@ -135,6 +159,7 @@ export function createSessionTabBar({ root, t, onActivate, onClose, onOpen, onNe
           status,
           // P6: a running turn is not closable, so no close control is drawn.
           canClose: canClose && status !== STATUS_STATE.working,
+          mirrored: Boolean(mirrored),
         });
       }
       root.appendChild(list);

@@ -1898,6 +1898,8 @@
     "newTask": "Nueva tarea",
     "showMore": "Mostrar más",
     "focusedExisting": "Esa sesión ya está abierta en otra ventana; se ha enfocado esa ventana.",
+    "controlTakenOver": "El control pasó a otra ventana; este proyecto es de solo lectura aquí.",
+    "takeBackControl": "Recuperar el control",
     "sessionStopped": "Esta sesión se ha detenido",
     "sessionEnded": "Esta sesión ha finalizado",
     "restoredNotice": {

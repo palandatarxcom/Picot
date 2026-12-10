@@ -3824,3 +3824,36 @@ test("an unreadable launch mode shows unknown and retries on the next open", asy
   expect(select.disabled).toBe(false);
   expect(note.textContent).toBe("");
 });
+
+test("a project another window took over becomes a read-only mirror", async () => {
+  await import("./app.js?tabs-desktop-mirror-flip");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  expect(document.querySelector(".tabs-mirror-banner")).toBeNull();
+  expect(document.getElementById("message-input").disabled).toBe(false);
+  // The fixture starts on W1, so this project's tabs ARE this window's group.
+  expect(
+    document.querySelector('.chat-tab-item[data-session-id="s1"]')?.classList.contains("active"),
+  ).toBe(true);
+
+  // The host's take-over broadcast (`project_control_changed`, Task 1) is the
+  // ONLY source of the mirror state: another window now owns this project.
+  socket.reply({
+    type: "project_control_changed",
+    workspaceId: W1_ID,
+    sessionId: "s1",
+    fromOwner: "native-workspace-w1-uuid",
+    toOwner: "native-workspace-w1-uuid-2",
+  });
+
+  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).not.toBeNull());
+  const banner = document.querySelector(".tabs-mirror-banner");
+  expect(banner.textContent).toContain(enMessages.workspace.controlTakenOver);
+  expect(banner.querySelector(".tabs-take-back").textContent).toBe(
+    enMessages.workspace.takeBackControl,
+  );
+  // Content stays on screen — a mirror shows the project, it just cannot act.
+  expect(document.querySelectorAll(".chat-tab-item")).toHaveLength(2);
+  expect(document.getElementById("message-input").disabled).toBe(true);
+  expect(document.getElementById("send-btn").disabled).toBe(true);
+});

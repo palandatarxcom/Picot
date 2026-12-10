@@ -3300,6 +3300,21 @@ wsClient.addEventListener("taskFact", (e) => {
   sessionTabsUi?.render();
 });
 
+// A project's control moved to another window (design §5, host take-over):
+// this window stops acting on it and only watches. This broadcast is the ONLY
+// source of mirror state — no error text is ever read for it.
+let controlRequestWorkspaceId = null;
+wsClient.addEventListener("projectControlChanged", (e) => {
+  const workspaceId = canonicalWorkspaceId({ workspaceId: e.detail?.workspaceId });
+  if (!workspaceId) return;
+  // This window's own select answers with the same event while it is still in
+  // flight: that one is this window GAINING control, not losing it.
+  if (controlRequestWorkspaceId === workspaceId) return;
+  sessionTabs?.setProjectMirror(workspaceId, true);
+  sessionTabsUi?.render();
+  updateUI();
+});
+
 wsClient.addEventListener("runtimeSnapshot", (e) => {
   const frame = e.detail;
   const snapshotState = frame?.state || {};
@@ -6810,6 +6825,11 @@ async function adoptPreparedRuntimeInDocument(
   // no matter which entry (Open, New, landing restore) adopted it.
   tabsEmptyState = false;
   wsClient.setRoutingContext(target);
+  // A committed select is this window's control again (§5/§6): the take-over
+  // broadcast that mirrored the project ends with the adoption.
+  sessionTabs?.setProjectMirror(target.workspaceId, false);
+  sessionTabsUi?.render();
+  updateUI();
   // The real adoption boundary: the host confirmed the binding, this window
   // adopted the route and the target now names the session. Reading starts
   // here (spec §2.2.5) — no focus, scroll or rendering requirement.
@@ -8334,6 +8354,9 @@ function updateUI() {
   // A stopped session's composer is dead: sending cannot respawn the runtime
   // (the host rejects dead targets), so no send may even be offered.
   const sessionStopped = sessionStoppedBanner.isStopped(activeUiSessionFile);
+  // §7: a mirrored project's composer cannot act — the other window owns the
+  // runtime — so no send is offered here either.
+  const mirrored = tabsProjectMirror();
 
   composerCard.classList.toggle("streaming", isStreaming);
 
@@ -8348,12 +8371,13 @@ function updateUI() {
   }
 
   messageInput.disabled =
-    sessionLaunchBusy || !onboarding.canType || sessionStopped || tabsEmptyState;
+    sessionLaunchBusy || !onboarding.canType || sessionStopped || tabsEmptyState || mirrored;
   sendBtn.disabled =
     sessionLaunchBusy ||
     !onboarding.canQuery ||
     sessionStopped ||
     tabsEmptyState ||
+    mirrored ||
     promptDelivery.hasAwaiting(composerIdentity());
   inputAreaEl.classList.toggle("session-stopped", sessionStopped);
 
@@ -8797,6 +8821,11 @@ async function surfaceRestoreNotice(target, sessionFile) {
  * landing instead of showing a project that cannot be reached again.
  */
 let tabsProjectRegistryId = null;
+
+/** The project this window shows is a mirror: another window holds its control. */
+function tabsProjectMirror() {
+  return Boolean(sessionTabs?.isProjectMirror(tabsProjectRegistryId));
+}
 
 /** Leave the current project for landing (same host origin: already allowed). */
 function navigateToLanding() {
@@ -9451,7 +9480,15 @@ async function initSessionTabs() {
         .tabs.some((tab) => tab.sessionId === sessionId && tab.unavailable);
       if (!retrying && currentTarget?.sessionId === sessionId) return;
       if (!sessionFile) throw new Error(t("tabs.notice.stateUnknown"));
-      const adopted = await handleSessionSelect({ filePath: sessionFile, cwd }, project);
+      // A select can take control back from another window, and that take-over's
+      // broadcast rides this same call: it must not read as a loss here.
+      controlRequestWorkspaceId = workspaceId;
+      let adopted;
+      try {
+        adopted = await handleSessionSelect({ filePath: sessionFile, cwd }, project);
+      } finally {
+        controlRequestWorkspaceId = null;
+      }
       // The legacy entry points return quietly on focus-elsewhere, a cancelled
       // leave guard or a failed adopt; the tab must not be recorded as active
       // unless the routing target really moved.
@@ -9562,6 +9599,10 @@ async function initSessionTabs() {
       // no surface can disagree with another.
       statusBySessionId: renderTaskSurfaces(view),
       canClose: canManage(),
+      // §7: a project another window took over stays on screen, read-only,
+      // with the banner's take-back as the way out.
+      mirrored: controller.isProjectMirror(controller.currentWorkspaceId()),
+      onTakeBack: () => void activate(view.activeSessionId),
     });
     // P5/P7a: a project with no open tab shows its static empty state; the
     // chat surface and composer stay out of the way instead of offering a

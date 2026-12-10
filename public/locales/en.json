@@ -1898,6 +1898,8 @@
     "newTask": "New Task",
     "showMore": "Show more",
     "focusedExisting": "That session is already open in another window — focused it for you.",
+    "controlTakenOver": "Control moved to another window — this project is read-only here.",
+    "takeBackControl": "Take back control",
     "sessionStopped": "This session has been stopped",
     "sessionEnded": "This session has ended",
     "restoredNotice": {

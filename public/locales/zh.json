@@ -1898,6 +1898,8 @@
     "newTask": "新任务",
     "showMore": "显示更多",
     "focusedExisting": "该会话已在另一窗口打开，已为你聚焦该窗口",
+    "controlTakenOver": "控制权已由另一窗口接管，本窗口只读。",
+    "takeBackControl": "夺回控制权",
     "sessionStopped": "会话已停止",
     "sessionEnded": "会话已结束",
     "restoredNotice": {
