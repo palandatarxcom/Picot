@@ -276,6 +276,11 @@ struct ManagedRuntime {
     /// the instance's session identity is rebound (nothing derived may outlive
     /// its identity).
     session_file: Arc<Mutex<Option<PathBuf>>>,
+    /// Owners a take-over deposed (design §7): they keep read-only visibility
+    /// of this runtime — snapshots and event streams — and nothing else.
+    /// Written only under the admission guard; it dies with the runtime, so a
+    /// stop needs no separate cleanup.
+    mirrors: Mutex<std::collections::HashSet<String>>,
 }
 
 /// Test barrier invoked from `stop` after its tombstone (see `stop_barrier`).
@@ -1202,6 +1207,7 @@ impl NativePiManager {
                     process: Some(process),
                     cleanup: spec.cleanup,
                     session_file: Arc::new(Mutex::new(None)),
+                    mirrors: Mutex::new(std::collections::HashSet::new()),
                 },
             );
         if let Some(session_file) = verified_session_file {
@@ -1494,6 +1500,7 @@ impl NativePiManager {
                     process: None,
                     cleanup: NativeCleanupResources::default(),
                     session_file: Arc::new(Mutex::new(None)),
+                    mirrors: Mutex::new(std::collections::HashSet::new()),
                 },
             );
         self.binding_generation_for(&target.instance_id);
@@ -2864,7 +2871,64 @@ impl NativePiManager {
         session_id: &str,
         generation: u64,
     ) -> bool {
-        self.rebind_runtime_owner_inner(from_owner, to_owner, workspace_id, session_id, generation)
+        if !self.rebind_runtime_owner_inner(
+            from_owner,
+            to_owner,
+            workspace_id,
+            session_id,
+            generation,
+        ) {
+            return false;
+        }
+        // The deposed window becomes a mirror of the runtime it lost, and a
+        // take-back swaps the roles (design §7): membership follows control.
+        let Ok(_admission) = self.inner.admission.lock() else {
+            return false;
+        };
+        let Ok(runtimes) = self.inner.runtimes.lock() else {
+            return false;
+        };
+        let runtime = runtimes.values().find(|runtime| {
+            runtime.target.lock().is_ok_and(|target| {
+                target.workspace_id == workspace_id
+                    && target.session_id == session_id
+                    && target.owner_id.as_deref() == Some(to_owner)
+            })
+        });
+        let Some(runtime) = runtime else {
+            return true;
+        };
+        if let Ok(mut mirrors) = runtime.mirrors.lock() {
+            mirrors.remove(to_owner);
+            mirrors.insert(from_owner.to_string());
+        }
+        true
+    }
+
+    /// Whether `owner` may still *watch* this runtime as a deposed window
+    /// (design §7). Read-only by construction: callers use it for the
+    /// subscription faces only — every command keeps the owner check in
+    /// `authorize_target`.
+    pub fn is_mirror(&self, target: &RuntimeTarget, owner: &str) -> bool {
+        let Ok(runtimes) = self.inner.runtimes.lock() else {
+            return false;
+        };
+        let Some(runtime) = runtimes.get(&target.instance_id) else {
+            return false;
+        };
+        {
+            let Ok(live) = runtime.target.lock() else {
+                return false;
+            };
+            if live.workspace_id != target.workspace_id || live.session_id != target.session_id {
+                return false;
+            }
+        }
+        runtime
+            .mirrors
+            .lock()
+            .map(|mirrors| mirrors.contains(owner))
+            .unwrap_or(false)
     }
 
     fn rebind_runtime_owner_inner(

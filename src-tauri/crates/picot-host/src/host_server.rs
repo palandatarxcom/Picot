@@ -3297,6 +3297,28 @@ fn authorize_target(
     })
 }
 
+/// Mirror subscription admission (design §7): the window a project was taken
+/// over from keeps read-only visibility of the runtime it lost — snapshots and
+/// the event stream it is already subscribed to. Membership is host-side state
+/// the take-over records, never a claim the frame can carry, and this predicate
+/// only ever admits read faces; `authorize_target` still decides every command.
+fn authorize_mirror_subscription(
+    state: &HostState,
+    context: Option<&HostClientContext>,
+    target: &RuntimeTarget,
+) -> bool {
+    let Some(context) = context else {
+        return false;
+    };
+    let Some(owner) = context.data_plane_owner() else {
+        return false;
+    };
+    if !crate::host_router::admits(context, crate::host_router::RequestFace::RuntimeSubscribe) {
+        return false;
+    }
+    state.runtimes.is_mirror(target, owner)
+}
+
 /// `workspace.bootstrap` (contract 2): resolve the routing triple for one
 /// workspace/session, exactly like the desktop-only `/v2/bootstrap` HTTP
 /// handler — and only for a runtime this principal owns.
@@ -3567,7 +3589,14 @@ async fn dispatch(
                 .ok_or(("invalid_target", "Runtime target is required".into()))?;
             let requested_target: RuntimeTarget = serde_json::from_value(target_value)
                 .map_err(|_| ("invalid_target", "Runtime target is invalid".into()))?;
-            if !authorize_target(state, context, &requested_target)
+            // A snapshot read is the one face a deposed window keeps (design
+            // §7): the mirror renders the content it lost without gaining any
+            // command. Everything else stays owner-only below.
+            let snapshot_request =
+                frame.get("type").and_then(Value::as_str) == Some("runtime_snapshot_request");
+            if !(authorize_target(state, context, &requested_target)
+                || (snapshot_request
+                    && authorize_mirror_subscription(state, context, &requested_target)))
                 || !runtime_target_is_live(state, &requested_target)
             {
                 // Admission diagnostics: the wire triple plus what the host
@@ -3607,7 +3636,7 @@ async fn dispatch(
                     "Runtime target is not authorized".into(),
                 ));
             }
-            if frame.get("type").and_then(Value::as_str) == Some("runtime_snapshot_request") {
+            if snapshot_request {
                 let session_id = requested_target.session_id.as_str();
                 let mut target = state
                     .runtimes
@@ -11009,5 +11038,281 @@ mod tests {
             drop(lease);
             assert_eq!(registry.session_count("phone-a"), 0);
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Mirror subscriptions (design §7): the window a project was taken over
+    // from keeps read-only visibility of the runtime it lost — snapshots and
+    // event streams — and nothing else.
+    // -----------------------------------------------------------------------
+
+    type MirrorSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    struct MirrorFixture {
+        host: HostServer,
+        deposed: MirrorSocket,
+        holder: MirrorSocket,
+        temp: std::path::PathBuf,
+        workspace_id: String,
+    }
+
+    impl MirrorFixture {
+        fn wire_target(&self) -> Value {
+            json!({
+                "workspaceId": self.workspace_id,
+                "sessionId": "session-a",
+                "instanceId": "instance-a"
+            })
+        }
+    }
+
+    /// Two live desktop windows on one workspace, in the state a take-over
+    /// leaves behind: `owner-a` was deposed and is the runtime's mirror,
+    /// `owner-b` holds it. The take-over goes through the manager call the
+    /// prepare path uses; both windows sit at generation 0 here, so ownership
+    /// alone separates them — exactly the fact under test.
+    async fn take_over_fixture(label: &str) -> MirrorFixture {
+        use tokio_tungstenite::tungstenite::Message;
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("picot-host-mirror-{label}-{nonce}"));
+        let public = temp.join("public");
+        fs::create_dir_all(&public).unwrap();
+        fs::create_dir_all(temp.join("ws")).unwrap();
+        fs::write(public.join("index.html"), "Picot").unwrap();
+        let metadata = Arc::new(Mutex::new(
+            MetadataStore::open(&temp.join("picot.sqlite3")).unwrap(),
+        ));
+        let (row, _added) = metadata
+            .lock()
+            .unwrap()
+            .add_workspace(&temp.join("ws"))
+            .unwrap();
+        let workspace_id = row.workspace_id;
+        let auth = Arc::new(Mutex::new(RemoteAuth::new(Arc::clone(&metadata))));
+        let runtimes = NativePiManager::new(8);
+        let registry = Arc::new(crate::window_owner::WindowOwnerRegistry::default());
+        let (deposed_owner, deposed_capability) = registry
+            .create_owner_with_workspace(
+                "window-a".into(),
+                temp.join("ws").canonicalize().unwrap(),
+                0,
+                "http://127.0.0.1:1".into(),
+                Some(workspace_id.clone()),
+                crate::window_owner::TemporaryKind::DefaultStartup,
+            )
+            .unwrap();
+        let target = RuntimeTarget::with_owner(
+            workspace_id.clone(),
+            "session-a",
+            "instance-a",
+            deposed_owner.as_str(),
+            0,
+        );
+        let mut fake = runtimes.register_in_memory(target.clone()).unwrap();
+        // Answer every command the session pipeline forwards to the runtime.
+        tokio::spawn(async move {
+            while let Some(request) = fake.read_request().await {
+                let _ = fake
+                    .write_frame(json!({
+                        "id": request["id"],
+                        "type": "response",
+                        "success": true,
+                        "data": { "sessionId": "session-a" },
+                    }))
+                    .await;
+            }
+        });
+        let host = HostServer::start(public, runtimes, auth, metadata)
+            .await
+            .unwrap();
+        host.set_owner_registry(Arc::clone(&registry));
+        let (holder_owner, holder_capability) = registry
+            .create_owner_with_workspace(
+                "window-b".into(),
+                temp.join("ws").canonicalize().unwrap(),
+                0,
+                "http://127.0.0.1:1".into(),
+                Some(workspace_id.clone()),
+                crate::window_owner::TemporaryKind::DefaultStartup,
+            )
+            .unwrap();
+        assert!(host.native_manager().take_over_runtime_owner(
+            deposed_owner.as_str(),
+            holder_owner.as_str(),
+            &workspace_id,
+            "session-a",
+            0,
+        ));
+
+        // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket -- test connects only to HostServer's loopback origin
+        let ws_url = host.origin().replace("http://", "ws://") + "/v2/ws";
+        let (mut deposed, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        let (mut holder, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        for (socket, client_id, capability) in [
+            (&mut deposed, "client-a", deposed_capability.as_str()),
+            (&mut holder, "client-b", holder_capability.as_str()),
+        ] {
+            socket
+                .send(Message::Text(
+                    json!({
+                        "type": "hello", "protocolVersion": 2, "clientType": "desktop",
+                        "clientId": client_id, "desktopCapability": capability
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+            let ack: Value =
+                serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(ack["type"], "hello_ack");
+        }
+        MirrorFixture {
+            host,
+            deposed,
+            holder,
+            temp,
+            workspace_id,
+        }
+    }
+
+    /// (a) The deposed window still watches the project it lost: its
+    /// subscription is admitted and a snapshot read renders the runtime it no
+    /// longer controls.
+    #[tokio::test]
+    async fn a_deposed_window_reads_snapshots_as_a_mirror() {
+        use tokio_tungstenite::tungstenite::Message;
+        let mut fixture = take_over_fixture("snapshot").await;
+        let wire_target = fixture.wire_target();
+
+        fixture
+            .deposed
+            .send(Message::Text(
+                json!({ "type": "runtime_subscribe", "requestId": "mirror-sub", "target": wire_target })
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+        let subscribed = ws_next(&mut fixture.deposed).await;
+        assert_eq!(
+            subscribed["type"], "runtime_subscribed",
+            "a mirror keeps its event stream: {subscribed}"
+        );
+
+        fixture
+            .deposed
+            .send(Message::Text(
+                json!({
+                    "type": "runtime_snapshot_request", "requestId": "mirror-snap",
+                    "target": wire_target
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        let snapshot = loop {
+            let frame = ws_next(&mut fixture.deposed).await;
+            if frame["requestId"] == "mirror-snap" {
+                break frame;
+            }
+        };
+        assert_eq!(
+            snapshot["type"], "runtime_snapshot",
+            "the deposed window renders the runtime it lost: {snapshot}"
+        );
+        assert_eq!(snapshot["target"]["instanceId"], "instance-a");
+
+        fixture.host.stop();
+        remove_temp_dir(&fixture.temp);
+    }
+
+    /// (b) Mirror visibility is read-only: the deposed window's prompt is
+    /// refused while the holder's own prompt still reaches the runtime.
+    #[tokio::test]
+    async fn a_deposed_window_still_cannot_send_a_prompt() {
+        use tokio_tungstenite::tungstenite::Message;
+        let mut fixture = take_over_fixture("prompt").await;
+        fixture
+            .deposed
+            .send(Message::Text(
+                json!({
+                    "type": "runtime_request", "requestId": "mirror-prompt",
+                    "idempotencyKey": "mirror-prompt-key",
+                    "target": fixture.wire_target(),
+                    "command": { "type": "prompt", "message": "keep going" }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        let reply = ws_next(&mut fixture.deposed).await;
+        assert_eq!(reply["type"], "error", "{reply}");
+        assert_eq!(
+            reply["error"]["code"], "unauthorized_target",
+            "a mirror never writes: {reply}"
+        );
+
+        fixture
+            .holder
+            .send(Message::Text(
+                json!({
+                    "type": "runtime_request", "requestId": "holder-prompt",
+                    "idempotencyKey": "holder-prompt-key",
+                    "target": fixture.wire_target(),
+                    "command": { "type": "prompt", "message": "keep going" }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        let reply = ws_next(&mut fixture.holder).await;
+        assert_ne!(
+            reply["error"]["code"], "unauthorized_target",
+            "the holder keeps the writable binding: {reply}"
+        );
+
+        fixture.host.stop();
+        remove_temp_dir(&fixture.temp);
+    }
+
+    /// (c) Dialog answers stay owner-only: a mirror cannot answer the holder's
+    /// blocking dialog (`dialog_response_allowed` unchanged).
+    #[tokio::test]
+    async fn a_deposed_window_still_cannot_answer_a_dialog() {
+        use tokio_tungstenite::tungstenite::Message;
+        let mut fixture = take_over_fixture("dialog").await;
+        fixture
+            .deposed
+            .send(Message::Text(
+                json!({
+                    "type": "runtime_request", "requestId": "mirror-dialog",
+                    "target": fixture.wire_target(),
+                    "command": {
+                        "type": "extension_ui_response",
+                        "id": "dialog-1",
+                        "value": "Trust once"
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        let reply = ws_next(&mut fixture.deposed).await;
+        assert_eq!(reply["type"], "error", "{reply}");
+        assert!(
+            matches!(
+                reply["error"]["code"].as_str(),
+                Some("dialog_response_forbidden") | Some("unauthorized_target")
+            ),
+            "a mirror never answers the holder's dialog: {reply}"
+        );
+
+        fixture.host.stop();
+        remove_temp_dir(&fixture.temp);
     }
 }
