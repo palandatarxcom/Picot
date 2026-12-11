@@ -9543,6 +9543,19 @@ mod tests {
             "a task fact is the windows' own state, not the phone's"
         );
 
+        // Mirror tab pushes carry every project's tab titles and session
+        // paths (design §7) — desktop windows only, same fence as facts.
+        let tabs = OwnerEvent {
+            owner: None,
+            desktop_only: true,
+            value: json!({ "type": "project_tabs_changed" }),
+        };
+        assert!(super::event_reaches_client(&tabs, &desktop));
+        assert!(
+            !super::event_reaches_client(&tabs, &remote),
+            "a project's tab set is not the phone's business"
+        );
+
         let global = OwnerEvent {
             owner: None,
             desktop_only: false,

@@ -1371,8 +1371,13 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         let changed = applied.get();
                         drop(store);
                         if changed {
-                            host_events
-                                .broadcast_native_event(tabs_changed_event(&workspace_id, &stored));
+                            // Mirror tab pushes carry tab titles and session
+                            // paths for every project: desktop windows only,
+                            // never a paired device (架构狮 2026-12-10).
+                            host_events.broadcast_desktop_event(tabs_changed_event(
+                                &workspace_id,
+                                &stored,
+                            ));
                         }
                         Ok(tab_write_response(changed, &stored))
                     }
