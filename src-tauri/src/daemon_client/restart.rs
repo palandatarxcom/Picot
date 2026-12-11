@@ -302,8 +302,10 @@ pub trait RestartLink: Send + Sync {
         target: &RestartTarget,
     ) -> Result<OwnerBinding, String>;
 
-    /// Migrate the windows: recreate each one at its new URL with the new
-    /// capability injected.
+    /// Start the window migration and return: each window is re-created at its
+    /// new URL with its new capability on its own, and a window that cannot
+    /// make it lands on the landing page (design §9). An `Err` therefore means
+    /// "the migration could not be started at all", never "one window failed".
     async fn migrate_views(&self, rows: &[ViewMigration]) -> Result<(), String>;
 }
 
@@ -538,8 +540,10 @@ impl RestartCoordinator {
             }
         }
 
-        // Steps 5 + 6 — migrate every view to the new origin, each at its own
-        // captured route.
+        // Steps 5 + 6 — hand every view to the window migration, each at its own
+        // captured route. Design §9: the migration runs per window, off this
+        // path, so one stuck window neither fails the transaction nor keeps the
+        // `daemon_restart` invocation that waits for it unanswered.
         let rows = migration_rows(&views, &bindings, &target.host_origin);
         if let Err(reason) = self.link.migrate_views(&rows).await {
             return RestartOutcome::Aborted {
@@ -551,7 +555,7 @@ impl RestartCoordinator {
         // Step 7 — the new identity, for the UI's status refresh.
         log::info!(
             "[picot] Picot daemon replaced: pid {} → {} origin {} (epoch {epoch}, {} view(s) \
-             migrated)",
+             migrating)",
             self.config
                 .identity
                 .as_ref()

@@ -22,8 +22,12 @@
 //!   pre-state and the three commands' caller-validation set;
 //! - [`restart`] — the app-managed restart transaction (plan D10/T9): stop the
 //!   captured instance, confirm its death **by pid + start time**, spawn exactly
-//!   one replacement, rebuild one owner per captured window, migrate every view
-//!   to the new origin, restore its route;
+//!   one replacement, rebuild one owner per captured window, then hand every
+//!   view to [`window_migration`] and return;
+//! - [`window_migration`] — the per-window half (design §9): each captured
+//!   window is destroyed and re-created at its new origin on its own task, and
+//!   a window whose migration fails is re-opened on the landing page instead of
+//!   failing the transaction;
 //! - [`commands`] — the app's whole Tauri command surface (T10):
 //!   `daemon_status` (the daemon's facts + the app-private quit policy),
 //!   `daemon_set_keep_running` (the policy file and nothing else) and
@@ -73,6 +77,7 @@ pub mod restart;
 pub mod startup_failure;
 pub mod surface_ops;
 pub mod window_ledger;
+pub mod window_migration;
 
 /// The exit code of a second instance that is blocked by an already-running
 /// Picot. Non-zero and distinct from the usage error (2) and from a generic

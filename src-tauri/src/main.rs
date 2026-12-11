@@ -32,6 +32,7 @@ use daemon_client::restart::{
 use daemon_client::startup_failure::StartupFailure;
 use daemon_client::surface_ops::ForwardedSurfaceOps;
 use daemon_client::window_ledger::{route_for_url, LedgerRow, WindowLedger};
+use daemon_client::window_migration::{self, ViewOutcome, WindowOps};
 use host_client::commands::{
     host_add, host_confirm_tofu, host_grant, host_list, host_remove, host_status,
     relay_device_list, relay_revoke_device,
@@ -1756,9 +1757,10 @@ pub struct DaemonLink {
 /// RAII owner of the restart transaction's migration marks (T9; A4 follow-up
 /// #1).
 ///
-/// `migrate_views` runs `begin_migration → recreate_windows().await →
-/// end_migration`. If that future is dropped mid-`await` — or a panic unwinds
-/// through it — a plain `end_migration` call never runs: the marks stay set,
+/// `migrate_views` gives each window its own task as `begin_migration →
+/// migrate (destroy, wait, re-create) → end_migration`. If that task's future
+/// is dropped mid-`await` — or a panic unwinds through it — a plain
+/// `end_migration` call never runs: the marks stay set,
 /// [`DaemonLink::is_migrating_any`] stays `true`, and since
 /// `classify_exit_request` holds **every** exit request while a migration is in
 /// flight, the app holds every later quit with no window left to re-open — the
@@ -2547,6 +2549,15 @@ const MIGRATION_DESTROY_DEADLINE: Duration = Duration::from_secs(5);
 /// Poll interval while waiting for a destroyed window's label to be free.
 const MIGRATION_POLL: Duration = Duration::from_millis(20);
 
+/// The landing URL a window is re-opened at when its restart migration failed:
+/// the landing page reads the flag and says why it is there (design §9).
+const MIGRATION_LANDED_PARAM: &str = "migration=landed";
+
+fn migration_landing_url(host_origin: &str) -> String {
+    let base = host_origin.trim_end_matches('/');
+    format!("{base}/?{MIGRATION_LANDED_PARAM}")
+}
+
 /// The app-side restart seam: the admin channel, one fresh owner per captured
 /// window, and the window migration itself (plan Task 9 steps 4-6).
 struct AppRestartLink {
@@ -2586,72 +2597,29 @@ impl AppRestartLink {
             .await?;
         Ok((created.owner, created.capability))
     }
+}
 
-    /// Destroy and re-create every migrated window at its new URL, with the new
-    /// capability injected as the initialization script.
-    ///
-    /// `destroy()` (not `close()`) is deliberate: the app's own close-request
-    /// handler must not be able to veto a migration it knows nothing about.
-    async fn recreate_windows(&self, rows: &[ViewMigration]) -> Result<(), String> {
-        let mirror = DaemonLink::mirror_for(&self.app)
-            .ok_or_else(|| "Picot's navigation mirror is not available".to_string())?;
-        let host_origin = self.link()?.host_origin();
-        for row in rows {
-            if let Some(window) = self.app.get_webview_window(&row.label) {
-                // `destroy()` fires no `CloseRequested`, and a migration is not
-                // a `RunEvent::Exit`: the window-state plugin never records
-                // what this window actually looks like, so the re-created
-                // window restored whatever a session of `Resized`/`Moved`
-                // events had left in the plugin's cache — an oversized window
-                // that `open_native_window` then clamps to the work area (the
-                // "maximized after restart" window). Saving here overwrites
-                // that cache, and the file, from the live window.
-                //
-                // shortcut: saving a maximized window stores the maximized
-                // geometry (the plugin skips SIZE while maximized), so a
-                // restart comes back maximized rather than at the size the
-                // window had before it was maximized.
-                if let Err(error) = self.app.save_window_state(window_state_flags()) {
-                    log::warn!(
-                        "[picot] cannot save the window geometry of {} before migrating it: \
-                         {error}",
-                        row.label
-                    );
-                }
-                window.destroy().map_err(|error| {
-                    format!("cannot close window {} for migration: {error}", row.label)
-                })?;
-            }
-            let deadline = std::time::Instant::now() + MIGRATION_DESTROY_DEADLINE;
-            while self.app.get_webview_window(&row.label).is_some() {
-                if std::time::Instant::now() >= deadline {
-                    return Err(format!(
-                        "window {} was still alive {}s after destroy",
-                        row.label,
-                        MIGRATION_DESTROY_DEADLINE.as_secs()
-                    ));
-                }
-                tokio::time::sleep(MIGRATION_POLL).await;
-            }
-            open_native_window(
-                &self.app,
-                &row.label,
-                &row.url,
-                Arc::clone(&mirror),
-                window_owner::OwnerId::from_string(row.owner.clone()),
-                &row.capability,
-            )
-            .map_err(|error| format!("cannot re-create {} at {}: {error}", row.label, row.url))?;
-            if let Some(ledger) = self.app.try_state::<WindowLedger>() {
-                ledger.record(self.ledger_row_for(row, &host_origin));
-            }
-        }
-        Ok(())
+/// The window half of the restart migration (design §9), run per window on its
+/// own task by [`AppRestartLink::migrate_views`]: nothing here can hold up
+/// another window or the transaction that already returned.
+struct AppWindowOps {
+    app: AppHandle,
+    /// Canonical home, for the landing owner a failed migration mints.
+    home: String,
+    /// The replacement daemon's host origin (the origin the window moves to).
+    host_origin: String,
+}
+
+impl AppWindowOps {
+    fn link(&self) -> Result<tauri::State<'_, DaemonLink>, String> {
+        self.app
+            .try_state::<DaemonLink>()
+            .ok_or_else(|| "Picot's daemon link is not available".to_string())
     }
 
-    /// The ledger row the re-created window gets: the new owner, the binding it
+    /// The ledger row a re-created window gets: the new owner, the binding it
     /// was minted with, and the route it actually loaded.
-    fn ledger_row_for(&self, row: &ViewMigration, host_origin: &str) -> LedgerRow {
+    fn ledger_row_for(&self, row: &ViewMigration) -> LedgerRow {
         let previous = self
             .app
             .try_state::<WindowLedger>()
@@ -2664,36 +2632,21 @@ impl AppRestartLink {
                 &row.label,
                 &row.owner,
                 workspace_id,
-                route_for_url(&row.url, host_origin),
+                route_for_url(&row.url, &self.host_origin),
             ),
             None => LedgerRow::landing(&row.label, &row.owner, &home),
         }
     }
-
-    /// Re-open the first migrated view when a failed migration left the app
-    /// with no window at all: the exit path holds a request that arrives during
-    /// the migration ([`classify_exit_request`]), so a window-less app would
-    /// never get another one. Best effort — a failure here is logged, not
-    /// fatal, because the transaction still has to report its own error.
-    fn redeem_windowless(&self, rows: &[ViewMigration]) {
+    /// Re-open the window when a failed migration left the app with no window
+    /// at all: the exit path holds a request that arrives during the migration
+    /// ([`classify_exit_request`]), so a window-less app would never get
+    /// another one.
+    async fn redeem_windowless(&self, row: &ViewMigration) {
         if !self.app.webview_windows().is_empty() {
             return;
         }
-        let Some(row) = rows.first() else {
-            return;
-        };
-        let Some(mirror) = DaemonLink::mirror_for(&self.app) else {
-            return;
-        };
-        match open_native_window(
-            &self.app,
-            &row.label,
-            &row.url,
-            mirror,
-            window_owner::OwnerId::from_string(row.owner.clone()),
-            &row.capability,
-        ) {
-            Ok(_) => log::warn!(
+        match <Self as WindowOps>::reopen(self, row).await {
+            Ok(()) => log::warn!(
                 "[picot] the restart migration left no window; re-opened {}",
                 row.label
             ),
@@ -2703,6 +2656,104 @@ impl AppRestartLink {
                 row.label
             ),
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl WindowOps for AppWindowOps {
+    async fn save_geometry(&self, label: &str) {
+        if self.app.get_webview_window(label).is_none() {
+            return;
+        }
+        // `destroy()` fires no `CloseRequested`, and a migration is not a
+        // `RunEvent::Exit`: the window-state plugin never records what this
+        // window actually looks like, so the re-created window restored
+        // whatever a session of `Resized`/`Moved` events had left in the
+        // plugin's cache — an oversized window that `open_native_window` then
+        // clamps to the work area (the "maximized after restart" window).
+        // Saving here overwrites that cache, and the file, from the live
+        // window.
+        //
+        // shortcut: saving a maximized window stores the maximized geometry
+        // (the plugin skips SIZE while maximized), so a restart comes back
+        // maximized rather than at the size the window had before it was
+        // maximized.
+        if let Err(error) = self.app.save_window_state(window_state_flags()) {
+            log::warn!(
+                "[picot] cannot save the window geometry of {label} before migrating it: {error}"
+            );
+        }
+    }
+    /// `destroy()` (not `close()`) is deliberate: the app's own close-request
+    /// handler must not be able to veto a migration it knows nothing about.
+    async fn destroy(&self, label: &str) -> Result<(), String> {
+        let Some(window) = self.app.get_webview_window(label) else {
+            return Ok(());
+        };
+        window
+            .destroy()
+            .map_err(|error| format!("cannot close window {label} for migration: {error}"))
+    }
+    async fn wait_destroyed(&self, label: &str) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + MIGRATION_DESTROY_DEADLINE;
+        while self.app.get_webview_window(label).is_some() {
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "window {label} was still alive {}s after destroy",
+                    MIGRATION_DESTROY_DEADLINE.as_secs()
+                ));
+            }
+            tokio::time::sleep(MIGRATION_POLL).await;
+        }
+        Ok(())
+    }
+
+    async fn reopen(&self, row: &ViewMigration) -> Result<(), String> {
+        let mirror = DaemonLink::mirror_for(&self.app)
+            .ok_or_else(|| "Picot's navigation mirror is not available".to_string())?;
+        open_native_window(
+            &self.app,
+            &row.label,
+            &row.url,
+            mirror,
+            window_owner::OwnerId::from_string(row.owner.clone()),
+            &row.capability,
+        )
+        .map_err(|error| format!("cannot re-create {} at {}: {error}", row.label, row.url))?;
+        if let Some(ledger) = self.app.try_state::<WindowLedger>() {
+            ledger.record(self.ledger_row_for(row));
+        }
+        Ok(())
+    }
+
+    async fn reopen_landing(&self, row: &ViewMigration) -> Result<(), String> {
+        // Mint first (the label discipline every creator follows: the daemon's
+        // registry is the atomic conflict point), then free the label, then
+        // open.
+        let created = self
+            .link()?
+            .client()
+            .create_owner(&row.label, Some(&self.home), 0, &self.host_origin, None)
+            .await
+            .map_err(|error| format!("cannot mint a landing owner for {}: {error}", row.label))?;
+        // A failed step may have left the window (or its label) behind.
+        <Self as WindowOps>::destroy(self, &row.label).await?;
+        self.wait_destroyed(&row.label).await?;
+        let mirror = DaemonLink::mirror_for(&self.app)
+            .ok_or_else(|| "Picot's navigation mirror is not available".to_string())?;
+        open_native_window(
+            &self.app,
+            &row.label,
+            &migration_landing_url(&self.host_origin),
+            mirror,
+            window_owner::OwnerId::from_string(created.owner.clone()),
+            &created.capability,
+        )
+        .map_err(|error| format!("cannot re-open {} on the landing page: {error}", row.label))?;
+        if let Some(ledger) = self.app.try_state::<WindowLedger>() {
+            ledger.record(LedgerRow::landing(&row.label, &created.owner, &self.home));
+        }
+        Ok(())
     }
 }
 
@@ -2799,25 +2850,36 @@ impl RestartLink for AppRestartLink {
     }
 
     async fn migrate_views(&self, rows: &[ViewMigration]) -> Result<(), String> {
-        let labels: Vec<String> = rows.iter().map(|row| row.label.clone()).collect();
         let link = self.link()?;
-        // The destroy path must not detach the owner this transaction is about
-        // to re-mint for the same label. The guard clears the marks on *every*
-        // exit from this scope — the `?` below, a panic, or this future being
-        // dropped mid-await; a leaked mark would hold every later exit request
-        // forever (A4 follow-up #1).
-        let migration = link.begin_migration(&labels);
-        let result = self.recreate_windows(rows).await;
-        drop(migration);
-        if result.is_err() {
-            // A failed migration must never leave the app with no window at
-            // all: the exit path holds a request that arrives during the
-            // migration (see `classify_exit_request`), and a window-less app
-            // would never get another one. Best effort — a failure here is
-            // logged, not fatal, because the transaction still has to report.
-            self.redeem_windowless(rows);
+        let ops = Arc::new(AppWindowOps {
+            app: self.app.clone(),
+            home: self.home.clone(),
+            host_origin: link.host_origin(),
+        });
+        // Design §9: the transaction ends here. Each captured window then moves
+        // on its own task, so no window — and no failed destroy, no label that
+        // will not free itself, no re-create the platform rejects — can hold up
+        // another window or the `daemon_restart` invocation that is waiting on
+        // this call. A window that cannot make it lands on the landing page
+        // (`window_migration::migrate_view`), never on the old daemon.
+        for row in rows {
+            let ops = Arc::clone(&ops);
+            let row = row.clone();
+            // The destroy path must not detach the owner this migration re-uses
+            // for the same label. The guard clears the mark on *every* exit
+            // from the task — a panic, or the task being dropped; a leaked mark
+            // would hold every later exit request forever (A4 follow-up #1).
+            let migration = link.begin_migration(std::slice::from_ref(&row.label));
+            tauri::async_runtime::spawn(async move {
+                let _migration = migration;
+                if let ViewOutcome::Lost { .. } =
+                    window_migration::migrate_view(ops.as_ref(), &row).await
+                {
+                    ops.redeem_windowless(&row).await;
+                }
+            });
         }
-        result
+        Ok(())
     }
 }
 
@@ -3765,9 +3827,9 @@ mod migration_guard_tests {
         !marks.lock().expect("migration marks").is_empty()
     }
 
-    /// The restart transaction runs `begin_migration → recreate_windows().await
-    /// → end_migration`; if that future is dropped mid-`await` (or a panic
-    /// unwinds it), `end_migration` never runs. The marks stay set,
+    /// The restart migration runs `begin_migration → migrate the window →
+    /// end_migration` per window; if that future is dropped mid-`await` (or a
+    /// panic unwinds it), `end_migration` never runs. The marks stay set,
     /// `is_migrating_any()` stays true and **every** later exit request is held
     /// — a window-less app that can never quit (A4 follow-up #1). The guard is
     /// the fix: dropping it, with no explicit end, must clear exactly the labels
@@ -3798,7 +3860,7 @@ mod migration_guard_tests {
     }
 }
 
-/// The restart migration's window-geometry hand-off (see `recreate_windows`).
+/// The restart migration's window-geometry hand-off (see `AppWindowOps`).
 ///
 /// The plugin writes `.window-state.json` only on `RunEvent::Exit`, and only
 /// refreshes a window's cache entry on `CloseRequested`; `destroy()` fires
@@ -3825,7 +3887,11 @@ mod migration_window_state_tests {
 
     #[test]
     fn the_migration_saves_a_windows_geometry_before_destroying_it() {
-        let body = source_body(include_str!("main.rs"), "async fn recreate_windows");
+        // The step *order* (save while the window is alive, then destroy, then
+        // re-create) is asserted on the journal in
+        // `daemon_client::window_migration`'s tests; what only the app side can
+        // show is that its own ops really hand the live geometry to the plugin.
+        let body = source_body(include_str!("main.rs"), "impl WindowOps for AppWindowOps");
         let save = body
             .find("save_window_state(window_state_flags())")
             .unwrap_or_else(|| {
