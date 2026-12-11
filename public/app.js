@@ -3401,7 +3401,7 @@ wsClient.addEventListener("runtimeSnapshot", (e) => {
     // The take-over rebound the runtime, so its frames no longer match this
     // window's binding; a mirrored project still paints the session it shows.
     // Any other session keeps today's behaviour: a light, never the transcript.
-    if (!mirrorSnapshotForActiveTab(snapshotTarget)) return;
+    if (!mirrorFrameForActiveTab(snapshotTarget)) return;
   } else if (ownsRuntimeFrame(snapshotTarget)) {
     // First foreground snapshot proves the current runtime target is live:
     // release its deferred configuration reads and fail-fast stale waiters.
@@ -3535,8 +3535,25 @@ function handleRPCEvent(event) {
     (eventTarget.workspaceId === currentTarget.workspaceId &&
       eventTarget.sessionId === currentTarget.sessionId &&
       (!eventTarget.instanceId || eventTarget.instanceId === currentTarget.instanceId));
+  // §7: a mirror paints the session its tab header shows, and that runtime is
+  // the holder's. Its frames arrive bound to another triple (the binding only
+  // re-points once a snapshot lands), so identity cannot be the gate: the same
+  // render path a foreground frame takes is. Rendering only — the composer and
+  // dialog guards still key off the mirror flag, nothing is adopted.
+  const rendersMirroredActiveSession =
+    !eventBelongsToCurrentRuntime && mirrorFrameForActiveTab(eventTarget);
+  if (rendersMirroredActiveSession) {
+    // The stream names the shown session before its snapshot can: the lights
+    // below must key off that file, not the previous tab's.
+    const file = event?.sessionFile || backgroundSessionFiles.resolve(eventTarget);
+    if (file) mirrorActiveSessionFile = file;
+  }
   const eventSessionFile =
-    event?.sessionFile || (eventBelongsToCurrentRuntime ? mirrorActiveSessionFile : null) || null;
+    event?.sessionFile ||
+    (eventBelongsToCurrentRuntime || rendersMirroredActiveSession
+      ? mirrorActiveSessionFile
+      : null) ||
+    null;
   const eventRuntimeId = runtimeIdForTarget(eventTarget || currentTarget);
   noteTaskEvent(
     event,
@@ -3622,14 +3639,16 @@ function handleRPCEvent(event) {
     // Sidebar rows are keyed by the jsonl sessionFile, which pi's native
     // events never carry — resolve it from the remembered instance/mirror
     // mapping or the green dot keyed in the foreground can never be cleared.
-    handleBackgroundRPCEvent(
-      event?.sessionFile || backgroundSessionFiles.resolve(eventTarget),
-      event,
-      eventRuntimeId,
-    );
-    return;
+    if (!rendersMirroredActiveSession) {
+      handleBackgroundRPCEvent(
+        event?.sessionFile || backgroundSessionFiles.resolve(eventTarget),
+        event,
+        eventRuntimeId,
+      );
+      return;
+    }
   }
-  if (eventTarget?.sessionId && mirrorActiveSessionFile) {
+  if (eventBelongsToCurrentRuntime && eventTarget?.sessionId && mirrorActiveSessionFile) {
     // Learn the mapping while this runtime is foreground so a later
     // background agent_end can find the same row the foreground
     // agent_start lit up.
@@ -8973,11 +8992,12 @@ function tabsProjectMirror() {
 }
 
 /**
- * A frame for the session a mirrored project is showing (§7). The take-over
- * rebound its runtime, so these frames arrive classified as background; only
- * that session is promoted, never another session's stream.
+ * A frame (snapshot or live event) for the session a mirrored project is
+ * showing (§7). The take-over rebound its runtime, so these frames arrive
+ * classified as background; only that session is promoted, never another
+ * session's stream.
  */
-function mirrorSnapshotForActiveTab(target) {
+function mirrorFrameForActiveTab(target) {
   const workspaceId = target?.workspaceId;
   if (!workspaceId || !sessionTabs?.isProjectMirror(workspaceId)) return false;
   if (sessionTabs.currentWorkspaceId() !== workspaceId) return false;

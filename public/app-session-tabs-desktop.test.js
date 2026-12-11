@@ -4404,6 +4404,138 @@ test("a mirrored project's content follows the session its holder switches to", 
   expect(document.querySelector(".tabs-mirror-banner")).not.toBeNull();
 });
 
+// Dr. Lin 2026-12-10 (review of 47fefd1): the promoted snapshot switched the
+// transcript once, but the run's live frames stayed background — bound to the
+// holder's runtime — so the mirror froze at the switch while the session it
+// shows kept streaming.
+test("a mirrored project's live stream follows the session its holder switches to", async () => {
+  harness.snapshotMessages = {
+    s1: [{ role: "user", content: [{ type: "text", text: "Only session one" }] }],
+    s2: [{ role: "user", content: [{ type: "text", text: "Only session two" }] }],
+  };
+  await import("./app.js?tabs-desktop-mirror-follow-live");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  await vi.waitFor(() =>
+    expect(document.getElementById("messages")?.textContent).toContain("Only session one"),
+  );
+  socket.reply(mirrorTakeOver());
+  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).not.toBeNull());
+  socket.reply(holderSwitchedToS2());
+  await vi.waitFor(() =>
+    expect(document.getElementById("messages")?.textContent).toContain("Only session two"),
+  );
+
+  const assistant = (text) => ({ role: "assistant", content: [{ type: "text", text }] });
+  socket.event(S2_TARGET, { type: "agent_start" });
+  socket.event(S2_TARGET, { type: "message_start", message: assistant("") });
+  socket.event(S2_TARGET, {
+    type: "message_update",
+    message: assistant("First streamed line"),
+    assistantMessageEvent: { type: "text_delta", delta: "First streamed line" },
+  });
+  await vi.waitFor(
+    () => expect(document.getElementById("messages")?.textContent).toContain("First streamed line"),
+    { timeout: 3000 },
+  );
+  socket.event(S2_TARGET, {
+    type: "message_update",
+    message: assistant("First streamed lineSecond streamed line"),
+    assistantMessageEvent: { type: "text_delta", delta: "Second streamed line" },
+  });
+  socket.event(S2_TARGET, {
+    type: "message_end",
+    message: assistant("First streamed lineSecond streamed line"),
+    entryId: "e1",
+  });
+  await vi.waitFor(
+    () =>
+      expect(document.getElementById("messages")?.textContent).toContain("Second streamed line"),
+    { timeout: 3000 },
+  );
+
+  // Watching only, still: no runtime adopted, no tab written, no composer.
+  expect(socket.frames("workspace_target_prepare")).toHaveLength(0);
+  expect(document.getElementById("message-input").disabled).toBe(true);
+  expect(document.querySelector(".tabs-mirror-banner")).not.toBeNull();
+});
+
+// Review of 47fefd1 (P2): the promoted snapshot re-points this window's routing
+// triple at the holder's session (app.js handleMirrorSync), so a run that is
+// already live streams here only while that binding holds. A session that is not
+// running yet has no snapshot to arrive: the binding still names the session
+// this window held, and the holder's frames for the shown tab were classified
+// background — task light only, no transcript.
+test("a mirrored project paints a run that starts after its holder switched to it", async () => {
+  const S3 = "/sessions/w1-s3.jsonl";
+  const S3_TARGET = { workspaceId: W1_ID, sessionId: "s3", instanceId: "inst-three" };
+  harness.snapshotMessages = {
+    s1: [{ role: "user", content: [{ type: "text", text: "Only session one" }] }],
+  };
+  await import("./app.js?tabs-desktop-mirror-follow-late-run");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  await vi.waitFor(() =>
+    expect(document.getElementById("messages")?.textContent).toContain("Only session one"),
+  );
+  socket.reply(mirrorTakeOver());
+  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).not.toBeNull());
+
+  // The holder shows a tab whose runtime does not exist yet: nothing to read.
+  socket.reply({
+    type: "project_tabs_changed",
+    workspaceId: W1_ID,
+    tabs: [
+      { sessionId: "s1", sessionFile: S1, title: "First session" },
+      { sessionId: "s3", sessionFile: S3, title: "Third session" },
+    ],
+    activeSessionId: "s3",
+  });
+  await vi.waitFor(() =>
+    expect(
+      document.querySelector('.chat-tab-item[data-session-id="s3"]')?.classList.contains("active"),
+    ).toBe(true),
+  );
+
+  // The holder starts it and the run streams: these frames are the only source
+  // of the transcript this mirror will ever have for that tab.
+  harness.instances.push({
+    workspaceId: W1_ID,
+    sessionId: "s3",
+    instanceId: "inst-three",
+    sessionFile: S3,
+    cwd: W1,
+    streaming: true,
+  });
+  const assistant = (text) => ({ role: "assistant", content: [{ type: "text", text }] });
+  socket.event(S3_TARGET, { type: "agent_start" });
+  socket.event(S3_TARGET, { type: "message_start", message: assistant("") });
+  socket.event(S3_TARGET, {
+    type: "message_update",
+    message: assistant("Streamed into the third tab"),
+    assistantMessageEvent: { type: "text_delta", delta: "Streamed into the third tab" },
+  });
+  await vi.waitFor(
+    () =>
+      expect(document.getElementById("messages")?.textContent).toContain(
+        "Streamed into the third tab",
+      ),
+    { timeout: 3000 },
+  );
+  socket.event(S3_TARGET, {
+    type: "message_end",
+    message: assistant("Streamed into the third tab"),
+    entryId: "e9",
+  });
+  socket.event(S3_TARGET, { type: "agent_end" });
+  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).not.toBeNull());
+
+  // Read-only throughout: nothing adopted, no tab written, no composer.
+  expect(socket.frames("workspace_target_prepare")).toHaveLength(0);
+  expect(document.getElementById("message-input").disabled).toBe(true);
+  expect(document.querySelectorAll(".queued-msg")).toHaveLength(0);
+});
+
 test("a window that holds its project ignores another project's tab push", async () => {
   await import("./app.js?tabs-desktop-tabs-live-not-mirror");
   const socket = await afterBoot();
