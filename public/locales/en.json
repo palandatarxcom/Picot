@@ -1899,7 +1899,6 @@
     "back": "Back",
     "newTask": "New Task",
     "showMore": "Show more",
-    "focusedExisting": "That session is already open in another window — focused it for you.",
     "controlTakenOver": "Control moved to another window — this project is read-only here.",
     "focusToTakeBack": "Focus this window to take it back.",
     "takeBackControl": "Take back control",

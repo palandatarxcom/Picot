@@ -211,15 +211,6 @@ class FakeWebSocket extends EventTarget {
             fail("spawn failed");
             return;
           }
-          if (harness.prepareOutcome === "focused") {
-            respond({
-              classification: "cross",
-              focusedExisting: true,
-              workspaceId: W1_ID,
-              sessionId: "s1",
-            });
-            return;
-          }
           // A real reply carries the whole triple it spawned/selected.
           prepareCount += 1;
           const targetCwd = envelope.args?.targetCwd || W1;
@@ -495,32 +486,6 @@ test("a rejected prepare changes nothing and sends no new_session", async () => 
   expect(window.location.pathname).toBe(pathBefore);
   expect(socket.runtimeCommands()).not.toContain("new_session");
   await expectTabsMounted();
-});
-
-test("focused-existing leaves the source target untouched", async () => {
-  await import("./app.js?tabs-mobile-focused");
-  const socket = await afterBoot();
-  await expectTabsMounted();
-  harness.prepareOutcome = "focused";
-  const commitsBefore = socket.frames("workspace_transition_commit").length;
-  const pathBefore = window.location.pathname;
-
-  document.querySelector('[data-action="open"]').click();
-  await vi.waitFor(
-    () => expect(document.querySelectorAll(".tabs-open-title").length).toBeGreaterThan(0),
-    { timeout: 3000 },
-  );
-  [...document.querySelectorAll(".tabs-open-title")]
-    .find((element) => element.textContent.includes("Same project"))
-    .click();
-  await vi.waitFor(() =>
-    expect(
-      socket.frames("workspace_target_prepare").some((frame) => frame.args?.sessionPath === S1B),
-    ).toBe(true),
-  );
-
-  expect(socket.frames("workspace_transition_commit").length).toBe(commitsBefore);
-  expect(window.location.pathname).toBe(pathBefore);
 });
 
 test("a mobile shell never calls the desktop run-fact op", async () => {

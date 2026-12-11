@@ -1949,8 +1949,7 @@ export class SessionSidebar {
     menu.setAttribute("role", "menu");
     if (typeof this.transport?.openWorkspace === "function") {
       // Multi-window §5 entry 3: any session can ask for its own window. The
-      // daemon's reuse/focus chain (§6) decides spawn vs. focus — a live
-      // holder elsewhere comes back as focusedExisting and is only toasted.
+      // daemon's reuse/take-over chain (§6) decides spawn vs. hand-over.
       const openInWindow = document.createElement("button");
       openInWindow.type = "button";
       openInWindow.className = "context-menu-item";
@@ -1964,13 +1963,10 @@ export class SessionSidebar {
         );
         const cwd = project?.path || session?.cwd || "";
         try {
-          const result = await this.transport.openWorkspace(cwd, {
+          await this.transport.openWorkspace(cwd, {
             sessionPath: session.filePath,
             openWindow: true,
           });
-          if (result?.focusedExisting) {
-            this.onSessionNotice?.(t("workspace.focusedExisting"));
-          }
         } catch {
           this.onSessionNotice?.(t("sidebar.openInNewWindowFailed"));
         }

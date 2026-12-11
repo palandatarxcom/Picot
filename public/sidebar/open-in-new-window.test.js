@@ -76,9 +76,9 @@ describe("session context menu: open in new window", () => {
     expect(document.querySelector(".sidebar-context-menu")).toBeNull();
   });
 
-  test("a focusedExisting reply surfaces as a notice; failure as an error notice", async () => {
+  test("a failed open surfaces as an error notice", async () => {
     const { sidebar, transport, notices } = makeSidebar({
-      openWorkspaceResult: { workspaceId: "wid", sessionId: "sid", focusedExisting: true },
+      openWorkspaceResult: { workspaceId: "wid", sessionId: "sid" },
     });
     sidebar.projects = [{ path: "/tmp/ws", sessions: [{ filePath: "/tmp/s.jsonl" }] }];
     const entry = sessionMenu(sidebar).find(
@@ -86,7 +86,7 @@ describe("session context menu: open in new window", () => {
     );
     entry.click();
     await flush();
-    expect(notices).toContain("workspace.focusedExisting");
+    expect(notices).toEqual([]);
 
     transport.openWorkspace.mockRejectedValueOnce(new Error("focus failed"));
     const entry2 = sessionMenu(sidebar).find(

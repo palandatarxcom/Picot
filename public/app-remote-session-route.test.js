@@ -1011,25 +1011,6 @@ test("a failed commit re-attaches instead of leaving the terminal dead (R3)", as
   // 20s under full-machine saturation.
 }, 30_000);
 
-test("a focusedExisting prepare keeps the page and its terminal untouched (R3)", async () => {
-  const ws = await attachReady("remote-focused-existing");
-  prepareResponse = { focusedExisting: true, transitionGeneration: 4 };
-  const beforeFrames = terminalFrames(ws).length;
-
-  await globalThis.__picotSessionView.select(
-    { filePath: REMOTE_SESSION_FILE, cwd: REMOTE_WS_PATH },
-    { path: REMOTE_WS_PATH, dirName: "picot-corp-v3" },
-  );
-  await settle();
-
-  expect(hostRequests(ws, "workspace_transition_commit")).toHaveLength(0);
-  expect(navigation.assigns).toHaveLength(0);
-  // No freeze, no checkpoint, no invalidation: still the same binding.
-  expect(terminalPayloads(ws, "terminal_checkpoint")).toHaveLength(0);
-  expect(globalThis.__picotRemoteTerminal.state()).toBe("ready");
-  expect(terminalFrames(ws).length).toBe(beforeFrames);
-});
-
 test("a same-workspace select re-attaches and releases the panel lock (R3)", async () => {
   const ws = await attachReady("remote-same-workspace");
   // Production seam: the same-workspace branch compares against the file

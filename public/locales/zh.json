@@ -1899,7 +1899,6 @@
     "back": "返回",
     "newTask": "新任务",
     "showMore": "显示更多",
-    "focusedExisting": "该会话已在另一窗口打开，已为你聚焦该窗口",
     "controlTakenOver": "控制权已由另一窗口接管，本窗口只读。",
     "focusToTakeBack": "聚焦本窗口即自动夺回。",
     "takeBackControl": "夺回控制权",

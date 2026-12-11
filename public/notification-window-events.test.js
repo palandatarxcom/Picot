@@ -4,7 +4,6 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { setupNotificationWindowEvents } from "./notification-window-events.js";
 
 const en = {
-  "workspace.focusedExisting": "already open — focused it for you.",
   "sidebar.openInNewWindowFailed": "Could not open in a new window. Try again.",
 };
 
@@ -49,7 +48,7 @@ describe("picot:notification-navigate (rule 2)", () => {
 
 describe("picot:notification-open (rule 3)", () => {
   test("rides the production openWorkspace chain with the session path", async () => {
-    const transport = { openWorkspace: vi.fn(async () => ({ focusedExisting: false })) };
+    const transport = { openWorkspace: vi.fn(async () => ({})) };
     const notices = [];
     setupNotificationWindowEvents({ transport, onNotice: (message) => notices.push(message) });
 
@@ -66,17 +65,10 @@ describe("picot:notification-open (rule 3)", () => {
     expect(notices).toEqual([]);
   });
 
-  test("a focusedExisting answer becomes the focus toast, a failure the retry hint", async () => {
-    const transport = { openWorkspace: vi.fn(async () => ({ focusedExisting: true })) };
+  test("a failure becomes the retry hint", async () => {
+    const transport = { openWorkspace: vi.fn(async () => ({})) };
     const notices = [];
     setupNotificationWindowEvents({ transport, onNotice: (message) => notices.push(message) });
-
-    dispatchRoutedEvent("picot:notification-open", {
-      cwd: "/tmp/proj",
-      sessionFile: "/tmp/a.jsonl",
-    });
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(notices).toEqual([en["workspace.focusedExisting"]]);
 
     transport.openWorkspace.mockRejectedValue(new Error("spawn failed"));
     dispatchRoutedEvent("picot:notification-open", {
@@ -84,6 +76,6 @@ describe("picot:notification-open (rule 3)", () => {
       sessionFile: "/tmp/a.jsonl",
     });
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(notices).toEqual([en["workspace.focusedExisting"], en["sidebar.openInNewWindowFailed"]]);
+    expect(notices).toEqual([en["sidebar.openInNewWindowFailed"]]);
   });
 });
