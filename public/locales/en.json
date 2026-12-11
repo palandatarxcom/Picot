@@ -590,6 +590,7 @@
     "remoteUnavailableProtocol": "This host cannot bind terminals to this page's workspace. Update the host and reload.",
     "remoteUnavailableRuntime": "This session has no live runtime, so terminals are unavailable.",
     "remoteBindingBlocked": "The Remote workspace binding changed. Reload this page to reconnect the terminal.",
+    "stallNotice": "If the terminal has not recovered, switch session again or reload the page.",
     "empty": "No terminal open",
     "retry": "Retry",
     "reload": "Reload page",
