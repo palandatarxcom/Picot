@@ -4327,6 +4327,83 @@ test("a tab pushed into a mirrored project takes the project back when clicked",
   });
 });
 
+// Dr. Lin 2026-12-10: the holder switched tabs, so the session the mirror must
+// show changed with it. Nothing else re-reads that session — its runtime is
+// already live in the holder and emits nothing — so without this the mirror
+// kept the previous tab's transcript under the newly active tab header.
+const holderSwitchedToS2 = () => ({
+  type: "project_tabs_changed",
+  workspaceId: W1_ID,
+  tabs: [
+    { sessionId: "s1", sessionFile: S1, title: "First session" },
+    { sessionId: "s2", sessionFile: S2, title: "Second session" },
+  ],
+  activeSessionId: "s2",
+});
+
+const framesFor = (socket, type, sessionId) =>
+  socket.sent.filter((frame) => frame.type === type && frame.target?.sessionId === sessionId);
+
+test("a mirrored project re-reads the session its holder switches to", async () => {
+  await import("./app.js?tabs-desktop-mirror-follow-active");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  socket.reply(mirrorTakeOver());
+  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).not.toBeNull());
+  const subscribesBefore = framesFor(socket, "runtime_subscribe", "s2").length;
+  const putsBefore = harness.tabsPuts.length;
+  const snapshotsBefore = framesFor(socket, "runtime_snapshot_request", "s2").length;
+
+  socket.reply(holderSwitchedToS2());
+
+  // The mirror asks the new session's live runtime for its state, exactly as a
+  // window that held the project would: subscribe, then read.
+  await vi.waitFor(
+    () =>
+      expect(framesFor(socket, "runtime_subscribe", "s2").length).toBeGreaterThan(subscribesBefore),
+    { timeout: 3000 },
+  );
+  await vi.waitFor(
+    () =>
+      expect(framesFor(socket, "runtime_snapshot_request", "s2").length).toBeGreaterThan(
+        snapshotsBefore,
+      ),
+    { timeout: 3000 },
+  );
+  expect(framesFor(socket, "runtime_subscribe", "s2").at(-1).target).toEqual(S2_TARGET);
+  // Watching is still all this window does: no runtime adopted, nothing saved.
+  expect(socket.frames("workspace_target_prepare")).toHaveLength(0);
+  expect(harness.tabsPuts).toHaveLength(putsBefore);
+});
+
+test("a mirrored project's content follows the session its holder switches to", async () => {
+  harness.snapshotMessages = {
+    s1: [{ role: "user", content: [{ type: "text", text: "Only session one" }] }],
+    s2: [{ role: "user", content: [{ type: "text", text: "Only session two" }] }],
+  };
+  await import("./app.js?tabs-desktop-mirror-follow-content");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  await vi.waitFor(() =>
+    expect(document.getElementById("messages")?.textContent).toContain("Only session one"),
+  );
+  socket.reply(mirrorTakeOver());
+  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).not.toBeNull());
+
+  socket.reply(holderSwitchedToS2());
+
+  await vi.waitFor(
+    () => {
+      expect(document.getElementById("messages")?.textContent).toContain("Only session two");
+      expect(document.getElementById("messages")?.textContent).not.toContain("Only session one");
+    },
+    { timeout: 3000 },
+  );
+  // The switch kept the surface read-only: this is still the holder's session.
+  expect(document.getElementById("message-input").disabled).toBe(true);
+  expect(document.querySelector(".tabs-mirror-banner")).not.toBeNull();
+});
+
 test("a window that holds its project ignores another project's tab push", async () => {
   await import("./app.js?tabs-desktop-tabs-live-not-mirror");
   const socket = await afterBoot();

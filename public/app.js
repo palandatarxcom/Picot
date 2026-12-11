@@ -3366,11 +3366,19 @@ wsClient.addEventListener("projectControlChanged", (e) => {
 wsClient.addEventListener("projectTabsChanged", (e) => {
   const workspaceId = canonicalWorkspaceId({ workspaceId: e.detail?.workspaceId });
   if (!workspaceId || !sessionTabs?.isProjectMirror(workspaceId)) return;
+  const previousActive = sessionTabs.view().activeSessionId;
   sessionTabs.adoptRemoteSet({
     workspaceId,
     tabs: e.detail?.tabs,
     activeSessionId: e.detail?.activeSessionId,
   });
+  // §7: the holder switched tabs, so the session this mirror paints moved with
+  // it. Its runtime is already live in the holder and emits nothing on a
+  // switch, so nothing would ever reach this window: read its state here.
+  const activeSessionId = sessionTabs.view().activeSessionId;
+  if (activeSessionId && activeSessionId !== previousActive) {
+    followMirroredActiveSession(workspaceId, activeSessionId);
+  }
   sessionTabsUi?.render();
 });
 
@@ -8974,6 +8982,20 @@ function mirrorSnapshotForActiveTab(target) {
   if (!workspaceId || !sessionTabs?.isProjectMirror(workspaceId)) return false;
   if (sessionTabs.currentWorkspaceId() !== workspaceId) return false;
   return Boolean(target.sessionId) && sessionTabs.view().activeSessionId === target.sessionId;
+}
+
+/**
+ * Read the session a mirrored project's holder just switched to (§7). Subscribes
+ * to its live runtime and asks for its state, so the transcript follows the tab
+ * header. Read-only throughout: a subscription is the read path, never control.
+ */
+function followMirroredActiveSession(workspaceId, sessionId) {
+  const tab = sessionTabs?.view().tabs.find((item) => item.sessionId === sessionId);
+  const instance = tabsRuntimeInstance(sessionId, tab?.sessionFile);
+  if (!instance?.instanceId || instance.workspaceId !== workspaceId) return;
+  const target = { workspaceId, sessionId, instanceId: instance.instanceId };
+  wsClient.subscribeRuntimeTarget(target);
+  wsClient.requestRuntimeSnapshot(target);
 }
 
 /** Leave the current project for landing (same host origin: already allowed). */
