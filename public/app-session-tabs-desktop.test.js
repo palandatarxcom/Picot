@@ -4509,6 +4509,11 @@ test("a mirrored project paints a run that starts after its holder switched to i
   });
   const assistant = (text) => ({ role: "assistant", content: [{ type: "text", text }] });
   socket.event(S3_TARGET, { type: "agent_start" });
+  await idle(100);
+  // The run's light belongs to the session the tab header shows. This window's
+  // binding still names the session it held, and the frames carry no file, so
+  // the shown tab's own record is what keeps the light off the wrong row.
+  expect(globalThis.__picotSidebar.streamedFiles()).toEqual([S3]);
   socket.event(S3_TARGET, { type: "message_start", message: assistant("") });
   socket.event(S3_TARGET, {
     type: "message_update",
@@ -4528,7 +4533,12 @@ test("a mirrored project paints a run that starts after its holder switched to i
     entryId: "e9",
   });
   socket.event(S3_TARGET, { type: "agent_end" });
-  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).not.toBeNull());
+  socket.event(S3_TARGET, { type: "agent_settled" });
+  await idle(100);
+  // Settled is the shown session's, never a settlement of the session this
+  // window held before the holder switched.
+  expect(globalThis.__picotSidebar.streamedFiles()).toEqual([]);
+  expect(globalThis.__picotSidebar.unreadFiles()).toEqual([S3]);
 
   // Read-only throughout: nothing adopted, no tab written, no composer.
   expect(socket.frames("workspace_target_prepare")).toHaveLength(0);

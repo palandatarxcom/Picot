@@ -3544,8 +3544,15 @@ function handleRPCEvent(event) {
     !eventBelongsToCurrentRuntime && mirrorFrameForActiveTab(eventTarget);
   if (rendersMirroredActiveSession) {
     // The stream names the shown session before its snapshot can: the lights
-    // below must key off that file, not the previous tab's.
-    const file = event?.sessionFile || backgroundSessionFiles.resolve(eventTarget);
+    // below must key off that file, not the previous tab's. Frames carry no
+    // file and a runtime this window never listed has no remembered mapping, so
+    // the tab record — the one the header itself is painted from — is the last
+    // word rather than the file left over from the session this window held.
+    const shownTab = sessionTabs
+      .view()
+      .tabs.find((tab) => tab.sessionId === eventTarget?.sessionId);
+    const file =
+      event?.sessionFile || backgroundSessionFiles.resolve(eventTarget) || shownTab?.sessionFile;
     if (file) mirrorActiveSessionFile = file;
   }
   const eventSessionFile =
@@ -7577,6 +7584,10 @@ globalThis.__picotSidebar = {
   },
   // The sidebar tile "+" path for one project (cross to the current one).
   newProjectChat: (project) => handleNewProjectChat(project),
+  // The rows' session lights, keyed by jsonl path: a collapsed project renders
+  // no row, so tests read the state instead of the DOM.
+  streamedFiles: () => [...sidebar.streamingFiles],
+  unreadFiles: () => [...sidebar.unread],
   // Whether one workspace's loaded history survived in memory.
   hasLoadedSessions: (workspaceId) => {
     const project = sidebar.projects.find((item) => item.registryId === workspaceId);
