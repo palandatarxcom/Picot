@@ -3453,8 +3453,8 @@ fn extract_session_cwd(session_path: &PathBuf) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 /// D2 navigation for a paired device (contract 1, plan T5). Every op here acts
 /// on the device's own persisted view; the window-owner registry is never read
-/// or written, so a device switch cannot disturb a local window's binding,
-/// navigation permit, or `focusedExisting` answer (and vice versa).
+/// or written, so a device switch cannot disturb a local window's binding or
+/// navigation permit (and vice versa).
 ///
 /// The op set is the navigation face and nothing else — the same classifier the
 /// router and the host_request gate apply (`host_router::host_navigation_operation`).
