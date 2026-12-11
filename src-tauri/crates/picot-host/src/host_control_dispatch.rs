@@ -2865,11 +2865,16 @@ fn open_external_core(url: &str) -> Result<(), String> {
 
 /// Mint the owner for a workspace window with the daemon-allocated label
 /// (multi-window §6.1, MW-2): the base `native-workspace-{wid}` first, then
-/// the first free `-2`/`-3`/`-4` suffix. The mint itself is the atomic
+/// the first free `-2`/`-3`/… suffix. The mint itself is the atomic
 /// reservation — label uniqueness is decided and inserted under the owner
 /// registry's lock — so a collision retries with the next suffix instead of
-/// pre-checking a set that could go stale. Bounded at three retries: more
-/// than four live windows on one workspace is not a v1 shape.
+/// pre-checking a set that could go stale.
+///
+/// The sequence has no cap (design §6, N-window semantics): the first four
+/// labels stay `-`/`-2`/`-3`/`-4`, which is what persisted window labels
+/// already carry, but a 5th and every later window of the same workspace must
+/// still get an owner of its own — a fixed cap would keep them out of the
+/// take-over system entirely.
 ///
 /// Returns the owner, its capability, and the reserved label; the label
 /// threads through A2 (`AppSurface::open_workspace_window`) to the app's
@@ -2881,8 +2886,13 @@ fn mint_workspace_window_owner(
     host_origin: &str,
 ) -> Result<(window_owner::OwnerId, String, String), String> {
     let base = format!("native-workspace-{workspace_id}");
-    for suffix in ["", "-2", "-3", "-4"] {
-        let label = format!("{base}{suffix}");
+    let mut index = 1u64;
+    loop {
+        let label = if index == 1 {
+            base.clone()
+        } else {
+            format!("{base}-{index}")
+        };
         match owner_registry.create_owner_with_workspace(
             label.clone(),
             canonical_cwd.to_path_buf(),
@@ -2892,13 +2902,11 @@ fn mint_workspace_window_owner(
             window_owner::TemporaryKind::DefaultStartup,
         ) {
             Ok((owner, capability)) => return Ok((owner, capability, label)),
-            Err(error) if error == "window label is already owned" => continue,
+            Err(error) if error == "window label is already owned" => {}
             Err(error) => return Err(error),
         }
+        index += 1;
     }
-    Err(format!(
-        "workspace {workspace_id} already holds four workspace windows"
-    ))
 }
 
 // ─── Window helpers ───────────────────────────────────────────────────────────

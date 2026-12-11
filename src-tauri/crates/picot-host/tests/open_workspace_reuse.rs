@@ -838,3 +838,84 @@ async fn prepare_reattaches_a_detached_holders_session() {
         );
     }
 }
+
+/// Design §6 (N-window semantics): the owner mint has no fixed cap. The first
+/// four windows of a workspace keep the `-`/`-2`/`-3`/`-4` labels persisted
+/// window labels already use; a 5th and 6th still get their own owner and
+/// label instead of being refused, so every window can enter the take-over
+/// system.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_workspace_mints_window_owners_past_the_fourth() {
+    let fixture = Fixture::boot().await;
+    let base = format!("native-workspace-{}", fixture.workspace_id);
+
+    for index in 1..=6 {
+        fixture
+            .dispatch("open_workspace", fixture.open_args())
+            .await
+            .unwrap_or_else(|error| panic!("window {index} mints its own owner: {error}"));
+    }
+
+    let opened = fixture.surface.opened();
+    assert_eq!(opened.len(), 6, "every window opened: {opened:?}");
+    let owners: std::collections::HashSet<&str> =
+        opened.iter().map(|(_, owner, _)| owner.as_str()).collect();
+    assert_eq!(owners.len(), 6, "six distinct owners: {opened:?}");
+    let labels: Vec<&str> = opened.iter().map(|(_, _, label)| label.as_str()).collect();
+    assert_eq!(
+        labels[..4],
+        [
+            base.as_str(),
+            &format!("{base}-2"),
+            &format!("{base}-3"),
+            &format!("{base}-4")
+        ],
+        "the first four suffixes are unchanged: {labels:?}"
+    );
+    assert!(
+        !labels[..4].contains(&labels[4]) && !labels[..5].contains(&labels[5]),
+        "past the fourth the labels keep advancing: {labels:?}"
+    );
+}
+
+/// Design §6: the 5th window of a project is a full member of the take-over
+/// system — it takes a session over from the 1st window like any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fifth_window_takes_a_session_over_from_the_first() {
+    let fixture = Fixture::boot().await;
+    for _ in 0..5 {
+        fixture
+            .dispatch("open_workspace", fixture.open_args())
+            .await
+            .expect("five windows of one workspace mint owners");
+    }
+    let opened = fixture.surface.opened();
+    let first_owner = OwnerId::from_string(opened[0].1.clone());
+    let fifth_owner = OwnerId::from_string(opened[4].1.clone());
+    assert_ne!(first_owner, fifth_owner);
+    let resident = fixture.spawn_stub_runtime("saved", &first_owner);
+
+    let prepared = fixture
+        .dispatch_as(
+            fixture.native_ctx(&fifth_owner),
+            "workspace_target_prepare",
+            json!({
+                "targetCwd": fixture.workspace_dir.to_string_lossy(),
+                "sessionPath": fixture.session_file.to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("the fifth window takes the first window's session over");
+    assert_eq!(prepared["targetSessionId"], "saved", "{prepared}");
+    assert!(
+        prepared.get("focusedExisting").is_none(),
+        "the take-over answers with the prepared target: {prepared}"
+    );
+    let taken = fixture
+        .state
+        .runtimes
+        .target_for_session_id("saved")
+        .expect("the taken session keeps its runtime");
+    assert_eq!(taken.instance_id, resident.instance_id);
+    assert_eq!(taken.owner_id.as_deref(), Some(fifth_owner.as_str()));
+}
