@@ -276,14 +276,9 @@ struct ManagedRuntime {
     /// the instance's session identity is rebound (nothing derived may outlive
     /// its identity).
     session_file: Arc<Mutex<Option<PathBuf>>>,
-    /// Owners a take-over deposed (design §7): they keep read-only visibility
-    /// of this runtime — snapshots and event streams — and nothing else.
-    /// Written only under the admission guard; it dies with the runtime, so a
-    /// stop needs no separate cleanup.
-    mirrors: Mutex<std::collections::HashSet<String>>,
 }
-/// What an owner rebind does to the runtime's mirror set (design §7): a
-/// take-over displaces a live owner into it, a reattach does not.
+/// What an owner rebind does to the mirror set (design §7): a take-over
+/// displaces a live owner into it, a reattach does not.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MirrorUpdate {
     KeepMirrors,
@@ -342,6 +337,12 @@ struct NativePiManagerInner {
     take_over_barrier: Mutex<Option<TakeOverBarrier>>,
     cleanup_trace: Mutex<Vec<(String, NativeCleanupStage)>>,
     revoked_owners: Mutex<HashMap<String, u64>>,
+    /// Deposed owners per workspace (design §7): a take-over is project-level,
+    /// so the window it displaced keeps read-only visibility of **every**
+    /// runtime in that project, including instances spawned after the
+    /// take-over. Membership is written only under the admission guard and
+    /// dropped when the owner is revoked (`stop_for_owner`).
+    workspace_mirrors: Mutex<HashMap<String, std::collections::HashSet<String>>>,
     /// Host-produced run observations (never written by a WebView). The daemon
     /// installs one sink at boot; tests install their own.
     /// Instances with an ACCEPTED prompt whose `agent_start` has not been
@@ -1064,6 +1065,7 @@ impl NativePiManager {
                 #[cfg(test)]
                 take_over_barrier: Mutex::new(None),
                 revoked_owners: Mutex::new(HashMap::new()),
+                workspace_mirrors: Mutex::new(HashMap::new()),
                 pending_turns: Mutex::new(std::collections::HashSet::new()),
                 file_migrations: Mutex::new(HashMap::new()),
                 file_epoch_counter: std::sync::atomic::AtomicU64::new(0),
@@ -1238,7 +1240,6 @@ impl NativePiManager {
                     process: Some(process),
                     cleanup: spec.cleanup,
                     session_file: Arc::new(Mutex::new(None)),
-                    mirrors: Mutex::new(std::collections::HashSet::new()),
                 },
             );
         if let Some(session_file) = verified_session_file {
@@ -1531,7 +1532,6 @@ impl NativePiManager {
                     process: None,
                     cleanup: NativeCleanupResources::default(),
                     session_file: Arc::new(Mutex::new(None)),
-                    mirrors: Mutex::new(std::collections::HashSet::new()),
                 },
             );
         self.binding_generation_for(&target.instance_id);
@@ -2853,6 +2853,13 @@ impl NativePiManager {
         if let Ok(mut secrets) = self.inner.secret_generations.lock() {
             secrets.remove(owner_id);
         }
+        // A revoked owner is no mirror either: its windows are gone, and
+        // membership is project-level, so it must not outlive them.
+        if let Ok(mut mirrors) = self.inner.workspace_mirrors.lock() {
+            for members in mirrors.values_mut() {
+                members.remove(owner_id);
+            }
+        }
         self.stop_owner_ephemeral(owner_id);
     }
 
@@ -2928,17 +2935,19 @@ impl NativePiManager {
     }
 
     /// Whether `owner` may still *watch* this runtime as a deposed window
-    /// (design §7). Read-only by construction: callers use it for the
-    /// subscription faces only — every command keeps the owner check in
-    /// `authorize_target`.
+    /// (design §7). Membership is project-level, so any runtime of the
+    /// workspace qualifies — the deposed window follows the holder across the
+    /// member's runtimes, including ones spawned after the take-over.
+    /// Read-only by construction: callers use it for the subscription faces
+    /// only — every command keeps the owner check in `authorize_target`.
     pub fn is_mirror(&self, target: &RuntimeTarget, owner: &str) -> bool {
-        let Ok(runtimes) = self.inner.runtimes.lock() else {
-            return false;
-        };
-        let Some(runtime) = runtimes.get(&target.instance_id) else {
-            return false;
-        };
         {
+            let Ok(runtimes) = self.inner.runtimes.lock() else {
+                return false;
+            };
+            let Some(runtime) = runtimes.get(&target.instance_id) else {
+                return false;
+            };
             let Ok(live) = runtime.target.lock() else {
                 return false;
             };
@@ -2946,10 +2955,14 @@ impl NativePiManager {
                 return false;
             }
         }
-        runtime
-            .mirrors
+        self.inner
+            .workspace_mirrors
             .lock()
-            .map(|mirrors| mirrors.contains(owner))
+            .map(|mirrors| {
+                mirrors
+                    .get(&target.workspace_id)
+                    .is_some_and(|members| members.contains(owner))
+            })
             .unwrap_or(false)
     }
 
@@ -3009,19 +3022,21 @@ impl NativePiManager {
             if let Ok(mut target) = runtime.target.lock() {
                 *target = formal.clone();
             }
-            if mirror_update == MirrorUpdate::DeposeFromOwner {
-                // The deposed window becomes a mirror of the runtime it lost,
-                // and a take-back swaps the roles (design §7): membership
-                // follows control. Same admission as the identity move above.
-                #[cfg(test)]
-                hold_take_over_barrier(&self.inner);
-                if let Ok(mut mirrors) = runtime.mirrors.lock() {
-                    mirrors.remove(to_owner);
-                    mirrors.insert(from_owner.to_string());
-                }
-            }
         }
         drop(runtimes);
+        if mirror_update == MirrorUpdate::DeposeFromOwner {
+            // The deposed window becomes a mirror of the project it lost, and a
+            // take-back swaps the roles (design §7): membership follows control
+            // and spans every runtime of the workspace. Same admission as the
+            // identity move above.
+            #[cfg(test)]
+            hold_take_over_barrier(&self.inner);
+            if let Ok(mut mirrors) = self.inner.workspace_mirrors.lock() {
+                let members = mirrors.entry(formal.workspace_id.clone()).or_default();
+                members.remove(to_owner);
+                members.insert(from_owner.to_string());
+            }
+        }
         // The reattaching owner now holds this runtime's secret generation,
         // exactly as a spawn would have recorded it.
         if let Ok(mut secrets) = self.inner.secret_generations.lock() {

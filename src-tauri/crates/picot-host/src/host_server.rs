@@ -3304,12 +3304,13 @@ fn authorize_target(
 }
 
 /// Mirror subscription admission (design §7): the window a project was taken
-/// over from keeps read-only visibility of the runtime it lost — snapshots and
+/// over from keeps read-only visibility of the runtimes it lost — snapshots and
 /// the event stream it is already subscribed to. Membership is host-side state
 /// the take-over records, never a claim the frame can carry, and this predicate
 /// only ever admits read faces; `authorize_target` still decides every command.
+/// It reads only the manager so admission stays provable without a host server.
 fn authorize_mirror_subscription(
-    state: &HostState,
+    runtimes: &NativePiManager,
     context: Option<&HostClientContext>,
     target: &RuntimeTarget,
 ) -> bool {
@@ -3322,7 +3323,7 @@ fn authorize_mirror_subscription(
     if !crate::host_router::admits(context, crate::host_router::RequestFace::RuntimeSubscribe) {
         return false;
     }
-    state.runtimes.is_mirror(target, owner)
+    runtimes.is_mirror(target, owner)
 }
 
 /// `workspace.bootstrap` (contract 2): resolve the routing triple for one
@@ -3602,7 +3603,7 @@ async fn dispatch(
                 frame.get("type").and_then(Value::as_str) == Some("runtime_snapshot_request");
             if !(authorize_target(state, context, &requested_target)
                 || (snapshot_request
-                    && authorize_mirror_subscription(state, context, &requested_target)))
+                    && authorize_mirror_subscription(&state.runtimes, context, &requested_target)))
                 || !runtime_target_is_live(state, &requested_target)
             {
                 // Admission diagnostics: the wire triple plus what the host
@@ -5759,8 +5760,8 @@ mod tests {
     }
 
     use super::{
-        dialog_response_allowed, outbound_message, outbound_payload_kind, read_bounded_utf8,
-        retained_session_refresh_required, HostServer,
+        authorize_mirror_subscription, dialog_response_allowed, outbound_message,
+        outbound_payload_kind, read_bounded_utf8, retained_session_refresh_required, HostServer,
     };
     use crate::host_router::HostClientContext;
     use crate::metadata_store::MetadataStore;
@@ -5768,11 +5769,63 @@ mod tests {
     use crate::remote_auth::RemoteAuth;
     use crate::runtime_coordinator::RuntimeTarget;
     use crate::transport_limits::PayloadKind;
+    use crate::window_owner::OwnerId;
     use futures_util::{SinkExt, StreamExt};
     use serde_json::{json, Value};
     use std::fs;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    /// Design §7 mirror membership is project-level: the window a take-over
+    /// displaced keeps read-only visibility of *every* runtime in that project,
+    /// not only the instance it lost. The holder switches tabs by starting
+    /// another runtime in the same workspace (new instance, owner unchanged), so
+    /// a runtime-level set would refuse the mirror's snapshot of it and the
+    /// mirror would stop following the holder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deposed_window_mirrors_every_runtime_in_the_project() {
+        let manager = NativePiManager::new(8);
+        let lost =
+            RuntimeTarget::with_owner("workspace-a", "session-a", "instance-a", "owner-a", 1);
+        let switched =
+            RuntimeTarget::with_owner("workspace-a", "session-b", "instance-b", "owner-b", 1);
+        let _lost = manager.register_in_memory(lost.clone()).unwrap();
+        let _switched = manager.register_in_memory(switched.clone()).unwrap();
+        let views = |owner: &str| {
+            let context = HostClientContext {
+                client_id: format!("client-{owner}"),
+                kind: crate::host_router::ClientKind::Desktop,
+                owner_id: Some(OwnerId::from_string(owner.to_string())),
+                device: None,
+                workspace_id: Some("workspace-a".to_string()),
+                workspace_generation: Some(1),
+            };
+            authorize_mirror_subscription(&manager, Some(&context), &switched)
+        };
+        // owner-a loses instance-a to owner-b.
+        assert!(manager.take_over_runtime_owner(
+            "owner-a",
+            "owner-b",
+            "workspace-a",
+            "session-a",
+            2
+        ));
+        assert!(views("owner-a"), "the deposed window mirrors its project");
+        assert!(!views("owner-c"), "a window that lost nothing is refused");
+        // The take-back swaps the roles: owner-a controls again, owner-b mirrors.
+        assert!(manager.take_over_runtime_owner(
+            "owner-b",
+            "owner-a",
+            "workspace-a",
+            "session-a",
+            3
+        ));
+        assert!(!views("owner-a"), "the controller is no mirror of itself");
+        assert!(
+            views("owner-b"),
+            "the newly deposed window mirrors the project"
+        );
+    }
 
     #[test]
     fn oversized_outbound_responses_keep_their_request_id() {
