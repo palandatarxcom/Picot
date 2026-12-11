@@ -13275,6 +13275,23 @@ body.chat-interface-tabs .sidebar-actions {
   color: var(--text-secondary);
   font-size: var(--font-size-sm);
 }
+/* §8: a classic window has no tab bar — the same banner sits above the
+   transcript and the composer row gives way to the take-back button. */
+.classic-mirror-banner {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: var(--space-2);
+  margin: var(--space-2) auto var(--space-1);
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+.classic-take-back {
+  display: block;
+  margin: 0 auto;
+}
+
 .chat-tab-action,
 .tabs-open-retry {
   padding: var(--space-1) var(--space-2);

@@ -6,6 +6,7 @@
  */
 
 import { createChatInterfaceMode } from "./app/chat-interface-mode.js";
+import { createClassicControlMirror } from "./app/classic-control-mirror.js";
 import { createComposerDraftStore } from "./app/composer-draft-store.js";
 import { resolveComposerSessionIdentity } from "./app/composer-session-identity.js";
 import {
@@ -973,6 +974,15 @@ window.__saNav = {
 // UI elements
 const messageInput = document.getElementById("message-input");
 const chatForm = document.getElementById("chat-form");
+// §8: a classic window has no tab controller, so the mirror of a session
+// another window took over is this window's own state, keyed by session id.
+// `classicTakeBackSessionId` is the take-back's own broadcast in flight.
+let classicTakeBackSessionId = null;
+const classicControlMirror = createClassicControlMirror({
+  chatEl: messagesElement,
+  formEl: chatForm,
+  onTakeBack: () => takeBackClassicControl(),
+});
 const sessionUiState = new SessionUiStateStore({
   profileClient: {
     load: () => transport.loadSessionUiProfile(wsClient.sessionId),
@@ -3297,7 +3307,10 @@ wsClient.addEventListener("controlResponse", (e) => {
  * byte-identical to foreground ones: identity decides, never the triple.
  */
 function ownsRuntimeFrame(frameTarget) {
-  return !sessionTabs?.isProjectMirror(frameTarget?.workspaceId);
+  if (sessionTabs?.isProjectMirror(frameTarget?.workspaceId)) return false;
+  // §8: a classic window's mirrored session is another window's now. Its frames
+  // still arrive and still render, but they prove nothing this window may act on.
+  return !classicControlMirror.isMirrored(frameTarget?.sessionId);
 }
 
 // Host-published task facts (spec §2.2.3), desktop windows only: the blocking
@@ -3321,6 +3334,17 @@ wsClient.addEventListener("projectControlChanged", (e) => {
   // This window's own select answers with the same event while it is still in
   // flight: that one is this window GAINING control, not losing it.
   if (controlRequestWorkspaceId === workspaceId) return;
+  // Classic mode (design §8): one session per window, so the mirror is keyed by
+  // session and held here — there is no tab controller to hold it. The event of
+  // this window's own take-back select is skipped: it is GAINING control.
+  const sessionId = e.detail?.sessionId;
+  if (!sessionTabs && sessionId && sessionId === wsClient.getRuntimeTarget()?.sessionId) {
+    if (classicTakeBackSessionId !== sessionId) {
+      classicControlMirror.mark(sessionId);
+      updateUI();
+    }
+    return;
+  }
   sessionTabs?.setProjectMirror(workspaceId, true);
   sessionTabsUi?.render();
   updateUI();
@@ -4965,7 +4989,9 @@ function subscribeToLiveRuntimeTargets() {
  * including after each await it holds the composer across.
  */
 function mirroredComposer() {
-  return Boolean(sessionTabs?.isProjectMirror(sessionTabs.currentWorkspaceId()));
+  if (sessionTabs?.isProjectMirror(sessionTabs.currentWorkspaceId())) return true;
+  // Classic windows have no project-level mirror: the session IS the scope.
+  return classicControlMirror.isMirrored(wsClient.getRuntimeTarget()?.sessionId);
 }
 
 function sendMessage() {
@@ -6624,6 +6650,33 @@ async function handleNewProjectChat(project) {
   }
 }
 
+/**
+ * §8: the classic mirror's way back. A take-back IS the ordinary select flow —
+ * re-selecting the session rebinds its runtime to this window (design §6), and
+ * the adoption that follows clears the mirror.
+ */
+async function takeBackClassicControl() {
+  const sessionId = wsClient.getRuntimeTarget()?.sessionId;
+  // The mirrored session is the one this window shows (the mirror flips only
+  // for it), so its file is the active session's.
+  const filePath = activeSessionFilePath();
+  if (!filePath || !sessionId) return;
+  // The take-over this select triggers broadcasts to every window, this one
+  // included: while the select is in flight it is this window GAINING control.
+  classicTakeBackSessionId = sessionId;
+  try {
+    const adopted = await handleSessionSelect({ filePath, cwd: getCurrentWorkspacePath() }, null);
+    // Adopted means this window holds the session again; a refused or cancelled
+    // select leaves the mirror in place.
+    if (adopted) {
+      classicControlMirror.clear(sessionId);
+      updateUI();
+    }
+  } finally {
+    classicTakeBackSessionId = null;
+  }
+}
+
 // Public entry point: serializes selections so overlapping clicks don't
 // interleave their awaits and corrupt shared routing state.
 function handleSessionSelect(session, project) {
@@ -6867,8 +6920,10 @@ async function adoptPreparedRuntimeInDocument(
   tabsEmptyState = false;
   wsClient.setRoutingContext(target);
   // A committed select is this window's control again (§5/§6): the take-over
-  // broadcast that mirrored the project ends with the adoption.
+  // broadcast that mirrored the project (or, in classic mode, the session) ends
+  // with the adoption.
   sessionTabs?.setProjectMirror(target.workspaceId, false);
+  classicControlMirror.clear(target.sessionId);
   sessionTabsUi?.render();
   updateUI();
   // The real adoption boundary: the host confirmed the binding, this window
@@ -7439,6 +7494,11 @@ globalThis.__picotSessionView = {
   // of faking the handler they assert.
   setFileBrowserWorkspacePath: (path) => {
     fileBrowserWorkspacePath = path;
+  },
+  // The same seam for the workspace path the real boot resolves from
+  // workspace.list; a classic take-back re-selects with it (design §8).
+  setForegroundWorkspacePath: (path) => {
+    foregroundWorkspacePath = path;
   },
 };
 // Test seam for the registry mutation flows (remove/re-add) whose entry
@@ -8398,9 +8458,12 @@ function updateUI() {
   // A stopped session's composer is dead: sending cannot respawn the runtime
   // (the host rejects dead targets), so no send may even be offered.
   const sessionStopped = sessionStoppedBanner.isStopped(activeUiSessionFile);
-  // §7: a mirrored project's composer cannot act — the other window owns the
-  // runtime — so no send is offered here either.
-  const mirrored = tabsProjectMirror();
+  // §7/§8: a mirrored project (tabs) or session (classic) cannot act — the other
+  // window owns the runtime — so no send is offered here either.
+  const mirroredSessionId = wsClient.getRuntimeTarget()?.sessionId ?? null;
+  const mirrored = tabsProjectMirror() || classicControlMirror.isMirrored(mirroredSessionId);
+  // The classic mirror's chrome follows whatever session this window shows.
+  classicControlMirror.sync(mirroredSessionId);
 
   composerCard.classList.toggle("streaming", isStreaming);
 
