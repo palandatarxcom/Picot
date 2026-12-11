@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { initI18n } from "./i18n.js";
+import { TERMINAL_STALL_NOTICE_MS } from "./terminal-stall-watchdog.js";
 
 const enMessages = JSON.parse(readFileSync(join(process.cwd(), "public/locales/en.json"), "utf8"));
 
@@ -689,6 +690,7 @@ const APP_MODULES = {
   "remote-same-workspace": () => import("./app.js?remote-same-workspace"),
   "remote-late-cross-ready": () => import("./app.js?remote-late-cross-ready"),
   "remote-version-switch": () => import("./app.js?remote-version-switch"),
+  "remote-stall-notice": () => import("./app.js?remote-stall-notice"),
 };
 
 /** Import the app on the canonical Remote workspace page and reach Ready. */
@@ -881,6 +883,21 @@ test("a list or failure from an invalidated epoch cannot rebuild the page (R1)",
   await settle();
   expect(terminalFrames(ws).length).toBe(beforeFrames);
   expect(globalThis.__picotRemoteTerminal.state()).toBe("disconnected");
+
+  // Leave the page at rest. The dropped socket's reconnect chain otherwise
+  // fires inside the following test: the stale page re-boots there, mounts a
+  // second terminal tab and overwrites the shared keyboard.fire, so that test's
+  // keystrokes reach the wrong socket (probe: one extra WebSocket per run).
+  heldBootstraps = [];
+  await vi.waitFor(() => expect(wsInstances.length).toBeGreaterThan(1), { timeout: 5000 });
+  const live = wsInstances.at(-1);
+  await vi.waitFor(() => expect(heldBootstraps).toHaveLength(1), { timeout: 5000 });
+  const bootstrap = heldBootstraps.shift();
+  heldBootstraps = null;
+  live.replyBootstrap(bootstrap);
+  await vi.waitFor(() => expect(globalThis.__picotRemoteTerminal.state()).toBe("ready"), {
+    timeout: 5000,
+  });
 });
 
 test("a cross-workspace select freezes input, checkpoints, and invalidates before commit (R3)", async () => {
@@ -921,6 +938,46 @@ test("a cross-workspace select freezes input, checkpoints, and invalidates befor
   keyboard.fire("reattached");
   expect(terminalPayloads(ws, "terminal_input").length).toBeGreaterThan(0);
 });
+
+test("a terminal stranded in attaching shows one guidance notice, no retry (R3 residual)", async () => {
+  const ws = await attachReady("remote-stall-notice");
+  expect(document.querySelector("[data-terminal-stall]")).toBeNull();
+  // Hold the context a re-attach needs: the attachment sits in attaching while
+  // the page keeps its live connection. That is the stranded "still connecting"
+  // variant of the known re-attach gap, and unlike a socket drop it leaves no
+  // reconnect chain behind.
+  heldBootstraps = [];
+  vi.useFakeTimers();
+  try {
+    globalThis.__picotRemoteTerminal.retry();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(globalThis.__picotRemoteTerminal.state()).toBe("attaching");
+
+    // Nothing changes but the clock: the page would say nothing without the hint.
+    await vi.advanceTimersByTimeAsync(TERMINAL_STALL_NOTICE_MS);
+    const notice = document.querySelector("[data-terminal-stall]");
+    expect(notice).not.toBeNull();
+    expect(notice.textContent).toBe(enMessages.terminal.stallNotice);
+    // Guidance only: the watchdog never adds a recovery action of its own.
+    expect(notice.querySelector("button")).toBeNull();
+    // The new-tab gate still belongs to the attachment state machine.
+    expect(globalThis.__picotRemoteTerminal.availability()).toBe("attaching");
+
+    // The held context lands: the attachment is ready and the hint is gone.
+    const bootstrap = heldBootstraps.shift();
+    heldBootstraps = null;
+    ws.replyBootstrap(bootstrap);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(globalThis.__picotRemoteTerminal.state()).toBe("ready");
+    expect(document.querySelector("[data-terminal-stall]")).toBeNull();
+  } finally {
+    // Best effort even on failure: a page left holding a context leaks into the
+    // tests that follow this one.
+    heldBootstraps = null;
+    await vi.advanceTimersByTimeAsync(5_000).catch(() => {});
+    vi.useRealTimers();
+  }
+}, 30_000);
 
 test("a failed commit re-attaches instead of leaving the terminal dead (R3)", async () => {
   const ws = await attachReady("remote-commit-failure");

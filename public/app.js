@@ -158,6 +158,7 @@ import { TerminalClient } from "./terminal-client.js";
 import { loadTerminalFont, TERMINAL_FONT_FAMILY, TERMINAL_FONT_STACK } from "./terminal-font.js";
 import { formatTerminalStartError, TerminalPanel } from "./terminal-panel.js";
 import { TerminalSearch } from "./terminal-search.js";
+import { TerminalStallWatchdog } from "./terminal-stall-watchdog.js";
 import { resolveTerminalTheme, TerminalTab } from "./terminal-tab.js";
 import { applyTheme, getCurrentTheme, themes } from "./themes.js";
 import { createHostFileMentionSearch, setupAtFileMention } from "./ui/at-file-mention.js";
@@ -1729,7 +1730,14 @@ function applyRemoteTerminalState(state, detail = {}) {
   // sent, so daemon PTYs keep running, and the banner below stays visible.
   if (state !== "ready") terminalPanel.clearProjection?.();
   terminalPanel.setAvailability(state, { message, onRetry, retryLabel });
+  terminalStallWatchdog.notify(state);
 }
+// A dropped re-attach leaves the panel saying "connecting" forever, or looking
+// ready over a dead binding. The watchdog turns that silence into one hint.
+const terminalStallWatchdog = new TerminalStallWatchdog({
+  onStall: () => terminalPanel.showStallNotice?.(),
+  onClear: () => terminalPanel.clearStallNotice?.(),
+});
 const remoteTerminal = remoteHost
   ? new RemoteTerminalAttachment({
       client: terminalClient,

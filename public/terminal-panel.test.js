@@ -623,6 +623,36 @@ test("a blocked binding renders the reload guidance, not a retry loop", () => {
   expect(banner.dataset.terminalAvailability).toBe("blocked");
   expect(banner.textContent).toContain("binding changed");
 });
+test("a stall notice is a hint: no recovery action and no availability change", () => {
+  const client = { create: vi.fn(), closeAll: vi.fn(), checkpointAll: vi.fn() };
+  const { panel } = mountedPanel({ client });
+  panel.setAvailability("attaching", { message: "terminal.remoteAttaching" });
+  panel.showStallNotice();
+  const notice = panel.bodyEl.querySelector("[data-terminal-stall]");
+  expect(notice).not.toBeNull();
+  expect(notice.getAttribute("role")).toBe("status");
+  expect(notice.textContent).toBe("terminal.stallNotice");
+  // The notice is guidance only; the retry lives on the availability banner.
+  expect(notice.querySelector("button")).toBeNull();
+  // Availability fields keep driving the new-tab gate: the notice never touches
+  // them, so a ready attachment stays creatable while the notice is visible.
+  expect(panel.availability).toBe("attaching");
+  panel.setAvailability("ready");
+  panel.showStallNotice();
+  panel.tabBarEl.querySelector("[data-terminal-new-tab]").click();
+  expect(client.create).toHaveBeenCalledWith("default");
+  panel.clearStallNotice();
+  expect(panel.bodyEl.querySelector("[data-terminal-stall]")).toBeNull();
+});
+
+test("a stall notice set before mount is rendered once the panel exists", () => {
+  const client = { create: vi.fn(), closeAll: vi.fn(), checkpointAll: vi.fn() };
+  const panel = new TerminalPanel({ native: true, client, getAvailableHeight: () => 800 });
+  panel.showStallNotice();
+  expect(panel.bodyEl).toBeNull();
+  panel.mount({ toggleContainer: document.body, panelContainer: document.body });
+  expect(panel.bodyEl.querySelector("[data-terminal-stall]")).not.toBeNull();
+});
 
 test("a recovering tab shows a status region, not a loading mask", () => {
   const { panel } = mountedPanel();
