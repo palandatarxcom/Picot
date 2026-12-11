@@ -609,6 +609,7 @@
   "landing": {
     "hint": "サイドバーからセッションを選ぶか、ワークスペースの + をクリックして新しいセッションを開始してください。",
     "addHost": "リモートホストを追加",
+    "migrationFailed": "デーモンの再起動でこのウィンドウを移行できなかったため、ここで開き直しました。",
     "addHostPlaceholder": "ホストの接続オファーを貼り付け",
     "addHostSubmit": "追加",
     "addHostPending": "新しいホスト、キー {fingerprint}。信頼しますか？",

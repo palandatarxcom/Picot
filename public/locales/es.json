@@ -609,6 +609,7 @@
   "landing": {
     "hint": "Selecciona una sesión en la barra lateral para empezar, o pulsa el + de un espacio de trabajo para iniciar una nueva.",
     "addHost": "Añadir host remoto",
+    "migrationFailed": "El reinicio del daemon no pudo mover esta ventana, así que se volvió a abrir aquí.",
     "addHostPlaceholder": "Pega la oferta de conexión del host",
     "addHostSubmit": "Añadir",
     "addHostPending": "Host nuevo, clave {fingerprint}. ¿Confiar?",

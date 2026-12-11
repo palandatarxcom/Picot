@@ -609,6 +609,7 @@
   "landing": {
     "hint": "Select a session from the sidebar to begin, or click a workspace's + to start a new session.",
     "addHost": "Add remote host",
+    "migrationFailed": "The daemon restart could not move this window, so it was re-opened here.",
     "addHostPlaceholder": "Paste the host's connection offer",
     "addHostSubmit": "Add",
     "addHostPending": "New host, key {fingerprint}. Trust it?",

@@ -962,6 +962,26 @@ test("Updates section re-inits when landing boots before hello_ack", async () =>
   expect(document.getElementById("btn-check-updates").disabled).toBe(false);
 });
 
+test("a window re-opened by a failed restart migration says why it is here", async () => {
+  // `AppWindowOps::reopen_landing` opens it here (design §9). `window.location`
+  // is swapped for the boot (jsdom's own location is not writable, and
+  // `trackNavigation` may already have swapped it), then restored: later boots
+  // in this file must not inherit the flag.
+  const real = Object.getOwnPropertyDescriptor(window, "location");
+  Object.defineProperty(window, "location", {
+    configurable: true,
+    value: { ...window.location, search: "?migration=landed" },
+  });
+  try {
+    await bootLanding();
+    const notice = document.getElementById("landing-notice");
+    expect(notice.classList.contains("hidden")).toBe(false);
+    expect(notice.textContent).toContain("daemon restart");
+  } finally {
+    if (real) Object.defineProperty(window, "location", real);
+  }
+});
+
 test("errors render into the landing notice, never a chat renderer", async () => {
   await bootLanding();
   harness.transport.prepareWorkspaceTarget = async () => {

@@ -609,6 +609,7 @@
   "landing": {
     "hint": "从侧栏选择一个会话开始，或点击工作区的 + 开始新会话。",
     "addHost": "添加远程主机",
+    "migrationFailed": "daemon 重启时无法迁移这个窗口，已在此重新打开。",
     "addHostPlaceholder": "粘贴主机的连接凭据",
     "addHostSubmit": "添加",
     "addHostPending": "新主机，密钥 {fingerprint}。是否信任？",

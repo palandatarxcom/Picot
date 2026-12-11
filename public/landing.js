@@ -204,6 +204,12 @@ function renderLandingNotice(message) {
   notice.classList.remove("hidden");
 }
 
+// A window the restart migration could not move is re-opened here with this
+// flag (design §9): the landing page is the one place its failure is visible.
+if (new URLSearchParams(window.location.search).get("migration") === "landed") {
+  renderLandingNotice(t("landing.migrationFailed"));
+}
+
 // A landing window never navigates in-window, but it can be the carrier of
 // the notification click's open request (multi-window §7 rule 3).
 setupNotificationWindowEvents({
