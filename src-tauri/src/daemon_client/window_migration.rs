@@ -68,6 +68,10 @@ pub trait WindowOps: Send + Sync {
     async fn wait_destroyed(&self, label: &str) -> Result<(), String>;
     /// Re-create the window at `row.url` with `row.capability`.
     async fn reopen(&self, row: &ViewMigration) -> Result<(), String>;
+    /// Give up the migration binding `row.owner` holds on `row.label`
+    /// (`owner.detach`), so a landing owner can take the label: the daemon's
+    /// registry refuses a label that any owner still holds.
+    async fn release_binding(&self, row: &ViewMigration) -> Result<(), String>;
     /// Re-open the window at the landing route with a fresh landing owner,
     /// freeing the label first when an earlier step left the window in place.
     async fn reopen_landing(&self, row: &ViewMigration) -> Result<(), String>;
@@ -85,7 +89,7 @@ pub async fn migrate_view(ops: &dyn WindowOps, row: &ViewMigration) -> ViewOutco
                 failure.step.as_str(),
                 failure.reason
             );
-            match ops.reopen_landing(row).await {
+            match land(ops, row).await {
                 Ok(()) => {
                     log::warn!("[picot] window {} migrated to landing", row.label);
                     ViewOutcome::Landed(failure)
@@ -124,10 +128,25 @@ async fn relocate(ops: &dyn WindowOps, row: &ViewMigration) -> Result<(), Migrat
     })
 }
 
+/// Re-open one window on the landing page.
+///
+/// The migration's own binding goes first: the binding rebuild already minted
+/// an owner for this label on the replacement daemon, and the registry refuses
+/// to mint a second owner for a label that is still owned — minting the landing
+/// owner first would be rejected and the window lost.
+async fn land(ops: &dyn WindowOps, row: &ViewMigration) -> Result<(), String> {
+    ops.release_binding(row).await?;
+    ops.reopen_landing(row).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use picot_host::window_owner::{OwnerId, WindowOwnerRegistry};
+    use std::path::PathBuf;
     use std::sync::Mutex;
+
+    const ORIGIN: &str = "http://127.0.0.1:6001";
 
     /// One window that records every step it is asked to take, and the steps it
     /// refuses.
@@ -184,12 +203,100 @@ mod tests {
             Ok(())
         }
 
+        async fn release_binding(&self, row: &ViewMigration) -> Result<(), String> {
+            self.record(format!("release:{}", row.label));
+            Ok(())
+        }
+
         async fn reopen_landing(&self, row: &ViewMigration) -> Result<(), String> {
             self.record(format!("landing:{}", row.label));
             if self.landing_fails {
                 return Err(format!("cannot re-open {} on the landing page", row.label));
             }
             Ok(())
+        }
+    }
+
+    /// A window fake whose label bookkeeping is the daemon's real owner
+    /// registry: `create_owner` refuses a label that an owner still holds,
+    /// which is the refusal a failed migration's landing re-open runs into.
+    #[derive(Default)]
+    struct RegistryWindow {
+        registry: WindowOwnerRegistry,
+        journal: Mutex<Vec<String>>,
+    }
+
+    impl RegistryWindow {
+        /// Mint the owner the transaction's binding rebuild mints for a window
+        /// on the replacement daemon, so the label is taken.
+        fn mint_migration_owner(&self, label: &str) -> OwnerId {
+            let (owner, _) = self
+                .registry
+                .create_owner(
+                    label.to_string(),
+                    PathBuf::from("/Users/x"),
+                    0,
+                    ORIGIN.to_string(),
+                )
+                .expect("the migration owner is the first owner of this label");
+            self.record(format!("mint:{label}"));
+            owner
+        }
+
+        fn mint_landing_owner(&self, label: &str) -> Result<(), String> {
+            self.registry
+                .create_owner(
+                    label.to_string(),
+                    PathBuf::from("/Users/x"),
+                    0,
+                    ORIGIN.to_string(),
+                )
+                .map(|_| ())
+                .map_err(|error| format!("cannot mint a landing owner for {label}: {error}"))
+        }
+
+        fn journal(&self) -> Vec<String> {
+            self.journal.lock().unwrap().clone()
+        }
+
+        fn record(&self, step: String) {
+            self.journal.lock().unwrap().push(step);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl WindowOps for RegistryWindow {
+        async fn save_geometry(&self, label: &str) {
+            self.record(format!("save:{label}"));
+        }
+
+        async fn destroy(&self, label: &str) -> Result<(), String> {
+            self.record(format!("destroy:{label}"));
+            Err(format!(
+                "cannot close window {label} for migration: refused"
+            ))
+        }
+
+        async fn wait_destroyed(&self, label: &str) -> Result<(), String> {
+            self.record(format!("gone:{label}"));
+            Ok(())
+        }
+
+        async fn reopen(&self, row: &ViewMigration) -> Result<(), String> {
+            self.record(format!("open:{}", row.url));
+            Ok(())
+        }
+
+        async fn release_binding(&self, row: &ViewMigration) -> Result<(), String> {
+            self.record(format!("release:{}", row.label));
+            self.registry
+                .detach_owner(&OwnerId::from_string(row.owner.clone()));
+            Ok(())
+        }
+
+        async fn reopen_landing(&self, row: &ViewMigration) -> Result<(), String> {
+            self.record(format!("landing:{}", row.label));
+            self.mint_landing_owner(&row.label)
         }
     }
 
@@ -242,12 +349,46 @@ mod tests {
             vec![
                 "save:native-workspace-w1".to_string(),
                 "destroy:native-workspace-w1".to_string(),
+                "release:native-workspace-w1".to_string(),
                 "landing:native-workspace-w1".to_string(),
             ],
             "a window that cannot be destroyed is re-opened on the landing page, never dropped"
         );
     }
 
+    /// The replacement daemon's registry refuses a label that an owner still
+    /// holds, and the binding rebuild already minted one for this label: the
+    /// landing re-open has to give that binding up first, or the landing owner
+    /// is refused and the window is reported lost.
+    #[tokio::test]
+    async fn a_landed_window_releases_its_migration_binding_before_taking_the_label() {
+        let ops = RegistryWindow::default();
+        let owner = ops.mint_migration_owner("native-workspace-w1");
+        let mut row = row();
+        row.owner = owner.as_str().to_string();
+        let outcome = migrate_view(&ops, &row).await;
+        assert_eq!(
+            outcome,
+            ViewOutcome::Landed(MigrationFailure {
+                step: MigrationStep::Destroy,
+                reason: "cannot close window native-workspace-w1 for migration: refused"
+                    .to_string(),
+            }),
+            "the owner the migration still holds on the label must not cost the window its \
+             landing page"
+        );
+        assert_eq!(
+            ops.journal(),
+            vec![
+                "mint:native-workspace-w1".to_string(),
+                "save:native-workspace-w1".to_string(),
+                "destroy:native-workspace-w1".to_string(),
+                "release:native-workspace-w1".to_string(),
+                "landing:native-workspace-w1".to_string(),
+            ],
+            "the migration binding is released before the landing owner asks for the label"
+        );
+    }
     #[tokio::test]
     async fn a_window_that_is_still_alive_after_destroy_lands_instead_of_hanging() {
         let ops = FakeWindow {

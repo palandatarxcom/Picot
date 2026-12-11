@@ -2641,11 +2641,15 @@ impl AppWindowOps {
     /// at all: the exit path holds a request that arrives during the migration
     /// ([`classify_exit_request`]), so a window-less app would never get
     /// another one.
+    ///
+    /// The landing route, not `reopen`: the failed attempt may already have
+    /// released this row's binding (`release_binding`), and reopening with a
+    /// revoked capability would leave the redeemed window unable to load.
     async fn redeem_windowless(&self, row: &ViewMigration) {
         if !self.app.webview_windows().is_empty() {
             return;
         }
-        match <Self as WindowOps>::reopen(self, row).await {
+        match <Self as WindowOps>::reopen_landing(self, row).await {
             Ok(()) => log::warn!(
                 "[picot] the restart migration left no window; re-opened {}",
                 row.label
@@ -2728,8 +2732,10 @@ impl WindowOps for AppWindowOps {
 
     async fn reopen_landing(&self, row: &ViewMigration) -> Result<(), String> {
         // Mint first (the label discipline every creator follows: the daemon's
-        // registry is the atomic conflict point), then free the label, then
-        // open.
+        // registry is the atomic conflict point), then free the window, then
+        // open. The label itself is already free of the migration's binding —
+        // `release_binding` gave it up — because the registry refuses a second
+        // owner for a label that one still holds.
         let created = self
             .link()?
             .client()
@@ -2753,6 +2759,27 @@ impl WindowOps for AppWindowOps {
         if let Some(ledger) = self.app.try_state::<WindowLedger>() {
             ledger.record(LedgerRow::landing(&row.label, &created.owner, &self.home));
         }
+        Ok(())
+    }
+
+    /// Give the label back before a landing owner asks for it: `rebuild_owner`
+    /// already minted an owner for this label on the replacement daemon, and
+    /// the registry refuses a label that any owner still holds.
+    ///
+    /// An explicit detach is safe here precisely because this is the migration
+    /// giving up its own binding — unlike the destroy path, which must not
+    /// detach the owner a migration is about to re-use (`is_migrating`).
+    async fn release_binding(&self, row: &ViewMigration) -> Result<(), String> {
+        self.link()?
+            .client()
+            .request("owner.detach", serde_json::json!({ "owner": row.owner }))
+            .await
+            .map_err(|error| {
+                format!(
+                    "cannot release the migration owner of {}: {error}",
+                    row.label
+                )
+            })?;
         Ok(())
     }
 }
@@ -2880,6 +2907,15 @@ impl RestartLink for AppRestartLink {
             });
         }
         Ok(())
+    }
+
+    /// A previous restart's window batch may still be running (design §9: the
+    /// transaction returns before its windows migrate). Those tasks carry the
+    /// superseded origin and capabilities, and their guards share one label
+    /// set with a new batch — either batch's drop would clear marks the other
+    /// still needs — so the restart refuses until the batch ends.
+    fn migration_in_flight(&self) -> bool {
+        self.link().is_ok_and(|link| link.is_migrating_any())
     }
 }
 
