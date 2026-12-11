@@ -41,6 +41,11 @@
 //! coalesces requests that arrive while it runs (or before it settles) onto its
 //! outcome. A request that arrives afterwards is a genuine new restart.
 //!
+//! A request that arrives while the *previous* transaction's windows are still
+//! migrating (step 5 runs off the transaction's path) is refused, retryable:
+//! those tasks carry the superseded origin and capabilities, and their guards
+//! share one label set with the next batch, so the two must never overlap.
+//!
 //! ## Seams
 //!
 //! Everything process- or Tauri-shaped is injected: [`StopRequester`] (T8),
@@ -307,6 +312,13 @@ pub trait RestartLink: Send + Sync {
     /// make it lands on the landing page (design §9). An `Err` therefore means
     /// "the migration could not be started at all", never "one window failed".
     async fn migrate_views(&self, rows: &[ViewMigration]) -> Result<(), String>;
+    /// Whether the previous restart's window migration is still running.
+    ///
+    /// Its tasks carry the superseded origin and capabilities, and their
+    /// per-window guards share one label set with any newer batch, so a batch
+    /// must never overlap the next transaction: the restart is refused —
+    /// retryable, because nothing has been stopped yet — until it ends.
+    fn migration_in_flight(&self) -> bool;
 }
 
 /// The production spawner: the app's own [`DaemonManager`], so the replacement
@@ -443,6 +455,19 @@ impl RestartCoordinator {
     }
 
     async fn perform(&self, views: Vec<CapturedView>) -> RestartOutcome {
+        // The previous restart's windows migrate on their own (design §9), so a
+        // new request can arrive while that batch is still running: its tasks
+        // carry the superseded origin and capabilities, and their guards share
+        // one label set with this transaction's batch. Refuse (retryable:
+        // nothing has been stopped yet) rather than overlap the two.
+        if self.link.migration_in_flight() {
+            return RestartOutcome::Aborted {
+                stage: RestartStage::MigrateViews,
+                reason: "the previous restart is still migrating its windows; retry once they \
+                         have all finished"
+                    .to_string(),
+            };
+        }
         // The replacement daemon starts with no runtimes at all, so a window
         // captured at a session route would come back to a chat view over a
         // runtime that does not exist. Land those on the app's landing page
@@ -587,7 +612,7 @@ mod tests {
     use crate::daemon_client::exit_waiter::{ProcessHandle, SIGNAL_KILL, SIGNAL_TERM};
     #[cfg(unix)]
     use crate::daemon_client::navigation_mirror::NavigationMirror;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     /// One shared, ordered journal: every seam appends to it, so the *order* of
     /// the transaction's steps is asserted as one sequence.
@@ -758,6 +783,8 @@ mod tests {
         /// Labels whose owner rebuild must degrade to a landing view.
         degrade: Mutex<Vec<String>>,
         fail_attach: bool,
+        /// Whether the previous restart's window migration is still running.
+        migration_in_flight: AtomicBool,
     }
 
     impl FakeLink {
@@ -767,11 +794,15 @@ mod tests {
                 captures: Mutex::new(Vec::new()),
                 degrade: Mutex::new(Vec::new()),
                 fail_attach: false,
+                migration_in_flight: AtomicBool::new(false),
             })
         }
 
         fn captures(&self) -> Vec<CapturedView> {
             self.captures.lock().unwrap().clone()
+        }
+        fn set_migration_in_flight(&self, in_flight: bool) {
+            self.migration_in_flight.store(in_flight, Ordering::SeqCst);
         }
     }
 
@@ -808,6 +839,9 @@ mod tests {
         async fn migrate_views(&self, rows: &[ViewMigration]) -> Result<(), String> {
             self.journal.push(format!("migrate:{}", rows.len()));
             Ok(())
+        }
+        fn migration_in_flight(&self) -> bool {
+            self.migration_in_flight.load(Ordering::SeqCst)
         }
     }
 
@@ -1100,6 +1134,49 @@ mod tests {
         );
     }
 
+    // ── A migration batch must not overlap the next generation ──────────────
+
+    /// Design §9 makes the transaction return before its windows migrate, so a
+    /// second restart can arrive while the previous batch still runs. Those
+    /// tasks carry the superseded origin and capabilities, and their guards
+    /// share one label set with the new batch, so the restart is refused and
+    /// retried instead of letting the two overlap.
+    #[test]
+    fn a_restart_is_refused_while_the_previous_migration_is_still_running() {
+        let journal = Arc::new(Journal::default());
+        let spawner = FakeSpawner::new(Arc::clone(&journal));
+        let link = FakeLink::new(Arc::clone(&journal));
+        link.set_migration_in_flight(true);
+        let coordinator = coordinator(
+            Arc::clone(&journal),
+            FakeHandle::gone(Arc::clone(&journal)),
+            Arc::clone(&spawner),
+            Arc::clone(&link),
+        );
+        let runtime = runtime();
+
+        let outcome = runtime.block_on(coordinator.run(views()));
+
+        let message = outcome
+            .failure_message()
+            .expect("the restart was refused, not performed");
+        assert!(
+            message.contains("still migrating"),
+            "the caller must be able to retry this, not read it as a broken daemon: {message}"
+        );
+        assert_eq!(
+            journal.entries(),
+            Vec::<String>::new(),
+            "a refused restart stops nothing: no stop, no confirmed-exit probe, no spawn"
+        );
+        assert_eq!(spawner.calls(), 0, "the running daemon is left alone");
+
+        // Retryable: once the batch has ended, the same request goes through.
+        link.set_migration_in_flight(false);
+        assert!(runtime.block_on(coordinator.run(views())).is_restarted());
+        assert_eq!(spawner.calls(), 1);
+    }
+
     #[test]
     fn a_later_trigger_is_a_real_second_restart() {
         let journal = Arc::new(Journal::default());
@@ -1291,6 +1368,7 @@ mod tests {
             captures: Mutex::new(Vec::new()),
             degrade: Mutex::new(Vec::new()),
             fail_attach: true,
+            migration_in_flight: AtomicBool::new(false),
         });
         let coordinator = coordinator(Arc::clone(&journal), handle, spawner, link);
 
@@ -1576,6 +1654,9 @@ mod tests {
         async fn migrate_views(&self, rows: &[ViewMigration]) -> Result<(), String> {
             *self.migrated.lock().unwrap() = rows.to_vec();
             Ok(())
+        }
+        fn migration_in_flight(&self) -> bool {
+            false
         }
     }
 
