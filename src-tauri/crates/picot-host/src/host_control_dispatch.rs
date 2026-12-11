@@ -373,13 +373,14 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                 owner.as_str(),
                                 Some(session_id),
                                 arg_bool("forceNewSession").unwrap_or(false),
-                                None,
+                                session_path.as_deref().map(Path::new),
                             ) {
                                 PrepareReuse::Unproven => {
+                                    owner_registry.revoke_owner(&owner);
                                     return Err(
                                         "runtime identity for this session is unverified; retry"
                                             .to_string(),
-                                    )
+                                    );
                                 }
                                 // A live holder: the requesting window takes
                                 // control (design §5/§6 — the same contract the
@@ -479,7 +480,7 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                     owner.as_str(),
                                     Some(session_id),
                                     arg_bool("forceNewSession").unwrap_or(false),
-                                    None,
+                                    session_path.as_deref().map(Path::new),
                                 ) {
                                     PrepareReuse::TakeOver(reused) => {
                                         log::info!(

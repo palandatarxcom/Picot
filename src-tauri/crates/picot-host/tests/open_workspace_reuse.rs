@@ -532,6 +532,61 @@ async fn open_workspace_blocked_revokes_the_minted_owner_and_releases_its_label(
     assert_eq!(opened[0].2, base, "the revoked owner's label is free again");
 }
 
+/// MW-2: the fail-closed identity refusal (`PrepareReuse::Unproven`) is also a
+/// refusal, so it revokes the just-minted owner and releases its label — no
+/// window, no second writer for a history whose holder the host cannot prove.
+#[tokio::test(flavor = "multi_thread")]
+async fn open_workspace_unproven_identity_revokes_the_minted_owner() {
+    let fixture = Fixture::boot().await;
+    let base = format!("native-workspace-{}", fixture.workspace_id);
+    // A live runtime of this workspace under a provisional session id: it has
+    // written no JSONL yet, so the host cannot prove which file it writes and
+    // the requested history may be exactly that one.
+    let holder = fixture.live_owner(&format!("{base}-holder"));
+    fixture.spawn_stub_runtime("session-provisional", &holder);
+
+    let mut args = fixture.open_args();
+    args["sessionPath"] = json!(fixture.session_file.to_string_lossy());
+    let error = fixture
+        .dispatch("open_workspace", args)
+        .await
+        .expect_err("an unprovable holder refuses the open (fail closed)");
+    assert_eq!(
+        error, "runtime identity for this session is unverified; retry",
+        "the refusal names the retryable reason"
+    );
+    assert_eq!(
+        fixture.state.runtimes.running_targets().len(),
+        1,
+        "nothing new spawned for a refused history"
+    );
+    assert!(
+        fixture.surface.opened().is_empty(),
+        "the refusal opens no window"
+    );
+    assert!(
+        fixture
+            .state
+            .owner_registry
+            .owner_for_label(&base)
+            .is_none(),
+        "the minted owner is revoked, not leaked: {:?}",
+        fixture.state.owner_registry.mirror_snapshot()
+    );
+
+    // Label authority survived the rollback: nothing occupies the base, so the
+    // next allocation takes it again.
+    fixture
+        .dispatch("open_workspace", fixture.open_args())
+        .await
+        .expect("a later fresh open still allocates");
+    assert_eq!(
+        fixture.surface.opened()[0].2,
+        base,
+        "the revoked owner's label is free again"
+    );
+}
+
 /// Multi-window §6.1: two concurrent opens of one workspace both succeed —
 /// the registry's label collision is retried onto the next suffix instead of
 /// failing with "window label is already owned", and no runtime is lost.
