@@ -4252,3 +4252,91 @@ test("focusing a mirrored window takes the project back", async () => {
   // Control adopted again: the composer is this window's.
   expect(document.getElementById("message-input").disabled).toBe(false);
 });
+
+// Dr. Lin 2026-12-10: a mirror's tab bar is the holder's tab set, live. Before
+// this, the mirror kept its own stale copy and only caught up in one batch when
+// focus took the project back — so tabs the holder opened or closed were
+// invisible here.
+const holderTabSet = () => ({
+  type: "project_tabs_changed",
+  workspaceId: W1_ID,
+  tabs: [
+    { sessionId: "s2", sessionFile: S2, title: "Second session" },
+    { sessionId: "s3", sessionFile: "/sessions/w1-s3.jsonl", title: "Third session" },
+  ],
+  activeSessionId: "s3",
+});
+
+test("a mirrored project's tab bar follows the holder's tab set as it changes", async () => {
+  await import("./app.js?tabs-desktop-mirror-tabs-live");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  socket.reply(mirrorTakeOver());
+  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).not.toBeNull());
+  const putsBefore = harness.tabsPuts.length;
+  const preparesBefore = socket.frames("workspace_target_prepare").length;
+
+  socket.reply(holderTabSet());
+
+  // The tab the holder opened appears here, with the label the event carried.
+  await vi.waitFor(
+    () => expect(document.querySelector('.chat-tab-item[data-session-id="s3"]')).not.toBeNull(),
+    { timeout: 3000 },
+  );
+  // The one it closed is gone — no taking the project back first.
+  expect(document.querySelector('.chat-tab-item[data-session-id="s1"]')).toBeNull();
+  expect(
+    document.querySelector('.chat-tab-item[data-session-id="s3"] .chat-tab-label').textContent,
+  ).toBe("Third session");
+  // The holder's active session is the one marked here (the banner above the
+  // tabs already says this window is read-only), and clicking it is the
+  // take-back.
+  expect(
+    document.querySelector('.chat-tab-item[data-session-id="s3"]').classList.contains("active"),
+  ).toBe(true);
+  // Watching is all: no runtime is adopted and nothing is written back.
+  expect(socket.frames("workspace_target_prepare")).toHaveLength(preparesBefore);
+  expect(harness.tabsPuts).toHaveLength(putsBefore);
+});
+
+test("a tab pushed into a mirrored project takes the project back when clicked", async () => {
+  await import("./app.js?tabs-desktop-mirror-tabs-click");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  socket.reply(mirrorTakeOver());
+  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).not.toBeNull());
+  socket.reply(holderTabSet());
+  await vi.waitFor(
+    () => expect(document.querySelector('.chat-tab-item[data-session-id="s3"]')).not.toBeNull(),
+    { timeout: 3000 },
+  );
+  const preparesBefore = socket.frames("workspace_target_prepare").length;
+
+  document.querySelector('.chat-tab-item[data-session-id="s3"] .chat-tab').click();
+
+  await vi.waitFor(
+    () => expect(socket.frames("workspace_target_prepare").length).toBeGreaterThan(preparesBefore),
+    { timeout: 3000 },
+  );
+  // Clicking a mirrored tab is still the take-back (§6): the clicked session is
+  // the one selected, never the one the stale view happened to have in front.
+  const [takeBack] = socket.frames("workspace_target_prepare").slice(preparesBefore);
+  expect(takeBack.args.sessionPath).toBe("/sessions/w1-s3.jsonl");
+  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).toBeNull(), {
+    timeout: 3000,
+  });
+});
+
+test("a window that holds its project ignores another project's tab push", async () => {
+  await import("./app.js?tabs-desktop-tabs-live-not-mirror");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+
+  socket.reply(holderTabSet());
+  await idle(300);
+
+  // Not a mirror: its own tab set is its own, and the push decides nothing.
+  expect(document.querySelectorAll(".chat-tab-item")).toHaveLength(2);
+  expect(document.querySelector('.chat-tab-item[data-session-id="s3"]')).toBeNull();
+  expect(document.querySelector('.chat-tab-item[data-session-id="s1"]')).not.toBeNull();
+});

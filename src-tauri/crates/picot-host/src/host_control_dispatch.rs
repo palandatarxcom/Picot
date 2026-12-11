@@ -1363,7 +1363,18 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                 }))
                             })
                             .map_err(|error| format!("Tab set write failed: {error}"))?;
-                        Ok(tab_write_response(applied.get(), &stored))
+                        // A window mirroring this project paints the tabs that
+                        // are actually open from this fact alone (design §7):
+                        // without it the mirror kept a stale set and only
+                        // caught up in one batch when focus took control back.
+                        // A conflicting write changed nothing, so it is not news.
+                        let changed = applied.get();
+                        drop(store);
+                        if changed {
+                            host_events
+                                .broadcast_native_event(tabs_changed_event(&workspace_id, &stored));
+                        }
+                        Ok(tab_write_response(changed, &stored))
                     }
                     // Tabbed interface: the last host-observed run state for a
                     // session. Desktop-only (a paired device has no approved
@@ -3351,6 +3362,18 @@ fn tab_write_response(applied: bool, stored: &Value) -> Value {
     }
 }
 
+/// The tab set a holder window just stored, pushed to every window (design §7).
+/// It carries the document itself — never a hint to re-read — so a mirror needs
+/// no second round-trip to paint the tabs that are open elsewhere.
+fn tabs_changed_event(workspace_id: &str, stored: &Value) -> Value {
+    json!({
+        "type": "project_tabs_changed",
+        "workspaceId": workspace_id,
+        "tabs": stored.get("tabs").cloned().unwrap_or_else(|| Value::Array(Vec::new())),
+        "activeSessionId": stored.get("activeSessionId").cloned().unwrap_or(Value::Null),
+    })
+}
+
 /// Preparing a brand-new session and opening an existing history are
 /// contradictory requests. Accepting both silently discarded the file identity,
 /// which is how a second runtime could be started for a file already in use.
@@ -4381,6 +4404,23 @@ mod tab_response_tests {
         assert_eq!(response["ok"], true);
         assert_eq!(response["revision"], 4);
         assert!(response.get("current").is_none());
+    }
+
+    #[test]
+    fn a_stored_tab_set_is_pushed_as_document_content() {
+        // A mirror paints from this frame alone (design §7), so the tabs and the
+        // active id must ride it — a bare "something changed" would need a
+        // second round-trip and could show a set the holder already replaced.
+        let stored = json!({
+            "revision": 3,
+            "tabs": [{ "sessionId": "s3", "sessionFile": "/s/w1-s3.jsonl", "title": "Third" }],
+            "activeSessionId": "s3",
+        });
+        let event = super::tabs_changed_event("w1-uuid", &stored);
+        assert_eq!(event["type"], "project_tabs_changed");
+        assert_eq!(event["workspaceId"], "w1-uuid");
+        assert_eq!(event["tabs"], stored["tabs"]);
+        assert_eq!(event["activeSessionId"], "s3");
     }
 }
 

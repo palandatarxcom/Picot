@@ -3350,6 +3350,22 @@ wsClient.addEventListener("projectControlChanged", (e) => {
   updateUI();
 });
 
+// The holder window's tab set, pushed as a fact (design §7). A mirror paints
+// what is actually open — a tab opened or closed elsewhere appears or goes
+// here at once, instead of waiting for focus to take the project back. Only a
+// mirror of THAT project reacts; a window holding its own project ignores it,
+// because its set is its own. Nothing is adopted or saved: a mirror watches.
+wsClient.addEventListener("projectTabsChanged", (e) => {
+  const workspaceId = canonicalWorkspaceId({ workspaceId: e.detail?.workspaceId });
+  if (!workspaceId || !sessionTabs?.isProjectMirror(workspaceId)) return;
+  sessionTabs.adoptRemoteSet({
+    workspaceId,
+    tabs: e.detail?.tabs,
+    activeSessionId: e.detail?.activeSessionId,
+  });
+  sessionTabsUi?.render();
+});
+
 wsClient.addEventListener("runtimeSnapshot", (e) => {
   const frame = e.detail;
   const snapshotState = frame?.state || {};

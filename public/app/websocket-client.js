@@ -974,6 +974,14 @@ export class WebSocketClient extends EventTarget {
       return;
     }
 
+    // The holder window's tab set, as a fact (design §7): a mirror paints the
+    // tabs that are actually open instead of its own stale copy. Broadcast to
+    // every window; only a mirror of that project acts on it.
+    if (message.type === "project_tabs_changed") {
+      this.dispatchEvent(new CustomEvent("projectTabsChanged", { detail: message }));
+      return;
+    }
+
     if (message.type === "session_task_fact") {
       this.dispatchEvent(new CustomEvent("taskFact", { detail: message }));
       return;

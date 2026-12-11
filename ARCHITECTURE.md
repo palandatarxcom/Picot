@@ -271,6 +271,7 @@ WindowOwnerRegistry
 - **接管（take-over）**：`workspace_target_prepare`（tabs 的项目级、classic 的会话级）与 Open 对话框的 `open_workspace` 走同一条语义——被**存活**窗口持有时，请求窗口成为控制者：`take_over_runtime_owner` 在同一个 admission 里把 owner 与 generation 一起迁移，并把被顶替的 owner 记入该 runtime 的镜像集合；随后广播 `project_control_changed {workspaceId, sessionId, fromOwner, toOwner}`。runtime **不停止、不重启**，进行中的 turn 继续。
 - **镜像（只读）**：被顶替的窗口转为该 runtime 的只读镜像——`authorize_mirror_subscription` 只为镜像成员放行订阅面（订阅 / 快照 / 事件流）；命令面（`prompt`、`extension_ui_response`、`terminal_command`）仍由 `authorize_target` 的 owner + generation 校验拒绝，`dialog_response_allowed` 不变。镜像会看到内容，但改不动。
 - **夺回（take back）**：镜像窗口再次选中该项目即重新走同一条 prepare 路径 = 一次接管，控制权与镜像身份随控制权互换（最近一次打开/选中获胜）。
+- **镜像页签实时同步**：持有窗每次成功写入页签集（`session_tabs_put` applied）后广播 `project_tabs_changed {workspaceId, tabs, activeSessionId}`，payload 直接携带文档内容。镜像窗只在**该项目是本地镜像**时用自己的页签组照抄该集合（新增/关闭/哪一个是持有窗的活动页签）；不 adopt runtime、不 prepare、不写回，非镜像窗口忽略。冲突写入（未 applied）不广播。
 - **无可接管对象的拒绝**：legacy/anonymous runtime（无 owner 可迁移）仍拒绝并给出可重试错误；该路径与「重绑失败」「打开窗口失败」一样撤销刚 mint 的窗口 owner，把 label 释放回注册表。
 - **窗口 label 无固定上限**：同一工作区的前四个窗口沿用 `native-workspace-<wid>` 及 `-2`/`-3`/`-4`，其后继续递增，使第 5 个及之后的窗口同样进入接管体系。
 

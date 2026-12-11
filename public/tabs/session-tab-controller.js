@@ -178,6 +178,19 @@ export function createSessionTabController({
     isProjectMirror(workspaceId) {
       return Boolean(workspaceId) && mirrorProjects.has(workspaceId);
     },
+    /**
+     * The holder window's set, pushed by the host (design §7). A mirror only
+     * watches: the set is replaced as given — never saved, never activated —
+     * because the document and every runtime behind it are the holder's.
+     */
+    adoptRemoteSet({ workspaceId, tabs, activeSessionId }) {
+      if (!current || current.workspaceId !== workspaceId) return view();
+      if (!mirrorProjects.has(workspaceId)) return view();
+      const state = normalizeTabState({ tabs, activeSessionId });
+      current.doc = { ...state, revision: current.doc.revision };
+      current.unavailable.clear();
+      return view();
+    },
     /** Ids of every open tab: the Open dialog hides exactly these. */
     openSessionIds() {
       return new Set((current?.doc.tabs ?? []).map((tab) => tab.sessionId));
