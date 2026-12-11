@@ -7346,11 +7346,17 @@ function handleMirrorSync(data) {
   // The tab may have been recorded before Pi wrote its JSONL (fresh spawn, no
   // file yet). Once the mirror names the file, fill it in so identity, close and
   // deletion protection all see the same session.
-  if (liveFile && sessionTabsUi) {
+  // The tab's file is what THIS snapshot claims about its own runtime, never
+  // the `mirrorActiveSessionFile` fallback folded into `liveFile`: that one
+  // names the session this window showed before, and a spawned tab stamped with
+  // it loses to the tab set's "one file, one tab" rule and disappears.
+  const claimedSessionFile = data.sessionFile || data.stats?.sessionFile || "";
+  if (claimedSessionFile && sessionTabsUi) {
     // The first argument is a session ID; the mirror only carries the path, so
     // the runtime target provides the identity this snapshot belongs to.
     const runtimeSessionId = wsClient.getRuntimeTarget()?.sessionId;
-    if (runtimeSessionId) void sessionTabsUi.attachSessionFile(runtimeSessionId, liveFile);
+    if (runtimeSessionId)
+      void sessionTabsUi.attachSessionFile(runtimeSessionId, claimedSessionFile);
   }
   updateMirrorInputState();
   updateMirrorLiveIndicator();
@@ -9942,12 +9948,46 @@ async function initSessionTabs() {
       openSessionFiles: controller.openSessionFiles(),
     });
   };
+
+  // §6: a mirrored project is not this window's to act on. Every entry that
+  // would act on it (Open, New — tab bar, empty state, row menu) selects the
+  // session the mirror shows first — the same take-back as a tab click — and
+  // only a proven take-back continues. A refused one (host error, cancelled
+  // leave) keeps the mirror: acting there would give the project a second
+  // controller. An empty project has no session to select and no runtime to
+  // take back, so it is not gated.
+  const takeBackMirroredProject = async () => {
+    const workspaceId = controller.currentWorkspaceId();
+    const sessionId = controller.view().activeSessionId;
+    // An empty project has no session to select: nothing of it is held here.
+    if (!sessionId || !controller.isProjectMirror(workspaceId)) return true;
+    await activate(sessionId);
+    return !controller.isProjectMirror(workspaceId);
+  };
+
+  // Dr. Lin 2026-12-10: activation is the way back. This window's own focus is
+  // the only trigger — a hidden-but-connected window is not the user's — and a
+  // focus arriving mid-select must not queue a second one. A refused take-back
+  // leaves the mirror painted; the next focus tries again.
+  let focusTakeBackInFlight = false;
+  window.addEventListener("focus", () => {
+    if (focusTakeBackInFlight) return;
+    if (!controller.isProjectMirror(controller.currentWorkspaceId())) return;
+    focusTakeBackInFlight = true;
+    void takeBackMirroredProject()
+      .catch((error) => console.warn("[tabs] focus take-back failed:", error))
+      .finally(() => {
+        focusTakeBackInFlight = false;
+      });
+  });
   const openDialog = async () => {
     await tabsProjectEntry;
+    if (!(await takeBackMirroredProject())) return;
     openDialogNow();
   };
 
   const newTab = async () => {
+    if (!(await takeBackMirroredProject())) return;
     const before = wsClient.getRuntimeTarget()?.sessionId ?? null;
     await newSession();
     const target = wsClient.getRuntimeTarget();
@@ -9976,6 +10016,9 @@ async function initSessionTabs() {
       await tabsProjectEntry;
       if (!isCurrent()) return;
     }
+    // The row may be this window's own mirrored project: the take-back has to
+    // land before the action spawns or lists on another window's tab set.
+    if (!(await takeBackMirroredProject())) return;
     await action();
   };
 
@@ -9986,12 +10029,6 @@ async function initSessionTabs() {
     onClose: (sessionId) => void close(sessionId),
     onOpen: openDialog,
     onNew: () => void newTab(),
-    // §6: the banner's take-back IS a tab click, on the session the mirrored
-    // group shows — read at click time, since the view moves between renders.
-    onTakeBack: () => {
-      const sessionId = controller.view().activeSessionId;
-      if (sessionId) void activate(sessionId);
-    },
   });
   const emptyState = createChatEmptyState({
     root: emptyRoot,

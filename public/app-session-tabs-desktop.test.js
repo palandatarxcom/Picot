@@ -182,7 +182,14 @@ class FakeWebSocket extends EventTarget {
           pi: {
             sessionFile:
               harness.sessionFilesById[sessionId] ??
-              (envelope.target?.sessionId === "s2" ? S2 : S1),
+              (envelope.target?.sessionId === "s2"
+                ? S2
+                : // A runtime spawned by a test has written no JSONL yet: claiming
+                  // the fixture's S1 here is a lie the app would believe, and the
+                  // fresh tab would lose its record to the session that owns S1.
+                  sessionId.startsWith("spawn-")
+                  ? null
+                  : S1),
             isStreaming: false,
             sessionId,
             model: { provider: "anthropic", id: "claude-test" },
@@ -3730,6 +3737,84 @@ test("New session on another project's row starts that project's session", async
   });
 });
 
+// Dr. Lin field report 2026-12-10: a mirrored project is read-only, but its row
+// menu still acted on it — Open listed and New spawned, so this window ended up
+// holding a fresh tab of a project another window controlled (one project, two
+// controllers). Every entry that acts on the project takes it back first, then
+// runs: select the held session (§6), and only a proven take-back continues.
+test("Open session on a mirrored project's row takes the project back first", async () => {
+  harness.workspaces = [registryRow(W1_ID, W1, "w1"), registryRow(W2_ID, W2, "w2")];
+  harness.sessionsByWorkspace[W1_ID] = [
+    { id: "s1", filePath: S1, cwd: W1, name: "First session", mtime: 2 },
+    { id: "s2", filePath: S2, cwd: W1, name: "Second session", mtime: 1 },
+    // Not open here, so the dialog lists it once the take-back lands.
+    { id: "s3", filePath: "/sessions/w1-s3.jsonl", cwd: W1, name: "Third session", mtime: 0 },
+  ];
+  await import("./app.js?tabs-desktop-mirror-row-open");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  socket.reply(mirrorTakeOver());
+  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).not.toBeNull());
+  const preparesBefore = socket.frames("workspace_target_prepare").length;
+
+  openProjectRowMenu(W1_ID)[0].click();
+
+  await vi.waitFor(
+    () => expect(socket.frames("workspace_target_prepare").length).toBeGreaterThan(preparesBefore),
+    { timeout: 3000 },
+  );
+  // The first thing the row does is the take-back: the held session is selected
+  // again — not a second controller invented for another window's project.
+  const [takeBack] = socket.frames("workspace_target_prepare").slice(preparesBefore);
+  expect(takeBack.args.sessionPath).toBe(S1);
+  expect(takeBack.args.forceNewSession).toBeFalsy();
+  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).toBeNull(), {
+    timeout: 3000,
+  });
+  // Control is this window's again, so the action it was asked for finally runs.
+  await vi.waitFor(
+    () =>
+      expect(
+        [...document.querySelectorAll(".tabs-open-title")].map((node) => node.textContent.trim()),
+      ).toContain("Third session"),
+    { timeout: 3000 },
+  );
+  expect(socket.frames("workspace_sessions").map((frame) => frame.workspaceId)).toEqual([W1_ID]);
+});
+
+test("New session on a mirrored project's row takes the project back before spawning", async () => {
+  harness.workspaces = [registryRow(W1_ID, W1, "w1"), registryRow(W2_ID, W2, "w2")];
+  await import("./app.js?tabs-desktop-mirror-row-new");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  socket.reply(mirrorTakeOver());
+  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).not.toBeNull());
+  const preparesBefore = socket.frames("workspace_target_prepare").length;
+
+  openProjectRowMenu(W1_ID)[1].click();
+
+  await vi.waitFor(
+    () =>
+      expect(
+        socket
+          .frames("workspace_target_prepare")
+          .slice(preparesBefore)
+          .some((frame) => frame.args?.forceNewSession === true),
+      ).toBe(true),
+    { timeout: 3000 },
+  );
+  const prepares = socket.frames("workspace_target_prepare").slice(preparesBefore);
+  // Take-back first, spawn second: the new tab lands in the tab set this window
+  // just took back, never beside it.
+  expect(prepares[0].args.sessionPath).toBe(S1);
+  expect(prepares.findIndex((frame) => frame.args?.forceNewSession === true)).toBeGreaterThan(0);
+  const spawn = prepares.find((frame) => frame.args?.forceNewSession === true);
+  expect(spawn.args.targetCwd).toBe(W1);
+  await vi.waitFor(() => expect(document.querySelectorAll(".chat-tab-item")).toHaveLength(3), {
+    timeout: 3000,
+  });
+});
+
 // Settings → Appearance reads the SAVED launch mode, not whatever this window
 // sampled: after a relaunch in classic, the select must show classic again.
 test("a relaunch in classic shows classic in Settings, not the tabs default", async () => {
@@ -3869,10 +3954,10 @@ test("a project another window took over becomes a read-only mirror", async () =
   await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).not.toBeNull());
   const banner = document.querySelector(".tabs-mirror-banner");
   expect(banner.textContent).toContain(enMessages.workspace.controlTakenOver);
-  expect(banner.querySelector(".tabs-take-back").textContent).toBe(
-    enMessages.workspace.takeBackControl,
-  );
-  // Content stays on screen — a mirror shows the project, it just cannot act.
+  // Dr. Lin 2026-12-10: focusing the window is the way back, so the banner is a
+  // plain notice — control is gone AND how it comes back. No button.
+  expect(banner.textContent).toContain(enMessages.workspace.focusToTakeBack);
+  expect(banner.querySelector("button")).toBeNull();
   expect(document.querySelectorAll(".chat-tab-item")).toHaveLength(2);
   expect(document.getElementById("message-input").disabled).toBe(true);
   expect(document.getElementById("send-btn").disabled).toBe(true);
@@ -3959,34 +4044,6 @@ test("clicking a mirrored tab takes the project back", async () => {
   expect(document.getElementById("message-input").disabled).toBe(false);
 });
 
-test("the banner's take-back button runs the same select as a tab click", async () => {
-  await import("./app.js?tabs-desktop-mirror-take-back-button");
-  const socket = await afterBoot();
-  await expectTabsMounted();
-  socket.reply({
-    type: "project_control_changed",
-    workspaceId: W1_ID,
-    sessionId: "s1",
-    fromOwner: "native-workspace-w1-uuid",
-    toOwner: "native-workspace-w1-uuid-2",
-  });
-  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).not.toBeNull());
-  const preparesBefore = socket.frames("workspace_target_prepare").length;
-
-  // Design §6: tab click, project row click and the banner button are the same
-  // take-back. The banner is this window's only control while its group is
-  // mirrored, so the button must issue the select itself.
-  document.querySelector(".tabs-take-back").click();
-
-  await vi.waitFor(() =>
-    expect(socket.frames("workspace_target_prepare").length).toBeGreaterThan(preparesBefore),
-  );
-  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).toBeNull(), {
-    timeout: 3000,
-  });
-});
-
-/** Chat prompts this window sent (the config bridge rides the same command). */
 const promptFrames = (socket) =>
   socket.sent.filter(
     (frame) =>
@@ -4165,4 +4222,33 @@ test("a mirrored project's frames never open the configuration gate", async () =
   await idle(300);
   expect(globalThis.__picotSessionView.configReady()).toBe(false);
   release();
+});
+
+test("focusing a mirrored window takes the project back", async () => {
+  await import("./app.js?tabs-desktop-mirror-focus-take-back");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  socket.reply({
+    type: "project_control_changed",
+    workspaceId: W1_ID,
+    sessionId: "s1",
+    fromOwner: "native-workspace-w1-uuid",
+    toOwner: "native-workspace-w1-uuid-2",
+  });
+  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).not.toBeNull());
+  const preparesBefore = socket.frames("workspace_target_prepare").length;
+
+  // Dr. Lin 2026-12-10: the window's own activation is the way back. It issues
+  // the same select a tab click does (design §6), so the host rebinds this
+  // window's target and the mirror ends with the adoption.
+  window.dispatchEvent(new Event("focus"));
+
+  await vi.waitFor(() =>
+    expect(socket.frames("workspace_target_prepare").length).toBeGreaterThan(preparesBefore),
+  );
+  await vi.waitFor(() => expect(document.querySelector(".tabs-mirror-banner")).toBeNull(), {
+    timeout: 3000,
+  });
+  // Control adopted again: the composer is this window's.
+  expect(document.getElementById("message-input").disabled).toBe(false);
 });

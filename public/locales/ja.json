@@ -1899,6 +1899,7 @@
     "showMore": "もっと表示",
     "focusedExisting": "このセッションは別のウィンドウで開いています。そのウィンドウにフォーカスしました",
     "controlTakenOver": "制御は別のウィンドウに移りました。このプロジェクトはここでは読み取り専用です。",
+    "focusToTakeBack": "このウィンドウをフォーカスすると自動で制御を取り戻します。",
     "takeBackControl": "制御を取り戻す",
     "sessionStopped": "このセッションは停止されました",
     "sessionEnded": "このセッションは終了しました",

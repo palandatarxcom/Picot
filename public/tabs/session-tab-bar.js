@@ -24,7 +24,7 @@ const STATUS_STATE = {
  *   onNew: () => void,
  * }} options
  */
-export function createSessionTabBar({ root, t, onActivate, onClose, onOpen, onNew, onTakeBack }) {
+export function createSessionTabBar({ root, t, onActivate, onClose, onOpen, onNew }) {
   function actionButton(action, labelKey) {
     const button = document.createElement("button");
     button.type = "button";
@@ -142,10 +142,12 @@ export function createSessionTabBar({ root, t, onActivate, onClose, onOpen, onNe
         banner.setAttribute("role", "status");
         const text = document.createElement("span");
         text.textContent = t("workspace.controlTakenOver");
-        const takeBack = actionButton("take-back", "workspace.takeBackControl");
-        takeBack.classList.add("tabs-take-back");
-        takeBack.addEventListener("click", () => onTakeBack?.());
-        banner.append(text, takeBack);
+        // Dr. Lin 2026-12-10: activation itself takes the project back, so the
+        // banner only says what happened and how it comes back — no button.
+        const hint = document.createElement("span");
+        hint.className = "tabs-mirror-hint";
+        hint.textContent = t("workspace.focusToTakeBack");
+        banner.append(text, hint);
         root.appendChild(banner);
       }
       const list = document.createElement("div");
