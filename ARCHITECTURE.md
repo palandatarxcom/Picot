@@ -263,6 +263,17 @@ WindowOwnerRegistry
 - **generation** 是单调递增的工作区代数——workspace transition 递增，旧代授权/操作/令牌全部失效；旧代 runtime 进程保留存活（upstream 语义：跨工作区切换不中断运行中的 turn），但因 wid/generation 失配被授权闸门拒之门外，返回原工作区时由 prepare rebind 到新代复用
 - 远程设备经 `/v2/auth/exchange` 配对获得 device token（非 capability）
 
+### 多窗口控制归属（接管 / 镜像 / 夺回）
+
+设计：`docs/superpowers/specs/2026-12-10-multi-window-control-redesign-design.md`。
+
+- **控制权 = 窗口 owner**：同一 (workspace, session) 任一时刻只有**一个**可写窗口（单写者），runtime 始终由 daemon 拥有，不随窗口。
+- **接管（take-over）**：`workspace_target_prepare`（tabs 的项目级、classic 的会话级）与 Open 对话框的 `open_workspace` 走同一条语义——被**存活**窗口持有时，请求窗口成为控制者：`take_over_runtime_owner` 在同一个 admission 里把 owner 与 generation 一起迁移，并把被顶替的 owner 记入该 runtime 的镜像集合；随后广播 `project_control_changed {workspaceId, sessionId, fromOwner, toOwner}`。runtime **不停止、不重启**，进行中的 turn 继续。
+- **镜像（只读）**：被顶替的窗口转为该 runtime 的只读镜像——`authorize_mirror_subscription` 只为镜像成员放行订阅面（订阅 / 快照 / 事件流）；命令面（`prompt`、`extension_ui_response`、`terminal_command`）仍由 `authorize_target` 的 owner + generation 校验拒绝，`dialog_response_allowed` 不变。镜像会看到内容，但改不动。
+- **夺回（take back）**：镜像窗口再次选中该项目即重新走同一条 prepare 路径 = 一次接管，控制权与镜像身份随控制权互换（最近一次打开/选中获胜）。
+- **无可接管对象的拒绝**：legacy/anonymous runtime（无 owner 可迁移）仍拒绝并给出可重试错误；该路径与「重绑失败」「打开窗口失败」一样撤销刚 mint 的窗口 owner，把 label 释放回注册表。
+- **窗口 label 无固定上限**：同一工作区的前四个窗口沿用 `native-workspace-<wid>` 及 `-2`/`-3`/`-4`，其后继续递增，使第 5 个及之后的窗口同样进入接管体系。
+
 ### 运行时事件可见性
 
 任何已认证 desktop owner 可订阅任意 live runtime 的**事件流**（跨工作区侧栏绿/蓝点的数据源）；`runtime_request` 命令面仍要求 owner+workspace+generation 全匹配。阻塞型 `extension_ui_request`（select/confirm/input/editor）仅投递给 `authorize_target` 通过的订阅者，其余订阅者（以及 pending replay）不接收；`setWidget`/`notify` 等非阻塞 UI 事件与普通事件一样按订阅投递。
