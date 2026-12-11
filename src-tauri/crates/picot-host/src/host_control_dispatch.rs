@@ -2010,9 +2010,10 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                             }
                         };
 
-                        // Registry transition FIRST: the commit sweep stops
-                        // every runtime with `generation < transition`, so the
-                        // surviving runtime must carry the post-transition
+                        // Registry transition FIRST: every admission compares the
+                        // window binding's generation with the live runtime's
+                        // (`authorize_target`), so the runtime this transition
+                        // leaves behind must carry the post-transition
                         // generation — spawn with it, or re-stamp a reused one.
                         let transition_url = |session_id: &str| {
                             format!(
@@ -2056,9 +2057,10 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                 };
                                 // The runtime changes hands — owner *and*
                                 // generation move together, or the reused
-                                // runtime would be rejected by the commit sweep
-                                // below. A detached holder is reattached (T7); a
-                                // live one is taken over (design §5).
+                                // runtime would be rejected as stale by every
+                                // later admission. A detached holder is
+                                // reattached (T7); a live one is taken over
+                                // (design §5).
                                 match previous_owner.as_deref() {
                                     Some(from) if from != owner.as_str() => {
                                         let rebound = if takeover {
@@ -2945,77 +2947,6 @@ fn mint_workspace_window_owner(
 }
 
 // ─── Window helpers ───────────────────────────────────────────────────────────
-
-/// The §6.3 outcome of trying to focus a Blocked holder's window.
-#[derive(Clone, Debug, PartialEq)]
-pub enum FocusBlocked {
-    /// The holder's window took the focus.
-    Focused,
-    /// The focus failed and the holder left while it was in flight: the
-    /// rebind takeover may proceed.
-    HolderDetached,
-    /// The focus failed with the holder still live: retryable — the caller
-    /// surfaces the error; a fallback open is forbidden (MW-2).
-    Retryable(String),
-}
-
-/// Focus the live holder's window for a Blocked session (multi-window §6.3).
-///
-/// The holder's label is resolved daemon-side — the owner registry is the
-/// label map (the same one the close flow mirrors), so no new channel. The
-/// only thing a focus failure may do is re-check the holder: still alive →
-/// the retryable `focus_window_failed` error (a stale mirror usually heals
-/// on retry); detached → [`FocusBlocked::HolderDetached`].
-pub async fn focus_blocked_holder(
-    owner_registry: &WindowOwnerRegistry,
-    app_surface: &dyn AppSurface,
-    blocked: &RuntimeTarget,
-) -> FocusBlocked {
-    let Some(holder) = blocked
-        .owner_id
-        .clone()
-        .map(window_owner::OwnerId::from_string)
-    else {
-        return FocusBlocked::Retryable(format!(
-            "focus_window_failed: session {} is held by a live owner with no owning window; retry",
-            blocked.session_id
-        ));
-    };
-    match owner_registry.label_for_owner(&holder) {
-        Some(label) => match app_surface.focus_window(&label).await {
-            Ok(()) => FocusBlocked::Focused,
-            Err(error) => recheck_holder_after_failed_focus(
-                owner_registry,
-                &holder,
-                blocked,
-                format!("focus failed: {error}"),
-            ),
-        },
-        None => recheck_holder_after_failed_focus(
-            owner_registry,
-            &holder,
-            blocked,
-            "no window label is bound to the holder".to_string(),
-        ),
-    }
-}
-
-/// After a failed focus, the holder's registry state decides §6.3's fork:
-/// detached (reattachable) → takeover; anything else → the retryable error.
-fn recheck_holder_after_failed_focus(
-    owner_registry: &WindowOwnerRegistry,
-    holder: &window_owner::OwnerId,
-    blocked: &RuntimeTarget,
-    why: String,
-) -> FocusBlocked {
-    if owner_registry.owner_is_reattachable(holder) {
-        return FocusBlocked::HolderDetached;
-    }
-    FocusBlocked::Retryable(format!(
-        "focus_window_failed: session {} is open in another window whose window could not be focused ({why}); retry",
-        blocked.session_id
-    ))
-}
 
 /// Point a freshly minted owner at a runtime that already exists, and open the
 /// window on that process — no spawn. Two decisions arrive here

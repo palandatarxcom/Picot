@@ -3070,13 +3070,11 @@ impl NativePiManager {
         self.stop_workspace(workspace_id);
     }
 
-    /// Stop old owner-bound runtimes and revoke all old-generation ephemeral
-    /// leases. Caller must pass generation from WindowOwnerRegistry; workspace
-    /// IDs alone are not an authorization boundary during navigation.
     /// Re-stamp one runtime's workspace generation (owner-bound). Used by
-    /// workspace transitions that REUSE a live runtime: the commit sweep
-    /// stops every runtime with `generation < transition`, so the reused
-    /// target must carry the post-transition generation to survive it.
+    /// workspace transitions that REUSE a live runtime: every admission
+    /// compares the window binding's generation with the live runtime's
+    /// (`authorize_target`), so a reused target must carry the post-transition
+    /// generation or every command on it is refused as stale.
     pub fn rebind_owner_generation(
         &self,
         owner_id: &str,
@@ -3135,6 +3133,14 @@ impl NativePiManager {
         true
     }
 
+    /// Stop every runtime of `owner_id` whose generation predates
+    /// `transition_generation`, and revoke the secret generation and ephemeral
+    /// leases that went with them.
+    ///
+    /// No production caller: the prepare/commit flow re-stamps the reused
+    /// runtime instead of sweeping (`rebind_owner_generation`) and lets the
+    /// generation guard in `authorize_target` refuse a stale one, so this is the
+    /// sweep primitive its tests exercise. Delete it only together with them.
     pub fn stop_for_owner_transition(&self, owner_id: &str, transition_generation: u64) {
         let targets = self
             .inner
