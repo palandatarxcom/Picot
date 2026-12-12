@@ -39,6 +39,18 @@ export function setupSessionManagementPage({ container, transport }) {
     busy: false,
     handoff: null,
     handoffGenerating: false,
+    // Collapse state is per project path / per main-session path. Children start
+    // collapsed: a store with many subagent runs must not open with every child
+    // row expanded.
+    collapsedProjects: new Set(),
+    expandedSessions: new Set(),
+    // Monotonic guard for the archive preview: a result that arrives after the
+    // dialog was closed (or superseded) must not touch it.
+    previewRequest: 0,
+    previewPending: false,
+    archiveRequest: 0,
+    archiveRunning: false,
+    archiveButtonsBefore: null,
   };
 
   container.innerHTML = `
@@ -49,11 +61,11 @@ export function setupSessionManagementPage({ container, transport }) {
       <section class="sm-controls" aria-label="${escapeHtml(t("settings.sessions.filtersLabel"))}">
         <label class="sm-control">
           <span>${escapeHtml(t("settings.sessions.searchLabel"))}</span>
-          <input class="input" type="search" data-role="search" autocomplete="off" spellcheck="false" placeholder="${escapeHtml(t("settings.sessions.searchPlaceholder"))}">
+          <input class="ui-input" type="search" data-role="search" autocomplete="off" spellcheck="false" placeholder="${escapeHtml(t("settings.sessions.searchPlaceholder"))}">
         </label>
         <label class="sm-control">
           <span>${escapeHtml(t("settings.sessions.kindFilterLabel"))}</span>
-          <select class="select" data-role="kind">
+          <select class="ui-select" data-role="kind">
             <option value="all">${escapeHtml(t("settings.sessions.kindFilter.all"))}</option>
             <option value="main">${escapeHtml(t("settings.sessions.kind.main"))}</option>
             <option value="child">${escapeHtml(t("settings.sessions.kind.child"))}</option>
@@ -62,7 +74,7 @@ export function setupSessionManagementPage({ container, transport }) {
         </label>
         <label class="sm-control">
           <span>${escapeHtml(t("settings.sessions.activityFilterLabel"))}</span>
-          <select class="select" data-role="activity">
+          <select class="ui-select" data-role="activity">
             <option value="all">${escapeHtml(t("settings.sessions.activityFilter.all"))}</option>
             <option value="90">${escapeHtml(t("settings.sessions.activityFilter.olderThan90"))}</option>
             <option value="custom">${escapeHtml(t("settings.sessions.activityFilter.custom"))}</option>
@@ -70,17 +82,17 @@ export function setupSessionManagementPage({ container, transport }) {
         </label>
         <label class="sm-control">
           <span>${escapeHtml(t("settings.sessions.directoryFilterLabel"))}</span>
-          <select class="select" data-role="directory">
+          <select class="ui-select" data-role="directory">
             <option value="all">${escapeHtml(t("settings.sessions.directoryFilter.all"))}</option>
             <option value="unavailable">${escapeHtml(t("settings.sessions.directoryFilter.unavailable"))}</option>
           </select>
         </label>
         <div class="sm-range" data-role="range" hidden>
-          <label><span>${escapeHtml(t("settings.sessions.rangeFrom"))}</span><input class="input" type="date" data-role="from"></label>
-          <label><span>${escapeHtml(t("settings.sessions.rangeTo"))}</span><input class="input" type="date" data-role="to"></label>
+          <label><span>${escapeHtml(t("settings.sessions.rangeFrom"))}</span><input class="ui-input" type="date" data-role="from"></label>
+          <label><span>${escapeHtml(t("settings.sessions.rangeTo"))}</span><input class="ui-input" type="date" data-role="to"></label>
         </div>
         <p class="sm-warning" data-role="range-hint" role="alert" hidden></p>
-        <button class="button button-quiet button-small" type="button" data-role="reset" disabled>${escapeHtml(t("settings.sessions.resetFilters"))}</button>
+        <button class="ui-button ui-button--secondary ui-button--sm sm-filter-reset" type="button" data-role="reset" disabled>${escapeHtml(t("settings.sessions.resetFilters"))}</button>
       </section>
       <div class="sm-selection">
         <label class="sm-select-visible">
@@ -88,33 +100,34 @@ export function setupSessionManagementPage({ container, transport }) {
           <span>${escapeHtml(t("settings.sessions.selectVisible"))}</span>
         </label>
         <span data-role="selection-status" aria-live="polite">${escapeHtml(t("settings.sessions.selectedCount", { count: 0 }))}</span>
-        <button class="button button-quiet button-small" type="button" data-role="clear" disabled>${escapeHtml(t("settings.sessions.clearSelection"))}</button>
-        <button class="button button-danger" type="button" data-role="archive" disabled>${escapeHtml(t("settings.sessions.archivePreview"))}</button>
+        <button class="ui-button ui-button--secondary ui-button--sm" type="button" data-role="clear" disabled>${escapeHtml(t("settings.sessions.clearSelection"))}</button>
+        <button class="ui-button ui-button--secondary ui-button--sm" type="button" data-role="archive" disabled>${escapeHtml(t("settings.sessions.archivePreview"))}</button>
       </div>
       <div class="sm-feedback" data-role="feedback" role="status" aria-live="polite"></div>
       <div class="sm-tree" data-role="tree"></div>
       <p class="sm-footnote">${escapeHtml(t("settings.sessions.footnote"))}</p>
-      <dialog class="sm-dialog" data-role="archive-dialog" aria-labelledby="sm-archive-title">
+      <dialog class="dialog sm-dialog" data-role="archive-dialog" aria-labelledby="sm-archive-title">
         <div class="sm-dialog-body">
           <h2 id="sm-archive-title">${escapeHtml(t("settings.sessions.archiveTitle"))}</h2>
           <div data-role="archive-content"></div>
-          <div class="sm-dialog-actions">
-            <button class="button button-quiet" type="button" data-role="archive-cancel">${escapeHtml(t("settings.sessions.archiveCancel"))}</button>
-            <button class="button button-primary" type="button" data-role="archive-confirm">${escapeHtml(t("settings.sessions.archiveConfirm"))}</button>
+          <div class="sm-result" data-role="archive-result" hidden></div>
+          <div class="dialog-actions">
+            <button class="dialog-pill" type="button" data-role="archive-cancel">${escapeHtml(t("settings.sessions.archiveCancel"))}</button>
+            <button class="dialog-pill dialog-pill--primary" type="button" data-role="archive-confirm">${escapeHtml(t("settings.sessions.archiveConfirm"))}</button>
           </div>
         </div>
       </dialog>
-      <dialog class="sm-dialog" data-role="handoff-dialog" aria-labelledby="sm-handoff-title">
+      <dialog class="dialog sm-dialog" data-role="handoff-dialog" aria-labelledby="sm-handoff-title">
         <div class="sm-dialog-body">
           <h2 id="sm-handoff-title">${escapeHtml(t("settings.sessions.handoff.title"))}</h2>
           <p class="sm-subline" data-role="handoff-subtitle"></p>
           <p class="sm-warning">${escapeHtml(t("settings.sessions.handoff.costNote"))}</p>
-          <div class="sm-dialog-actions">
-            <button class="button button-primary" type="button" data-role="handoff-generate">${escapeHtml(t("settings.sessions.handoff.generate"))}</button>
+          <div class="dialog-actions">
+            <button class="dialog-pill dialog-pill--primary" type="button" data-role="handoff-generate">${escapeHtml(t("settings.sessions.handoff.generate"))}</button>
           </div>
           <label class="sm-control" data-role="handoff-result" hidden>
             <span>${escapeHtml(t("settings.sessions.handoff.contextLabel"))}</span>
-            <textarea class="sm-textarea" rows="12" data-role="handoff-context" spellcheck="false"></textarea>
+            <textarea class="ui-textarea sm-textarea" rows="12" data-role="handoff-context" spellcheck="false"></textarea>
           </label>
           <fieldset class="sm-modes" data-role="handoff-modes" hidden>
             <legend>${escapeHtml(t("settings.sessions.handoff.targetLabel"))}</legend>
@@ -122,20 +135,20 @@ export function setupSessionManagementPage({ container, transport }) {
             <label><input type="radio" name="handoff-target" value="new-session" data-role="handoff-target-new">${escapeHtml(t("settings.sessions.handoff.targetNewSession"))}</label>
           </fieldset>
           <p class="sm-warning" data-role="handoff-unavailable" hidden>${escapeHtml(t("settings.sessions.handoff.newSessionUnavailable"))}</p>
-          <div class="sm-dialog-actions">
-            <button class="button button-quiet" type="button" data-role="handoff-close">${escapeHtml(t("settings.sessions.handoff.close"))}</button>
-            <button class="button button-primary" type="button" data-role="handoff-save" disabled>${escapeHtml(t("settings.sessions.handoff.saveFile"))}</button>
-            <button class="button button-primary" type="button" data-role="handoff-new-session" hidden>${escapeHtml(t("settings.sessions.handoff.createNewSession"))}</button>
+          <div class="dialog-actions">
+            <button class="dialog-pill" type="button" data-role="handoff-close">${escapeHtml(t("settings.sessions.handoff.close"))}</button>
+            <button class="dialog-pill dialog-pill--primary" type="button" data-role="handoff-save" disabled>${escapeHtml(t("settings.sessions.handoff.saveFile"))}</button>
+            <button class="dialog-pill dialog-pill--primary" type="button" data-role="handoff-new-session" hidden>${escapeHtml(t("settings.sessions.handoff.createNewSession"))}</button>
           </div>
           <p class="sm-footnote">${escapeHtml(t("settings.sessions.handoff.limitNote"))}</p>
         </div>
       </dialog>
-      <dialog class="sm-dialog" data-role="detail-dialog" aria-labelledby="sm-detail-title">
+      <dialog class="dialog sm-dialog" data-role="detail-dialog" aria-labelledby="sm-detail-title">
         <div class="sm-dialog-body">
           <h2 id="sm-detail-title" data-role="detail-title"></h2>
           <div data-role="detail-content"></div>
-          <div class="sm-dialog-actions">
-            <button class="button button-quiet" type="button" data-role="detail-close">${escapeHtml(t("settings.sessions.detailClose"))}</button>
+          <div class="dialog-actions">
+            <button class="dialog-pill" type="button" data-role="detail-close">${escapeHtml(t("settings.sessions.detailClose"))}</button>
           </div>
         </div>
       </dialog>
@@ -221,7 +234,13 @@ export function setupSessionManagementPage({ container, transport }) {
     return activityMatches(session);
   }
 
-  function rowMarkup(session, { nested = false } = {}) {
+  function childToggleMarkup(session, childCount) {
+    if (session.kind !== "main" || childCount === 0) return "";
+    const expanded = state.expandedSessions.has(session.path);
+    return `<button class="ui-button ui-button--secondary ui-button--sm sm-child-toggle" type="button" data-children="${escapeHtml(session.path)}" aria-expanded="${expanded}" aria-label="${escapeHtml(`${t("settings.sessions.kind.child")} (${childCount})`)}"><span class="sm-caret${expanded ? " is-open" : ""}" aria-hidden="true"></span>${childCount}</button>`;
+  }
+
+  function rowMarkup(session, { nested = false, childCount = 0 } = {}) {
     const archivable = isArchivable(session);
     const checked = state.selection.has(session.path);
     const tags = [];
@@ -238,6 +257,7 @@ export function setupSessionManagementPage({ container, transport }) {
     return `
       <div class="sm-row${nested ? " is-child" : ""}" data-path="${escapeHtml(session.path)}">
         <input type="checkbox" data-select="${escapeHtml(session.path)}" aria-label="${escapeHtml(t("settings.sessions.selectRow", { name: session.name ?? t("settings.sessions.untitled") }))}"${checked ? " checked" : ""}${archivable ? "" : " disabled"}>
+        ${childToggleMarkup(session, childCount)}
         <div class="sm-copy">
           <span class="sm-title">${escapeHtml(session.name ?? session.firstMessagePreview ?? t("settings.sessions.untitled"))}</span>
           <span class="sm-subline">${escapeHtml(subline)}</span>
@@ -246,11 +266,11 @@ export function setupSessionManagementPage({ container, transport }) {
         <time class="sm-time" datetime="${escapeHtml(formatDay(session.lastActivityMs))}">${escapeHtml(formatDay(session.lastActivityMs))} · ${escapeHtml(t("settings.sessions.daysAgo", { days: session.lastActivityMs == null ? "-" : daysAgo(session.lastActivityMs) }))}</time>
         <span class="sm-state">${escapeHtml(tags.join(" · "))}</span>
         <span class="sm-actions">
-          <button class="button button-small" type="button" data-view="${escapeHtml(session.path)}">${escapeHtml(t("settings.sessions.view"))}</button>
-          <button class="button button-quiet button-small" type="button" data-rename="${escapeHtml(session.path)}"${archivable ? "" : " disabled"}>${escapeHtml(t("settings.sessions.rename"))}</button>
+          <button class="ui-button ui-button--secondary ui-button--sm" type="button" data-view="${escapeHtml(session.path)}">${escapeHtml(t("settings.sessions.view"))}</button>
+          <button class="ui-button ui-button--secondary ui-button--sm" type="button" data-rename="${escapeHtml(session.path)}"${archivable ? "" : " disabled"}>${escapeHtml(t("settings.sessions.rename"))}</button>
           ${
             session.kind === "main"
-              ? `<button class="button button-quiet button-small" type="button" data-handoff="${escapeHtml(session.path)}"${archivable ? "" : " disabled"}>${escapeHtml(t("settings.sessions.handoff.button"))}</button>`
+              ? `<button class="ui-button ui-button--secondary ui-button--sm" type="button" data-handoff="${escapeHtml(session.path)}"${archivable ? "" : " disabled"}>${escapeHtml(t("settings.sessions.handoff.button"))}</button>`
               : ""
           }
         </span>
@@ -268,6 +288,8 @@ export function setupSessionManagementPage({ container, transport }) {
         session.kind === "child" && !(session.parentPath && visiblePaths.has(session.parentPath)),
     );
     const projectName = project.path ?? t("settings.sessions.unknownProject");
+    const projectKey = project.path ?? "";
+    const collapsed = state.collapsedProjects.has(projectKey);
     const projectArchivable = project.sessions.filter(
       (session) => matches(project, session) && isArchivable(session),
     );
@@ -276,34 +298,48 @@ export function setupSessionManagementPage({ container, transport }) {
     ).length;
     const projectSelect =
       projectArchivable.length > 0
-        ? `<label class="sm-project-select"><input type="checkbox" data-select-project="${escapeHtml(project.path ?? "")}"${projectSelectable === projectArchivable.length ? " checked" : ""} aria-label="${escapeHtml(t("settings.sessions.selectProject", { name: projectName }))}"><span>${escapeHtml(t("settings.sessions.selectProjectLabel"))}</span></label>`
+        ? `<label class="sm-project-select"><input type="checkbox" data-select-project="${escapeHtml(projectKey)}"${projectSelectable === projectArchivable.length ? " checked" : ""} aria-label="${escapeHtml(t("settings.sessions.selectProject", { name: projectName }))}"><span>${escapeHtml(t("settings.sessions.selectProjectLabel"))}</span></label>`
         : "";
     const status =
       project.dirStatus === "available"
         ? ""
         : `<span class="sm-project-status">${escapeHtml(t(`settings.sessions.directoryStatus.${project.dirStatus}`))}</span>`;
-    const childList = (main) =>
-      visible
-        .filter((session) => session.kind === "child" && session.parentPath === main.path)
+    const childrenFor = (main) =>
+      visible.filter((session) => session.kind === "child" && session.parentPath === main.path);
+    const childList = (main) => {
+      const children = childrenFor(main);
+      if (children.length === 0 || !state.expandedSessions.has(main.path)) return "";
+      return `<div class="sm-children">${children
         .map((child) => rowMarkup(child, { nested: true }))
-        .join("");
-    return `
-      <section class="sm-project">
-        <header class="sm-project-head">
-          <strong>${escapeHtml(projectName)}</strong>
-          <span class="sm-project-path">${escapeHtml(project.path ?? "")}</span>
-          ${status}
-          ${projectSelect}
-        </header>
-        ${mains.map((main) => rowMarkup(main) + childList(main)).join("")}
-        ${looseChildren.map((child) => rowMarkup(child)).join("")}
-        ${
+        .join("")}</div>`;
+    };
+    // Collapsed: the header keeps the project name and path (and the directory
+    // status), so a folded card still identifies its project.
+    const body = collapsed
+      ? ""
+      : `${mains
+          .map(
+            (main) => rowMarkup(main, { childCount: childrenFor(main).length }) + childList(main),
+          )
+          .join("")}${looseChildren.map((child) => rowMarkup(child)).join("")}${
           orphanRows.length
             ? `<div class="sm-orphan-head">${escapeHtml(t("settings.sessions.orphanHeading"))}</div>${orphanRows
                 .map((orphan) => rowMarkup(orphan))
                 .join("")}`
             : ""
-        }
+        }`;
+    return `
+      <section class="sm-project${collapsed ? " is-collapsed" : ""}">
+        <header class="sm-project-head">
+          <button class="sm-project-toggle" type="button" data-project="${escapeHtml(projectKey)}" aria-expanded="${!collapsed}">
+            <span class="sm-caret${collapsed ? "" : " is-open"}" aria-hidden="true"></span>
+            <strong>${escapeHtml(projectName)}</strong>
+            <span class="sm-project-path">${escapeHtml(project.path ?? "")}</span>
+          </button>
+          ${status}
+          ${projectSelect}
+        </header>
+        ${body}
       </section>`;
   }
 
@@ -340,7 +376,7 @@ export function setupSessionManagementPage({ container, transport }) {
       count: state.selection.size,
     });
     $("clear").disabled = state.selection.size === 0;
-    $("archive").disabled = state.selection.size === 0 || state.busy;
+    $("archive").disabled = state.selection.size === 0 || state.busy || state.previewPending;
     $("reset").disabled = !filtersActive();
     // Picot could not identify every open/running session: the page must say so,
     // because mutations are refused while that is true.
@@ -387,17 +423,6 @@ export function setupSessionManagementPage({ container, transport }) {
 
   function showFeedback(message) {
     feedback.textContent = message;
-  }
-
-  /// Per-item results keep one item per line; a single text node would hide the
-  /// success/failure split.
-  function showResult(message) {
-    feedback.innerHTML = "";
-    for (const line of String(message).split("\n")) {
-      const row = document.createElement("p");
-      row.textContent = line;
-      feedback.append(row);
-    }
   }
 
   async function renderDetail(path) {
@@ -461,10 +486,24 @@ export function setupSessionManagementPage({ container, transport }) {
     );
 
   async function previewArchive() {
-    if (state.selection.size === 0 || state.busy) return;
-    state.busy = true;
+    if (state.selection.size === 0 || state.previewPending) return;
+    // The host computes a whole-store plan; the click must show feedback at once,
+    // so the dialog opens in its loading state before the RPC starts.
+    const requestId = ++state.previewRequest;
+    state.previewPending = true;
+    $("archive").disabled = true;
+    resetArchiveResult();
+    $("archive-confirm").disabled = true;
+    $("archive-content").innerHTML =
+      `<p class="sm-subline" data-role="archive-loading">${escapeHtml(
+        t("settings.sessions.archiveLoading"),
+      )}</p>`;
+    if (typeof archiveDialog.showModal === "function") archiveDialog.showModal();
     try {
       const plan = await transport.sessionManagementArchivePreview([...state.selection]);
+      // The user closed the dialog (or a newer preview started) while the scan
+      // ran: drop this result instead of reviving a closed dialog.
+      if (requestId !== state.previewRequest) return;
       const items = plan?.items ?? [];
       const skipped = plan?.skipped ?? [];
       const visible = visiblePaths();
@@ -512,23 +551,67 @@ export function setupSessionManagementPage({ container, transport }) {
         }
         <p class="sm-footnote">${escapeHtml(t("settings.sessions.archiveLimitNote"))}</p>`;
       $("archive-confirm").disabled = items.length === 0;
-      if (typeof archiveDialog.showModal === "function") archiveDialog.showModal();
     } catch (error) {
-      showFeedback(
-        t("settings.sessions.archivePreviewFailed", { reason: error?.message ?? String(error) }),
-      );
+      if (requestId !== state.previewRequest) return;
+      // The failure belongs to the dialog the user is looking at: they must see
+      // why the preview is empty and still have the close action.
+      $("archive-content").innerHTML =
+        `<p class="sm-warning" data-role="archive-error">${escapeHtml(
+          t("settings.sessions.archivePreviewFailed", {
+            reason: error?.message ?? String(error),
+          }),
+        )}</p>`;
+      $("archive-confirm").disabled = true;
     } finally {
-      state.busy = false;
-      render();
+      if (requestId === state.previewRequest) {
+        state.previewPending = false;
+        render();
+      }
     }
   }
 
+  // The archive outcome belongs to the dialog the user confirmed in: per-item
+  // success/failure is rendered there, and the page feedback is not used for it.
+  function resetArchiveResult() {
+    const result = $("archive-result");
+    result.hidden = true;
+    result.innerHTML = "";
+    $("archive-confirm").hidden = false;
+  }
+
+  function showArchiveResult(lines) {
+    const result = $("archive-result");
+    result.hidden = false;
+    result.innerHTML = lines.map((line) => `<p>${escapeHtml(line)}</p>`).join("");
+    // Nothing left to confirm: the remaining action is closing the dialog.
+    $("archive-confirm").hidden = true;
+  }
+
+  // While the host moves files the dialog must not accept a second submission,
+  // and the old outcome must not revive a dialog the user closed meanwhile.
+  function setArchiveRunning(running) {
+    const buttons = [$("archive-confirm"), $("archive-cancel")];
+    if (running) {
+      state.archiveButtonsBefore = buttons.map((button) => button.disabled);
+      for (const button of buttons) button.disabled = true;
+      return;
+    }
+    const before = state.archiveButtonsBefore ?? [true, false];
+    buttons.forEach((button, index) => {
+      button.disabled = before[index] ?? false;
+    });
+    state.archiveButtonsBefore = null;
+  }
+
   async function runArchive() {
-    if (state.busy) return;
+    if (state.busy || state.archiveRunning) return;
+    const requestId = ++state.archiveRequest;
     state.busy = true;
-    let summary = "";
+    state.archiveRunning = true;
+    setArchiveRunning(true);
     try {
       const result = await transport.sessionManagementArchive([...state.selection]);
+      if (requestId !== state.archiveRequest) return;
       const outcomes = result?.outcomes ?? [];
       const skipped = result?.skipped ?? [];
       const moved = outcomes.filter((entry) => entry.ok);
@@ -548,25 +631,29 @@ export function setupSessionManagementPage({ container, transport }) {
             `– ${entry.path} — ${t(`settings.sessions.archiveSkipReason.${entry.reason}`)}`,
         ),
       ];
-      summary = lines.join("\n");
       // Only successful items leave the selection; failures stay selected so a
       // retry does not require re-picking them.
       const failedPaths = new Set(failures.map((entry) => entry.path));
       state.selection = new Set([...state.selection].filter((path) => failedPaths.has(path)));
-      if (typeof archiveDialog.close === "function") archiveDialog.close();
+      state.archiveRunning = false;
+      setArchiveRunning(false);
       state.busy = false;
+      showArchiveResult(lines);
       await load();
-      showResult(summary);
       return;
     } catch (error) {
-      summary = t("settings.sessions.archiveFailed", {
-        reason: error?.message ?? String(error),
-      });
-    } finally {
+      if (requestId !== state.archiveRequest) return;
+      state.archiveRunning = false;
+      setArchiveRunning(false);
       state.busy = false;
+      showArchiveResult([
+        t("settings.sessions.archiveFailed", {
+          reason: error?.message ?? String(error),
+        }),
+      ]);
+      render();
+      return;
     }
-    showResult(summary);
-    render();
   }
 
   function beginRename(path) {
@@ -579,9 +666,9 @@ export function setupSessionManagementPage({ container, transport }) {
     if (!copy || copy.querySelector(".sm-rename")) return;
     copy.innerHTML = `
       <span class="sm-rename">
-        <input class="input" type="text" maxlength="200" data-role="rename-input" value="${escapeHtml(found.session.name ?? "")}">
-        <button class="button button-small" type="button" data-role="rename-save">${escapeHtml(t("settings.sessions.renameSave"))}</button>
-        <button class="button button-quiet button-small" type="button" data-role="rename-cancel">${escapeHtml(t("settings.sessions.renameCancel"))}</button>
+        <input class="ui-input" type="text" maxlength="200" data-role="rename-input" value="${escapeHtml(found.session.name ?? "")}">
+        <button class="ui-button ui-button--secondary ui-button--sm" type="button" data-role="rename-save">${escapeHtml(t("settings.sessions.renameSave"))}</button>
+        <button class="ui-button ui-button--secondary ui-button--sm" type="button" data-role="rename-cancel">${escapeHtml(t("settings.sessions.renameCancel"))}</button>
       </span>`;
     const input = copy.querySelector('[data-role="rename-input"]');
     input.focus();
@@ -639,6 +726,22 @@ export function setupSessionManagementPage({ container, transport }) {
   });
 
   tree.addEventListener("click", (event) => {
+    const projectToggle = event.target.closest("[data-project]");
+    if (projectToggle) {
+      const key = projectToggle.dataset.project;
+      if (state.collapsedProjects.has(key)) state.collapsedProjects.delete(key);
+      else state.collapsedProjects.add(key);
+      render();
+      return;
+    }
+    const childToggle = event.target.closest("[data-children]");
+    if (childToggle) {
+      const key = childToggle.dataset.children;
+      if (state.expandedSessions.has(key)) state.expandedSessions.delete(key);
+      else state.expandedSessions.add(key);
+      render();
+      return;
+    }
     const view = event.target.closest("[data-view]");
     if (view) {
       // The transcript arrives asynchronously; the dialog opens on metadata.
@@ -688,6 +791,11 @@ export function setupSessionManagementPage({ container, transport }) {
   function setHandoffGenerating(generating) {
     state.handoffGenerating = generating;
     $("handoff-close").disabled = generating;
+    // The edited context must not change under a running generation: the model
+    // output would then no longer belong to what the box shows.
+    handoffContext.disabled = generating;
+    $("handoff-save").disabled = generating || handoffContext.value.trim() === "";
+    $("handoff-new-session").disabled = generating || handoffContext.value.trim() === "";
     handoffDialog.dataset.generating = String(generating);
   }
 
@@ -809,6 +917,24 @@ export function setupSessionManagementPage({ container, transport }) {
   });
   $("archive").addEventListener("click", () => void previewArchive());
   $("archive-cancel").addEventListener("click", () => archiveDialog.close());
+  // Closing while the scan runs: the pending result must not reopen or rewrite
+  // the dialog, and the page must not stay disabled.
+  archiveDialog.addEventListener("close", () => {
+    if (!state.previewPending && !state.archiveRunning) return;
+    // Invalidate both pending flows: a late preview or archive outcome must not
+    // write into (or reopen) a dialog the user already closed, and the page must
+    // not stay disabled.
+    state.previewRequest += 1;
+    state.archiveRequest += 1;
+    state.previewPending = false;
+    state.archiveRunning = false;
+    state.busy = false;
+    $("archive-confirm").disabled = true;
+    $("archive-cancel").disabled = false;
+    state.archiveButtonsBefore = null;
+    resetArchiveResult();
+    render();
+  });
   $("archive-confirm").addEventListener("click", () => void runArchive());
   $("detail-close").addEventListener("click", () => detailDialog.close());
   handoffDialog.addEventListener("cancel", (event) => {

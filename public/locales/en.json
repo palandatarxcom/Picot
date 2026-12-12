@@ -937,7 +937,8 @@
       "archiveCascadedHidden": "Cascaded from a main session (outside the current filters)",
       "archiveHiddenCount": "{count} cascaded sessions are outside the current filters and will be archived too.",
       "archiveFailureUnknown": "unknown error",
-      "protectionUnknown": "Picot cannot identify {count} open or running session(s) right now, so renaming and archiving are blocked until that resolves."
+      "protectionUnknown": "Picot cannot identify {count} open or running session(s) right now, so renaming and archiving are blocked until that resolves.",
+      "archiveLoading": "Computing the archive preview…"
     },
     "title": "Settings",
     "general": "General",

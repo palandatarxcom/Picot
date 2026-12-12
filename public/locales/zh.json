@@ -937,7 +937,8 @@
       "archiveCascadedHidden": "由主会话级联（不在当前筛选范围内）",
       "archiveHiddenCount": "{count} 个级联会话不在当前筛选范围内，将一并归档。",
       "archiveFailureUnknown": "未知错误",
-      "protectionUnknown": "Picot 当前无法识别 {count} 个已打开或运行中的会话，因此在识别成功前禁止改名与归档。"
+      "protectionUnknown": "Picot 当前无法识别 {count} 个已打开或运行中的会话，因此在识别成功前禁止改名与归档。",
+      "archiveLoading": "正在计算归档预览…"
     },
     "title": "设置",
     "general": "通用",

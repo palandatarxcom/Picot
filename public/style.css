@@ -2617,6 +2617,16 @@ html.macos-overlay .settings-drag-region {
   gap: var(--space-1-5);
 }
 
+/* Group separator in the settings nav: a hairline with its own spacing, so the
+   daily / advanced / usage groups read apart without adding copy. */
+.settings-nav-divider {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: var(--space-1) 0;
+  width: 100%;
+  flex: 0 0 auto;
+}
+
 .settings-nav-title {
   font-size: var(--font-size-lg);
   color: var(--text-primary);

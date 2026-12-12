@@ -937,7 +937,8 @@
       "archiveCascadedHidden": "メインセッションから連鎖（現在の絞り込み外）",
       "archiveHiddenCount": "{count} 件の連鎖セッションは現在の絞り込み外ですが、一緒にアーカイブされます。",
       "archiveFailureUnknown": "不明なエラー",
-      "protectionUnknown": "現在 {count} 件の開いている／実行中のセッションを識別できないため、解決するまで名前変更とアーカイブはブロックされます。"
+      "protectionUnknown": "現在 {count} 件の開いている／実行中のセッションを識別できないため、解決するまで名前変更とアーカイブはブロックされます。",
+      "archiveLoading": "アーカイブのプレビューを計算しています…"
     },
     "title": "設定",
     "general": "一般",

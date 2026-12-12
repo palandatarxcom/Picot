@@ -16,6 +16,12 @@
   color: var(--text-primary);
 }
 
+/* .sm-alert sets display: flex, which overrides the UA [hidden] rule; without
+   this the page renders an empty alert box when no directory is unavailable. */
+.sm-alert[hidden] {
+  display: none;
+}
+
 .sm-alert p,
 .sm-summary,
 .sm-footnote,
@@ -28,7 +34,7 @@
 
 .sm-controls {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
   gap: var(--space-3);
   align-items: end;
 }
@@ -44,6 +50,7 @@
 
 .sm-range {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--space-3);
 }
 
@@ -69,10 +76,55 @@
 .sm-project-head {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
+  padding: var(--space-1) var(--space-3);
   background: var(--bg-glass);
+}
+
+/* Disclosure control for the project card: the whole name/path line toggles,
+   so a folded card still shows which project it is. */
+.sm-project-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 1 1 12rem;
+  min-width: 0;
+  padding: var(--space-1) 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sm-project-toggle:hover .sm-project-path,
+.sm-project-toggle:hover strong {
+  color: var(--text-primary);
+}
+
+.sm-caret {
+  display: inline-block;
+  width: 0;
+  height: 0;
+  border-left: 4px solid currentColor;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  transition: transform var(--duration) var(--ease);
+}
+
+.sm-caret.is-open {
+  transform: rotate(90deg);
+}
+
+.sm-child-toggle {
+  gap: var(--space-1);
+}
+
+.sm-children {
+  display: flex;
+  flex-direction: column;
 }
 
 .sm-project-status {
@@ -84,7 +136,7 @@
 
 .sm-row {
   display: grid;
-  grid-template-columns: auto 1fr auto auto auto auto;
+  grid-template-columns: auto auto 1fr auto auto auto auto;
   align-items: center;
   gap: var(--space-3);
   padding: var(--space-2) var(--space-3);
@@ -129,7 +181,7 @@
   align-items: center;
 }
 
-.sm-rename .input {
+.sm-rename .ui-input {
   flex: 1;
 }
 
@@ -146,26 +198,21 @@
   font-size: var(--font-size-sm);
 }
 
+/* The settings dialog card (.dialog) supplies surface, border, radius, shadow
+   and the max height; this page only widens it and restores the centering the
+   global `* { margin: 0 }` reset removes from the native modal dialog. */
 .sm-dialog {
-  border: 1px solid var(--border);
-  border-radius: var(--dialog-radius);
-  background: var(--bg-solid);
-  color: var(--text-primary);
+  margin: auto;
   max-width: 640px;
   width: min(640px, 92vw);
+  padding: 0;
 }
 
 .sm-dialog-body {
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
-  padding: var(--space-4);
-}
-
-.sm-dialog-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: var(--space-2);
+  padding: var(--space-6);
 }
 
 .sm-plan,
@@ -252,16 +299,21 @@
   margin: 0;
 }
 
+/* The custom range and the reversed-range hint need the whole row: sharing a
+   narrow cell with the reset action used to push the reset button over the date
+   inputs. The reset action itself stays compact and left-aligned. */
+.sm-controls > .sm-range,
+.sm-controls > .sm-warning {
+  grid-column: 1 / -1;
+}
+
+.sm-filter-reset {
+  justify-self: start;
+}
+
 .sm-textarea {
   width: 100%;
   min-height: 200px;
-  padding: var(--space-2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg-solid);
-  color: var(--text-primary);
-  font-family: inherit;
-  font-size: var(--font-size-sm);
   resize: vertical;
 }
 
@@ -272,4 +324,18 @@
   margin-inline-start: auto;
   font-size: var(--font-size-sm);
   color: var(--text-secondary);
+}
+
+/* In-dialog archive outcome: one line per moved / failed / skipped item. */
+.sm-result {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+}
+
+.sm-result p {
+  margin: 0;
+  overflow-wrap: anywhere;
 }

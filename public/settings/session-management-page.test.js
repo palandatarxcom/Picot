@@ -122,6 +122,16 @@ const rows = (container) => [...container.querySelectorAll("[data-path]")];
 const rowFor = (container, name) =>
   rows(container).find((row) => row.querySelector(".sm-title")?.textContent === name);
 
+/// Subagent rows start collapsed, so a test that needs a child expands its main.
+const expandMain = (container, name) => {
+  const toggle = rowFor(container, name)?.querySelector("[data-children]");
+  if (!toggle) throw new Error(`no child toggle on ${name}`);
+  toggle.click();
+};
+
+const projectToggle = (container, path) =>
+  [...container.querySelectorAll("[data-project]")].find((node) => node.dataset.project === path);
+
 beforeEach(() => {
   // jsdom has no dialog implementation.
   HTMLDialogElement.prototype.showModal = function showModal() {
@@ -129,6 +139,7 @@ beforeEach(() => {
   };
   HTMLDialogElement.prototype.close = function close() {
     this.open = false;
+    this.dispatchEvent(new Event("close"));
   };
 });
 
@@ -139,11 +150,299 @@ describe("session management page", () => {
     expect(projects).toHaveLength(2);
     expect(container.querySelector(".sm-alert").hidden).toBe(false);
     expect(container.querySelector(".sm-alert").textContent).toContain("/Volumes/gone");
+    expandMain(container, "main");
     expect(rowFor(container, "child")?.className).toContain("is-child");
     expect(container.querySelector(".sm-orphan-head")).not.toBeNull();
     expect(container.querySelector('[data-role="summary"]').textContent).toBe(
       "2 projects · 5 sessions · 1 protected",
     );
+  });
+
+  it("hides the directory alert when every project directory is available", async () => {
+    const transport = makeTransport({
+      sessionManagementCatalog: vi.fn(async () => ({
+        ...catalog(),
+        projects: catalog().projects.map((project) => ({ ...project, dirStatus: "available" })),
+      })),
+    });
+    const { container } = await mount(transport);
+    const alert = container.querySelector(".sm-alert");
+    expect(alert.hidden).toBe(true);
+    expect(alert.textContent).toBe("");
+  });
+
+  // jsdom has no layout engine and never loads the page stylesheet, so the
+  // display: flex rule that overrides the UA [hidden] rule is pinned in CSS.
+  it("hides the flex directory alert instead of letting display: flex win", () => {
+    const css = readFileSync("public/settings/session-management.css", "utf8");
+    const body = css.match(/\.sm-alert\[hidden\]\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(body).toContain("display: none");
+  });
+
+  it("starts with child sessions collapsed and expands them from the main row", async () => {
+    const { container } = await mount();
+    // The fixture's only child belongs to "main".
+    expect(rowFor(container, "child")).toBeUndefined();
+    const toggle = rowFor(container, "main").querySelector("[data-children]");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.textContent.trim()).toBe("1");
+    toggle.click();
+    expect(rowFor(container, "child")).toBeDefined();
+    expect(
+      rowFor(container, "main").querySelector("[data-children]").getAttribute("aria-expanded"),
+    ).toBe("true");
+    // Toggling again folds the child back.
+    rowFor(container, "main").querySelector("[data-children]").click();
+    expect(rowFor(container, "child")).toBeUndefined();
+  });
+
+  it("collapses a project card while keeping its name, path and status", async () => {
+    const { container } = await mount();
+    const projectHeader = container.querySelector(".sm-project-head");
+    expect(projectHeader.querySelector("strong").textContent).toBe("/Users/demo/project");
+    expect(projectHeader.querySelector(".sm-project-path").textContent).toBe("/Users/demo/project");
+    const toggle = projectToggle(container, "/Users/demo/project");
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    // Sessions of that project disappear, other projects stay visible.
+    toggle.click();
+    expect(rowFor(container, "main")).toBeUndefined();
+    expect(rowFor(container, "unrelated")).toBeDefined();
+    const collapsed = projectToggle(container, "/Users/demo/project");
+    expect(collapsed.getAttribute("aria-expanded")).toBe("false");
+    expect(collapsed.querySelector("strong").textContent).toBe("/Users/demo/project");
+    expect(collapsed.querySelector(".sm-project-path").textContent).toBe("/Users/demo/project");
+    collapsed.click();
+    expect(rowFor(container, "main")).toBeDefined();
+  });
+
+  it("uses the settings button and dialog conventions", async () => {
+    const { container } = await mount();
+    // Page-level actions are the compact secondary tier of the button spec.
+    for (const role of ["reset", "clear", "archive"]) {
+      const button = container.querySelector(`[data-role="${role}"]`);
+      expect(button.classList.contains("ui-button")).toBe(true);
+      expect(button.classList.contains("ui-button--secondary")).toBe(true);
+      expect(button.classList.contains("ui-button--sm")).toBe(true);
+    }
+    const rowActions = [
+      ...container.querySelectorAll("[data-view], [data-rename], [data-handoff]"),
+    ];
+    expect(rowActions.length).toBeGreaterThan(0);
+    for (const button of rowActions) {
+      expect(button.className).toContain("ui-button--secondary");
+      expect(button.className).not.toContain("button-primary");
+    }
+    // Dialogs reuse the settings card and pill actions; no ad-hoc button classes.
+    for (const role of ["archive-dialog", "handoff-dialog", "detail-dialog"]) {
+      const dialog = container.querySelector(`[data-role="${role}"]`);
+      expect(dialog.classList.contains("dialog")).toBe(true);
+      expect(dialog.classList.contains("sm-dialog")).toBe(true);
+    }
+    expect(
+      container
+        .querySelector('[data-role="archive-confirm"]')
+        .classList.contains("dialog-pill--primary"),
+    ).toBe(true);
+    expect(
+      container
+        .querySelector('[data-role="handoff-save"]')
+        .classList.contains("dialog-pill--primary"),
+    ).toBe(true);
+    expect(
+      container.querySelector('[data-role="detail-close"]').classList.contains("dialog-pill"),
+    ).toBe(true);
+    expect(container.innerHTML).not.toMatch(/class="button[ "]/);
+    // The textarea is a primitive, not a bespoke control.
+    expect(
+      container.querySelector('[data-role="handoff-context"]').classList.contains("ui-textarea"),
+    ).toBe(true);
+  });
+
+  it("disables the context editor while the handoff is generating", async () => {
+    let release;
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    const transport = makeTransport({
+      sessionHandoffGenerate: vi.fn(async () => {
+        await pending;
+        return { context: "## 目标\ndone" };
+      }),
+    });
+    const { container } = await mount(transport);
+    rowFor(container, "old").querySelector("[data-handoff]").click();
+    const context = container.querySelector('[data-role="handoff-context"]');
+    expect(context.disabled).toBe(false);
+    container.querySelector('[data-role="handoff-generate"]').click();
+    await vi.waitFor(() => expect(transport.sessionHandoffGenerate).toHaveBeenCalled());
+    expect(context.disabled).toBe(true);
+    release();
+    await vi.waitFor(() => expect(context.disabled).toBe(false));
+  });
+
+  it("opens the archive dialog in a loading state and disables the button at once", async () => {
+    let release;
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    const transport = makeTransport({
+      sessionManagementArchivePreview: vi.fn(async (filePaths) => {
+        await pending;
+        return {
+          items: filePaths.map((path) => ({
+            path,
+            name: "old",
+            kind: "main",
+            cascadedFrom: null,
+          })),
+          skipped: [],
+        };
+      }),
+    });
+    const { container } = await mount(transport);
+    const checkbox = rowFor(container, "old").querySelector("[data-select]");
+    checkbox.checked = true;
+    checkbox.dispatchEvent(new Event("change", { bubbles: true }));
+
+    const archive = container.querySelector('[data-role="archive"]');
+    const dialog = container.querySelector('[data-role="archive-dialog"]');
+    expect(dialog.open).toBe(false);
+    archive.click();
+    // Immediately: dialog open in the loading state, action disabled.
+    expect(dialog.open).toBe(true);
+    expect(archive.disabled).toBe(true);
+    expect(container.querySelector('[data-role="archive-loading"]')).not.toBeNull();
+    expect(container.querySelector('[data-role="archive-confirm"]').disabled).toBe(true);
+
+    release();
+    await vi.waitFor(() =>
+      expect(container.querySelector('[data-role="archive-content"]').textContent).toContain(
+        "1 main, 0 child or orphaned, 0 cascaded",
+      ),
+    );
+    expect(container.querySelector('[data-role="archive-loading"]')).toBeNull();
+    expect(container.querySelector('[data-role="archive-confirm"]').disabled).toBe(false);
+    expect(archive.disabled).toBe(false);
+  });
+
+  it("shows a preview failure inside the dialog with a way out", async () => {
+    const transport = makeTransport({
+      sessionManagementArchivePreview: vi.fn(async () => {
+        throw new Error("host offline");
+      }),
+    });
+    const { container } = await mount(transport);
+    const checkbox = rowFor(container, "old").querySelector("[data-select]");
+    checkbox.checked = true;
+    checkbox.dispatchEvent(new Event("change", { bubbles: true }));
+    container.querySelector('[data-role="archive"]').click();
+    await vi.waitFor(() =>
+      expect(container.querySelector('[data-role="archive-error"]')).not.toBeNull(),
+    );
+    const error = container.querySelector('[data-role="archive-error"]');
+    expect(error.textContent).toContain("host offline");
+    const cancel = container.querySelector('[data-role="archive-cancel"]');
+    expect(cancel.disabled).toBe(false);
+    cancel.click();
+    expect(container.querySelector('[data-role="archive-dialog"]').open).toBe(false);
+  });
+
+  it("ignores a late preview result after the dialog was closed", async () => {
+    let release;
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    const transport = makeTransport({
+      sessionManagementArchivePreview: vi.fn(async () => {
+        await pending;
+        return { items: [{ path: "/late.jsonl", name: "late", kind: "main" }], skipped: [] };
+      }),
+    });
+    const { container } = await mount(transport);
+    const checkbox = rowFor(container, "old").querySelector("[data-select]");
+    checkbox.checked = true;
+    checkbox.dispatchEvent(new Event("change", { bubbles: true }));
+    container.querySelector('[data-role="archive"]').click();
+    const dialog = container.querySelector('[data-role="archive-dialog"]');
+    expect(dialog.open).toBe(true);
+    container.querySelector('[data-role="archive-cancel"]').click();
+    expect(dialog.open).toBe(false);
+
+    release();
+    // Let the awaited RPC settle, then assert the closed dialog was untouched.
+    await vi.waitFor(() =>
+      expect(container.querySelector('[data-role="archive"]').disabled).toBe(false),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(dialog.open).toBe(false);
+    expect(container.querySelector('[data-role="archive-content"]').textContent).not.toContain(
+      "late",
+    );
+    expect(container.querySelector('[data-role="archive-confirm"]').disabled).toBe(true);
+  });
+
+  it("disables the archive dialog actions while the archive runs", async () => {
+    let release;
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    const transport = makeTransport({
+      sessionManagementArchive: vi.fn(async (filePaths) => {
+        await pending;
+        return {
+          outcomes: filePaths.map((path) => ({ path, ok: true, error: null })),
+          skipped: [],
+        };
+      }),
+    });
+    const { container } = await mount(transport);
+    const checkbox = rowFor(container, "old").querySelector("[data-select]");
+    checkbox.checked = true;
+    checkbox.dispatchEvent(new Event("change", { bubbles: true }));
+    container.querySelector('[data-role="archive"]').click();
+    await vi.waitFor(() => expect(transport.sessionManagementArchivePreview).toHaveBeenCalled());
+    const confirm = container.querySelector('[data-role="archive-confirm"]');
+    const cancel = container.querySelector('[data-role="archive-cancel"]');
+    confirm.click();
+    await vi.waitFor(() => expect(transport.sessionManagementArchive).toHaveBeenCalled());
+    // No second submission while the host moves files.
+    expect(confirm.disabled).toBe(true);
+    expect(cancel.disabled).toBe(true);
+    confirm.click();
+    expect(transport.sessionManagementArchive).toHaveBeenCalledTimes(1);
+    // The run keeps the dialog open, swaps in the result view, and restores the
+    // actions so the user can close it.
+    release();
+    await vi.waitFor(() =>
+      expect(container.querySelector('[data-role="archive-result"]').hidden).toBe(false),
+    );
+    expect(container.querySelector('[data-role="archive-dialog"]').open).toBe(true);
+    expect(container.querySelector('[data-role="archive-confirm"]').hidden).toBe(true);
+    expect(cancel.disabled).toBe(false);
+    // The busy guard is released: a fresh selection can preview again (the
+    // archived item left the selection, so the button is disabled on that alone).
+    expect(container.querySelector('[data-role="selection-status"]').textContent).toBe(
+      "0 selected",
+    );
+    const again = rowFor(container, "old").querySelector("[data-select]");
+    again.checked = true;
+    again.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(container.querySelector('[data-role="archive"]').disabled).toBe(false);
+  });
+
+  it("keeps the filter reset compact and gives the date range its own row", async () => {
+    const { container } = await mount();
+    const reset = container.querySelector('[data-role="reset"]');
+    expect(reset.classList.contains("ui-button--sm")).toBe(true);
+    expect(reset.classList.contains("sm-filter-reset")).toBe(true);
+    // jsdom has no layout engine: guard the rules that keep the reset action off
+    // the date inputs instead (full-row range, left-aligned compact reset).
+    const css = readFileSync("public/settings/session-management.css", "utf8");
+    expect(css).toMatch(
+      /\.sm-controls > \.sm-range,\s*\n\.sm-controls > \.sm-warning \{\s*\n {2}grid-column: 1 \/ -1;/,
+    );
+    expect(css).toMatch(/\.sm-filter-reset \{\s*\n {2}justify-self: start;/);
+    expect(css).toMatch(/\.sm-range \{\s*\n {2}display: flex;\s*\n {2}flex-wrap: wrap;/);
   });
 
   it("warns when Picot cannot identify every open or running session", async () => {
@@ -158,6 +457,7 @@ describe("session management page", () => {
 
   it("only offers archiving for records that are not protected", async () => {
     const { container } = await mount();
+    expandMain(container, "main");
     expect(rowFor(container, "child").querySelector("[data-select]").disabled).toBe(true);
     expect(rowFor(container, "main").querySelector("[data-select]").disabled).toBe(true);
     expect(rowFor(container, "old").querySelector("[data-select]").disabled).toBe(false);
@@ -192,6 +492,7 @@ describe("session management page", () => {
 
   it("applies custom date boundaries and ignores an empty boundary", async () => {
     const { container } = await mount();
+    expandMain(container, "main");
     const activity = container.querySelector('[data-role="activity"]');
     activity.value = "custom";
     activity.dispatchEvent(new Event("change", { bubbles: true }));
@@ -271,11 +572,19 @@ describe("session management page", () => {
     container.querySelector('[data-role="archive-confirm"]').click();
     await vi.waitFor(() => expect(transport.sessionManagementArchive).toHaveBeenCalled());
     expect(transport.sessionManagementArchive).toHaveBeenCalledWith([oldSession.path]);
+    // The outcome is rendered inside the dialog, and the page feedback stays out
+    // of it; the dialog offers the close action.
     await vi.waitFor(() =>
-      expect(container.querySelector('[data-role="feedback"]').textContent).toContain(
+      expect(container.querySelector('[data-role="archive-result"]').textContent).toContain(
         "1 sessions archived.",
       ),
     );
+    expect(container.querySelector('[data-role="archive-result"]').textContent).toContain("✓");
+    expect(container.querySelector('[data-role="feedback"]').textContent).not.toContain("archived");
+    expect(container.querySelector('[data-role="archive-dialog"]').open).toBe(true);
+    expect(container.querySelector('[data-role="archive-confirm"]').hidden).toBe(true);
+    container.querySelector('[data-role="archive-cancel"]').click();
+    expect(container.querySelector('[data-role="archive-dialog"]').open).toBe(false);
   });
 
   it("reports partial archive failures and keeps the failed item selected", async () => {
@@ -304,7 +613,7 @@ describe("session management page", () => {
     await vi.waitFor(() => expect(transport.sessionManagementArchivePreview).toHaveBeenCalled());
     container.querySelector('[data-role="archive-confirm"]').click();
     await vi.waitFor(() =>
-      expect(container.querySelector('[data-role="feedback"]').textContent).toContain(
+      expect(container.querySelector('[data-role="archive-result"]').textContent).toContain(
         "Archive target already exists",
       ),
     );
@@ -366,9 +675,9 @@ describe("session management page", () => {
     await vi.waitFor(() => expect(transport.sessionManagementArchivePreview).toHaveBeenCalled());
     container.querySelector('[data-role="archive-confirm"]').click();
     await vi.waitFor(() =>
-      expect(container.querySelector('[data-role="feedback"]').textContent).toContain("✗"),
+      expect(container.querySelector('[data-role="archive-result"]').textContent).toContain("✗"),
     );
-    const text = container.querySelector('[data-role="feedback"]').textContent;
+    const text = container.querySelector('[data-role="archive-result"]').textContent;
     expect(text).toContain("✓");
     expect(text).toContain("Archive target already exists");
     expect(text).toContain("Protected: running or open in Picot");
@@ -440,8 +749,12 @@ describe("session management page", () => {
   it("generates a handoff for a main session and saves the edited context", async () => {
     const transport = makeTransport();
     const { container } = await mount(transport);
-    // Only main sessions offer handoff.
-    expect(rowFor(container, "child")?.querySelector("[data-handoff]")).toBeNull();
+    // Children start collapsed; once expanded, none of them offers handoff.
+    expandMain(container, "main");
+    // `querySelector` on the expanded child row returns null: children never
+    // render a handoff action.
+    expect(rowFor(container, "child").querySelector("[data-handoff]")).toBeNull();
+    rowFor(container, "old").querySelector("[data-handoff]").click();
     rowFor(container, "old").querySelector("[data-handoff]").click();
     const generate = container.querySelector('[data-role="handoff-generate"]');
     generate.click();

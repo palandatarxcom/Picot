@@ -937,7 +937,8 @@
       "archiveCascadedHidden": "En cascada desde una sesión principal (fuera de los filtros actuales)",
       "archiveHiddenCount": "{count} sesiones en cascada están fuera de los filtros actuales y también se archivarán.",
       "archiveFailureUnknown": "error desconocido",
-      "protectionUnknown": "Picot no puede identificar {count} sesiones abiertas o en ejecución ahora mismo, así que renombrar y archivar están bloqueados hasta que se resuelva."
+      "protectionUnknown": "Picot no puede identificar {count} sesiones abiertas o en ejecución ahora mismo, así que renombrar y archivar están bloqueados hasta que se resuelva.",
+      "archiveLoading": "Calculando la previsualización del archivo…"
     },
     "title": "Ajustes",
     "general": "General",
