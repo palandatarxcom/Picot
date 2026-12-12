@@ -16,7 +16,7 @@ use crate::daemon_client::navigation_mirror::NavigationMirror;
 use crate::{
     check_for_update_core, close_approvals, download_and_install_update_core,
     open_native_workspace_window, pick_folder_core, pick_image_files_core,
-    save_session_export_core, update_new_session_menu_state,
+    save_session_export_core, save_text_file_core, update_new_session_menu_state,
 };
 use picot_host::daemon::app_surface::{AppSurface, PaneOp, SurfaceProgress};
 use picot_host::runtime_coordinator::RuntimeTarget;
@@ -215,6 +215,18 @@ impl AppSurface for TauriAppSurface {
         match save_session_export_core(&self.app, host_origin, export_url, file_name, initial_dir)
             .await?
         {
+            Some(path) => Ok(Value::from(path)),
+            None => Ok(Value::Null),
+        }
+    }
+
+    async fn save_text_file(
+        &self,
+        suggested_name: &str,
+        contents: &str,
+        initial_dir: Option<String>,
+    ) -> Result<Value, String> {
+        match save_text_file_core(&self.app, suggested_name, contents, initial_dir).await? {
             Some(path) => Ok(Value::from(path)),
             None => Ok(Value::Null),
         }

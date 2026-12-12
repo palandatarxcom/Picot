@@ -191,9 +191,14 @@ describe("settings page split", () => {
       // advanced entries rather than ahead of the everyday feature tabs.
       "daemon",
       "usage",
+      // Session management is a whole-store maintenance page, so it sits after
+      // the per-workspace usage dashboard.
+      "sessions",
     ]);
 
     expect(document.querySelector('[data-settings-panel="subagents"]')).not.toBeNull();
+    expect(document.querySelector('[data-settings-panel="sessions"]')).not.toBeNull();
+    expect(appJs).toContain('if (targetTabKey === "sessions")');
     expect(appJs).toContain('if (targetTabKey === "subagents")');
     // Native MCP (Pi 0.99+) ships with the runtime: the nav entry is
     // statically visible, no adapter-detection gate.

@@ -123,6 +123,7 @@
     <link rel="stylesheet" href="info-panel.css" />
     <link rel="stylesheet" href="settings/settings-config.css" />
     <link rel="stylesheet" href="settings/environment.css" />
+    <link rel="stylesheet" href="settings/session-management.css" />
     <link rel="stylesheet" href="vendor/xterm.css" />
     <script>
       // Detect macOS for overlay title bar padding (TitleBarStyle::Overlay in Rust
@@ -1258,6 +1259,14 @@
           data-i18n="settings.usage"
         >
           Usage
+        </button>
+        <button
+          class="settings-nav-item"
+          data-settings-tab="sessions"
+          data-i18n="settings.sessions.title"
+          type="button"
+        >
+          Session management
         </button>
         <button class="settings-nav-back" id="settings-close" type="button">
           <span class="settings-nav-back-icon" aria-hidden="true"></span>
@@ -2547,6 +2556,15 @@
                 defer-load
               ></cost-dashboard>
             </div>
+          </div>
+        </div>
+
+        <div class="settings-tab" data-settings-panel="sessions">
+          <div class="settings-header">
+            <h3 data-i18n="settings.sessions.title">Session management</h3>
+          </div>
+          <div class="settings-body">
+            <div class="settings-section" id="settings-sessions"></div>
           </div>
         </div>
 
