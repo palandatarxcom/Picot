@@ -41,6 +41,21 @@ function installLandingSettingsShell() {
   );
 }
 
+test("every shipped settings tab is registered as functional at landing", () => {
+  // index.html is shared by both shells: a nav item it ships must not silently
+  // fall back to General in the landing shell (the sessions tab shipped that way).
+  const block = landingCodeOnly.match(
+    /const LANDING_FUNCTIONAL_SETTINGS_TABS = new Set\(\[([\s\S]*?)\]\);/,
+  );
+  expect(block).not.toBeNull();
+  const registered = new Set([...block[1].matchAll(/"([^"]+)"/g)].map((match) => match[1]));
+  const shipped = [...INDEX.querySelectorAll(".settings-nav-item[data-settings-tab]")].map(
+    (item) => item.dataset.settingsTab,
+  );
+  expect(shipped.length).toBeGreaterThan(0);
+  expect(shipped.filter((tab) => !registered.has(tab))).toEqual([]);
+});
+
 test("landing exposes only Global subagents without workspace identity", () => {
   const source = readFileSync("public/landing.js", "utf8");
   expect(source).toContain('"subagents",');
@@ -61,6 +76,16 @@ const harness = vi.hoisted(() => ({
   wsClient: null,
   daemon: null,
   daemonOptions: null,
+  sessionManagement: null,
+  sessionManagementOptions: null,
+}));
+
+vi.mock("./settings/session-management-page.js", () => ({
+  setupSessionManagementPage: (options) => {
+    harness.sessionManagementOptions = options;
+    harness.sessionManagement = { activate: vi.fn(), leave: vi.fn() };
+    return harness.sessionManagement;
+  },
 }));
 
 vi.mock("./settings/daemon-section.js", () => ({
@@ -518,6 +543,7 @@ test("landing settings: all tabs functional; MCP reveal follows installed packag
 <div class="settings-nav-item" data-settings-tab="mcp">MCP</div>
 <div class="settings-nav-item" data-settings-tab="extensions">Extensions</div>
 <div class="settings-nav-item" data-settings-tab="configuration">Advanced</div>
+<div class="settings-nav-item" data-settings-tab="sessions">Sessions</div>
 </div>
 <div class="settings-tab active" data-settings-panel="general">
 <select id="settings-language-select"></select>
@@ -533,6 +559,9 @@ test("landing settings: all tabs functional; MCP reveal follows installed packag
 </div>
 <div class="settings-tab" data-settings-panel="models"></div>
 <div class="settings-tab" data-settings-panel="daemon"></div>
+<div class="settings-tab" data-settings-panel="sessions">
+<div id="settings-sessions"></div>
+</div>
 </div>`,
   );
   harness.transport = makeTransportStub();
@@ -587,6 +616,7 @@ test("landing settings: all tabs functional; MCP reveal follows installed packag
   expect(hidden("models")).toBe(false);
   expect(hidden("mcp")).toBe(false);
   expect(hidden("configuration")).toBe(false);
+  expect(hidden("sessions")).toBe(false);
   // Usage activates and lazy-loads the cost dashboard element.
   const ensureLoaded = vi.fn();
   document.getElementById("settings-cost-dashboard").ensureLoaded = ensureLoaded;
@@ -632,6 +662,23 @@ test("landing settings: all tabs functional; MCP reveal follows installed packag
   installPanel.querySelector(".skills-install-close").click();
   expect(installPanel.classList.contains("hidden")).toBe(true);
   expect(document.querySelector("#settings-skills .skills-scope-tab").disabled).toBe(false);
+  // Session management is host control-plane work: it activates at landing with
+  // the landing transport and its panel becomes the visible one.
+  harness.sessionManagement.activate.mockClear();
+  navItems.find((item) => item.dataset.settingsTab === "sessions").click();
+  expect(harness.sessionManagement.activate).toHaveBeenCalledTimes(1);
+  expect(
+    panel
+      .querySelector('.settings-tab[data-settings-panel="sessions"]')
+      .classList.contains("active"),
+  ).toBe(true);
+  expect(harness.sessionManagementOptions.container).toBe(
+    document.getElementById("settings-sessions"),
+  );
+  expect(harness.sessionManagementOptions.transport).not.toBeNull();
+  harness.sessionManagement.leave.mockClear();
+  navItems.find((item) => item.dataset.settingsTab === "general").click();
+  expect(harness.sessionManagement.leave).toHaveBeenCalledTimes(1);
   // Appearance stays fully functional.
   navItems.find((item) => item.dataset.settingsTab === "appearance").click();
   expect(

@@ -553,6 +553,51 @@ export class WsTransport {
     return this._control("session_run_observation_get", { workspaceId, sessionId });
   }
 
+  sessionManagementCatalog() {
+    // A full-store scan reads every session file: allow more than the default
+    // control timeout, like the other scan-shaped operations.
+    return this._control("session_management_catalog", {}, { timeoutMs: 120000 });
+  }
+
+  sessionManagementRename(filePath, name) {
+    return this._control("session_management_rename", { filePath, name });
+  }
+
+  sessionManagementArchivePreview(filePaths) {
+    return this._control(
+      "session_management_archive_preview",
+      { filePaths },
+      { timeoutMs: 120000 },
+    );
+  }
+
+  sessionManagementArchive(filePaths) {
+    return this._control("session_management_archive", { filePaths }, { timeoutMs: 120000 });
+  }
+
+  sessionManagementTranscript(filePath) {
+    return this._control("session_management_transcript", { filePath }, { timeoutMs: 120000 });
+  }
+
+  // Generating calls the default model: allow well past the control default.
+  sessionHandoffGenerate(filePath) {
+    return this._control("session_handoff_generate", { filePath }, { timeoutMs: 240000 });
+  }
+
+  sessionHandoffSave(contents, suggestedName, initialDir) {
+    return this._control("session_handoff_save", { contents, suggestedName, initialDir });
+  }
+
+  // Creating the new session calls the default model with the handoff as its
+  // first message, so this is as slow as a normal turn.
+  sessionHandoffNewSession(filePath, context) {
+    return this._control(
+      "session_handoff_new_session",
+      { filePath, context },
+      { timeoutMs: 240000 },
+    );
+  }
+
   workspaceInfo() {
     return this.wsClient.sendData("workspace_info", {});
   }

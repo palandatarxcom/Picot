@@ -137,6 +137,44 @@ async fn save_session_export_core(
     Ok(Some(path.to_string_lossy().into_owned()))
 }
 
+/// Save user-authored Markdown at a path the user picks in the native save
+/// dialog. The dialog and the write stay in one place so a caller cannot
+/// redirect the write to another path.
+async fn save_text_file_core(
+    app: &AppHandle,
+    suggested_name: &str,
+    contents: &str,
+    initial_dir: Option<String>,
+) -> Result<Option<String>, String> {
+    let mut dialog = app
+        .dialog()
+        .file()
+        .add_filter("Markdown", &["md", "markdown"])
+        .set_file_name(suggested_name);
+    if let Some(dir) = initial_dir.as_deref() {
+        let path = std::path::Path::new(dir);
+        if path.is_dir() {
+            dialog = dialog.set_directory(path);
+        }
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    dialog.save_file(move |path| {
+        let _ = tx.send(path);
+    });
+    let Some(file_path) = rx.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let path = match file_path {
+        tauri_plugin_fs::FilePath::Path(path) => path,
+        tauri_plugin_fs::FilePath::Url(url) => url
+            .to_file_path()
+            .map_err(|_| "Only local paths can be saved to".to_string())?,
+    };
+    std::fs::write(&path, contents)
+        .map_err(|error| format!("Cannot write {}: {error}", path.display()))?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
 async fn pick_folder_core(app: &AppHandle) -> Option<String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog().file().pick_folder(move |path| {

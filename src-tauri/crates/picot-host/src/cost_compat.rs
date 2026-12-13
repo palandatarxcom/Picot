@@ -763,6 +763,15 @@ pub fn scan_compat_cost_dashboard(
                 if entry.file_name() == "subagent-artifacts" {
                     continue;
                 }
+                // Archived sessions and the trash staging directory are out of
+                // every regular count: the session manager moves files there,
+                // and a moved session must not keep counting as usage.
+                if dir == session_root
+                    && (entry.file_name() == crate::session_management::ARCHIVE_DIR
+                        || entry.file_name() == ".picot-session-trash")
+                {
+                    continue;
+                }
                 stack.push(path);
                 continue;
             }
@@ -1178,5 +1187,50 @@ mod tests {
             let (left, right) = (pair[0]["bucket"].as_str(), pair[1]["bucket"].as_str());
             left.unwrap_or("") <= right.unwrap_or("")
         }));
+    }
+
+    #[test]
+    fn archived_sessions_are_excluded_from_cost_scans() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("picot-cost-archive-{nonce}"));
+        let sessions = root.join("sessions");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let cwd = serde_json::to_string(&workspace.to_string_lossy()).unwrap();
+        // The scan window is derived from the wall clock, so the fixture sits
+        // inside the default 30-day window.
+        let stamp = Utc::now().format("%Y-%m-%dT%H:%M:%S.000Z").to_string();
+        let name_stamp = Utc::now().format("%Y-%m-%dT%H-%M-%S-000Z").to_string();
+        let body = format!(
+            "{{\"type\":\"session\",\"id\":\"s\",\"cwd\":{cwd},\"timestamp\":\"{stamp}\"}}\n{{\"type\":\"message\",\"message\":{{\"role\":\"assistant\",\"provider\":\"ZHIPU\",\"model\":\"GLM-5.2\",\"usage\":{{\"cost\":{{\"total\":4.0}}}}}},\"timestamp\":\"{stamp}\"}}\n"
+        );
+        std::fs::create_dir_all(sessions.join("--workspace--")).unwrap();
+        // Dated file names: the walker pre-filters by the start day in the name.
+        std::fs::write(
+            sessions
+                .join("--workspace--")
+                .join(format!("{name_stamp}_live.jsonl")),
+            &body,
+        )
+        .unwrap();
+        let archived = sessions
+            .join(crate::session_management::ARCHIVE_DIR)
+            .join("--workspace--");
+        std::fs::create_dir_all(&archived).unwrap();
+        std::fs::write(archived.join(format!("{name_stamp}_archived.jsonl")), &body).unwrap();
+
+        let cache = Mutex::new(SessionMetricsCache::default());
+        let params = parse_cost_range_params(&[]).unwrap();
+        let payload =
+            scan_compat_cost_dashboard(&sessions, &workspace, &params, Utc::now(), Some(&cache))
+                .unwrap();
+        let rows = payload["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "only the live session counts: {rows:?}");
+        // The archived copy would double this total if the walk still saw it.
+        assert_eq!(payload["summary"]["totalCost"].as_f64(), Some(4.0));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

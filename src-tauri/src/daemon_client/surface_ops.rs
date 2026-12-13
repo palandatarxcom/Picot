@@ -204,6 +204,15 @@ impl SurfaceExecutor for ForwardedSurfaceOps {
                 )
                 .await
             }
+            wire::OP_SAVE_TEXT_FILE => {
+                self.surface
+                    .save_text_file(
+                        &arg_str(&args, wire::ARG_SUGGESTED_NAME)?,
+                        &arg_str(&args, wire::ARG_CONTENTS)?,
+                        arg_opt_str(&args, wire::ARG_INITIAL_DIR),
+                    )
+                    .await
+            }
             wire::OP_SAVE_SESSION_EXPORT => {
                 keepalive(
                     self.keepalive_interval,
@@ -360,6 +369,19 @@ mod tests {
                 },
                 None => Ok(json!([{"name": "a.png"}])),
             }
+        }
+
+        async fn save_text_file(
+            &self,
+            suggested_name: &str,
+            contents: &str,
+            initial_dir: Option<String>,
+        ) -> Result<Value, String> {
+            self.record(
+                "save_text_file",
+                json!([suggested_name, contents, initial_dir]),
+            );
+            Ok(Value::from("/tmp/handoff.md"))
         }
 
         async fn save_session_export(
@@ -674,6 +696,17 @@ mod tests {
         .expect("pick_image_files");
         run(
             Arc::clone(&surface),
+            wire::OP_SAVE_TEXT_FILE,
+            json!({
+                "suggestedName": "handoff.md",
+                "contents": "## brief",
+                "initialDir": "/tmp/exports",
+            }),
+        )
+        .await
+        .expect("save_text_file");
+        run(
+            Arc::clone(&surface),
             wire::OP_SAVE_SESSION_EXPORT,
             json!({
                 "hostOrigin": "http://127.0.0.1:51000",
@@ -696,7 +729,7 @@ mod tests {
         .expect("download_and_install_update");
 
         let calls = surface.calls();
-        assert_eq!(calls.len(), 14, "one call per forwarded row: {calls:?}");
+        assert_eq!(calls.len(), 15, "one call per forwarded row: {calls:?}");
         assert_eq!(calls[0].0, "open_workspace_window");
         assert_eq!(
             calls[0].1,
@@ -747,6 +780,10 @@ mod tests {
         assert_eq!(calls[10].1, json!("/tmp/images"));
         assert_eq!(
             calls[11].1,
+            json!(["handoff.md", "## brief", "/tmp/exports"])
+        );
+        assert_eq!(
+            calls[12].1,
             json!([
                 "http://127.0.0.1:51000",
                 "/v2/session-export/0123456789abcdef0123456789abcdef",
@@ -754,7 +791,7 @@ mod tests {
                 null
             ])
         );
-        assert_eq!(calls[13].0, "download_and_install_update");
+        assert_eq!(calls[14].0, "download_and_install_update");
     }
 
     #[tokio::test]
@@ -860,6 +897,15 @@ mod tests {
             ) -> Result<Value, String> {
                 Err("unused".into())
             }
+            async fn save_text_file(
+                &self,
+                _suggested_name: &str,
+                _contents: &str,
+                _initial_dir: Option<String>,
+            ) -> Result<Value, String> {
+                Ok(Value::Null)
+            }
+
             async fn save_session_export(
                 &self,
                 _host_origin: &str,

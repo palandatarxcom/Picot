@@ -361,6 +361,34 @@ host 是唯一权威（WebView 只提交镜像声明供全等校验，不符即 
 
 `session_delete_batch` control op 采用 Desktop+owner 身份门禁（`require_native_owner`）加逐路径校验，不依赖 owner 当前的 workspace 绑定：每个 path 必须存在于 `~/.pi/agent/sessions`、是可解析 header 的 `.jsonl`，且 header 记录的 cwd canonicalize 后命中注册 workspace root；运行中 session 另由 running 列表保护。这与 `workspace_sessions` data 路由的授权模型对齐：landing owner（无 workspace 绑定）能列出已注册 workspace 的 session，也就能删除它们；授权边界是 desktop owner capability，不是 workspace 绑定。被拒路径必须进入响应的 `errors` 数组而非静默丢弃——前端把「不在 errors 中」视为已删除，静默丢弃会伪造成功并让 session 在 refresh 后复活。
 
+### Settings → 会话管理（全库盘点、改名与归档）
+
+`session_management_*` control ops（`catalog` / `rename` / `archive_preview` / `archive`）覆盖 session store 里所有可识别的项目，包括未在 Picot registry 注册、项目目录已移动或已删除的项目。授权模型是 **session store 边界**，不是 workspace 绑定：`require_native_owner` 之后，每个 path 必须 canonicalize 到 `~/.pi/agent/sessions` 之下、不在 `archive/` 或 `.picot-session-trash/` 之内、并且 header 可解析；前端传入的任意路径不构成授权，registry 也不参与判定。因此本页能处理 `session_delete_batch` 拒绝的「cwd 已消失」项目，而删除语义（trash 优先、失败可能永久删除）不被复用。
+
+发现与授权共用 `SessionScope`（默认 session store + 已配置的 pi-subagents 子会话根）：catalog、改名、转录、handoff 与归档全部走同一 scope，配置根内的会话因此**可被管理**而不只是可列出；每次遍历都用 canonical 路径核对所属根，符号链接指向根外时跳过，且**先校验目录再 `read_dir`**——越界目录连枚举都不会发生（目录与文件都不跟随）。归档时配置根内的文件移入同一归档根下的 `archive/external/<根标识>/...`，不覆盖、不回滚。
+
+发现规则（`session_management::scan`）：按 bucket 目录枚举顶层 `*.jsonl` 为主会话；子会话只认 `--project--/<父会话文件名>/<runId>/run-0/*.jsonl` 且 header `parentSession` 与实际父文件一致这两条同时成立的情况。普通 fork 位于 bucket 顶层、也带 `parentSession`，因此不算子会话、不参与级联；父链不可确认的记录保留为孤立会话。归档/废纸篓/`subagent-artifacts` 目录在盘点时排除，`pi-subagents` 的全局 `defaultSessionDir` 与单次调用 `sessionDir` 目前不参与发现（页面须说明可能存在未发现的子会话）。项目归属取 header 的 `cwd`，不取 bucket 名；项目目录状态独立探测并区分 `missing`（NotFound）、`denied`（PermissionDenied）和 `error`，不借用 registry 清理结果。
+
+最后活动时间取文件里最后一条 user/assistant 消息的 `timestamp`（缺失时用 `message.timestamp` 毫秒值），没有消息时间时回退 header 创建时间；两者都没有即「时间未知」，不进入时间筛选。文件 mtime 不参与。
+
+保护与执行：受保护集合 = daemon 当前所有运行中 runtime 的 session 文件（不限 owner）+ 所有窗口 owner mirror 快照里的当前 session + handoff 生成中的会话；`rename` 与 `archive` 在真正写 append / 移动之前重新计算该集合，不复用页面加载时的状态。主会话组按原子处理：任一已发现子会话受保护则整组跳过并报 `group_protected`。并发准入是双向的，不再只是「写前重检」：`rename`/`archive` 取**排他**预留（`Reservation`），`open_workspace`/`workspace_target_prepare` 在带 `sessionPath` 时取**共享**打开登记（`Admission::begin_open`，同一会话可被多个窗口同时打开），并在整个准备（spawn → runtime 注册）期间持有。检查与登记在**同一把锁**下完成（`AdmissionState`），不存在「检查后释放锁再登记」的窗口；并发回归测试用生产函数做双线程对撞。归档执行顺序固定为「先预留整组候选（请求项 + 其可信子会话）→ 再取保护快照 → 再移动」（`archive_with_admission`）：打开若在中间完成，预留会先失败并让整组跳过；改名同样是「先预留再取快照」。保护身份不可解析时**拒绝操作**而不是略过：`Protection.unresolved` 非空即返回错误并在页面提示，因为缺失记录不是安全证明（side/quick chat 与无 workspace 的 config runtime 不是 store 文件，按定义排除）。仍存在的外部未知量只有「其他 Pi 进程是否打开该文件」，页面照旧声明。
+
+归档移动是非覆盖的 `hard_link` + `remove_file` 到 `<sessions>/archive/<bucket>/<相对路径>`，保留项目与子代理层级：目标已存在（`EEXIST`）和跨设备移动都按项报错，不回退到复制后删除、不回滚已移动的文件、不改写 JSONL 伪造关联。移动后自底向上清理空目录（停在 store root）。归档目录除本页外还必须在所有常规扫描中排除：`cost_compat::scan_compat_cost_dashboard` 的递归用量扫描在 store root 层跳过 `archive/` 与 `.picot-session-trash/`，否则归档会话会继续计入用量。
+
+### Settings → 会话管理 → handoff（移交）
+
+`session_handoff_generate` 用**独立的一次性内嵌 Pi 调用**生成「要移交的上下文」，不向源会话 runtime 发任务、不改源历史、不读工作区内容。提示词里**只给会话文件路径**（`session_handoff::read_prompt`），由 Pi 用 `read` 工具分段读取后总结：`--tools read` 只放开只读工具、`--no-session --no-extensions --no-skills --no-prompt-templates --no-context-files`，cwd 取源会话项目目录（不存在时用临时目录），因此历史不会整段塞进单条 prompt，也不会被任何本地阈值截断。已用隔离环境（临时 HOME + 临时项目 + 本地 mock OpenAI 兼容端点）实测：非交互 `-p --tools read` 能读取 cwd 之外的绝对路径会话文件、无需批准，文件内容确实进入工具结果，最终文本正常返回。
+
+模型是 Pi 持久配置的默认模型，且**显式**传 `--model provider/model`：默认模型不可用时 Pi 会报错，而不是静默换用另一个可用模型（无默认配置、默认模型不在 `pi --list-models` 中都会直接报错提示先去配置）。**上下文判断完全交给 Pi/provider，本机不设任何历史长度上限**：Pi 没有精确 token 计数接口（其 `contextUsage` / `estimatedTokensAfter` 文档自述为估算），本地阈值既可能拦下本来能生成的历史，也可能被误读成"真实超限"。
+
+**错误通道依赖 JSON 事件流而非退出码**：调用使用 `--mode json`，宿主按 JSONL 解析 `message_end`（`stopReason: "error"` + `errorMessage`）与 `error` 事件。实测 provider 不可达时 Pi **仍以 0 退出且 stderr 为空**，只有事件流带真实原因，因此退出码/stderr 只能作为兜底（stderr 超 64 KiB 时错误信息标注 `[error output truncated at 64 KiB]`；JSON 流超 8 MiB 时报错不返回半截内容）。返回的转录文字逐条完整，只有详情视图按 20k 字符/条缩短并显式报告缩短条数（`truncatedMessages`），页面同时显示旧消息省略与长消息缩短两条提示。
+
+生成期间该会话在**与打开/改名/归档同一把准入锁**（`AdmissionState.handoffs`）里登记：handoff 启动时若该会话正被改名/归档预留则明确拒绝，反过来 `Reservation::acquire` 在 handoff in-flight 时也拒绝（两侧都有交错与并发回归测试）；`rename`/`archive` 的写前保护快照同样包含 in-flight handoff。生成期间页面禁止关闭对话框（禁用 Esc、关闭按钮与背景点击，离开页面也不关闭），结束后恢复。
+
+`session_handoff_save` 不接收路径：DOM 侧只传内容与建议文件名，路径由 **Tauri app 层的原生保存对话框**选出并在同一处写盘（`AppSurface::save_text_file`，默认实现返回「不可用」，因此 daemon-only 运行时有明确错误）。这样前端无法把它变成任意路径写入 RPC。取消返回 `null`，编辑内容仍留在对话框里。
+
+`session_handoff_new_session` 以最小方案实现「在原项目后台创建新会话」：cwd 设为源会话 header 的 `cwd`，用 `session_handoff::create_session`（同一次性调用，但**不传** `--no-session`）让 Pi 在项目 bucket 里持久化一个正常会话文件，首条用户消息即编辑后的上下文；不打开页签、不新增无窗口 owner runtime 归属机制。已用隔离 HOME/临时项目目录实测：非交互 `-p` 默认会把 session 写入 `~/.pi/agent/sessions/--<cwd>--/`，header `cwd` 为项目目录；无可用凭据时 Pi 在创建 session 之前即拒绝（无文件产生）。新会话由「调用前后对 store 的路径差集 + header cwd 匹配」识别，不猜路径；创建成功但首条消息失败时同时返回 `sessionFile` 与 `error`，页面必须告知「已创建」，否则用户会重复操作。项目目录不可用时该输出在 UI 禁用并在宿主侧再次拒绝。隔离验证（临时 HOME + 临时项目 + 本地 mock OpenAI 兼容端点，不动真实凭据）覆盖三条事实：成功运行时 session 文件落在 `--<cwd>--` bucket、header `cwd` 为项目目录且只含一条携带交接内容的用户消息；每次运行独立新建 session（不会隐含 `--continue`）；端点拒绝连接时（`--mode json`）进程以 0 退出、事件流带 `stopReason: "error"`，但 session 文件已存在——这正是必须回报「已创建但首条消息失败」的场景（也因此 `create_session` 也走 JSON 事件流判定失败）。
+
 ## 运行时生命周期
 
 ```text

@@ -123,6 +123,7 @@
     <link rel="stylesheet" href="info-panel.css" />
     <link rel="stylesheet" href="settings/settings-config.css" />
     <link rel="stylesheet" href="settings/environment.css" />
+    <link rel="stylesheet" href="settings/session-management.css" />
     <link rel="stylesheet" href="vendor/xterm.css" />
     <script>
       // Detect macOS for overlay title bar padding (TitleBarStyle::Overlay in Rust
@@ -1212,6 +1213,7 @@
         >
           Appearance
         </button>
+        <hr class="settings-nav-divider" aria-hidden="true" />
         <button
           class="settings-nav-item"
           data-settings-tab="models"
@@ -1250,14 +1252,6 @@
         </button>
         <button
           class="settings-nav-item"
-          data-settings-tab="environment"
-          data-i18n="settings.environment.title"
-          type="button"
-        >
-          Environment
-        </button>
-        <button
-          class="settings-nav-item"
           data-settings-tab="configuration"
           data-i18n="settings.configuration"
         >
@@ -1270,6 +1264,23 @@
           type="button"
         >
           Daemon
+        </button>
+        <button
+          class="settings-nav-item"
+          data-settings-tab="sessions"
+          data-i18n="settings.sessions.title"
+          type="button"
+        >
+          Session management
+        </button>
+        <hr class="settings-nav-divider" aria-hidden="true" />
+        <button
+          class="settings-nav-item"
+          data-settings-tab="environment"
+          data-i18n="settings.environment.title"
+          type="button"
+        >
+          Environment
         </button>
         <button
           class="settings-nav-item"
@@ -2604,6 +2615,15 @@
                 defer-load
               ></cost-dashboard>
             </div>
+          </div>
+        </div>
+
+        <div class="settings-tab" data-settings-panel="sessions">
+          <div class="settings-header">
+            <h3 data-i18n="settings.sessions.title">Session management</h3>
+          </div>
+          <div class="settings-body">
+            <div class="settings-section" id="settings-sessions"></div>
           </div>
         </div>
 

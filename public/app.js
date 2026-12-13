@@ -131,6 +131,7 @@ import {
   showSettingsSaveError,
   showSettingsSaveSuccess,
 } from "./settings/save-status.js";
+import { setupSessionManagementPage } from "./settings/session-management-page.js";
 import { setupSettingsConfig } from "./settings/settings-config.js";
 import { setupSkillsInstallTab } from "./settings/skills-install-tab.js";
 import { setupSkillsPage } from "./settings/skills-page.js";
@@ -8654,6 +8655,11 @@ const environmentPage = setupEnvironmentPage({
   openExternal: (url) => transport.openExternal(url),
 });
 
+const sessionManagementPage = setupSessionManagementPage({
+  container: document.getElementById("settings-sessions"),
+  transport,
+});
+
 function selectSettingsTab(tabKey = "general") {
   const targetTabKey = tabKey === "auth" ? "configuration" : tabKey;
   if (targetTabKey !== "subagents" && !subagentsPage.leave()) {
@@ -8666,6 +8672,7 @@ function selectSettingsTab(tabKey = "general") {
     return false;
   }
   if (targetTabKey !== "environment") environmentPage.leave();
+  if (targetTabKey !== "sessions") sessionManagementPage.leave();
   // The daemon section polls only while it is the visible page (T10): the
   // status can change under us (a crash, a restart from another window), so the
   // row refreshes on open and every 5s afterwards, and stops on leave.
@@ -8703,6 +8710,7 @@ function selectSettingsTab(tabKey = "general") {
   }
   if (targetTabKey === "subagents") void subagentsPage.activate();
   if (targetTabKey === "environment") void environmentPage.activate();
+  if (targetTabKey === "sessions") void sessionManagementPage.activate();
   if (targetTabKey === "usage") {
     void document.getElementById("settings-cost-dashboard")?.ensureLoaded();
     // The quota panel loads once at boot; re-request on every entry so a
