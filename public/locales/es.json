@@ -29,6 +29,7 @@
     "copied": "Copiado",
     "copyFailed": "Error al copiar",
     "sessionHistory": "Historial de sesión",
+    "historyTruncated": "Parte del historial no se cargó.",
     "activePath": "Rama activa",
     "branch": "Rama",
     "turns": "{count} turnos",

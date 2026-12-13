@@ -2703,6 +2703,7 @@ async function refreshInfoTree() {
     const response = await wsClient.sendData("read_session_tree", {
       workspaceId: target.workspaceId,
       sessionId: target.sessionId,
+      view: "info",
     });
     if (seq !== infoTreeSeq) return;
     const entries = response?.tree?.entries;
@@ -2724,6 +2725,7 @@ async function refreshInfoTree() {
       infoPanel.updateTree({
         entries,
         leafId: response?.tree?.leafId ?? null,
+        truncated: Boolean(response?.tree?.truncated),
       });
       return;
     }
@@ -3000,8 +3002,7 @@ function revealTurnsUpTo(turnIdx) {
   if (to > from) {
     const fragment = document.createDocumentFragment();
     for (let i = from; i < to; i++) gate.renderTurn(gate.turns[i], fragment);
-    insertTurnFragmentBelowControl(fragment);
-    updateHistoryGateControl();
+    revealTurnFragment(fragment);
   }
 }
 
@@ -4337,6 +4338,13 @@ function handleMessageStart(message) {
             settleLiveTurn();
             openLiveTurn(null);
             activeTurn?.claimUserElement(echoEl);
+          }
+          // Seed the navigator preview from the echo actually claimed: a
+          // steer/follow-up has no optimistic bubble, so the preview
+          // registered at open is empty and the rail would label this turn
+          // with the generic fallback instead of its prompt.
+          if (activeTurn) {
+            registerTurn({ id: activeTurn.id, promptPreview: content });
           }
         }
       }
@@ -7822,21 +7830,33 @@ function buildHistoryGateControl({ remaining, onOlder, onAll }) {
   return control;
 }
 
-/** Insert a rendered turn fragment just below the gate control. */
-function insertTurnFragmentBelowControl(fragment) {
-  // The control is the transcript's first element and stays there: a reader
-  // who scrolled up to the newly mounted history finds the control (and its
-  // remaining count) directly above, instead of buried under the turns it
-  // just revealed.
+/**
+ * Reveal a rendered turn fragment just below the gate control, leaving the
+ * reader's viewport where it was. The control is the transcript's first
+ * element and stays there: a reader who scrolled up to the newly mounted
+ * history finds the control (and its remaining count) directly above,
+ * instead of buried under the turns it just revealed.
+ *
+ * The first already-mounted turn below the control is the anchor: measure
+ * its viewport top before the insert, then — after the insert AND the gate
+ * update (which may remove the emptied control) — add only the displacement
+ * still remaining. Native scroll anchoring (Chromium) may already have
+ * compensated the insert, so measuring the anchor instead of the inserted
+ * height avoids compensating twice; covering the gate removal avoids the
+ * last-batch drift where the browser does not anchor. The compensation also
+ * leaves the reveal room to run again: the reader scrolls up into the
+ * threshold instead of sitting pinned at the top. No mounted turn below the
+ * control means nothing in view can move.
+ */
+function revealTurnFragment(fragment) {
   const control = historyGate.control;
-  const before = messagesElement.scrollHeight;
+  const anchor = control.nextElementSibling;
+  const anchorTop = anchor?.getBoundingClientRect().top;
   control.parentNode.insertBefore(fragment, control.nextSibling);
-  // The batch lands between the control and the turns the reader is looking
-  // at, so compensate by exactly the inserted height: the content in view
-  // holds still — a reveal loads history, it never scrolls the view. The
-  // compensation also leaves the reveal room to run again: the reader scrolls
-  // up into the threshold instead of sitting pinned at the top.
-  messagesElement.scrollTop += messagesElement.scrollHeight - before;
+  updateHistoryGateControl();
+  if (anchor?.isConnected && Number.isFinite(anchorTop)) {
+    messagesElement.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
+  }
 }
 
 function updateHistoryGateControl() {
@@ -8201,8 +8221,7 @@ function renderSessionHistory(entries, { searchQuery = "", leafId = null } = {})
       const to = historyGate.turnCount - previous;
       const fragment = document.createDocumentFragment();
       for (let i = from; i < to; i++) historyGate.renderTurn(turns[i], fragment);
-      insertTurnFragmentBelowControl(fragment);
-      updateHistoryGateControl();
+      revealTurnFragment(fragment);
     };
     const mountAll = () => {
       const token = ++historyGate.loadToken;
@@ -8219,8 +8238,7 @@ function renderSessionHistory(entries, { searchQuery = "", leafId = null } = {})
         // Cancellable rAF batches at the control's position, anchored (spec P2).
         const fragment = document.createDocumentFragment();
         for (let i = from; i < to; i++) gate.renderTurn(gate.turns[i], fragment);
-        insertTurnFragmentBelowControl(fragment);
-        updateHistoryGateControl();
+        revealTurnFragment(fragment);
         if (gate.revealedCount < gate.turnCount) requestAnimationFrame(mountChunk);
       };
       requestAnimationFrame(mountChunk);

@@ -593,6 +593,7 @@ test("a runtime with no live tree falls back to the session file", async () => {
       },
     ],
     leafId: "f1",
+    truncated: true,
   };
   try {
     await import("./app.js?tree-file-fallback");
@@ -601,11 +602,19 @@ test("a runtime with no live tree falls back to the session file", async () => {
       expect(document.getElementById("info-panel")?.textContent).toContain("file only question");
     });
     const socket = FakeWebSocket.instances.at(-1);
-    expect(
-      socket.sent.some(
-        (frame) => frame.type === "data_request" && frame.operation === "read_session_tree",
-      ),
-    ).toBe(true);
+    const treeFrames = socket.sent.filter(
+      (frame) => frame.type === "data_request" && frame.operation === "read_session_tree",
+    );
+    expect(treeFrames.length).toBeGreaterThan(0);
+    // The Info panel's disk fallback asks for the bounded info view (the
+    // Task Debugger's plain call may also appear; it stays view-less).
+    expect(treeFrames.some((frame) => frame.view === "info")).toBe(true);
+    // The truncated flag reaches the panel as the partial-history notice.
+    const notice = document
+      .getElementById("info-panel")
+      ?.querySelector(".info-panel-truncated-notice");
+    expect(notice).not.toBeNull();
+    expect(notice.hidden).toBe(false);
   } finally {
     FakeWebSocket.getEntriesData = null;
     FakeWebSocket.treeData = null;

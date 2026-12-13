@@ -61,6 +61,9 @@ export class InfoPanel {
     // re-fetches — there is no incremental append.
     this.entries = null;
     this.leafId = null;
+    // Set only by a truncated disk-fallback snapshot; a full refresh
+    // (no flag) clears it.
+    this.treeTruncated = false;
     this.selectedEntryId = null;
     this._pendingSelectedScroll = false;
     this._copiedTimer = null;
@@ -170,14 +173,19 @@ export class InfoPanel {
     this.treeScroll.setAttribute("role", "tree");
     this.treeScroll.setAttribute("aria-labelledby", "info-panel-history-heading");
 
-    section.append(heading, this.treeScroll);
+    this.truncatedNotice = document.createElement("p");
+    this.truncatedNotice.className = "info-panel-truncated-notice";
+    this.truncatedNotice.hidden = true;
+
+    section.append(heading, this.truncatedNotice, this.treeScroll);
     this._renderTree();
   }
 
   /** Replace the tree data (Pi-authoritative snapshot) and re-render. */
-  updateTree({ entries, leafId } = {}) {
+  updateTree({ entries, leafId, truncated } = {}) {
     this.entries = Array.isArray(entries) ? entries : [];
     this.leafId = leafId ?? null;
+    this.treeTruncated = Boolean(truncated);
     this._rebuildTree();
   }
 
@@ -207,6 +215,12 @@ export class InfoPanel {
   _renderTree() {
     if (!this.treeScroll) return;
     this.treeScroll.replaceChildren();
+    if (this.truncatedNotice) {
+      this.truncatedNotice.hidden = !this.treeTruncated;
+      this.truncatedNotice.textContent = this.treeTruncated
+        ? this.t("infoPanel.historyTruncated")
+        : "";
+    }
     const rows = this.tree?.rows ?? [];
     if (rows.length === 0) {
       const empty = document.createElement("p");
@@ -272,8 +286,9 @@ export class InfoPanel {
 
     el.append(role, preview);
 
-    // Resume affordance: only on full-tree leaves of an inactive branch.
-    if (!row.isActive && row.isFullLeaf) {
+    // Resume affordance: only on full-tree leaves of an inactive branch,
+    // and never on a truncated snapshot (its leaves may be cut, not real).
+    if (!row.isActive && row.isFullLeaf && !this.treeTruncated) {
       const resume = document.createElement("button");
       resume.type = "button";
       resume.className = "info-panel-resume";

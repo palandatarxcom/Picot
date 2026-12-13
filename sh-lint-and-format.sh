@@ -21,4 +21,6 @@ run_step "lint:fix"   bun run lint:fix
 run_step "format:fix" bun run format:fix
 run_step "check:fix"  bun run check:fix
 
+run_step "check"      bun run check
+
 echo "✓ All tasks completed successfully!"

@@ -685,19 +685,79 @@ test("the reveal chain stops once the transcript fills the viewport", async () =
   expect(messages.querySelector(".history-gate").textContent).toContain("2");
 });
 
-test("a revealed batch compensates the scroll so the reading position holds", async () => {
-  // The batch lands between the anchored control and the turns the reader is
-  // looking at, so the insert must be compensated: without it the reader's
-  // content jumps down by the batch height. Forcing the scroller back to the
-  // control instead (the previous settle) is the other failure mode — a
-  // reveal may load, but it must never scroll the view.
-  const entries = makeTurnEntries(6);
-  let rafQueue = [];
-  globalThis.requestAnimationFrame = (callback) => {
-    rafQueue.push(callback);
-    return rafQueue.length;
+// Fake layout for the reveal-anchor tests: each mounted turn is 500px tall
+// and the gate control 47px. A turn's viewport top follows from the height
+// above it minus how far the scroller has moved since capture (the first
+// mounted turn sits at top 24 at capture). With nativeAnchoring on, the
+// browser's own scroll compensation for inserted height lands internally
+// and takes effect by the time a turn position or scrollTop is next read
+// (Chromium scroll anchoring) — the condition a manual scrollHeight-delta
+// compensation on top of it doubles. Reveal batches change which turn is
+// first below the control, so stubTurns() re-applies the fake rect to
+// every mounted turn before each batch.
+function stubRevealAnchorGeometry(messages, { nativeAnchoring }) {
+  const TURN_HEIGHT = 500;
+  const GATE_HEIGHT = 47;
+  const anchor = messages.querySelector("section.turn");
+  const heightAbove = (el) => {
+    let height = messages.querySelector(".history-gate") ? GATE_HEIGHT : 0;
+    for (const sibling of el.parentNode.children) {
+      if (sibling === el) break;
+      if (sibling.classList?.contains("turn")) height += TURN_HEIGHT;
+    }
+    return height;
   };
-  await import("./app.js?history-gate-anchor-hold");
+  const capture = {
+    top: 24,
+    scrollTop: messages.scrollTop,
+    height: heightAbove(anchor),
+  };
+  let nativeAppliedHeight = capture.height;
+  let scrollTopValue = capture.scrollTop;
+  const applyNativeAnchoring = () => {
+    if (!nativeAnchoring) return;
+    const height = heightAbove(anchor);
+    scrollTopValue += height - nativeAppliedHeight;
+    nativeAppliedHeight = height;
+  };
+  // scrollTop reads surface the browser's internal anchoring adjustment;
+  // writes (the reader's own scroll, or a manual compensation) store raw.
+  Object.defineProperty(messages, "scrollTop", {
+    configurable: true,
+    get: () => {
+      applyNativeAnchoring();
+      return scrollTopValue;
+    },
+    set: (value) => {
+      scrollTopValue = value;
+    },
+  });
+  Object.defineProperty(messages, "scrollHeight", {
+    configurable: true,
+    get: () => messages.querySelectorAll("section.turn").length * TURN_HEIGHT,
+  });
+  Object.defineProperty(messages, "clientHeight", { configurable: true, value: 800 });
+  const stubTurns = () => {
+    for (const el of messages.querySelectorAll("section.turn")) {
+      el.getBoundingClientRect = () => {
+        applyNativeAnchoring();
+        const top =
+          capture.top + (heightAbove(el) - capture.height) - (scrollTopValue - capture.scrollTop);
+        return { top, bottom: top, height: 0, left: 0, right: 0, width: 0, x: 0, y: top };
+      };
+    }
+  };
+  stubTurns();
+  return { anchor, stubTurns };
+}
+
+test("with native scroll anchoring, a revealed batch is not compensated twice", async () => {
+  // Driven through the gate button (mountOlder) rather than a scroll event:
+  // the auto-reveal observer reaches the same mountOlder, and a synthetic
+  // scroll dispatch would also run unrelated scroll listeners that mask the
+  // double compensation this test isolates.
+  const entries = makeTurnEntries(6);
+  await import("./app.js?history-gate-native-anchor");
   const ws = wsInstances.at(-1);
   ws.onmessage({
     data: JSON.stringify({
@@ -712,44 +772,74 @@ test("a revealed batch compensates the scroll so the reading position holds", as
     }),
   });
   await new Promise((resolve) => setTimeout(resolve, 300));
-  // jsdom never fires rAFs: drain the render-time ones so the flush below
-  // only runs the reveal chain's continuations.
-  const stale = rafQueue.splice(0);
-  rafQueue = [];
-  for (const callback of stale) callback();
 
   const messages = document.getElementById("messages");
-  // Geometry tracks the mounted turns, so an insert has a real height.
-  Object.defineProperty(messages, "scrollHeight", {
-    configurable: true,
-    get: () => messages.querySelectorAll("section.turn").length * 500,
-  });
-  Object.defineProperty(messages, "clientHeight", { configurable: true, value: 800 });
-  const turnsBefore = messages.querySelectorAll("section.turn").length;
-  expect(turnsBefore).toBe(2);
-  // A reader arriving at the gate: inside the 96px trigger zone.
+  expect(messages.querySelectorAll("section.turn")).toHaveLength(2);
   messages.scrollTop = 40;
+  const { anchor, stubTurns } = stubRevealAnchorGeometry(messages, { nativeAnchoring: true });
 
-  messages.dispatchEvent(new Event("scroll"));
+  messages.querySelector(".history-gate-btn")?.click();
   expect([...messages.querySelectorAll(".message.user")]).toHaveLength(4);
-  const inserted = (messages.querySelectorAll("section.turn").length - turnsBefore) * 500;
 
-  // Compensated by exactly the inserted height: the content in view holds
-  // still, and nothing jumps the view back to the control.
-  expect(inserted).toBe(1000);
-  expect(messages.scrollTop).toBe(40 + inserted);
-  expect(messages.scrollTop).not.toBe(96 + 32);
+  // Chromium's native anchoring already moved scrollTop by the inserted
+  // 1000px when layout was forced; the reveal must add nothing on top, so
+  // the anchor turn keeps its viewport position instead of jumping twice
+  // the inserted height toward the newest messages.
+  expect(messages.scrollTop).toBe(40 + 1000);
+  expect(anchor.getBoundingClientRect().top).toBe(24);
 
-  const frame = rafQueue.splice(0);
-  rafQueue = [];
-  for (const callback of frame) callback();
-
-  // The chain stopped (viewport full) and the compensation left room to
-  // scroll up: the next arrival loads another batch.
+  // The next reveal mounts the last batch, gate removal included.
   expect(messages.querySelector(".history-gate").textContent).toContain("2");
   messages.scrollTop = 30;
-  messages.dispatchEvent(new Event("scroll"));
+  stubTurns();
+  messages.querySelector(".history-gate-btn")?.click();
   expect([...messages.querySelectorAll(".message.user")]).toHaveLength(6);
+  expect(messages.querySelector(".history-gate")).toBeNull();
+  // Net inserted height is 953px (1000px of turns minus the 47px gate), all
+  // of it already native-compensated; the reader's own scroll to 30 (anchor
+  // at viewport top 1034) is preserved, not overridden.
+  expect(messages.scrollTop).toBe(30 + 953);
+  expect(anchor.getBoundingClientRect().top).toBe(1034);
+});
+
+test("without native anchoring, revealing the last batch compensates the gate removal too", async () => {
+  const entries = makeTurnEntries(6);
+  await import("./app.js?history-gate-gate-removal");
+  const ws = wsInstances.at(-1);
+  ws.onmessage({
+    data: JSON.stringify({
+      type: "runtime_snapshot",
+      protocolVersion: 2,
+      sequence: 1,
+      target,
+      state: {
+        pi: { sessionFile: "/pi/sessions/s9.jsonl", isStreaming: false },
+        messages: entries.map((entry) => entry.message),
+      },
+    }),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+
+  const messages = document.getElementById("messages");
+  messages.scrollTop = 40;
+  const { anchor, stubTurns } = stubRevealAnchorGeometry(messages, { nativeAnchoring: false });
+
+  // Ordinary batch (gate remains): the full inserted height still has to be
+  // compensated manually when the browser does not anchor.
+  messages.querySelector(".history-gate-btn")?.click();
+  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(4);
+  expect(messages.querySelector(".history-gate")).not.toBeNull();
+  expect(messages.scrollTop).toBe(40 + 1000);
+  expect(anchor.getBoundingClientRect().top).toBe(24);
+
+  // Last batch: removing the emptied gate (47px above the anchor) shifts
+  // content up on top of the insert; only the remaining displacement counts.
+  stubTurns();
+  messages.querySelector(".history-gate-btn")?.click();
+  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(6);
+  expect(messages.querySelector(".history-gate")).toBeNull();
+  expect(messages.scrollTop).toBe(40 + 1000 + 953);
+  expect(anchor.getBoundingClientRect().top).toBe(24);
 });
 
 // ── History turn-files card: the written-path list rebuilt from the log ─────

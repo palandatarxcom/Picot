@@ -9,6 +9,7 @@ const t = (key, params = {}) => {
     "infoPanel.copied": "Copied",
     "infoPanel.copyFailed": "Copy failed",
     "infoPanel.sessionHistory": "Session history",
+    "infoPanel.historyTruncated": "Some history content wasn't loaded.",
     "infoPanel.activePath": "Active path",
     "infoPanel.branch": "Branch",
     "infoPanel.turns": "{count} turns",
@@ -356,6 +357,54 @@ describe("InfoPanel session history", () => {
         (r) => r.getAttribute("aria-current") === "true",
       ).length,
     ).toBe(1);
+  });
+  test("a truncated snapshot shows the partial-history notice under the heading", () => {
+    const { info, panel } = makePanel();
+    info.updateTree({ entries, leafId: "jwtA", truncated: true });
+    const notice = panel.querySelector(".info-panel-truncated-notice");
+    expect(notice).not.toBeNull();
+    expect(notice.hidden).toBe(false);
+    expect(notice.textContent).toBe("Some history content wasn't loaded.");
+    const heading = panel.querySelector(".info-panel-history-heading");
+    expect(heading.nextElementSibling).toBe(notice);
+  });
+
+  test("a truncated snapshot offers no Resume for inactive leaves", () => {
+    const { info, panel } = makePanel();
+    info.updateTree({ entries, leafId: "jwtA", truncated: true });
+    panel.querySelector(".info-panel-branch-summary").click();
+    const inactive = [...panel.querySelectorAll(".info-panel-row.inactive")];
+    expect(inactive.map((r) => r.dataset.entryId)).toEqual(["cookie", "cookieA"]);
+    expect(panel.querySelector(".info-panel-resume")).toBeNull();
+  });
+
+  test("a full refresh clears the truncated notice and restores Resume", () => {
+    const { info, panel } = makePanel();
+    info.updateTree({ entries, leafId: "jwtA", truncated: true });
+    expect(panel.querySelector(".info-panel-truncated-notice").hidden).toBe(false);
+    info.updateTree({ entries, leafId: "jwtA" });
+    expect(panel.querySelector(".info-panel-truncated-notice").hidden).toBe(true);
+    panel.querySelector(".info-panel-branch-summary").click();
+    expect(panel.querySelector(".info-panel-resume")).not.toBeNull();
+  });
+
+  test("a truncated snapshot's active rows still locate by entryId", () => {
+    const scrollIntoView = vi.fn();
+    const target = document.createElement("div");
+    target.dataset.entryId = "jwt";
+    target.scrollIntoView = scrollIntoView;
+    document.body.append(target);
+    try {
+      const { info, panel } = makePanel();
+      info.updateTree({ entries, leafId: "jwtA", truncated: true });
+      const row = [...panel.querySelectorAll(".info-panel-row.active")].find(
+        (r) => r.dataset.entryId === "jwt",
+      );
+      row.click();
+      expect(scrollIntoView).toHaveBeenCalledWith({ behavior: "smooth", block: "center" });
+    } finally {
+      target.remove();
+    }
   });
 });
 

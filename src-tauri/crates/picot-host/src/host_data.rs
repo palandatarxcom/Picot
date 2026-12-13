@@ -46,8 +46,16 @@ pub struct SessionSummary {
 pub struct SessionTreeSnapshot {
     pub entries: Vec<serde_json::Value>,
     pub leaf_id: Option<String>,
-    /// True when the newest-window cut dropped older entries: the response
-    /// is a tail, not the whole history.
+}
+/// Bounded Info-panel variant of [`SessionTreeSnapshot`]: same entries and
+/// leaf, plus whether the byte budget cut or shrank anything. Only the
+/// `view: "info"` request shape carries `truncated`; the plain snapshot's
+/// wire shape is unchanged for other callers.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InfoSessionTreeSnapshot {
+    pub entries: Vec<serde_json::Value>,
+    pub leaf_id: Option<String>,
     pub truncated: bool,
 }
 
@@ -908,41 +916,30 @@ impl HostDataPlane {
         let file = std::fs::File::open(&path).map_err(|e| HostDataError::Io(e.to_string()))?;
         let lines = parse_session_lines(file);
         let entries: Vec<serde_json::Value> = lines.iter().map(|l| l.entry.clone()).collect();
-        let leaf_id = active_chain(&lines).and_then(|(chain, intact)| {
-            intact
-                .then(|| chain.last().map(|&tip| lines[tip].id.clone()))
-                .flatten()
-        });
-        // Keep the NEWEST entries within the outbound budget: the tip the
-        // panel leads with survives, the oldest context is dropped and
-        // reported. The newest entry is always kept — a single oversized
-        // entry must not empty the tree.
-        let mut size = 0usize;
-        let mut kept_from = entries.len();
-        for (index, entry) in entries.iter().enumerate().rev() {
-            let length = serde_json::to_string(entry)
-                .map(|text| text.len())
-                .unwrap_or(0);
-            let already_kept = kept_from < entries.len();
-            if already_kept && size + length > SESSION_TREE_BYTES_BUDGET {
-                break;
-            }
-            size += length;
-            kept_from = index;
-        }
-        let truncated = kept_from > 0;
-        // A leaf outside the kept window cannot highlight an active path.
-        let leaf_in_window = leaf_id.as_ref().is_some_and(|leaf| {
-            entries[kept_from..]
-                .iter()
-                .any(|entry| entry.get("id").and_then(|id| id.as_str()) == Some(leaf.as_str()))
-        });
-        let leaf_id = leaf_in_window.then_some(leaf_id).flatten();
-        Ok(SessionTreeSnapshot {
-            entries: entries[kept_from..].to_vec(),
-            leaf_id,
-            truncated,
-        })
+        // The leaf follows the same tip rule as the transcript; a cyclic
+        // parent chain leaves the leaf unset (entries still return).
+        let leaf_id = derived_leaf_id(&lines);
+        Ok(SessionTreeSnapshot { entries, leaf_id })
+    }
+
+    /// Bounded session-tree snapshot for the Info panel's disk fallback
+    /// (`view: "info"` only). The plain snapshot above is unbounded and
+    /// serves callers that need raw entries (Task Debugger); past the
+    /// 16 MiB outbound frame ceiling the host would replace the whole
+    /// reply with an error and the panel would keep a blank tree. The
+    /// Info variant budgets the serialized entries, locks the leaf's
+    /// ancestor chain, and reports the cut via `truncated`.
+    pub fn read_session_tree_info(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<InfoSessionTreeSnapshot, HostDataError> {
+        let path = self
+            .session_file_path(workspace_id, session_id)
+            .ok_or_else(|| HostDataError::Io(format!("session {session_id} not found")))?;
+        let file = std::fs::File::open(&path).map_err(|e| HostDataError::Io(e.to_string()))?;
+        let lines = parse_session_lines(file);
+        build_info_session_tree_snapshot(&lines, SESSION_TREE_INFO_BYTES_BUDGET)
     }
 
     /// Resolve a sidebar-scanned JSONL path. The path stays untrusted: it must
@@ -2437,11 +2434,12 @@ fn message_with_entry_id(mut message: serde_json::Value, entry_id: &str) -> serd
 /// sendable and bounds the work, while the newest turns — the ones on
 /// screen — always survive.
 pub const SESSION_MESSAGES_BYTES_BUDGET: usize = 8 * 1024 * 1024;
-/// Outbound budget for the Info panel's flat session-tree snapshot. The tree
-/// has no messages-side pagination, so an unbounded legal session would blow
-/// the 16 MiB outbound frame limit (Dr. Lin 2026-12-07 real 23 MiB session);
-/// the newest window carries the tip chain the panel leads with.
-pub const SESSION_TREE_BYTES_BUDGET: usize = 8 * 1024 * 1024;
+/// Byte budget for one `view: "info"` session-tree reply. Same value as
+/// the main-chat transcript budget, but an independent constant: the tree
+/// snapshot has no "keep one oversized newest turn" exception — the
+/// ancestor chain is shrunk to previews instead — and 8 MiB leaves the
+/// 16 MiB outbound frame headroom for wrapping and other fields.
+pub const SESSION_TREE_INFO_BYTES_BUDGET: usize = 8 * 1024 * 1024;
 
 /// Legacy `sessionActivityTime`: mtime, else parsed timestamp, else ctime.
 /// Legacy `sessionActivityTime`: mtime, else parsed timestamp, else ctime.
@@ -2912,6 +2910,194 @@ fn active_chain(lines: &[SessionLine]) -> Option<(Vec<usize>, bool)> {
     }
     walked.reverse();
     Some((walked, intact))
+}
+
+/// The tip rule shared by the transcript, the plain tree snapshot, and the
+/// bounded Info snapshot: the last message entry heads the active branch;
+/// a cyclic parent chain leaves the leaf unset.
+fn derived_leaf_id(lines: &[SessionLine]) -> Option<String> {
+    active_chain(lines).and_then(|(chain, intact)| {
+        intact
+            .then(|| chain.last().map(|&tip| lines[tip].id.clone()))
+            .flatten()
+    })
+}
+
+fn entry_serialized_len(entry: &serde_json::Value) -> usize {
+    serde_json::to_string(entry)
+        .map(|text| text.len())
+        .unwrap_or(0)
+}
+
+/// Length of the serialized JSON array holding entries of the given sizes:
+/// brackets plus one separator per additional entry.
+fn serialized_entries_len(sizes: &[usize]) -> usize {
+    2 + sizes.iter().sum::<usize>() + sizes.len().saturating_sub(1)
+}
+
+/// Bounded Info snapshot over already-parsed lines. Within budget the
+/// entries pass through verbatim. Over budget the leaf's reachable
+/// ancestors (hidden entries included) are locked, remaining budget keeps
+/// non-active entries newest-first until the first that does not fit, and
+/// the result restores file order. If the raw chain alone busts the
+/// budget, chain entries shrink to render previews; if even those do not
+/// fit, this fails explicitly instead of returning a broken chain.
+fn build_info_session_tree_snapshot(
+    lines: &[SessionLine],
+    budget: usize,
+) -> Result<InfoSessionTreeSnapshot, HostDataError> {
+    let sizes: Vec<usize> = lines
+        .iter()
+        .map(|l| entry_serialized_len(&l.entry))
+        .collect();
+    let leaf_id = derived_leaf_id(lines);
+    if serialized_entries_len(&sizes) <= budget {
+        return Ok(InfoSessionTreeSnapshot {
+            entries: lines.iter().map(|l| l.entry.clone()).collect(),
+            leaf_id,
+            truncated: false,
+        });
+    }
+    let mut locked = vec![false; lines.len()];
+    if let Some((chain, true)) = active_chain(lines) {
+        for index in chain {
+            locked[index] = true;
+        }
+    }
+    let locked_sizes: Vec<usize> = sizes
+        .iter()
+        .zip(&locked)
+        .filter(|(_, is_locked)| **is_locked)
+        .map(|(size, _)| *size)
+        .collect();
+    let (locked_entries, shrunk) = if serialized_entries_len(&locked_sizes) <= budget {
+        (
+            lines
+                .iter()
+                .zip(&locked)
+                .filter(|(_, is_locked)| **is_locked)
+                .map(|(line, _)| line.entry.clone())
+                .collect::<Vec<_>>(),
+            false,
+        )
+    } else {
+        let minimized: Vec<serde_json::Value> = lines
+            .iter()
+            .zip(&locked)
+            .filter(|(_, is_locked)| **is_locked)
+            .map(|(line, _)| preview_entry(&line.entry))
+            .collect();
+        let minimized_sizes: Vec<usize> = minimized.iter().map(entry_serialized_len).collect();
+        if serialized_entries_len(&minimized_sizes) > budget {
+            return Err(HostDataError::Io(
+                "session history ancestor chain exceeds the info snapshot budget even after preview reduction"
+                    .to_string(),
+            ));
+        }
+        (minimized, true)
+    };
+    let mut kept = vec![false; lines.len()];
+    let mut current_len = serialized_entries_len(
+        &locked_entries
+            .iter()
+            .map(entry_serialized_len)
+            .collect::<Vec<_>>(),
+    );
+    let mut current_count = locked_entries.len();
+    for index in (0..lines.len()).rev() {
+        if locked[index] {
+            continue;
+        }
+        let extra = sizes[index] + usize::from(current_count > 0);
+        if current_len + extra > budget {
+            break;
+        }
+        current_len += extra;
+        current_count += 1;
+        kept[index] = true;
+    }
+    let mut locked_iter = locked_entries.into_iter();
+    let entries: Vec<serde_json::Value> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            if locked[index] {
+                locked_iter.next()
+            } else if kept[index] {
+                Some(line.entry.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let truncated = shrunk || entries.len() < lines.len();
+    Ok(InfoSessionTreeSnapshot {
+        entries,
+        leaf_id,
+        truncated,
+    })
+}
+
+/// One ancestor entry reduced to what the Info row renderer reads: tree
+/// links, type, role, error state, first-line text preview, image marker.
+fn preview_entry(entry: &serde_json::Value) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    for key in ["id", "parentId", "type"] {
+        if let Some(value) = entry.get(key) {
+            out.insert(key.to_string(), value.clone());
+        }
+    }
+    if entry.get("type").and_then(serde_json::Value::as_str) == Some("message") {
+        if let Some(message) = entry.get("message") {
+            let mut preview = serde_json::Map::new();
+            for key in ["role", "stopReason"] {
+                if let Some(value) = message.get(key) {
+                    preview.insert(key.to_string(), value.clone());
+                }
+            }
+            let text = preview_first_line(message.get("content"));
+            let has_image = message
+                .get("content")
+                .and_then(serde_json::Value::as_array)
+                .map(|blocks| {
+                    blocks.iter().any(|block| {
+                        block.get("type").and_then(serde_json::Value::as_str) == Some("image")
+                    })
+                })
+                .unwrap_or(false);
+            let content = if !text.is_empty() {
+                serde_json::Value::String(text)
+            } else if has_image {
+                serde_json::json!([{"type": "image"}])
+            } else {
+                serde_json::json!([])
+            };
+            preview.insert("content".to_string(), content);
+            out.insert("message".to_string(), serde_json::Value::Object(preview));
+        }
+    }
+    serde_json::Value::Object(out)
+}
+
+/// First non-empty line of a message's text, capped at the row renderer's
+/// preview width.
+fn preview_first_line(content: Option<&serde_json::Value>) -> String {
+    let text = match content {
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(serde_json::Value::Array(blocks)) => blocks
+            .iter()
+            .filter(|block| block.get("type").and_then(serde_json::Value::as_str) == Some("text"))
+            .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
+            .collect(),
+        _ => String::new(),
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            return trimmed.chars().take(200).collect();
+        }
+    }
+    String::new()
 }
 
 fn message_text(content: Option<&serde_json::Value>) -> Option<String> {
@@ -3490,8 +3676,9 @@ mod tests {
     }
 
     use super::{
-        classify_mention_body_for_platform, should_project_sidebar_file, FileKind, HostDataError,
-        HostDataPlane, SidebarFileClassification, SESSION_MESSAGES_BYTES_BUDGET,
+        build_info_session_tree_snapshot, classify_mention_body_for_platform,
+        should_project_sidebar_file, FileKind, HostDataError, HostDataPlane, SessionLine,
+        SidebarFileClassification, SESSION_MESSAGES_BYTES_BUDGET, SESSION_TREE_INFO_BYTES_BUDGET,
     };
     use crate::metadata_store::MetadataStore;
     use std::fs;
@@ -4014,17 +4201,45 @@ mod tests {
         fs::remove_dir_all(temp).unwrap();
     }
 
-    /// A session whose serialized entries exceed the tree budget keeps the
-    /// NEWEST window and reports the cut, so a 20+ MiB history still renders
-    /// recent context instead of tripping the outbound frame limit (Dr. Lin
-    /// 2026-12-07 real session: 23 MiB of legal entries, two 16 MiB frames).
+    fn session_line(entry: serde_json::Value) -> SessionLine {
+        let id = entry["id"].as_str().expect("entry id").to_owned();
+        let parent_id = entry
+            .get("parentId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let is_message = entry.get("type").and_then(serde_json::Value::as_str) == Some("message");
+        SessionLine {
+            entry,
+            id,
+            parent_id,
+            is_message,
+        }
+    }
+
+    fn entry_ids(entries: &[serde_json::Value]) -> Vec<&str> {
+        entries
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap())
+            .collect()
+    }
+
+    /// Budget accounting mirrors production: the serialized entries array
+    /// (brackets + separators included) must fit the budget.
+    fn entries_array_len(entries: &[serde_json::Value]) -> usize {
+        let body: usize = entries
+            .iter()
+            .map(|entry| serde_json::to_string(entry).unwrap().len())
+            .sum();
+        body + entries.len().saturating_sub(1) + 2
+    }
+
     #[test]
-    fn read_session_tree_keeps_a_newest_window_within_the_bytes_budget() {
+    fn info_tree_small_file_is_unchanged_and_not_truncated() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let temp = std::env::temp_dir().join(format!("picot-host-tree-budget-{nonce}"));
+        let temp = std::env::temp_dir().join(format!("picot-host-tree-info-{nonce}"));
         let workspace = temp.join("workspace");
         fs::create_dir_all(&workspace).unwrap();
         let (data, workspace_id) = test_data(&workspace);
@@ -4034,49 +4249,156 @@ mod tests {
             .expect("persisted session bucket");
         fs::create_dir_all(&bucket_dir).unwrap();
         let cwd = serde_json::to_string(&workspace.to_string_lossy()).unwrap();
-        // 400 entries of ~30 KiB each ≈ 12 MiB total: over the 8 MiB budget,
-        // under any single-entry limit, so the window must drop OLDEST lines.
-        let filler = "x".repeat(30_720);
-        let mut lines: Vec<String> = vec![format!(
-            "{{\"type\":\"session\",\"id\":\"session-a\",\"timestamp\":\"2026-01-01\",\"cwd\":{cwd}}}"
-        )];
-        for index in 0..400 {
-            lines.push(format!(
-                "{{\"type\":\"message\",\"id\":\"m{index}\",\"parentId\":{},\"message\":{{\"role\":\"user\",\"content\":\"{filler}\"}}}}",
-                if index == 0 { "null".into() } else { format!("\"m{}\"", index - 1) }
-            ));
-        }
+        let lines: Vec<String> = vec![
+            format!("{{\"type\":\"session\",\"id\":\"session-a\",\"timestamp\":\"2026-01-01\",\"cwd\":{cwd}}}"),
+            "{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"q1\"}}".into(),
+            "{\"type\":\"message\",\"id\":\"tr1\",\"parentId\":\"u1\",\"message\":{\"role\":\"toolResult\",\"content\":[]}}".into(),
+            "{\"type\":\"compaction\",\"id\":\"c1\",\"parentId\":\"tr1\"}".into(),
+            "{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"c1\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ans\"}]}}".into(),
+            "{\"type\":\"message\",\"id\":\"u2\",\"parentId\":\"a1\",\"message\":{\"role\":\"user\",\"content\":\"q2\"}}".into(),
+            "{\"type\":\"message\",\"id\":\"u3\",\"parentId\":\"a1\",\"message\":{\"role\":\"user\",\"content\":\"side\"}}".into(),
+            "{\"type\":\"message\",\"id\":\"a3\",\"parentId\":\"u3\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"side-ans\"}]}}".into(),
+        ];
         fs::write(
             bucket_dir.join("2026-01-01T00-00-00-000Z_session-a.jsonl"),
             lines.join("\n") + "\n",
         )
         .unwrap();
 
-        let tree = data.read_session_tree(&workspace_id, "session-a").unwrap();
-
-        assert!(tree.truncated, "an over-budget session reports the cut");
-        let bytes = serde_json::to_string(&tree.entries)
-            .unwrap_or_default()
-            .len();
-        assert!(
-            bytes <= crate::host_data::SESSION_TREE_BYTES_BUDGET + 40_960,
-            "the kept window respects the budget (plus one entry of slack): {bytes}"
+        let tree = data
+            .read_session_tree_info(&workspace_id, "session-a")
+            .unwrap();
+        assert_eq!(
+            entry_ids(&tree.entries),
+            vec!["session-a", "u1", "tr1", "c1", "a1", "u2", "u3", "a3"]
         );
-        let kept_ids: Vec<&str> = tree
-            .entries
-            .iter()
-            .map(|entry| entry["id"].as_str().unwrap())
-            .collect();
-        assert!(
-            !kept_ids.contains(&"m0"),
-            "the OLDEST entries are dropped, not the newest"
+        assert_eq!(tree.leaf_id.as_deref(), Some("a3"));
+        assert!(!tree.truncated);
+        // The budget constant is independent but numerically the main-chat one.
+        assert_eq!(
+            SESSION_TREE_INFO_BYTES_BUDGET,
+            SESSION_MESSAGES_BYTES_BUDGET
         );
-        assert_eq!(kept_ids.last(), Some(&"m399"), "the tip survives");
-        // The leaf stays usable for active-path highlighting: it names an id
-        // that is actually in the kept window.
-        assert_eq!(tree.leaf_id.as_deref(), Some("m399"));
+        assert_eq!(SESSION_TREE_INFO_BYTES_BUDGET, 8 * 1024 * 1024);
 
         fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn info_snapshot_cut_locks_ancestors_and_keeps_newest_non_active_first() {
+        let u1 = serde_json::json!({"type":"message","id":"u1","parentId":null,"message":{"role":"user","content":"q1"}});
+        let tr1 = serde_json::json!({"type":"message","id":"tr1","parentId":"u1","message":{"role":"toolResult","content":[{"type":"text","text": "t".repeat(300)}]}});
+        let c1 = serde_json::json!({"type":"compaction","id":"c1","parentId":"tr1","summary":"s".repeat(200)});
+        let a1 = serde_json::json!({"type":"message","id":"a1","parentId":"c1","message":{"role":"assistant","content":[{"type":"text","text":"ans"}]}});
+        let u2 = serde_json::json!({"type":"message","id":"u2","parentId":"a1","message":{"role":"user","content":"q2"}});
+        let tiny_old = serde_json::json!({"type":"message","id":"tinyOld","parentId":"a1","message":{"role":"user","content":"old"}});
+        let big_old = serde_json::json!({"type":"message","id":"bigOld","parentId":"a1","message":{"role":"user","content":"B".repeat(5000)}});
+        let small_new = serde_json::json!({"type":"message","id":"smallNew","parentId":"a1","message":{"role":"assistant","content":[{"type":"text","text":"new"}]}});
+        let hdr = serde_json::json!({"type":"session","id":"hdr"});
+        let lines: Vec<SessionLine> = [
+            hdr,
+            u1.clone(),
+            tr1.clone(),
+            c1.clone(),
+            a1.clone(),
+            tiny_old,
+            big_old,
+            small_new.clone(),
+            u2.clone(),
+        ]
+        .into_iter()
+        .map(session_line)
+        .collect();
+        // Budget fits exactly the locked chain plus the newest non-active
+        // entry; the oversized older entry stops the walk, so the tiny
+        // entry behind it and the header stay out despite fitting.
+        let locked = [&u1, &tr1, &c1, &a1, &u2];
+        let locked_len: usize = locked
+            .iter()
+            .map(|e| serde_json::to_string(*e).unwrap().len())
+            .sum::<usize>()
+            + (locked.len() - 1)
+            + 2;
+        let budget = locked_len + 1 + serde_json::to_string(&small_new).unwrap().len();
+        let snapshot = build_info_session_tree_snapshot(&lines, budget).unwrap();
+        assert!(snapshot.truncated);
+        assert_eq!(snapshot.leaf_id.as_deref(), Some("u2"));
+        // Hidden ancestors (tool result, compaction) survive verbatim.
+        assert_eq!(
+            entry_ids(&snapshot.entries),
+            vec!["u1", "tr1", "c1", "a1", "smallNew", "u2"]
+        );
+        assert!(entries_array_len(&snapshot.entries) <= budget);
+        assert!(entries_array_len(&snapshot.entries) < 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn info_snapshot_oversized_chain_shrinks_to_render_previews() {
+        let filler = "x".repeat(5000);
+        let lines: Vec<SessionLine> = vec![
+            serde_json::json!({"type":"session","id":"hdr"}),
+            serde_json::json!({"type":"message","id":"u1","parentId":null,"blob":filler,"message":{"role":"user","content":[{"type":"text","text":format!("\n  Hello preview\n{filler}")}]}}),
+            serde_json::json!({"type":"message","id":"img1","parentId":"u1","message":{"role":"user","content":[{"type":"image","data":filler,"mimeType":"image/png"}]}}),
+            serde_json::json!({"type":"message","id":"aErr","parentId":"img1","message":{"role":"assistant","stopReason":"error","content":[{"type":"text","text":format!("boom {filler}")}]}}),
+            serde_json::json!({"type":"compaction","id":"c1","parentId":"aErr","summary":filler}),
+            serde_json::json!({"type":"message","id":"aLeaf","parentId":"c1","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":format!("final {filler}")}]}}),
+        ]
+        .into_iter()
+        .map(session_line)
+        .collect();
+        let budget = 1024;
+        let snapshot = build_info_session_tree_snapshot(&lines, budget).unwrap();
+        assert!(snapshot.truncated);
+        assert_eq!(snapshot.leaf_id.as_deref(), Some("aLeaf"));
+        let ids = entry_ids(&snapshot.entries);
+        for id in ["u1", "img1", "aErr", "c1", "aLeaf"] {
+            assert!(ids.contains(&id), "ancestor {id} missing from {ids:?}");
+        }
+        let by_id = |id: &str| {
+            snapshot
+                .entries
+                .iter()
+                .find(|e| e["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        // Links, roles, error state and the image marker survive; payloads don't.
+        assert_eq!(by_id("u1")["message"]["content"], "Hello preview");
+        assert_eq!(by_id("u1").get("blob"), None);
+        assert_eq!(by_id("img1")["message"]["content"][0]["type"], "image");
+        assert_eq!(by_id("img1")["message"]["content"][0].get("data"), None);
+        assert_eq!(by_id("aErr")["message"]["stopReason"], "error");
+        assert_eq!(by_id("aErr")["message"]["role"], "assistant");
+        assert_eq!(by_id("c1")["parentId"], "aErr");
+        assert_eq!(by_id("c1").get("summary"), None);
+        assert_eq!(by_id("aLeaf")["parentId"], "c1");
+        assert!(entries_array_len(&snapshot.entries) <= budget);
+    }
+
+    #[test]
+    fn info_snapshot_chain_beyond_preview_budget_fails_explicitly() {
+        let mut entries = vec![serde_json::json!({"type":"session","id":"hdr"})];
+        for index in 0..30 {
+            let parent = if index == 0 {
+                serde_json::Value::Null
+            } else {
+                serde_json::json!(format!("m{}", index - 1))
+            };
+            entries.push(serde_json::json!({
+                "type": "message",
+                "id": format!("m{index}"),
+                "parentId": parent,
+                "message": {"role": "user", "content": "x"},
+            }));
+        }
+        let lines: Vec<SessionLine> = entries.into_iter().map(session_line).collect();
+        let result = build_info_session_tree_snapshot(&lines, 200);
+        match result {
+            Err(HostDataError::Io(message)) => {
+                assert!(message.contains("ancestor"), "unexpected error: {message}");
+            }
+            other => panic!("expected an explicit ancestor-budget error, got {other:?}"),
+        }
     }
 
     #[test]
