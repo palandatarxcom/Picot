@@ -1240,6 +1240,71 @@ test("a follow-up delivered inside the same run opens its own turn", async () =>
   expect(turns[1].querySelector(".turn-status")?.classList.contains("live")).toBe(true);
 });
 
+test("a claimed steer/follow-up echo seeds its turn's navigator preview (aria + tooltip)", async () => {
+  await import("./app.js?steering-prompt-preview");
+  const ws = wsInstances.at(-1);
+  await settle();
+  runtimeEvent(ws, { type: "agent_start" });
+  await settle();
+
+  const userStart = (text, sequence) =>
+    runtimeEvent(
+      ws,
+      { type: "message_start", message: { role: "user", content: [{ type: "text", text }] } },
+      sequence,
+    );
+  const assistantText = (text, sequence) => {
+    runtimeEvent(
+      ws,
+      { type: "message_start", message: { role: "assistant", content: [] } },
+      sequence,
+    );
+    runtimeEvent(
+      ws,
+      {
+        type: "message_update",
+        message: { role: "assistant", content: [{ type: "text", text }] },
+        assistantMessageEvent: { type: "text_delta", delta: text },
+      },
+      sequence + 1,
+    );
+  };
+
+  // Steer echo claimed into the already-open turn, which has no user row
+  // yet: the registry entry seeded at open is empty (no optimistic bubble,
+  // no pending preview), so the claimed echo must seed it.
+  userStart("steered prompt", 2);
+  await settle();
+  assistantText("first answer", 3);
+  await settle();
+  // Follow-up echo inside the same run opens a new turn and is claimed
+  // into it: that turn's preview must be seeded from the echo too.
+  userStart("follow-up prompt", 5);
+  await settle();
+  assistantText("second answer", 6);
+  await settle();
+
+  const labels = [...document.querySelectorAll(".conv-nav-dot")].map((el) =>
+    el.getAttribute("aria-label"),
+  );
+  expect(labels).toEqual(["steered prompt", "follow-up prompt"]);
+
+  const track = document.getElementById("conv-nav-track");
+  const tooltip = document.getElementById("conv-nav-tooltip");
+  const tooltipQ = document.getElementById("conv-nav-tooltip-q");
+  track.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "End", bubbles: true, cancelable: true }),
+  );
+  await settle();
+  expect(tooltip.classList.contains("hidden")).toBe(false);
+  expect(tooltipQ.textContent).toBe("follow-up prompt");
+  track.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }),
+  );
+  await settle();
+  expect(tooltipQ.textContent).toBe("steered prompt");
+});
+
 test("the delayed-send caret exists only while a run is active", async () => {
   await import("./app.js?steering-caret");
   const ws = wsInstances.at(-1);

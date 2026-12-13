@@ -3868,6 +3868,13 @@ function handleMessageStart(message) {
             openLiveTurn(null);
             activeTurn?.claimUserElement(echoEl);
           }
+          // Seed the navigator preview from the echo actually claimed: a
+          // steer/follow-up has no optimistic bubble, so the preview
+          // registered at open is empty and the rail would label this turn
+          // with the generic fallback instead of its prompt.
+          if (activeTurn) {
+            registerTurn({ id: activeTurn.id, promptPreview: content });
+          }
         }
       }
     }
