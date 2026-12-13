@@ -10,6 +10,7 @@ const t = (key, params = {}) => {
     "infoPanel.copyFailed": "Copy failed",
     "infoPanel.sessionHistory": "Session history",
     "infoPanel.historyTruncated": "Some history content wasn't loaded.",
+    "infoPanel.loadingHistory": "Loading history…",
     "infoPanel.activePath": "Active path",
     "infoPanel.branch": "Branch",
     "infoPanel.turns": "{count} turns",
@@ -405,6 +406,47 @@ describe("InfoPanel session history", () => {
     } finally {
       target.remove();
     }
+  });
+
+  test("loading with no tree shows the loading notice instead of the empty state", () => {
+    const { info, panel } = makePanel();
+    info.setTreeLoading(true);
+    const notice = panel.querySelector(".info-panel-loading-notice");
+    expect(notice).not.toBeNull();
+    expect(notice.hidden).toBe(false);
+    expect(notice.textContent).toBe("Loading history…");
+    expect(notice.getAttribute("role")).toBe("status");
+    expect(panel.querySelector(".info-panel-tree-empty")).toBeNull();
+    expect(panel.querySelector(".info-panel-tree-scroll").getAttribute("aria-busy")).toBe("true");
+  });
+
+  test("clearing loading restores the empty state", () => {
+    const { info, panel } = makePanel();
+    info.setTreeLoading(true);
+    info.setTreeLoading(false);
+    expect(panel.querySelector(".info-panel-loading-notice").hidden).toBe(true);
+    expect(panel.querySelector(".info-panel-tree-empty").textContent).toBe("No messages yet");
+    expect(panel.querySelector(".info-panel-tree-scroll").hasAttribute("aria-busy")).toBe(false);
+  });
+
+  test("loading over an existing tree keeps the rows visible", () => {
+    const { info, panel } = makePanel();
+    info.updateTree({ entries, leafId: "jwtA" });
+    info.setTreeLoading(true);
+    expect(panel.querySelector(".info-panel-loading-notice").hidden).toBe(false);
+    expect(panel.querySelectorAll(".info-panel-row.active").length).toBe(4);
+    info.setTreeLoading(false);
+    expect(panel.querySelector(".info-panel-loading-notice").hidden).toBe(true);
+    expect(panel.querySelectorAll(".info-panel-row.active").length).toBe(4);
+  });
+
+  test("the truncated notice survives a loading cycle", () => {
+    const { info, panel } = makePanel();
+    info.updateTree({ entries, leafId: "jwtA", truncated: true });
+    info.setTreeLoading(true);
+    expect(panel.querySelector(".info-panel-truncated-notice").hidden).toBe(false);
+    info.setTreeLoading(false);
+    expect(panel.querySelector(".info-panel-truncated-notice").hidden).toBe(false);
   });
 });
 

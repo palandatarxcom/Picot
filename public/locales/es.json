@@ -30,6 +30,7 @@
     "copyFailed": "Error al copiar",
     "sessionHistory": "Historial de sesión",
     "historyTruncated": "Parte del historial no se cargó.",
+    "loadingHistory": "Cargando historial…",
     "activePath": "Rama activa",
     "branch": "Rama",
     "turns": "{count} turnos",

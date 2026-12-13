@@ -1174,6 +1174,10 @@ let pendingPostSyncComposer = null;
 // Sequence token for in-flight tree refreshes: stale responses are dropped
 // (upstream's infoTreeSeq pattern).
 let infoTreeSeq = 0;
+// Session identity the displayed Info tree belongs to (runtime session +
+// session file). A refresh for a different identity clears the previous
+// session's tree instead of showing it under the loading notice.
+let infoTreeSessionKey = null;
 let lastRenderedWelcomeWorkspacePath = null;
 let foregroundWorkspacePath = "";
 function logSessionRoute(label, details = {}) {
@@ -2560,58 +2564,80 @@ async function refreshInfoTree() {
   const target = wsClient.getRuntimeTarget();
   if (!target?.workspaceId || !target?.sessionId) return;
   const seq = ++infoTreeSeq;
+  const sessionKey = `${target.sessionId}\n${mirrorActiveSessionFile || ""}`;
+  if (infoTreeSessionKey !== sessionKey) {
+    infoTreeSessionKey = sessionKey;
+    // The tree on screen belongs to the previous session: clear it before
+    // loading starts so it is never shown as the new session's history.
+    // (Same-session refreshes keep their rows under the loading notice.)
+    infoPanel.updateTree({ entries: [], leafId: null });
+  }
+  infoPanel.setTreeLoading(true);
+  // A response paints only while its request still owns the panel: no newer
+  // refresh started, and the runtime target still names this session.
+  const isCurrent = () =>
+    seq === infoTreeSeq && wsClient.getRuntimeTarget()?.sessionId === target.sessionId;
   try {
-    const data = await wsRequest({ type: "get_entries" });
-    if (seq !== infoTreeSeq) return;
-    // An empty result is not a tree (fresh spawn, wrong-instance routing):
-    // fall through to the file instead of wiping the panel.
-    if (Array.isArray(data?.entries) && data.entries.length > 0) {
-      sessionDebug.tree = {
-        source: "runtime",
-        entries: data.entries.length,
-        session: target.sessionId,
-        at: Date.now(),
-      };
-      infoPanel.updateTree({ entries: data.entries, leafId: data.leafId ?? null });
-      return;
-    }
-    throw new Error("Runtime get_entries returned no entries");
-  } catch (runtimeError) {
     try {
-      const response = await wsClient.sendData("read_session_tree", {
-        workspaceId: target.workspaceId,
-        sessionId: target.sessionId,
-        view: "info",
-      });
-      if (seq !== infoTreeSeq) return;
-      const entries = response?.tree?.entries;
-      if (Array.isArray(entries) && entries.length > 0) {
+      const data = await wsRequest({ type: "get_entries" });
+      if (!isCurrent()) return;
+      // An empty result is not a tree (fresh spawn, wrong-instance routing):
+      // fall through to the file instead of wiping the panel.
+      if (Array.isArray(data?.entries) && data.entries.length > 0) {
         sessionDebug.tree = {
-          source: "session-file",
-          entries: entries.length,
+          source: "runtime",
+          entries: data.entries.length,
           session: target.sessionId,
           at: Date.now(),
         };
-        infoPanel.updateTree({
-          entries,
-          leafId: response?.tree?.leafId ?? null,
-          truncated: Boolean(response?.tree?.truncated),
+        infoPanel.updateTree({ entries: data.entries, leafId: data.leafId ?? null });
+        return;
+      }
+      throw new Error("Runtime get_entries returned no entries");
+    } catch (runtimeError) {
+      try {
+        const response = await wsClient.sendData("read_session_tree", {
+          workspaceId: target.workspaceId,
+          sessionId: target.sessionId,
+          view: "info",
         });
-        return;
+        if (!isCurrent()) return;
+        const entries = response?.tree?.entries;
+        if (Array.isArray(entries) && entries.length > 0) {
+          sessionDebug.tree = {
+            source: "session-file",
+            entries: entries.length,
+            session: target.sessionId,
+            at: Date.now(),
+          };
+          infoPanel.updateTree({
+            entries,
+            leafId: response?.tree?.leafId ?? null,
+            truncated: Boolean(response?.tree?.truncated),
+          });
+          return;
+        }
+        throw new Error("read_session_tree returned no entries");
+      } catch (fileError) {
+        if (!isCurrent()) return;
+        // A session with neither a live tree nor a file (brand-new chat) has
+        // no tree anywhere: an empty panel, not a warning per sync.
+        if (
+          String(runtimeError?.message || runtimeError).includes("not found") ||
+          String(fileError?.message || fileError).includes("not found")
+        ) {
+          infoPanel.updateTree({ entries: [], leafId: null });
+          return;
+        }
+        console.warn("[InfoPanel] tree refresh failed:", runtimeError, fileError);
       }
-      throw new Error("read_session_tree returned no entries");
-    } catch (fileError) {
-      // A session with neither a live tree nor a file (brand-new chat) has
-      // no tree anywhere: an empty panel, not a warning per sync.
-      if (
-        String(runtimeError?.message || runtimeError).includes("not found") ||
-        String(fileError?.message || fileError).includes("not found")
-      ) {
-        infoPanel.updateTree({ entries: [], leafId: null });
-        return;
-      }
-      console.warn("[InfoPanel] tree refresh failed:", runtimeError, fileError);
     }
+  } finally {
+    // Only the newest request owns the indicator: a stale completion must
+    // not clear the loading state of the request that superseded it. This
+    // also runs while the panel is hidden, so closing mid-load still ends
+    // in a cleared state.
+    if (seq === infoTreeSeq) infoPanel.setTreeLoading(false);
   }
 }
 

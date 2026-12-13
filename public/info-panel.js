@@ -64,6 +64,10 @@ export class InfoPanel {
     // Set only by a truncated disk-fallback snapshot; a full refresh
     // (no flag) clears it.
     this.treeTruncated = false;
+    // True while the app-level tree refresh (live get_entries, then the
+    // session-file fallback) is in flight. Owned by app.js's refreshInfoTree
+    // sequencing: setTreeLoading only renders the current value.
+    this.treeLoading = false;
     this.selectedEntryId = null;
     this._pendingSelectedScroll = false;
     this._copiedTimer = null;
@@ -177,7 +181,23 @@ export class InfoPanel {
     this.truncatedNotice.className = "info-panel-truncated-notice";
     this.truncatedNotice.hidden = true;
 
-    section.append(heading, this.truncatedNotice, this.treeScroll);
+    this.loadingNotice = document.createElement("p");
+    this.loadingNotice.className = "info-panel-loading-notice";
+    this.loadingNotice.setAttribute("role", "status");
+    this.loadingNotice.hidden = true;
+
+    section.append(heading, this.truncatedNotice, this.loadingNotice, this.treeScroll);
+    this._renderTree();
+  }
+
+  /**
+   * Show or hide the history loading notice. While loading, an existing
+   * tree stays visible (same-session refresh); with no tree yet, the
+   * notice replaces the empty state so a not-yet-loaded history never
+   * reads as "no messages".
+   */
+  setTreeLoading(loading) {
+    this.treeLoading = Boolean(loading);
     this._renderTree();
   }
 
@@ -221,12 +241,23 @@ export class InfoPanel {
         ? this.t("infoPanel.historyTruncated")
         : "";
     }
+    if (this.loadingNotice) {
+      this.loadingNotice.hidden = !this.treeLoading;
+      this.loadingNotice.textContent = this.treeLoading ? this.t("infoPanel.loadingHistory") : "";
+    }
+    if (this.treeLoading) {
+      this.treeScroll.setAttribute("aria-busy", "true");
+    } else {
+      this.treeScroll.removeAttribute("aria-busy");
+    }
     const rows = this.tree?.rows ?? [];
     if (rows.length === 0) {
-      const empty = document.createElement("p");
-      empty.className = "info-panel-tree-empty";
-      empty.textContent = this.t("infoPanel.empty");
-      this.treeScroll.append(empty);
+      if (!this.treeLoading) {
+        const empty = document.createElement("p");
+        empty.className = "info-panel-tree-empty";
+        empty.textContent = this.t("infoPanel.empty");
+        this.treeScroll.append(empty);
+      }
       return;
     }
     for (const row of rows) {

@@ -30,6 +30,7 @@
     "copyFailed": "复制失败",
     "sessionHistory": "会话历史",
     "historyTruncated": "部分历史内容未加载",
+    "loadingHistory": "正在加载历史记录…",
     "activePath": "当前分支",
     "branch": "分支",
     "turns": "{count} 轮",

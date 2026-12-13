@@ -118,6 +118,13 @@ describe("locale key parity", () => {
     }
     expect(mismatches, `Placeholder mismatches:\n${mismatches.join("\n")}`).toEqual([]);
   });
+
+  it("infoPanel.loadingHistory is translated in every locale", () => {
+    expect(lookupValue(en, "infoPanel.loadingHistory")).toBe("Loading history…");
+    expect(lookupValue(zh, "infoPanel.loadingHistory")).toBe("正在加载历史记录…");
+    expect(lookupValue(ja, "infoPanel.loadingHistory")).toBe("履歴を読み込んでいます…");
+    expect(lookupValue(es, "infoPanel.loadingHistory")).toBe("Cargando historial…");
+  });
 });
 
 // ── Module-local copy tables ──────────────────────────────────────────

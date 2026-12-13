@@ -75,6 +75,13 @@ class FakeWebSocket extends EventTarget {
   // Test fixture: payload for runtime get_entries requests. "fail" forces
   // the fallback to the disk data plane.
   static getEntriesData = null;
+  // Test fixtures: hold get_entries / read_session_tree replies until the
+  // test releases them, so in-flight loading states are observable. Held
+  // replies capture the payload as of send time, in send order.
+  static holdGetEntries = false;
+  static heldGetEntries = [];
+  static holdTree = false;
+  static heldTree = [];
 
   constructor() {
     super();
@@ -181,7 +188,7 @@ class FakeWebSocket extends EventTarget {
     }
     if (frame.type === "runtime_request" && frame.command?.type === "get_entries") {
       const fail = FakeWebSocket.getEntriesData === "fail";
-      this.reply({
+      const replyFrame = {
         type: "runtime_response",
         requestId: frame.requestId,
         ok: true,
@@ -189,7 +196,12 @@ class FakeWebSocket extends EventTarget {
           success: !fail,
           data: fail ? null : (FakeWebSocket.getEntriesData ?? { entries: [], leafId: null }),
         },
-      });
+      };
+      if (FakeWebSocket.holdGetEntries) {
+        FakeWebSocket.heldGetEntries.push(() => this.reply(replyFrame));
+      } else {
+        this.reply(replyFrame);
+      }
       return;
     }
     if (frame.type === "data_request") {
@@ -204,12 +216,17 @@ class FakeWebSocket extends EventTarget {
         return;
       }
       if (frame.operation === "read_session_tree" && FakeWebSocket.treeData) {
-        this.reply({
+        const replyFrame = {
           type: "data_response",
           requestId: frame.requestId,
           ok: true,
           tree: FakeWebSocket.treeData,
-        });
+        };
+        if (FakeWebSocket.holdTree) {
+          FakeWebSocket.heldTree.push(() => this.reply(replyFrame));
+        } else {
+          this.reply(replyFrame);
+        }
         return;
       }
       if (frame.operation === "workspace_info") {
@@ -579,6 +596,232 @@ test("a runtime with no live tree falls back to the session file", async () => {
   } finally {
     FakeWebSocket.getEntriesData = null;
     FakeWebSocket.treeData = null;
+  }
+});
+
+// ── Info panel history loading notice ─────────────────────────────────
+// The tree refresh is a two-stage async load (live get_entries, then the
+// session-file fallback). While either stage is in flight the history area
+// must say it is loading instead of showing an empty state; the notice must
+// clear on success, empty result, and failure, and a stale request must
+// never clear the notice owned by the request that superseded it.
+
+function infoLoadingNotice() {
+  return document.getElementById("info-panel")?.querySelector(".info-panel-loading-notice");
+}
+
+function treeEntry(id, text) {
+  return {
+    type: "message",
+    id,
+    parentId: null,
+    message: { role: "user", content: [{ type: "text", text }] },
+  };
+}
+
+function resetTreeLoadingFixtures() {
+  FakeWebSocket.getEntriesData = null;
+  FakeWebSocket.treeData = null;
+  FakeWebSocket.holdGetEntries = false;
+  FakeWebSocket.heldGetEntries = [];
+  FakeWebSocket.holdTree = false;
+  FakeWebSocket.heldTree = [];
+}
+
+test("info history shows loading while get_entries is in flight and clears on success", async () => {
+  FakeWebSocket.getEntriesData = {
+    entries: [treeEntry("e1", "delayed live question")],
+    leafId: "e1",
+  };
+  FakeWebSocket.holdGetEntries = true;
+  try {
+    await import("./app.js?tree-loading-live");
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => expect(FakeWebSocket.heldGetEntries.length).toBeGreaterThanOrEqual(1));
+    const notice = infoLoadingNotice();
+    expect(notice).not.toBeNull();
+    expect(notice.hidden).toBe(false);
+    expect(notice.textContent).toBe("Loading history…");
+    // Release in a loop: startup-chain refreshes may queue behind the first.
+    await vi.waitFor(() => {
+      for (const release of FakeWebSocket.heldGetEntries.splice(0)) release();
+      expect(document.getElementById("info-panel")?.textContent).toContain("delayed live question");
+      expect(infoLoadingNotice().hidden).toBe(true);
+    });
+  } finally {
+    resetTreeLoadingFixtures();
+  }
+});
+
+test("info history loading spans the session-file fallback stage", async () => {
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  FakeWebSocket.getEntriesData = "fail";
+  FakeWebSocket.treeData = {
+    entries: [treeEntry("f1", "file fallback question")],
+    leafId: "f1",
+    truncated: true,
+  };
+  FakeWebSocket.holdTree = true;
+  try {
+    await import("./app.js?tree-loading-fallback");
+    document.getElementById("file-sidebar-info-tab").click();
+    // The live stage already failed; the file stage is still in flight and
+    // the notice must still be up.
+    await vi.waitFor(() => expect(FakeWebSocket.heldTree.length).toBeGreaterThanOrEqual(1));
+    expect(infoLoadingNotice().hidden).toBe(false);
+    for (const release of FakeWebSocket.heldTree.splice(0)) release();
+    await vi.waitFor(() => {
+      expect(document.getElementById("info-panel")?.textContent).toContain(
+        "file fallback question",
+      );
+      expect(infoLoadingNotice().hidden).toBe(true);
+    });
+    // The truncated notice from the disk snapshot survives the load.
+    const truncated = document
+      .getElementById("info-panel")
+      ?.querySelector(".info-panel-truncated-notice");
+    expect(truncated.hidden).toBe(false);
+  } finally {
+    resetTreeLoadingFixtures();
+  }
+});
+
+test("info history loading clears when both sources fail", async () => {
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  FakeWebSocket.getEntriesData = "fail";
+  FakeWebSocket.holdGetEntries = true;
+  try {
+    await import("./app.js?tree-loading-failure");
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => expect(FakeWebSocket.heldGetEntries.length).toBeGreaterThanOrEqual(1));
+    expect(infoLoadingNotice().hidden).toBe(false);
+    await vi.waitFor(() => {
+      for (const release of FakeWebSocket.heldGetEntries.splice(0)) release();
+      expect(infoLoadingNotice().hidden).toBe(true);
+    });
+    // Only after the load ends may the empty state appear.
+    expect(document.getElementById("info-panel")?.textContent).toContain("No messages yet");
+  } finally {
+    resetTreeLoadingFixtures();
+  }
+});
+
+test("a stale info-tree response neither clears loading nor paints over the newer tree", async () => {
+  FakeWebSocket.holdGetEntries = true;
+  FakeWebSocket.getEntriesData = {
+    entries: [treeEntry("old1", "stale old question")],
+    leafId: "old1",
+  };
+  try {
+    await import("./app.js?tree-loading-race");
+    const socket = FakeWebSocket.instances.at(-1);
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => expect(FakeWebSocket.heldGetEntries.length).toBeGreaterThanOrEqual(1));
+    const staleCount = FakeWebSocket.heldGetEntries.length;
+    FakeWebSocket.getEntriesData = {
+      entries: [treeEntry("new1", "fresh new question")],
+      leafId: "new1",
+    };
+    socket.onmessage({
+      data: JSON.stringify({
+        type: "runtime_event",
+        target: BOOTSTRAP_TARGET,
+        sequence: 9,
+        event: {
+          type: "message_end",
+          entryId: "new1",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "turn answer" }],
+            stopReason: "stop",
+          },
+        },
+      }),
+    });
+    await vi.waitFor(() => expect(FakeWebSocket.heldGetEntries.length).toBeGreaterThan(staleCount));
+    // The stale requests finish while the newer one is still in flight.
+    for (const release of FakeWebSocket.heldGetEntries.slice(0, staleCount)) release();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(infoLoadingNotice().hidden).toBe(false);
+    expect(document.getElementById("info-panel")?.textContent).not.toContain("stale old question");
+    for (const release of FakeWebSocket.heldGetEntries.slice(staleCount)) release();
+    await vi.waitFor(() => {
+      expect(document.getElementById("info-panel")?.textContent).toContain("fresh new question");
+      expect(infoLoadingNotice().hidden).toBe(true);
+    });
+    expect(document.getElementById("info-panel")?.textContent).not.toContain("stale old question");
+  } finally {
+    resetTreeLoadingFixtures();
+  }
+});
+
+test("closing the info panel mid-load still clears loading when the request ends", async () => {
+  FakeWebSocket.holdGetEntries = true;
+  FakeWebSocket.getEntriesData = {
+    entries: [treeEntry("e1", "close mid load question")],
+    leafId: "e1",
+  };
+  try {
+    await import("./app.js?tree-loading-close");
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => expect(FakeWebSocket.heldGetEntries.length).toBeGreaterThanOrEqual(1));
+    expect(infoLoadingNotice().hidden).toBe(false);
+    document.getElementById("file-sidebar-files-tab").click();
+    for (const release of FakeWebSocket.heldGetEntries.splice(0)) release();
+    await vi.waitFor(() => expect(infoLoadingNotice().hidden).toBe(true));
+  } finally {
+    resetTreeLoadingFixtures();
+  }
+});
+
+test("switching session clears the previous tree while the new history loads", async () => {
+  FakeWebSocket.getEntriesData = {
+    entries: [treeEntry("a1", "session A question")],
+    leafId: "a1",
+  };
+  try {
+    await import("./app.js?tree-loading-switch");
+    const socket = FakeWebSocket.instances.at(-1);
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => {
+      expect(document.getElementById("info-panel")?.textContent).toContain("session A question");
+    });
+    FakeWebSocket.holdGetEntries = true;
+    FakeWebSocket.getEntriesData = {
+      entries: [treeEntry("b1", "session B question")],
+      leafId: "b1",
+    };
+    // A foreground snapshot for a different session file: the in-place
+    // switch path re-fetches the tree for the new session.
+    socket.onmessage({
+      data: JSON.stringify({
+        type: "runtime_snapshot",
+        target: BOOTSTRAP_TARGET,
+        sequence: 3,
+        state: {
+          lifecycle: "Ready",
+          pi: {
+            sessionFile: "/pi/sessions/--ws-1--/session-b.jsonl",
+            sessionId: "pi-session-b",
+          },
+          messages: [],
+          stats: { sessionFile: "/pi/sessions/--ws-1--/session-b.jsonl" },
+        },
+      }),
+    });
+    await vi.waitFor(() => expect(FakeWebSocket.heldGetEntries.length).toBeGreaterThanOrEqual(1));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(infoLoadingNotice().hidden).toBe(false);
+    const panelText = document.getElementById("info-panel")?.textContent ?? "";
+    expect(panelText).not.toContain("session A question");
+    expect(panelText).not.toContain("No messages yet");
+    for (const release of FakeWebSocket.heldGetEntries.splice(0)) release();
+    await vi.waitFor(() => {
+      expect(document.getElementById("info-panel")?.textContent).toContain("session B question");
+      expect(infoLoadingNotice().hidden).toBe(true);
+    });
+  } finally {
+    resetTreeLoadingFixtures();
   }
 });
 
