@@ -1161,6 +1161,25 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         if name.trim().is_empty() || name.trim().chars().count() > 200 {
                             return Err("Name must be 1-200 characters".to_string());
                         }
+                        // Same admission contract as the management page's
+                        // rename: reserve the path BEFORE the full-daemon
+                        // protection snapshot and hold the reservation until
+                        // the write is done, so no open or handoff can slip
+                        // between the check and the append. Unknown
+                        // protection refuses the write.
+                        let _reservation =
+                            session_management::Reservation::acquire(&canonical.to_string_lossy())?;
+                        let protection =
+                            session_protection(&runtimes, &owner_registry, &metadata, &root);
+                        if let Some(error) = protection_error(&protection) {
+                            return Err(error);
+                        }
+                        if protection
+                            .paths
+                            .contains(&canonical.to_string_lossy().into_owned())
+                        {
+                            return Err("Session is protected while running or open".to_string());
+                        }
                         data.append_session_info_name(&canonical, name.trim())
                             .map_err(|error| format!("Session rename failed: {error:?}"))?;
                         Ok(
@@ -1170,12 +1189,28 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                     "session_management_catalog" => {
                         require_native_owner(&ctx)?;
                         let scope = session_scope()?;
-                        let projects = session_management::scan_scope(&scope)
-                            .map_err(|error| format!("Session scan failed: {error}"))?;
-                        let protection =
-                            session_protection(&runtimes, &owner_registry, &metadata, scope.root());
+                        let session_root = scope.root().to_string_lossy().into_owned();
+                        let runtimes = runtimes.clone();
+                        let owner_registry = owner_registry.clone();
+                        let metadata = metadata.clone();
+                        // The store scan (and per-file canonicalization in the
+                        // protection snapshot) is blocking filesystem work:
+                        // keep it off the async worker.
+                        let (projects, protection) = tokio::task::spawn_blocking(move || {
+                            let projects = session_management::scan_scope(&scope)
+                                .map_err(|error| format!("Session scan failed: {error}"))?;
+                            let protection = session_protection(
+                                &runtimes,
+                                &owner_registry,
+                                &metadata,
+                                scope.root(),
+                            );
+                            Ok::<_, String>((projects, protection))
+                        })
+                        .await
+                        .map_err(|error| format!("Session scan task failed: {error}"))??;
                         Ok(json!({
-                            "sessionRoot": scope.root().to_string_lossy(),
+                            "sessionRoot": session_root,
                             "projects": projects,
                             "protectedPaths": protection.paths.into_iter().collect::<Vec<_>>(),
                             "protectionUnknown": protection.unresolved.len(),
@@ -1288,44 +1323,59 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                     .to_string(),
                             );
                         }
-                        // The created session is identified by diffing the store
-                        // before and after the run: Pi names and buckets it, and
-                        // this op never guesses a path.
-                        let before = session_management::session_files_in_scope(&scope)
-                            .map_err(|error| format!("Session store unreadable: {error}"))?;
                         let binary = pi_launch::resolve_bundled_pi(&static_dir)?;
                         let agent_root = pi_launch::resolve_pi_agent_root()?;
                         let model = session_handoff::resolve_default_model(&binary, &agent_root)?;
                         let run_dir = project_dir.clone();
                         let prompt = context.clone();
                         let model_id = model.id.clone();
-                        let run = tokio::task::spawn_blocking(move || {
-                            session_handoff::create_session(&binary, &run_dir, &prompt, &model_id)
+                        // The created session is bound by the exact identity
+                        // Pi streamed for this run (its JSON session header),
+                        // never by diffing the store: a same-project file that
+                        // merely appeared is not proof this call created it.
+                        // The lookup reads headers, so it stays on the
+                        // blocking pool with the run itself.
+                        let (created, session_file) = tokio::task::spawn_blocking(move || {
+                            let created = session_handoff::create_session(
+                                &binary, &run_dir, &prompt, &model_id,
+                            );
+                            let session_file = created
+                                .as_ref()
+                                .ok()
+                                .and_then(|created| created.session_id.as_deref())
+                                .and_then(|id| {
+                                    session_management::find_session_file_by_id(
+                                        &scope,
+                                        id,
+                                        &project_dir,
+                                    )
+                                });
+                            (created, session_file)
                         })
                         .await
                         .map_err(|error| format!("Handoff task failed: {error}"))?;
-                        let after = session_management::session_files_in_scope(&scope)
-                            .map_err(|error| format!("Session store unreadable: {error}"))?;
-                        let session_file = session_management::pick_new_session(
-                            scope.root(),
-                            &before,
-                            after,
-                            &project_dir,
-                        )
-                        .map(|path| path.to_string_lossy().into_owned());
-                        Ok(match (run, session_file) {
-                            (Ok(_), Some(path)) => json!({ "sessionFile": path, "error": null }),
+                        let created = created.map_err(|error| {
+                            format!(
+                                "New session was not created or could not be identified: {error}"
+                            )
+                        })?;
+                        Ok(match (created.error, session_file) {
+                            (None, Some(path)) => {
+                                json!({ "sessionFile": path.to_string_lossy(), "error": null })
+                            }
                             // A created session that failed to receive the message
                             // must be reported as created, not as a no-op.
-                            (Err(error), Some(path)) => {
-                                json!({ "sessionFile": path, "error": error })
+                            (Some(error), Some(path)) => {
+                                json!({ "sessionFile": path.to_string_lossy(), "error": error })
                             }
-                            (Err(error), None) => {
-                                return Err(format!("New session was not created: {error}"));
+                            (Some(error), None) => {
+                                return Err(format!(
+                                    "The new session could not be identified (it may have been created): {error}"
+                                ));
                             }
-                            (Ok(_), None) => {
+                            (None, None) => {
                                 return Err(
-                                    "Pi finished but no new session appeared in the project"
+                                    "Pi finished but the created session could not be identified in the project"
                                         .to_string(),
                                 );
                             }
@@ -1353,40 +1403,67 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         require_native_owner(&ctx)?;
                         let requested = session_management_selection(&args)?;
                         let scope = session_scope()?;
-                        let projects = session_management::scan_scope(&scope)
-                            .map_err(|error| format!("Session scan failed: {error}"))?;
-                        let protection =
-                            session_protection(&runtimes, &owner_registry, &metadata, scope.root());
-                        if let Some(error) = protection_error(&protection) {
-                            return Err(error);
-                        }
-                        serde_json::to_value(session_management::plan_archive(
-                            &projects,
-                            &requested,
-                            &protection.paths,
-                        ))
-                        .map_err(|error| error.to_string())
+                        let runtimes = runtimes.clone();
+                        let owner_registry = owner_registry.clone();
+                        let metadata = metadata.clone();
+                        // Blocking scan + snapshot off the async worker; the
+                        // plan stays a pure function of that snapshot.
+                        let plan = tokio::task::spawn_blocking(move || {
+                            let projects = session_management::scan_scope(&scope)
+                                .map_err(|error| format!("Session scan failed: {error}"))?;
+                            let protection = session_protection(
+                                &runtimes,
+                                &owner_registry,
+                                &metadata,
+                                scope.root(),
+                            );
+                            if let Some(error) = protection_error(&protection) {
+                                return Err(error);
+                            }
+                            Ok::<_, String>(session_management::plan_archive(
+                                &projects,
+                                &requested,
+                                &protection.paths,
+                            ))
+                        })
+                        .await
+                        .map_err(|error| format!("Session scan task failed: {error}"))??;
+                        serde_json::to_value(plan).map_err(|error| error.to_string())
                     }
                     "session_management_archive" => {
                         require_native_owner(&ctx)?;
                         let requested = session_management_selection(&args)?;
                         let scope = session_scope()?;
-                        // The module reserves the whole candidate group first,
-                        // then asks for the protection snapshot, then moves: no
-                        // open can complete between the snapshot and the move.
-                        let execution =
-                            session_management::archive_with_admission(&scope, &requested, || {
-                                let protection = session_protection(
-                                    &runtimes,
-                                    &owner_registry,
-                                    &metadata,
-                                    scope.root(),
-                                );
-                                match protection_error(&protection) {
-                                    Some(error) => Err(error),
-                                    None => Ok(protection.paths),
-                                }
-                            })?;
+                        let runtimes = runtimes.clone();
+                        let owner_registry = owner_registry.clone();
+                        let metadata = metadata.clone();
+                        // Scan, reservations, snapshot and the file moves are
+                        // blocking work: run the whole admission sequence on
+                        // the blocking pool. The order inside
+                        // `archive_with_admission` is unchanged (reserve the
+                        // group, then snapshot, then move), so no open can
+                        // complete between the snapshot and the move.
+                        let execution = tokio::task::spawn_blocking(move || {
+                            let archive_root = scope.root().to_path_buf();
+                            session_management::archive_with_admission(
+                                &scope,
+                                &requested,
+                                move || {
+                                    let protection = session_protection(
+                                        &runtimes,
+                                        &owner_registry,
+                                        &metadata,
+                                        &archive_root,
+                                    );
+                                    match protection_error(&protection) {
+                                        Some(error) => Err(error),
+                                        None => Ok(protection.paths),
+                                    }
+                                },
+                            )
+                        })
+                        .await
+                        .map_err(|error| format!("Session archive task failed: {error}"))??;
                         serde_json::to_value(execution).map_err(|error| error.to_string())
                     }
                     "session_delete_batch" => {
@@ -1414,6 +1491,45 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                             .with_session_root(session_root_for_host("Session unavailable")?);
                         let (allowed_paths, rejected_paths) =
                             filter_session_delete_paths(&file_paths, &metadata);
+                        // Same admission contract as rename/archive, per
+                        // authorized path: reserve every path first, then
+                        // take ONE full-daemon protection snapshot while the
+                        // reservations are held, and keep holding them until
+                        // the deletes finish — no open or handoff can slip
+                        // between the check and the write, in any window.
+                        let reserved = session_management::reserve_paths(&allowed_paths);
+                        let protection = session_protection(
+                            &runtimes,
+                            &owner_registry,
+                            &metadata,
+                            &dirs::home_dir()
+                                .ok_or("Session unavailable")?
+                                .join(".pi/agent/sessions"),
+                        );
+                        let protection_unknown = protection_error(&protection);
+                        // Partition the authorized paths before any write:
+                        // busy (open/handoff/mutation in flight) and
+                        // unknowable protection are per-path failures in
+                        // `errors`; snapshot-protected paths are reported in
+                        // `running` (active elsewhere) and never deleted.
+                        let mut deletable: Vec<String> = Vec::new();
+                        let mut protected_paths: Vec<String> = Vec::new();
+                        let mut failed_paths: Vec<String> = Vec::new();
+                        for path in &allowed_paths {
+                            if reserved.busy.contains(path) || protection_unknown.is_some() {
+                                failed_paths.push(path.clone());
+                                continue;
+                            }
+                            let canonical = fs::canonicalize(path)
+                                .map(|canonical| canonical.to_string_lossy().into_owned());
+                            match canonical {
+                                Ok(canonical) if protection.paths.contains(&canonical) => {
+                                    protected_paths.push(path.clone())
+                                }
+                                Ok(_) => deletable.push(path.clone()),
+                                Err(_) => failed_paths.push(path.clone()),
+                            }
+                        }
                         let running = runtimes
                             .running_targets()
                             .into_iter()
@@ -1424,15 +1540,22 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                             })
                             .collect::<Vec<_>>();
                         let mut result = data
-                            .delete_session_batch(&allowed_paths, &running)
+                            .delete_session_batch(&deletable, &running)
                             .map_err(|error| format!("Session deletion failed: {error:?}"))?;
-                        // Rejected paths are deletion failures, not silent
+                        // Refused paths are deletion failures, not silent
                         // drops: the sidebar treats a path absent from
                         // `errors` as deleted, and a silently dropped path
                         // would resurrect the session after refresh.
-                        if !rejected_paths.is_empty() {
+                        let refused: Vec<String> =
+                            failed_paths.into_iter().chain(rejected_paths).collect();
+                        if !refused.is_empty() {
                             if let Some(errors) = result["errors"].as_array_mut() {
-                                errors.extend(rejected_paths.into_iter().map(Value::String));
+                                errors.extend(refused.into_iter().map(Value::String));
+                            }
+                        }
+                        if !protected_paths.is_empty() {
+                            if let Some(running) = result["running"].as_array_mut() {
+                                running.extend(protected_paths.into_iter().map(Value::String));
                             }
                         }
                         Ok(result)
