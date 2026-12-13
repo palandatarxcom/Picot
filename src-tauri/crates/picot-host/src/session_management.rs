@@ -939,6 +939,32 @@ impl Drop for Reservation {
     }
 }
 
+/// Reservations taken for a batch of paths, plus the paths that refused one
+/// (being opened, being renamed/archived, or generating a handoff). The
+/// guards are held by the caller for the whole mutation; dropping this
+/// struct releases every reservation at once.
+#[derive(Debug)]
+pub struct ReservedPaths {
+    pub guards: Vec<Reservation>,
+    pub busy: Vec<String>,
+}
+
+/// Reserve each path in turn. This is the legacy sidebar rename/delete
+/// entry points' half of the shared admission contract: reserve first, take
+/// the protection snapshot second, write last, all under the same lock the
+/// opens and handoffs use — no second lock.
+pub fn reserve_paths(paths: &[String]) -> ReservedPaths {
+    let mut guards = Vec::new();
+    let mut busy = Vec::new();
+    for path in paths {
+        match Reservation::acquire(path) {
+            Ok(guard) => guards.push(guard),
+            Err(_) => busy.push(path.clone()),
+        }
+    }
+    ReservedPaths { guards, busy }
+}
+
 /// A handoff generation in flight. It is registered in the same admission lock as
 /// opens and mutations, so a rename/archive cannot slip between the check and the
 /// registration, and a generation cannot start on a file that is being moved.
@@ -1024,63 +1050,67 @@ pub fn fold_protection(
     protection
 }
 
-/// Identify the session a background run created: a bucket-level file that
-/// appeared since the snapshot whose header names the project directory.
-/// Nested records are excluded, so a subagent run started during the same call
-/// can never be mistaken for the new main session. Returning `None` means no
-/// session was created, which the caller must not report as success.
-pub fn pick_new_session(
-    root: &Path,
-    before: &std::collections::HashSet<PathBuf>,
-    after: std::collections::HashSet<PathBuf>,
+/// Identity and project cwd from a file's session header record, bounded to
+/// the first lines. Deliberately not `parse_session_header`: that helper
+/// suppresses trivial one-line files, and a just-created session whose
+/// first message failed is exactly such a file — it must still be
+/// attributable so the caller can report "created".
+fn header_id_and_cwd(path: &Path) -> Option<(String, String)> {
+    let file = fs::File::open(path).ok()?;
+    for line in BufReader::new(file).lines().take(50) {
+        let Ok(line) = line else { break };
+        let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if entry.get("type").and_then(Value::as_str) != Some("session") {
+            continue;
+        }
+        let id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())?
+            .to_owned();
+        let cwd = entry
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())?
+            .to_owned();
+        return Some((id, cwd));
+    }
+    None
+}
+
+/// Locate the session file a background run created, by the exact identity
+/// Pi reported for that run (its JSON session header): a bucket-level file
+/// in `scope` whose header id matches and whose header cwd is the project.
+/// Store diffing cannot attribute a file to one call when runs overlap, so
+/// anything but exactly one match reports unknown (`None`) instead of
+/// guessing — a lone same-project file is not proof of authorship.
+pub fn find_session_file_by_id(
+    scope: &SessionScope,
+    session_id: &str,
     project_dir: &Path,
 ) -> Option<PathBuf> {
-    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let roots = [root.to_path_buf(), canonical_root];
-    let mut created = after
-        .into_iter()
-        .filter(|path| !before.contains(path))
-        // Bucket-level only: `<root>/<bucket>/<file>.jsonl`.
-        .filter(|path| {
-            path.parent()
-                .and_then(Path::parent)
-                .is_some_and(|parent| roots.iter().any(|root| root == parent))
-        })
-        .filter(|path| {
-            read_header_cwd(path).is_some_and(|cwd| same_file(Path::new(&cwd), project_dir))
-        })
-        .collect::<Vec<_>>();
-    created.sort();
-    created.into_iter().next()
-}
-
-fn read_header_cwd(path: &Path) -> Option<String> {
-    read_session(path)?.cwd
-}
-
-/// Every discoverable session file under the store, without reading content.
-/// Used to tell which file a background run just created.
-pub fn session_files(root: &Path) -> Result<std::collections::HashSet<PathBuf>, String> {
-    session_files_in_scope(&SessionScope::new(root, &[]))
-}
-
-pub fn session_files_in_scope(
-    scope: &SessionScope,
-) -> Result<std::collections::HashSet<PathBuf>, String> {
-    let mut files = std::collections::HashSet::new();
-    for bucket in read_dirs(scope.root(), Some(scope))? {
-        for path in read_jsonl(&bucket, Some(scope))? {
-            files.insert(path);
-        }
-        for parent_dir in read_dirs(&bucket, Some(scope))? {
-            for run_dir in read_dirs(&parent_dir, Some(scope))? {
-                for path in read_jsonl(&run_dir.join("run-0"), Some(scope))? {
-                    files.insert(path);
-                }
+    if session_id.is_empty() {
+        return None;
+    }
+    let mut found: Option<PathBuf> = None;
+    for bucket in read_dirs(scope.root(), Some(scope)).ok()? {
+        for path in read_jsonl(&bucket, Some(scope)).ok()? {
+            let Some((id, cwd)) = header_id_and_cwd(&path) else {
+                continue;
+            };
+            if id != session_id || !same_file(Path::new(&cwd), project_dir) {
+                continue;
+            }
+            match found {
+                None => found = Some(fs::canonicalize(&path).ok()?),
+                // Two files claim this identity: attribution is ambiguous.
+                Some(_) => return None,
             }
         }
     }
-    Ok(files)
+    found
 }
 
 /// The archive destination for one session file inside `scope`, preserving
@@ -1665,25 +1695,76 @@ mod tests {
     }
 
     #[test]
-    fn session_files_lists_top_level_and_nested_sessions_only() {
+    fn reserve_paths_holds_free_paths_and_reports_busy_ones() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        write_session(&root.join("--p--/a.jsonl"), &header("a", "/tmp", None), &[]);
+        let busy = temp.path().join("busy.jsonl");
+        let free = temp.path().join("free.jsonl");
+        write_session(&busy, &header("b", "/tmp", None), &[]);
+        write_session(&free, &header("f", "/tmp", None), &[]);
+        let busy_path = busy.to_string_lossy().into_owned();
+        let free_path = free.to_string_lossy().into_owned();
+        // A handoff generation in flight makes this path busy for a mutation
+        // (the legacy rename/delete entry points take this same guard).
+        let handoff = HandoffReservation::begin(&busy_path).unwrap();
+        let reserved = reserve_paths(&[busy_path.clone(), free_path.clone()]);
+        assert_eq!(reserved.busy, vec![busy_path.clone()]);
+        // The free path stays reserved until the guards drop.
+        assert!(Admission::begin_open(&free_path).is_err());
+        drop(reserved);
+        assert!(Admission::begin_open(&free_path).is_ok());
+        drop(handoff);
+        let reserved = reserve_paths(std::slice::from_ref(&busy_path));
+        assert!(reserved.busy.is_empty());
+    }
+
+    #[test]
+    fn find_session_file_by_id_binds_the_exact_created_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("sessions");
+        let project = temp.path().join("project");
+        let other = temp.path().join("other");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let target = root.join("--p--/2026-01-01_target.jsonl");
         write_session(
-            &root.join("--p--/a/run-1/run-0/session.jsonl"),
-            &header("b", "/tmp", None),
+            &target,
+            &header("target", &project.to_string_lossy(), None),
             &[],
         );
         write_session(
-            &root.join("archive/--p--/c.jsonl"),
-            &header("c", "/tmp", None),
+            &root.join("--p--/2026-01-01_old.jsonl"),
+            &header("old", &project.to_string_lossy(), None),
             &[],
         );
-        let files = session_files(root).unwrap();
-        assert_eq!(files.len(), 2, "{files:?}");
-        assert!(files
-            .iter()
-            .all(|path| !path.to_string_lossy().contains("archive")));
+        let other_target = root.join("--o--/2026-01-01_target.jsonl");
+        write_session(
+            &other_target,
+            &header("target", &other.to_string_lossy(), None),
+            &[],
+        );
+        let scope = SessionScope::new(&root, &[]);
+        assert_eq!(
+            find_session_file_by_id(&scope, "target", &project),
+            Some(fs::canonicalize(&target).unwrap())
+        );
+        // No file carries this id.
+        assert_eq!(find_session_file_by_id(&scope, "missing", &project), None);
+        // The same id under another project is that project's file, and only
+        // that file: attribution follows the id plus the header cwd.
+        assert_eq!(
+            find_session_file_by_id(&scope, "target", &other),
+            Some(fs::canonicalize(&other_target).unwrap())
+        );
+        // An empty id never matches.
+        assert_eq!(find_session_file_by_id(&scope, "", &project), None);
+        // A second file with the same id in the same project is ambiguous and
+        // must report unknown instead of guessing.
+        write_session(
+            &root.join("--p--/2026-01-02_target.jsonl"),
+            &header("target", &project.to_string_lossy(), None),
+            &[],
+        );
+        assert_eq!(find_session_file_by_id(&scope, "target", &project), None);
     }
 
     #[test]
@@ -1770,75 +1851,6 @@ mod tests {
         assert!(Admission::begin_open(&temp.path().join("./s.jsonl").to_string_lossy()).is_err());
         drop(guard);
         assert!(Admission::begin_open(&file.to_string_lossy()).is_ok());
-    }
-
-    #[test]
-    fn pick_new_session_requires_a_new_file_in_the_project() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("sessions");
-        let project = temp.path().join("project");
-        let other = temp.path().join("other");
-        fs::create_dir_all(&project).unwrap();
-        fs::create_dir_all(&other).unwrap();
-        let existing = root.join("--proj--/old.jsonl");
-        write_session(
-            &existing,
-            &header("old", &project.to_string_lossy(), None),
-            &[],
-        );
-        let created = root.join("--proj--/new.jsonl");
-        write_session(
-            &created,
-            &header("new", &project.to_string_lossy(), None),
-            &[],
-        );
-        let elsewhere = root.join("--other--/new.jsonl");
-        write_session(
-            &elsewhere,
-            &header("other", &other.to_string_lossy(), None),
-            &[],
-        );
-        let before = session_files(&root).unwrap();
-        std::fs::write(&created, "").unwrap();
-        let after = session_files(&root).unwrap();
-        // The empty rewrite above keeps the same path set: nothing new.
-        assert_eq!(
-            pick_new_session(&root, &before, after, &project),
-            None,
-            "an unchanged store must not report a created session"
-        );
-
-        let before = session_files(&root).unwrap();
-        write_session(
-            &root.join("--proj--/newer.jsonl"),
-            &header("newer", &project.to_string_lossy(), None),
-            &[],
-        );
-        let after = session_files(&root).unwrap();
-        assert_eq!(
-            pick_new_session(&root, &before, after, &project),
-            Some(root.join("--proj--/newer.jsonl"))
-        );
-        // A run whose file landed in another project is not this project's session.
-        let before = session_files(&root).unwrap();
-        write_session(
-            &root.join("--third--/x.jsonl"),
-            &header("x", &other.to_string_lossy(), None),
-            &[],
-        );
-        let after = session_files(&root).unwrap();
-        assert_eq!(pick_new_session(&root, &before, after, &project), None);
-
-        // A nested child that appears in the same run is not the new main
-        // session, even though its header names the same project.
-        let before = session_files(&root).unwrap();
-        write_session(
-            &root.join("--proj--/newer/sub/run-0/session.jsonl"),
-            &header("child", &project.to_string_lossy(), None),
-            &[],
-        );
-        let after = session_files(&root).unwrap();
-        assert_eq!(pick_new_session(&root, &before, after, &project), None);
     }
 
     #[test]
