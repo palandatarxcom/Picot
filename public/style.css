@@ -11900,6 +11900,22 @@ html.macos-overlay .file-preview-tabs-bar {
   cursor: not-allowed;
 }
 
+/* The Subagents detail save is its card's main action: accent fill, even
+   though page-level saves are otherwise secondary glass. Placed after the
+   demotion rule so the fill wins, and after the secondary hover group so the
+   highlight keeps the accent identity. */
+.settings-panel .subagents-view .subagents-save:not(:disabled) {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg-solid);
+}
+
+.settings-panel .subagents-view .subagents-save:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--accent) 90%, var(--bg-solid));
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--text-primary));
+  color: var(--bg-solid);
+}
+
 /* The config-editor dialog lives inside the Settings overlay but is a dialog:
    its primary keeps the solid accent. */
 .settings-panel .btn-primary.ui-button {
