@@ -1151,20 +1151,18 @@ async fn compat_workspace_sessions(
         .workspace_root(&workspace_id)
         .map_err(host_data_error_response)?;
     let count_only = query.mode.as_deref() == Some("count");
-    let (dir_name, sessions, session_count, hidden_subagent_count) =
-        read_workspace_session_bucket_blocking(
-            state.data.clone(),
-            Arc::clone(&state.session_scan_permits),
-            workspace_id,
-            count_only,
-        )
-        .await?;
+    let (dir_name, sessions, session_count) = read_workspace_session_bucket_blocking(
+        state.data.clone(),
+        Arc::clone(&state.session_scan_permits),
+        workspace_id,
+        count_only,
+    )
+    .await?;
     Ok(Json(json!({
         "path": root,
         "dirName": dir_name,
         "sessions": sessions,
         "sessionCount": session_count,
-        "hiddenSubagentCount": hidden_subagent_count,
     })))
 }
 
@@ -4445,7 +4443,7 @@ async fn dispatch(
                         .get("countOnly")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    let (dir_name, sessions, session_count, hidden_subagent_count) =
+                    let (dir_name, sessions, session_count) =
                         read_workspace_session_bucket_blocking(
                             state.data.clone(),
                             Arc::clone(&state.session_scan_permits),
@@ -4463,7 +4461,6 @@ async fn dispatch(
                         "dirName": dir_name,
                         "sessions": sessions,
                         "sessionCount": session_count,
-                        "hiddenSubagentCount": hidden_subagent_count,
                     }))
                 }
                 Some("read_session_messages") => {
@@ -8031,7 +8028,6 @@ mod tests {
         assert_eq!(sessions[0]["name"], "History probe");
         assert_eq!(sessions[0]["firstMessage"], "hello history");
         assert_eq!(response["sessionCount"], 1);
-        assert_eq!(response["hiddenSubagentCount"], 0);
 
         harness
             .socket
@@ -8057,7 +8053,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(count_only["sessionCount"], 1);
-        assert_eq!(count_only["hiddenSubagentCount"], Value::Null);
         assert_eq!(count_only["sessions"], json!([]));
         let _ = harness.socket.close(None).await;
         host.stop();

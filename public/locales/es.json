@@ -705,8 +705,6 @@
     "deleteWorkspaceSessionsConfirm": "¿Eliminar permanentemente {count} sesiones? Esta acción no se puede deshacer.",
     "deleteWorkspaceMainSessions": "Eliminar todas las sesiones principales",
     "deleteWorkspaceMainSessionsConfirm": "¿Eliminar permanentemente {count} sesiones principales? Las sesiones de subagentes ocultas se conservarán.",
-    "noMainSessionsToDelete": "No hay sesiones principales para eliminar; las sesiones de subagentes ocultas se conservaron.",
-    "deletedMainSessionsSubagentsKept": "Se eliminaron {count} sesiones principales. Se conservaron {hiddenCount} sesiones de subagentes ocultas.",
     "sessionCountPending": "El recuento de sesiones se calculará después de abrir este espacio de trabajo.",
     "deleteWorkspaceNamePrompt": "Escribe el nombre del espacio de trabajo para confirmar:",
     "deleteWorkspaceNameWarning": "El nombre del espacio de trabajo no coincide.",

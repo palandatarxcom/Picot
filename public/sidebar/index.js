@@ -591,8 +591,6 @@ export class SessionSidebar {
         });
         if (loadGeneration !== this._registrySessionLoadGeneration) return;
         project.sessionCount = typeof data?.sessionCount === "number" ? data.sessionCount : null;
-        project.hiddenSubagentCount =
-          typeof data?.hiddenSubagentCount === "number" ? data.hiddenSubagentCount : null;
       } catch (error) {
         console.error("[Sidebar] workspace count refresh failed:", error);
       } finally {
@@ -647,8 +645,6 @@ export class SessionSidebar {
         this.workspaceSessionsCache.set(cacheKey, sessions);
         project.dirName = data?.dirName ?? null;
         project.sessionCount = typeof data?.sessionCount === "number" ? data.sessionCount : null;
-        project.hiddenSubagentCount =
-          typeof data?.hiddenSubagentCount === "number" ? data.hiddenSubagentCount : null;
         project.sessions = sessions;
         this.applyProvisionalSession();
         this.render();
@@ -1553,12 +1549,7 @@ export class SessionSidebar {
         (filePath) =>
           typeof filePath === "string" && filePath && this.deletionBlockedReason(filePath) === null,
       );
-    if (filePaths.length === 0) {
-      if (workspace.hiddenSubagentCount > 0) {
-        this.onSessionNotice?.(t("sidebar.noMainSessionsToDelete"));
-      }
-      return;
-    }
+    if (filePaths.length === 0) return;
     const workspaceName =
       currentWorkspace?.folderName ||
       basenameLocalPath(currentWorkspace?.path) ||
@@ -1594,32 +1585,6 @@ export class SessionSidebar {
       if (!(data.errors || []).includes(filePath)) this.onSessionDeleted?.(filePath);
     }
     await this.refresh({ workspacePath: currentWorkspace.path });
-    const refreshedWorkspace = this.projects.find(
-      (project) => workspacePathKey(project.path) === workspacePathKey(currentWorkspace.path),
-    );
-    let hiddenSubagentCount = Math.max(
-      currentWorkspace.hiddenSubagentCount || 0,
-      refreshedWorkspace?.hiddenSubagentCount || 0,
-    );
-    if (
-      data.deleted > 0 &&
-      refreshedWorkspace?.source === "registry" &&
-      typeof refreshedWorkspace.hiddenSubagentCount !== "number"
-    ) {
-      await this.ensureWorkspaceSessions(refreshedWorkspace, { force: true });
-      hiddenSubagentCount = Math.max(
-        hiddenSubagentCount,
-        refreshedWorkspace.hiddenSubagentCount || 0,
-      );
-    }
-    if (data.deleted > 0 && hiddenSubagentCount > 0) {
-      this.onSessionNotice?.(
-        t("sidebar.deletedMainSessionsSubagentsKept", {
-          count: data.deleted,
-          hiddenCount: hiddenSubagentCount,
-        }),
-      );
-    }
   }
 
   closeContextMenu() {
@@ -2185,7 +2150,6 @@ export class SessionSidebar {
       project.path || "",
       this.isWorkspaceExpanded(project),
       project.sessionCount ?? null,
-      project.hiddenSubagentCount ?? null,
       searchMode,
       project.workspaceId === "" ? String(Math.random()) : "stable", // live rows always rebuild
     ]);

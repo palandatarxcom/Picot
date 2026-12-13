@@ -705,8 +705,6 @@
     "deleteWorkspaceSessionsConfirm": "永久删除 {count} 个会话？此操作无法撤销。",
     "deleteWorkspaceMainSessions": "删除所有主会话",
     "deleteWorkspaceMainSessionsConfirm": "永久删除 {count} 个主会话？隐藏的子代理会话将被保留。",
-    "noMainSessionsToDelete": "没有可删除的主会话；隐藏的子代理会话已保留。",
-    "deletedMainSessionsSubagentsKept": "已删除 {count} 个主会话。{hiddenCount} 个隐藏的子代理会话已保留。",
     "sessionCountPending": "打开此工作区后将计算会话数量。",
     "deleteWorkspaceNamePrompt": "请输入工作区名称以确认：",
     "deleteWorkspaceNameWarning": "工作区名称不匹配。",

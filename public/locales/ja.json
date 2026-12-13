@@ -705,8 +705,6 @@
     "deleteWorkspaceSessionsConfirm": "セッション {count} 件を完全に削除しますか？この操作は元に戻せません。",
     "deleteWorkspaceMainSessions": "すべてのメインセッションを削除",
     "deleteWorkspaceMainSessionsConfirm": "メインセッション {count} 件を完全に削除しますか？非表示のサブエージェントセッションは保持されます。",
-    "noMainSessionsToDelete": "削除できるメインセッションがありません。非表示のサブエージェントセッションは保持されました。",
-    "deletedMainSessionsSubagentsKept": "メインセッション {count} 件を削除しました。非表示のサブエージェントセッション {hiddenCount} 件は保持されました。",
     "sessionCountPending": "このワークスペースを開くとセッション数が計算されます。",
     "deleteWorkspaceNamePrompt": "確認のためワークスペース名を入力してください：",
     "deleteWorkspaceNameWarning": "ワークスペース名が一致しません。",

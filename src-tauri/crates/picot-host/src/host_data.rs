@@ -252,21 +252,21 @@ impl HostDataPlane {
             // here latches in the sidebar (it treats any number as
             // authoritative and never re-counts), turning a not-yet-recorded
             // bucket into a permanently empty workspace.
-            return (None, Vec::new(), None, None);
+            return (None, Vec::new(), None);
         };
         let workspace = match self.workspace_root(workspace_id) {
             Ok(workspace) => workspace,
-            Err(_) => return (None, Vec::new(), None, None),
+            Err(_) => return (None, Vec::new(), None),
         };
         let bucket_name = bucket
             .file_name()
             .map(|name| name.to_string_lossy().into_owned());
         if !bucket.exists() {
-            return (bucket_name, Vec::new(), Some(0), Some(0));
+            return (bucket_name, Vec::new(), Some(0));
         }
         let files = match std::fs::read_dir(&bucket) {
             Ok(files) => files.filter_map(Result::ok).collect::<Vec<_>>(),
-            Err(_) => return (bucket_name, Vec::new(), None, None),
+            Err(_) => return (bucket_name, Vec::new(), None),
         };
         let jsonl_files = files
             .into_iter()
@@ -276,10 +276,10 @@ impl HostDataPlane {
         if count_only {
             // Count mode is deliberately independent of the classification cache:
             // cold-start badges must be exact without opening any JSONL content.
-            return (bucket_name, Vec::new(), Some(jsonl_files.len()), None);
+            return (bucket_name, Vec::new(), Some(jsonl_files.len()));
         }
         if jsonl_files.is_empty() {
-            return (bucket_name, Vec::new(), Some(0), Some(0));
+            return (bucket_name, Vec::new(), Some(0));
         }
 
         let workers = std::thread::available_parallelism()
@@ -310,10 +310,9 @@ impl HostDataPlane {
 
         let mut sessions = Vec::new();
         let mut visible_count = 0;
-        let hidden_count = 0;
         let mut all_resolved = true;
         let Ok(classification_chunks) = classification_chunks else {
-            return (bucket_name, sessions, None, None);
+            return (bucket_name, sessions, None);
         };
         for chunk in classification_chunks {
             for (path, classification) in chunk {
@@ -340,14 +339,9 @@ impl HostDataPlane {
             session_activity_time(right).total_cmp(&session_activity_time(left))
         });
         if all_resolved {
-            (
-                bucket_name,
-                sessions,
-                Some(visible_count),
-                Some(hidden_count),
-            )
+            (bucket_name, sessions, Some(visible_count))
         } else {
-            (bucket_name, sessions, None, None)
+            (bucket_name, sessions, None)
         }
     }
 
@@ -1246,15 +1240,10 @@ struct SidebarScan {
     header: Option<SessionHeader>,
 }
 
-/// `(bucket_name, sessions, visible_count, hidden_subagent_count)` returned
-/// by workspace session discovery. The fourth value is deprecated and always
-/// zero; it remains only for frontend wire compatibility.
-pub(crate) type WorkspaceSessionBucketResult = (
-    Option<String>,
-    Vec<serde_json::Value>,
-    Option<usize>,
-    Option<usize>,
-);
+/// `(bucket_name, sessions, visible_count)` returned by workspace session
+/// discovery.
+pub(crate) type WorkspaceSessionBucketResult =
+    (Option<String>, Vec<serde_json::Value>, Option<usize>);
 
 fn cache_path(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
@@ -3833,14 +3822,12 @@ mod tests {
             session_fixture("standalone-child", &cwd, None, "need refactor") + &subagent_marker(),
         );
 
-        let (_, cold_sessions, cold_count, cold_hidden) =
+        let (_, cold_sessions, cold_count) =
             data.read_workspace_session_bucket(&workspace_id, true);
         assert!(cold_sessions.is_empty());
         assert_eq!(cold_count, Some(6));
-        assert_eq!(cold_hidden, None);
 
-        let (_, sessions, visible_count, hidden_count) =
-            data.read_workspace_session_bucket(&workspace_id, false);
+        let (_, sessions, visible_count) = data.read_workspace_session_bucket(&workspace_id, false);
         let mut ids = sessions
             .iter()
             .map(|row| row["id"].as_str().unwrap())
@@ -3857,21 +3844,19 @@ mod tests {
             ]
         );
         assert_eq!(visible_count, Some(5));
-        assert_eq!(hidden_count, Some(0));
         let lineage_child = sessions
             .iter()
             .find(|row| row["id"] == "lineage-child")
             .expect("subagent session is projected");
         assert_eq!(lineage_child["parentSession"], "/sessions/parent.jsonl");
 
-        let (_, cached_sessions, cached_count, cached_hidden) =
+        let (_, cached_sessions, cached_count) =
             data.read_workspace_session_bucket(&workspace_id, true);
         assert!(cached_sessions.is_empty());
         // Count-only reads always return the raw .jsonl entry count, warm or
         // cold: no session-count cache, no visibility classification
         // (ARCHITECTURE.md, sidebar session discovery).
         assert_eq!(cached_count, Some(6));
-        assert_eq!(cached_hidden, None);
 
         let search_results = data.search_sessions(&workspace_id, "refactor").unwrap();
         assert_eq!(search_results.len(), 4);
@@ -3916,10 +3901,8 @@ mod tests {
             session_fixture("grown", &workspace.to_string_lossy(), None, "main"),
         );
 
-        let (_, _, first_count, first_hidden) =
-            data.read_workspace_session_bucket(&workspace_id, false);
+        let (_, _, first_count) = data.read_workspace_session_bucket(&workspace_id, false);
         assert_eq!(first_count, Some(1));
-        assert_eq!(first_hidden, Some(0));
         fs::OpenOptions::new()
             .append(true)
             .open(&file)
@@ -3927,12 +3910,10 @@ mod tests {
             .write_all(format!("{}\n", subagent_marker()).as_bytes())
             .unwrap();
 
-        let (_, sessions, second_count, second_hidden) =
-            data.read_workspace_session_bucket(&workspace_id, false);
+        let (_, sessions, second_count) = data.read_workspace_session_bucket(&workspace_id, false);
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0]["id"], "grown");
         assert_eq!(second_count, Some(1));
-        assert_eq!(second_hidden, Some(0));
     }
 
     #[test]
@@ -4019,7 +4000,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             data.read_workspace_session_bucket(&workspace_id, true),
-            (Some(bucket_name.clone()), Vec::new(), Some(0), Some(0)),
+            (Some(bucket_name.clone()), Vec::new(), Some(0)),
         );
 
         let bucket = sessions.join(&bucket_name);
@@ -4032,11 +4013,9 @@ mod tests {
             ),
         )
         .unwrap();
-        let (dir_name, sessions, count, hidden_count) =
-            data.read_workspace_session_bucket(&workspace_id, false);
+        let (dir_name, sessions, count) = data.read_workspace_session_bucket(&workspace_id, false);
         assert_eq!(dir_name, Some(bucket_name));
         assert_eq!(count, Some(1));
-        assert_eq!(hidden_count, Some(0));
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0]["id"], "saved");
     }
@@ -4310,7 +4289,7 @@ mod tests {
         );
 
         for count_only in [true, false] {
-            let (dir_name, sessions, session_count, hidden_subagent_count) =
+            let (dir_name, sessions, session_count) =
                 data.read_workspace_session_bucket(&row.workspace_id, count_only);
             assert_eq!(dir_name, None);
             assert!(sessions.is_empty());
@@ -4318,7 +4297,6 @@ mod tests {
                 session_count, None,
                 "an unrecorded bucket must read as unknown, not zero (count_only={count_only})"
             );
-            assert_eq!(hidden_subagent_count, None);
         }
     }
 
@@ -4487,7 +4465,7 @@ mod tests {
         let (data, workspace_id) = test_data(&workspace);
         let data = data.with_session_root(temp.join("sessions"));
 
-        let (bucket_name, bucket_sessions, _, _) =
+        let (bucket_name, bucket_sessions, _) =
             data.read_workspace_session_bucket(&workspace_id, false);
         assert_eq!(
             bucket_sessions

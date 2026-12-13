@@ -55,10 +55,6 @@ beforeEach(async () => {
             deleteWorkspaceMainSessions: "Delete all main sessions",
             deleteWorkspaceMainSessionsConfirm:
               "Delete {count} main sessions permanently? Hidden subagent sessions will be kept.",
-            noMainSessionsToDelete:
-              "No main sessions to delete; hidden subagent sessions were kept.",
-            deletedMainSessionsSubagentsKept:
-              "Deleted {count} main sessions. {hiddenCount} hidden subagent sessions were kept.",
             sessionCountPending: "Session count will be calculated after opening this workspace.",
             deleteWorkspaceNamePrompt: "Type workspace name to confirm:",
             deleteWorkspaceNameWarning: "Workspace name does not match.",
@@ -309,7 +305,6 @@ describe("SessionSidebar workspace deletion", () => {
           { filePath: "/s/main-b.jsonl", name: "Main B" },
         ];
         project.sessionCount = 2;
-        project.hiddenSubagentCount = 3;
       });
 
     const operation = sidebar.deleteWorkspaceSessions(workspace);
@@ -356,7 +351,6 @@ describe("SessionSidebar workspace deletion", () => {
         dirName: "--bucket--",
         sessions: [{ filePath: "/s/fresh.jsonl", name: "Fresh" }],
         sessionCount: 1,
-        hiddenSubagentCount: 0,
       });
     sidebar.refresh = vi.fn(async () => {
       sidebar.projects = [workspace];
@@ -371,7 +365,6 @@ describe("SessionSidebar workspace deletion", () => {
       dirName: "--bucket--",
       sessions: [{ filePath: "/s/stale.jsonl", name: "Stale" }],
       sessionCount: 1,
-      hiddenSubagentCount: 0,
     });
     await initialLoad;
     await vi.waitFor(() => {
@@ -385,30 +378,27 @@ describe("SessionSidebar workspace deletion", () => {
     expect(fetchMock.lastPayload).toEqual({ filePaths: ["/s/fresh.jsonl"] });
   });
 
-  test("reports when only hidden subagent sessions remain", async () => {
+  test("does nothing when the workspace has no deletable sessions", async () => {
     const notice = vi.fn();
     const sidebar = makeSidebar({ notice });
     const workspace = {
       source: "registry",
-      path: "/work/hidden-only",
-      folderName: "hidden-only",
+      path: "/work/empty",
+      folderName: "empty",
       sessions: [],
     };
     vi.spyOn(sidebar, "ensureWorkspaceSessions").mockImplementation(async (project) => {
       project.sessions = [];
-      project.hiddenSubagentCount = 2;
     });
 
     await sidebar.deleteWorkspaceSessions(workspace);
 
     expect(document.querySelector(".sidebar-confirm-dialog")).toBeNull();
     expect(sidebar.transport.sessionDeleteBatch).not.toHaveBeenCalled();
-    expect(notice).toHaveBeenCalledWith(
-      "No main sessions to delete; hidden subagent sessions were kept.",
-    );
+    expect(notice).not.toHaveBeenCalled();
   });
 
-  test("reports retained hidden subagent sessions after main-session deletion", async () => {
+  test("deletes main sessions without a retained-sessions notice", async () => {
     const fetchMock = deleteBatchFetch({ deleted: 2, errors: [], running: [] });
     global.fetch = fetchMock;
     const notice = vi.fn();
@@ -422,7 +412,6 @@ describe("SessionSidebar workspace deletion", () => {
     vi.spyOn(sidebar, "ensureWorkspaceSessions").mockImplementation(async (project) => {
       project.sessions = workspace.sessions;
       project.sessionCount = 2;
-      project.hiddenSubagentCount = 2;
     });
     sidebar.refresh = vi.fn(async () => {
       sidebar.projects = [workspace];
@@ -438,9 +427,10 @@ describe("SessionSidebar workspace deletion", () => {
     dialog.querySelector(".sidebar-confirm-yes").click();
     await operation;
 
-    expect(notice).toHaveBeenCalledWith(
-      "Deleted 2 main sessions. 2 hidden subagent sessions were kept.",
-    );
+    expect(fetchMock.lastPayload).toEqual({
+      filePaths: ["/s/main-a.jsonl", "/s/main-b.jsonl"],
+    });
+    expect(notice).not.toHaveBeenCalled();
   });
 
   test("workspace context menu renders the delete-all entry", () => {
