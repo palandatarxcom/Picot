@@ -4498,13 +4498,18 @@ async fn dispatch(
                         .ok_or(("invalid_session", "sessionId is required".into()))?;
                     // The Info panel opts into the bounded snapshot with
                     // view:"info"; every other caller keeps the plain,
-                    // unbounded shape unchanged.
+                    // unbounded shape unchanged. With a confirmed session
+                    // file the info read is locked to that file (header id
+                    // must match the persistent sessionId); a mismatch is
+                    // an explicit error, never a silent rescan or a null
+                    // tree masquerading as an empty history.
                     let tree: serde_json::Value =
                         if frame.get("view").and_then(Value::as_str) == Some("info") {
+                            let session_file = frame.get("sessionFile").and_then(Value::as_str);
                             serde_json::to_value(
                                 state
                                     .data
-                                    .read_session_tree_info(workspace_id, session_id)
+                                    .read_session_tree_info(workspace_id, session_id, session_file)
                                     .map_err(host_data_error)?,
                             )
                             .unwrap_or(Value::Null)

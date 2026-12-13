@@ -376,6 +376,104 @@ describe("MessageRenderer locale change", () => {
       expect(labels).toEqual(["思考中", "推理总结"]);
     });
   });
+  describe("thinking step count in the summary title", () => {
+    let railContainer;
+    let railRenderer;
+
+    beforeEach(() => {
+      railContainer = document.createElement("div");
+      railRenderer = new MessageRenderer(railContainer, { showThinkingStepCount: true });
+    });
+
+    const label = () => railContainer.querySelector(".thinking-label-text");
+
+    it("keeps the plain thinking label while streaming, then counts paragraphs once collapsed", () => {
+      railRenderer.renderStreamingThinkingInto(railContainer, "one\n\ntwo\n\nthree", "0");
+      expect(label().textContent).toBe("Thinking in progress");
+
+      railRenderer.collapseRailThinking(railContainer);
+      expect(label().textContent).toBe("Reasoning summary (3)");
+    });
+
+    it("counts the final paragraphs after the live trace grows", () => {
+      railRenderer.renderStreamingThinkingInto(railContainer, "one", "0");
+      railRenderer.renderStreamingThinkingInto(railContainer, "one\n\ntwo grows", "0");
+      railRenderer.collapseRailThinking(railContainer);
+      expect(label().textContent).toBe("Reasoning summary (2)");
+    });
+
+    it("shows (1) for a single-paragraph trace and drops empty paragraphs", () => {
+      railRenderer.renderHistoryThinkingInto(railContainer, "\n\n  solo  \n\n", "0");
+      expect(label().textContent).toBe("Reasoning summary (1)");
+    });
+
+    it("labels a history row with its count immediately", () => {
+      railRenderer.renderHistoryThinkingInto(railContainer, "one\n\ntwo", "0");
+      expect(label().textContent).toBe("Reasoning summary (2)");
+    });
+
+    it("refreshes the count when a history row re-renders with more paragraphs", () => {
+      railRenderer.renderHistoryThinkingInto(railContainer, "one", "0");
+      expect(label().textContent).toBe("Reasoning summary (1)");
+
+      railRenderer.renderHistoryThinkingInto(railContainer, "one\n\ntwo", "0");
+      expect(label().textContent).toBe("Reasoning summary (2)");
+    });
+
+    it("does not change the count when the finished card is folded or unfolded", () => {
+      railRenderer.renderHistoryThinkingInto(railContainer, "one\n\ntwo", "0");
+      const toggle = railContainer.querySelector(".thinking-toggle");
+
+      toggle.click();
+      expect(label().textContent).toBe("Reasoning summary (2)");
+      toggle.click();
+      expect(label().textContent).toBe("Reasoning summary (2)");
+    });
+
+    it("keeps the count across a locale change, with no count while still streaming", async () => {
+      railRenderer.renderStreamingThinkingInto(railContainer, "one\n\ntwo", "0");
+      railRenderer.renderHistoryThinkingInto(railContainer, "earlier\n\nsteps", "1");
+
+      await setLocale("zh");
+
+      const labels = [...railContainer.querySelectorAll(".thinking-label-text")].map(
+        (el) => el.textContent,
+      );
+      expect(labels).toEqual(["思考中", "推理总结 (2)"]);
+    });
+
+    it("counts paragraphs on the legacy in-content paths: finished message, streamed thinking, finalize", () => {
+      const finished = railRenderer.renderAssistantMessage({
+        content: [{ type: "thinking", thinking: "one\n\ntwo" }],
+      });
+      expect(finished.querySelector(".thinking-label-text").textContent).toBe(
+        "Reasoning summary (2)",
+      );
+
+      const streamed = railRenderer.renderAssistantMessage({ content: "" }, true);
+      railRenderer.updateStreamingThinking(streamed, "one\n\ntwo\n\nthree");
+      expect(streamed.querySelector(".thinking-label-text").textContent).toBe(
+        "Thinking in progress",
+      );
+
+      railRenderer.finalizeStreamingMessage(streamed, null, "one\n\ntwo\n\nthree");
+      expect(streamed.querySelector(".thinking-label-text").textContent).toBe(
+        "Reasoning summary (3)",
+      );
+    });
+
+    it("adds no count by default, so ephemeral surfaces keep their plain label", () => {
+      const container = document.createElement("div");
+      const renderer = new MessageRenderer(container);
+      renderer.renderHistoryThinkingInto(container, "one\n\ntwo", "0");
+      expect(container.querySelector(".thinking-label-text").textContent).toBe("Reasoning summary");
+
+      const finished = renderer.renderAssistantMessage({
+        content: [{ type: "thinking", thinking: "one\n\ntwo" }],
+      });
+      expect(finished.querySelector(".thinking-label-text").textContent).toBe("Reasoning summary");
+    });
+  });
 
   describe("thinking paragraph rail", () => {
     let railContainer;

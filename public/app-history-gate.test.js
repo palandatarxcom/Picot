@@ -1082,3 +1082,96 @@ test("history thinking renders as its own rail row, collapsed by default", async
   expect(toggle.classList.contains("expanded")).toBe(true);
   expect(content.classList.contains("expanded")).toBe(true);
 });
+
+// ── F7/F8: gate callbacks bind their creation-time gate/control; stale
+// batches and compensation-echo scrolls must not insert or double-reveal.
+test("F7: a stale gate button from the previous session cannot reveal into the new chat", async () => {
+  const entriesA = makeTurnEntries(8);
+  const entriesB = makeTurnEntries(8);
+  await import("./app.js?history-gate-stale-button");
+  const ws = wsInstances.at(-1);
+  const snapshot = (messages, file, seq) =>
+    ws.onmessage({
+      data: JSON.stringify({
+        type: "runtime_snapshot",
+        protocolVersion: 2,
+        sequence: seq,
+        target,
+        state: { pi: { sessionFile: file, isStreaming: false }, messages },
+      }),
+    });
+  const messages = document.getElementById("messages");
+  snapshot(
+    entriesA.map((e) => e.message),
+    "/pi/sessions/a.jsonl",
+    1,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  expect(messages.querySelectorAll(".message.user")).toHaveLength(2);
+  const staleOlderBtn = messages.querySelector(".history-gate-btn");
+  expect(staleOlderBtn).toBeTruthy();
+
+  // Switch to B: fresh gate belonging to B; A's control is detached.
+  snapshot(
+    entriesB.map((e) => e.message),
+    "/pi/sessions/b.jsonl",
+    2,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  expect(messages.querySelectorAll(".message.user")).toHaveLength(2);
+  expect(staleOlderBtn.isConnected).toBe(false);
+
+  // Clicking the stale button must not mount anything into B's chat.
+  staleOlderBtn.click();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  expect(messages.querySelectorAll(".message.user")).toHaveLength(2);
+
+  // B's own button still works.
+  messages.querySelector(".history-gate-btn").click();
+  expect(messages.querySelectorAll(".message.user")).toHaveLength(4);
+});
+
+test("F8: the compensation echo scroll does not reveal a second batch", async () => {
+  const entries = makeTurnEntries(8);
+  const rafQueue = [];
+  globalThis.requestAnimationFrame = (callback) => {
+    rafQueue.push(callback);
+    return rafQueue.length;
+  };
+  await import("./app.js?history-gate-echo-scroll");
+  const ws = wsInstances.at(-1);
+  ws.onmessage({
+    data: JSON.stringify({
+      type: "runtime_snapshot",
+      protocolVersion: 2,
+      sequence: 1,
+      target,
+      state: {
+        pi: { sessionFile: "/pi/sessions/echo.jsonl", isStreaming: false },
+        messages: entries.map((e) => e.message),
+      },
+    }),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const messages = document.getElementById("messages");
+  Object.defineProperty(messages, "scrollHeight", { configurable: true, value: 3000 });
+  Object.defineProperty(messages, "clientHeight", { configurable: true, value: 800 });
+  expect(messages.querySelectorAll(".message.user")).toHaveLength(2);
+
+  // Real user scroll to the top: exactly one batch.
+  messages.dispatchEvent(new Event("wheel"));
+  messages.scrollTop = 40;
+  messages.dispatchEvent(new Event("scroll"));
+  expect(messages.querySelectorAll(".message.user")).toHaveLength(4);
+
+  // The programmatic compensation echo (same landing, no new user intent)
+  // must not reveal another batch.
+  messages.dispatchEvent(new Event("scroll"));
+  expect(messages.querySelectorAll(".message.user")).toHaveLength(4);
+
+  // The next real user scroll-up reveals again.
+  messages.dispatchEvent(new Event("wheel"));
+  messages.scrollTop = 20;
+  messages.dispatchEvent(new Event("scroll"));
+  expect(messages.querySelectorAll(".message.user")).toHaveLength(6);
+});

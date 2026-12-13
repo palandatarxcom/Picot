@@ -82,6 +82,14 @@ class FakeWebSocket extends EventTarget {
   static heldGetEntries = [];
   static holdTree = false;
   static heldTree = [];
+  // F1 fixtures: hold bridge (config) acks, disk replies, and fork replies
+  // until the test releases them, so late-arrival races are observable.
+  static holdBridge = false;
+  static heldBridge = [];
+  static holdDisk = false;
+  static heldDisk = [];
+  static holdFork = false;
+  static heldFork = [];
 
   constructor() {
     super();
@@ -140,6 +148,20 @@ class FakeWebSocket extends EventTarget {
         response = { instances: [] };
       } else if (frame.operation === "list_skill_inventory") {
         response = { skills: [] };
+      } else if (frame.operation === "workspace_target_prepare") {
+        response = {
+          classification: "same",
+          transitionGeneration: 7,
+          targetWorkspaceId: "ws-uuid-1",
+          targetSessionId: "session-b",
+          targetInstanceId: "instance-2",
+          targetOrigin: `${globalThis.location.origin}/workspaces/ws-uuid-1/sessions/session-b`,
+        };
+      } else if (frame.operation === "workspace_transition_commit") {
+        response = {
+          targetOrigin: `${globalThis.location.origin}/workspaces/ws-uuid-1/sessions/session-b`,
+          workspaceGeneration: 3,
+        };
       }
       if (response) {
         this.reply({
@@ -154,37 +176,52 @@ class FakeWebSocket extends EventTarget {
     if (frame.type === "runtime_request" && frame.command?.type === "prompt") {
       const msg = String(frame.command?.message || "");
       if (msg.includes("/picot-config")) {
-        this.reply({
-          type: "runtime_response",
-          requestId: frame.requestId,
-          ok: true,
-          response: { success: true },
-        });
-        // The bridge answers asynchronously via a __picotConfig notify event
-        // (extension ctx.ui.notify), consumed by the config gateway.
-        const parsed = JSON.parse(msg.replace("/picot-config ", ""));
-        queueMicrotask(() => {
-          this.onmessage?.({
-            data: JSON.stringify({
-              type: "runtime_event",
-              target: BOOTSTRAP_TARGET,
-              sequence: 9000 + this.sent.length,
-              event: {
-                type: "extension_ui_request",
-                method: "notify",
-                message: JSON.stringify({
-                  __picotConfig: parsed.id,
-                  ok: true,
-                  data: msg.includes('"op":"list_package_skill_inventory"')
-                    ? { packages: [], diagnostics: [] }
-                    : {},
-                }),
-              },
-            }),
+        const deliverBridge = () => {
+          this.reply({
+            type: "runtime_response",
+            requestId: frame.requestId,
+            ok: true,
+            response: { success: true },
           });
-        });
+          // The bridge answers asynchronously via a __picotConfig notify event
+          // (extension ctx.ui.notify), consumed by the config gateway.
+          const parsed = JSON.parse(msg.replace("/picot-config ", ""));
+          queueMicrotask(() => {
+            this.onmessage?.({
+              data: JSON.stringify({
+                type: "runtime_event",
+                target: BOOTSTRAP_TARGET,
+                sequence: 9000 + this.sent.length,
+                event: {
+                  type: "extension_ui_request",
+                  method: "notify",
+                  message: JSON.stringify({
+                    __picotConfig: parsed.id,
+                    ok: true,
+                    data: msg.includes('"op":"list_package_skill_inventory"')
+                      ? { packages: [], diagnostics: [] }
+                      : {},
+                  }),
+                },
+              }),
+            });
+          });
+        };
+        if (FakeWebSocket.holdBridge) FakeWebSocket.heldBridge.push(deliverBridge);
+        else deliverBridge();
         return;
       }
+    }
+    if (frame.type === "runtime_request" && frame.command?.type === "fork") {
+      const replyFrame = {
+        type: "runtime_response",
+        requestId: frame.requestId,
+        ok: true,
+        response: { success: true, data: {} },
+      };
+      if (FakeWebSocket.holdFork) FakeWebSocket.heldFork.push(() => this.reply(replyFrame));
+      else this.reply(replyFrame);
+      return;
     }
     if (frame.type === "runtime_request" && frame.command?.type === "get_entries") {
       const fail = FakeWebSocket.getEntriesData === "fail";
@@ -206,13 +243,15 @@ class FakeWebSocket extends EventTarget {
     }
     if (frame.type === "data_request") {
       if (frame.operation === "read_session_messages" && FakeWebSocket.diskMessages) {
-        this.reply({
+        const replyFrame = {
           type: "data_response",
           requestId: frame.requestId,
           ok: true,
           messages: FakeWebSocket.diskMessages,
           truncated: FakeWebSocket.diskTruncated === true,
-        });
+        };
+        if (FakeWebSocket.holdDisk) FakeWebSocket.heldDisk.push(() => this.reply(replyFrame));
+        else this.reply(replyFrame);
         return;
       }
       if (frame.operation === "read_session_tree" && FakeWebSocket.treeData) {
@@ -699,8 +738,10 @@ test("info history loading clears when both sources fail", async () => {
       for (const release of FakeWebSocket.heldGetEntries.splice(0)) release();
       expect(infoLoadingNotice().hidden).toBe(true);
     });
-    // Only after the load ends may the empty state appear.
-    expect(document.getElementById("info-panel")?.textContent).toContain("No messages yet");
+    // F6: a double failure is an explicit failure state once loading ends —
+    // never the empty state (that is reserved for confirmed-empty reads).
+    expect(infoFailedNotice()?.hidden).toBe(false);
+    expect(document.getElementById("info-panel")?.textContent).not.toContain("No messages yet");
   } finally {
     resetTreeLoadingFixtures();
   }
@@ -1087,5 +1128,303 @@ test("/picot-config reads wait for a foreground snapshot before dispatching", as
     expect(configFrames()[0].command.type).toBe("prompt");
   } finally {
     FakeWebSocket.suppressSnapshot = false;
+  }
+});
+
+// ── F1: late Resume/Edit/Fork/disk replies must never land in a session the
+// user has since switched away from (and back to). Identity is frozen at
+// dispatch (route triple + confirmed file + foreground sequence); an ack
+// whose frozen identity is no longer foreground changes no UI.
+function fileSwitchSnapshot(socket, file, text, sequence) {
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "runtime_snapshot",
+      target: BOOTSTRAP_TARGET,
+      sequence,
+      state: {
+        lifecycle: "Ready",
+        pi: {
+          sessionFile: file,
+          sessionId: `pi-${file}`,
+          isStreaming: false,
+        },
+        messages: [{ id: `m-${sequence}`, role: "user", content: [{ type: "text", text }] }],
+        stats: { sessionFile: file },
+      },
+    }),
+  });
+}
+
+test("F1: a late Edit ack after A-B-A switches neither prefills nor re-anchors", async () => {
+  FakeWebSocket.getEntriesData = {
+    entries: [
+      {
+        type: "message",
+        id: "r1",
+        parentId: null,
+        message: { role: "user", content: [{ type: "text", text: "resumed branch question" }] },
+      },
+      {
+        type: "message",
+        id: "r2",
+        parentId: "r1",
+        message: { role: "assistant", content: [{ type: "text", text: "resumed branch answer" }] },
+      },
+    ],
+    leafId: "r2",
+  };
+  try {
+    await import("./app.js?f1-edit-late-aba");
+    const socket = FakeWebSocket.instances.at(-1);
+    await vi.waitFor(() => {
+      expect(document.getElementById("messages").textContent).toContain("hello from snapshot");
+    });
+    const input = document.getElementById("message-input");
+    FakeWebSocket.holdBridge = true;
+    document
+      .getElementById("messages")
+      .dispatchEvent(
+        new CustomEvent("messageedit", { detail: { entryId: "r1", text: "A edit text" } }),
+      );
+    await vi.waitFor(() => expect(FakeWebSocket.heldBridge.length).toBe(1));
+    fileSwitchSnapshot(socket, "/pi/sessions/--ws-1--/session-b.jsonl", "B question", 41);
+    await vi.waitFor(() => {
+      expect(document.getElementById("messages").textContent).toContain("B question");
+    });
+    fileSwitchSnapshot(socket, "/pi/sessions/--ws-1--/session-a.jsonl", "A again question", 42);
+    await vi.waitFor(() => {
+      expect(document.getElementById("messages").textContent).toContain("A again question");
+    });
+    for (const release of FakeWebSocket.heldBridge.splice(0)) release();
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(input.value).not.toContain("A edit text");
+    expect(document.getElementById("messages").textContent).not.toContain("resumed branch answer");
+    expect(document.getElementById("messages").textContent).toContain("A again question");
+  } finally {
+    FakeWebSocket.holdBridge = false;
+    FakeWebSocket.heldBridge = [];
+    FakeWebSocket.getEntriesData = null;
+  }
+});
+
+test("F1: a late disk reply for the previous file never paints the switched transcript", async () => {
+  FakeWebSocket.diskMessages = [
+    { role: "user", entryId: "da1", content: [{ type: "text", text: "A DISK ONLY question" }] },
+    {
+      role: "assistant",
+      entryId: "da2",
+      content: [{ type: "text", text: "A DISK ONLY answer" }],
+    },
+  ];
+  FakeWebSocket.holdDisk = true;
+  try {
+    await import("./app.js?f1-disk-late");
+    const socket = FakeWebSocket.instances.at(-1);
+    await vi.waitFor(() => {
+      expect(document.getElementById("messages").textContent).toContain("hello from snapshot");
+    });
+    await vi.waitFor(() => expect(FakeWebSocket.heldDisk.length).toBeGreaterThanOrEqual(1));
+    fileSwitchSnapshot(socket, "/pi/sessions/--ws-1--/session-b.jsonl", "B question", 43);
+    await vi.waitFor(() => {
+      expect(document.getElementById("messages").textContent).toContain("B question");
+    });
+    for (const release of FakeWebSocket.heldDisk.splice(0)) release();
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(document.getElementById("messages").textContent).not.toContain("A DISK ONLY");
+    expect(document.getElementById("messages").textContent).toContain("B question");
+  } finally {
+    FakeWebSocket.holdDisk = false;
+    FakeWebSocket.heldDisk = [];
+    FakeWebSocket.diskMessages = null;
+  }
+});
+
+test("F1: a late Fork ack after switching does not prefill the new session composer", async () => {
+  try {
+    await import("./app.js?f1-fork-late");
+    const socket = FakeWebSocket.instances.at(-1);
+    await vi.waitFor(() => {
+      expect(document.getElementById("messages").textContent).toContain("hello from snapshot");
+    });
+    const input = document.getElementById("message-input");
+    FakeWebSocket.holdFork = true;
+    document
+      .getElementById("messages")
+      .dispatchEvent(
+        new CustomEvent("messagefork", { detail: { entryId: "entry-1", text: "fork me A" } }),
+      );
+    await vi.waitFor(() => expect(FakeWebSocket.heldFork.length).toBe(1));
+    fileSwitchSnapshot(socket, "/pi/sessions/--ws-1--/session-b.jsonl", "B question", 44);
+    await vi.waitFor(() => {
+      expect(document.getElementById("messages").textContent).toContain("B question");
+    });
+    for (const release of FakeWebSocket.heldFork.splice(0)) release();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    fileSwitchSnapshot(socket, "/pi/sessions/--ws-1--/session-b.jsonl", "B question", 45);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(input.value).not.toContain("fork me A");
+  } finally {
+    FakeWebSocket.holdFork = false;
+    FakeWebSocket.heldFork = [];
+  }
+});
+
+// ── F2: adoption itself (prepare/commit) clears the previous Info tree and
+// starts loading for the new session — before any B snapshot arrives. Held
+// stale A responses must not repaint or end B's loading.
+test("F2: adopting session B clears A's info tree immediately and ignores late A replies", async () => {
+  FakeWebSocket.getEntriesData = {
+    entries: [treeEntry("a1", "session A question")],
+    leafId: "a1",
+  };
+  try {
+    await import("./app.js?f2-adoption-clear");
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => {
+      expect(document.getElementById("info-panel")?.textContent).toContain("session A question");
+    });
+    // Start a same-session A refresh and hold its (A-payload) reply.
+    FakeWebSocket.holdGetEntries = true;
+    document.getElementById("info-panel-refresh").click();
+    await vi.waitFor(() => expect(FakeWebSocket.heldGetEntries.length).toBe(1));
+    FakeWebSocket.getEntriesData = {
+      entries: [treeEntry("b1", "session B question")],
+      leafId: "b1",
+    };
+    FakeWebSocket.suppressSnapshot = true;
+    globalThis.__picotSessionView.setFileBrowserWorkspacePath("/work/repo");
+    await globalThis.__picotSessionView.select(
+      { filePath: "/pi/sessions/--ws-1--/session-b.jsonl", cwd: "/work/repo" },
+      { path: "/work/repo" },
+    );
+    // Adoption committed: B's refresh is in flight (held), panel must show
+    // neither A's rows nor a fake empty state — only loading.
+    await vi.waitFor(() => expect(FakeWebSocket.heldGetEntries.length).toBeGreaterThanOrEqual(2));
+    const panelText = document.getElementById("info-panel")?.textContent ?? "";
+    expect(panelText).not.toContain("session A question");
+    expect(panelText).not.toContain("No messages yet");
+    expect(infoLoadingNotice().hidden).toBe(false);
+    // The held A reply lands late: B's loading state must not change.
+    FakeWebSocket.heldGetEntries.splice(0, 1).forEach((release) => {
+      release();
+    });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(infoLoadingNotice().hidden).toBe(false);
+    expect(document.getElementById("info-panel")?.textContent).not.toContain("session A question");
+    // Release B's reply: B paints, loading ends.
+    FakeWebSocket.heldGetEntries.splice(0).forEach((release) => {
+      release();
+    });
+    await vi.waitFor(() => {
+      expect(document.getElementById("info-panel")?.textContent).toContain("session B question");
+      expect(infoLoadingNotice().hidden).toBe(true);
+    });
+  } finally {
+    FakeWebSocket.suppressSnapshot = false;
+    resetTreeLoadingFixtures();
+  }
+});
+
+function infoFailedNotice() {
+  return document.getElementById("info-panel")?.querySelector(".info-panel-tree-failed");
+}
+
+test("F6: double-source failure shows the failure notice, keeps last trusted rows, recovers", async () => {
+  FakeWebSocket.getEntriesData = {
+    entries: [treeEntry("a1", "session A question")],
+    leafId: "a1",
+  };
+  try {
+    await import("./app.js?f6-failure-retain");
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => {
+      expect(document.getElementById("info-panel")?.textContent).toContain("session A question");
+    });
+    FakeWebSocket.getEntriesData = "fail";
+    FakeWebSocket.treeData = null;
+    document.getElementById("info-panel-refresh").click();
+    await vi.waitFor(() => {
+      expect(infoLoadingNotice().hidden).toBe(true);
+    });
+    // Failure is explicit — never the empty state — and A's rows survive.
+    const failed = infoFailedNotice();
+    expect(failed).toBeTruthy();
+    expect(failed.hidden).toBe(false);
+    expect(document.getElementById("info-panel").textContent).toContain("session A question");
+    expect(document.getElementById("info-panel").textContent).not.toContain("No messages yet");
+    // Recovery: a successful refresh clears the failure notice.
+    FakeWebSocket.getEntriesData = {
+      entries: [treeEntry("a1", "session A question")],
+      leafId: "a1",
+    };
+    document.getElementById("info-panel-refresh").click();
+    await vi.waitFor(() => {
+      expect(infoLoadingNotice().hidden).toBe(true);
+      expect(infoFailedNotice().hidden).toBe(true);
+    });
+  } finally {
+    resetTreeLoadingFixtures();
+  }
+});
+
+test("F6: first-load double failure shows failure, not the empty state", async () => {
+  FakeWebSocket.getEntriesData = "fail";
+  FakeWebSocket.treeData = null;
+  try {
+    await import("./app.js?f6-first-failure");
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => {
+      expect(infoLoadingNotice().hidden).toBe(true);
+    });
+    expect(infoFailedNotice()?.hidden).toBe(false);
+    expect(document.getElementById("info-panel").textContent).not.toContain("No messages yet");
+  } finally {
+    resetTreeLoadingFixtures();
+  }
+});
+
+test("F6: a confirmed empty history (live empty + file empty) shows the empty state", async () => {
+  FakeWebSocket.getEntriesData = null;
+  FakeWebSocket.treeData = { entries: [], leafId: null, truncated: false };
+  try {
+    await import("./app.js?f6-confirmed-empty");
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => {
+      expect(infoLoadingNotice().hidden).toBe(true);
+      expect(document.getElementById("info-panel").textContent).toContain("No messages yet");
+    });
+    expect(infoFailedNotice()?.hidden).not.toBe(false);
+  } finally {
+    FakeWebSocket.treeData = null;
+    resetTreeLoadingFixtures();
+  }
+});
+
+test("F6: the disk fallback locks to the confirmed file with pi's persistent session id", async () => {
+  FakeWebSocket.getEntriesData = "fail";
+  FakeWebSocket.treeData = {
+    entries: [treeEntry("a1", "disk fallback question")],
+    leafId: "a1",
+    truncated: false,
+  };
+  try {
+    await import("./app.js?f6-locked-file");
+    const socket = FakeWebSocket.instances.at(-1);
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => {
+      expect(document.getElementById("info-panel")?.textContent).toContain(
+        "disk fallback question",
+      );
+    });
+    const frame = socket.sent
+      .filter((f) => f.type === "data_request" && f.operation === "read_session_tree")
+      .at(-1);
+    expect(frame).toBeTruthy();
+    expect(frame.view).toBe("info");
+    expect(frame.sessionFile).toBe("/pi/sessions/--ws-1--/session-a.jsonl");
+    expect(frame.sessionId).toBe("pi-session-id");
+  } finally {
+    FakeWebSocket.treeData = null;
+    resetTreeLoadingFixtures();
   }
 });

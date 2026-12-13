@@ -625,3 +625,74 @@ describe("InfoPanel selection", () => {
     expect(panel.querySelectorAll(".info-panel-row.selected")).toHaveLength(0);
   });
 });
+
+// ── F3/F5: loading toggles and redraws must preserve focus and row identity;
+// truncated snapshots omit incomplete turn counts (Resume already disabled).
+describe("InfoPanel focus retention and truncated counts (F3/F5)", () => {
+  function threeEntries() {
+    return [u("u1", null, "first"), a("a1", "u1", "answer"), u("u2", "a1", "second")];
+  }
+
+  test("F3: setTreeLoading does not destroy the focused row node", () => {
+    const { info, panel } = makePanel();
+    document.body.append(panel);
+    try {
+      info.updateTree({ entries: threeEntries(), leafId: "u2" });
+      const row = panel.querySelector('[data-entry-id="a1"]');
+      expect(row.tagName).toBe("BUTTON");
+      row.focus();
+      expect(document.activeElement).toBe(row);
+      info.setTreeLoading(true);
+      expect(document.activeElement).toBe(row);
+      expect(row.isConnected).toBe(true);
+      info.setTreeLoading(false);
+      expect(document.activeElement).toBe(row);
+    } finally {
+      panel.remove();
+    }
+  });
+
+  test("F3: a same-session redraw restores focus to the same entry control", () => {
+    const { info, panel } = makePanel();
+    document.body.append(panel);
+    try {
+      info.updateTree({ entries: threeEntries(), leafId: "u2" });
+      panel.querySelector('[data-entry-id="u1"]').focus();
+      info.updateTree({ entries: threeEntries(), leafId: "u2" });
+      expect(document.activeElement?.dataset?.entryId).toBe("u1");
+    } finally {
+      panel.remove();
+    }
+  });
+
+  test("F3: a redraw never steals focus from outside the panel", () => {
+    const { info } = makePanel();
+    const outside = document.createElement("button");
+    document.body.append(outside);
+    info.updateTree({ entries: threeEntries(), leafId: "u2" });
+    outside.focus();
+    info.updateTree({ entries: threeEntries(), leafId: "u2" });
+    expect(document.activeElement).toBe(outside);
+    outside.remove();
+  });
+
+  test("F5: a truncated tree shows the branch label without an incomplete turn count", () => {
+    const { info, panel } = makePanel();
+    const entries = [
+      u("u1", null, "root"),
+      a("a1", "u1", "active"),
+      u("b1", "a1", "side branch question"),
+      a("b2", "b1", "side answer"),
+    ];
+    info.updateTree({ entries, leafId: "a1", truncated: true });
+    const summary = panel.querySelector(".info-panel-branch-summary");
+    expect(summary).toBeTruthy();
+    expect(summary.textContent).toContain("Branch");
+    expect(summary.textContent).not.toContain("turns");
+    expect(panel.querySelector(".info-panel-resume")).toBeNull();
+    // Full snapshot restores count and Resume eligibility (on expand).
+    info.updateTree({ entries, leafId: "a1", truncated: false });
+    const full = panel.querySelector(".info-panel-branch-summary");
+    expect(full.textContent).toContain("turns");
+  });
+});

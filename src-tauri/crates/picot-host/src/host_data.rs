@@ -492,14 +492,31 @@ impl HostDataPlane {
     /// reply with an error and the panel would keep a blank tree. The
     /// Info variant budgets the serialized entries, locks the leaf's
     /// ancestor chain, and reports the cut via `truncated`.
+    /// `session_id` is pi's PERSISTED session id (the JSONL header id),
+    /// never a route runtime id. When `session_path` is present the read
+    /// is locked to that confirmed file: it must canonicalize inside the
+    /// workspace bucket and its header must match `session_id`; a
+    /// mismatch is an explicit error — the read never silently rescans
+    /// for a different file. Absent a path (cold start, file not yet
+    /// confirmed) the ordinary bucket lookup by header id applies.
     pub fn read_session_tree_info(
         &self,
         workspace_id: &str,
         session_id: &str,
+        session_path: Option<&str>,
     ) -> Result<InfoSessionTreeSnapshot, HostDataError> {
-        let path = self
-            .session_file_path(workspace_id, session_id)
-            .ok_or_else(|| HostDataError::Io(format!("session {session_id} not found")))?;
+        let path = match session_path {
+            Some(path) if !path.is_empty() => self
+                .session_file_path_by_path(workspace_id, session_id, path)
+                .ok_or_else(|| {
+                    HostDataError::Io(format!(
+                        "confirmed session file does not match session {session_id}"
+                    ))
+                })?,
+            _ => self
+                .session_file_path(workspace_id, session_id)
+                .ok_or_else(|| HostDataError::Io(format!("session {session_id} not found")))?,
+        };
         let file = std::fs::File::open(&path).map_err(|e| HostDataError::Io(e.to_string()))?;
         let lines = parse_session_lines(file);
         build_info_session_tree_snapshot(&lines, SESSION_TREE_INFO_BYTES_BUDGET)
@@ -2050,7 +2067,9 @@ fn serialized_entries_len(sizes: &[usize]) -> usize {
 /// Bounded Info snapshot over already-parsed lines. Within budget the
 /// entries pass through verbatim. Over budget the leaf's reachable
 /// ancestors (hidden entries included) are locked, remaining budget keeps
-/// non-active entries newest-first until the first that does not fit, and
+/// non-active entries newest-first until the first whose whole connecting
+/// ancestor group does not fit (kept atomically, so no entry ever poses
+/// as a root without its real parent chain), and
 /// the result restores file order. If the raw chain alone busts the
 /// budget, chain entries shrink to render previews; if even those do not
 /// fit, this fails explicitly instead of returning a broken chain.
@@ -2116,17 +2135,48 @@ fn build_info_session_tree_snapshot(
             .collect::<Vec<_>>(),
     );
     let mut current_count = locked_entries.len();
+    // F5: a non-active candidate is billed together with every ancestor
+    // not yet kept that connects it back to the locked chain (hidden
+    // entries included, separators counted). The group is kept atomically
+    // or not at all — a candidate whose connecting path does not fit must
+    // never pose as a root-level fake branch in the projection.
+    let id_to_idx: std::collections::HashMap<&str, usize> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| (line.id.as_str(), i))
+        .collect();
     for index in (0..lines.len()).rev() {
-        if locked[index] {
+        if locked[index] || kept[index] {
             continue;
         }
-        let extra = sizes[index] + usize::from(current_count > 0);
+        let mut group = vec![index];
+        let mut seen = std::collections::HashSet::from([index]);
+        let mut cursor = index;
+        while let Some(parent_id) = lines[cursor].parent_id.as_deref() {
+            let Some(&parent_idx) = id_to_idx.get(parent_id) else {
+                break; // parent absent from the file: a true orphan stands alone
+            };
+            if locked[parent_idx] || kept[parent_idx] || !seen.insert(parent_idx) {
+                break;
+            }
+            group.push(parent_idx);
+            cursor = parent_idx;
+        }
+        let group_sum: usize = group.iter().map(|&i| sizes[i]).sum();
+        let extra = group_sum
+            + if current_count > 0 {
+                group.len()
+            } else {
+                group.len() - 1
+            };
         if current_len + extra > budget {
             break;
         }
         current_len += extra;
-        current_count += 1;
-        kept[index] = true;
+        current_count += group.len();
+        for i in group {
+            kept[i] = true;
+        }
     }
     let mut locked_iter = locked_entries.into_iter();
     let entries: Vec<serde_json::Value> = lines
@@ -3355,7 +3405,7 @@ mod tests {
         .unwrap();
 
         let tree = data
-            .read_session_tree_info(&workspace_id, "session-a")
+            .read_session_tree_info(&workspace_id, "session-a", None)
             .unwrap();
         assert_eq!(
             entry_ids(&tree.entries),
@@ -3369,6 +3419,64 @@ mod tests {
             SESSION_MESSAGES_BYTES_BUDGET
         );
         assert_eq!(SESSION_TREE_INFO_BYTES_BUDGET, 8 * 1024 * 1024);
+
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn info_tree_locked_file_reads_confirmed_file_and_rejects_mismatch() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("picot-host-tree-info-locked-{nonce}"));
+        let workspace = temp.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let (data, workspace_id) = test_data(&workspace);
+        let data = data.with_session_root(temp.join("sessions"));
+        let bucket_dir = data
+            .session_bucket_for_workspace(&workspace_id)
+            .expect("persisted session bucket");
+        fs::create_dir_all(&bucket_dir).unwrap();
+        let cwd = serde_json::to_string(&workspace.to_string_lossy()).unwrap();
+        let mk = |header_id: &str, marker: &str| {
+            [
+                format!("{{\"type\":\"session\",\"id\":\"{header_id}\",\"timestamp\":\"2026-01-01\",\"cwd\":{cwd}}}"),
+                format!("{{\"type\":\"message\",\"id\":\"u-{marker}\",\"parentId\":null,\"message\":{{\"role\":\"user\",\"content\":\"{marker} q\"}}}}"),
+            ]
+            .join("\n")
+                + "\n"
+        };
+        let file_a = bucket_dir.join("2026-01-01T00-00-00-000Z_pi-a.jsonl");
+        let file_b = bucket_dir.join("2026-01-01T00-00-00-000Z_pi-b.jsonl");
+        fs::write(&file_a, mk("pi-a", "AAA")).unwrap();
+        fs::write(&file_b, mk("pi-b", "BBB")).unwrap();
+
+        // Locked read of the confirmed file with its persistent header id
+        // returns exactly that file's entries.
+        let tree = data
+            .read_session_tree_info(&workspace_id, "pi-a", Some(file_a.to_str().unwrap()))
+            .unwrap();
+        assert!(entry_ids(&tree.entries).contains(&"u-AAA"));
+        assert!(!entry_ids(&tree.entries).contains(&"u-BBB"));
+
+        // Header mismatch (persistent id of A against B's file) is an
+        // explicit error — never a silent rescan to another file.
+        let err = data
+            .read_session_tree_info(&workspace_id, "pi-a", Some(file_b.to_str().unwrap()))
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("does not match"), "{err:?}");
+
+        // A route-style id (never a header id) against the confirmed file
+        // also fails explicitly instead of substituting another file.
+        let err = data
+            .read_session_tree_info(
+                &workspace_id,
+                "session-route-1",
+                Some(file_a.to_str().unwrap()),
+            )
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("does not match"), "{err:?}");
 
         fs::remove_dir_all(temp).unwrap();
     }
@@ -3419,6 +3527,89 @@ mod tests {
         );
         assert!(entries_array_len(&snapshot.entries) <= budget);
         assert!(entries_array_len(&snapshot.entries) < 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn info_snapshot_group_billing_skips_candidate_whose_parent_chain_does_not_fit() {
+        // Active chain: hdr(private, not locked—header is not an ancestor),
+        // u1 -> a1 -> u2(leaf). Non-active side branch hangs off a1:
+        // bigParent (hidden tool result) -> cNew (newest). Budget fits the
+        // locked chain plus cNew alone, but not bigParent+cNew: the group
+        // must be refused atomically (no fake root for cNew), and the walk
+        // stops, so the tiny older entry behind it stays out too.
+        let u1 = serde_json::json!({"type":"message","id":"u1","parentId":null,"message":{"role":"user","content":"q1"}});
+        let a1 = serde_json::json!({"type":"message","id":"a1","parentId":"u1","message":{"role":"assistant","content":[{"type":"text","text":"ans"}]}});
+        let u2 = serde_json::json!({"type":"message","id":"u2","parentId":"a1","message":{"role":"user","content":"q2"}});
+        let tiny_old = serde_json::json!({"type":"message","id":"tinyOld","parentId":"a1","message":{"role":"user","content":"old"}});
+        let big_parent = serde_json::json!({"type":"message","id":"bigParent","parentId":"a1","message":{"role":"toolResult","content":[{"type":"text","text":"P".repeat(2000)}]}});
+        let c_new = serde_json::json!({"type":"message","id":"cNew","parentId":"bigParent","message":{"role":"assistant","content":[{"type":"text","text":"new"}]}});
+        let hdr = serde_json::json!({"type":"session","id":"hdr"});
+        let lines: Vec<SessionLine> = [
+            hdr,
+            u1.clone(),
+            a1.clone(),
+            tiny_old,
+            big_parent,
+            c_new.clone(),
+            u2.clone(),
+        ]
+        .into_iter()
+        .map(session_line)
+        .collect();
+        let locked = [&u1, &a1, &u2];
+        let locked_len: usize = locked
+            .iter()
+            .map(|e| serde_json::to_string(*e).unwrap().len())
+            .sum::<usize>()
+            + (locked.len() - 1)
+            + 2;
+        // Fits locked + cNew (+ its separator) only.
+        let budget = locked_len + 1 + serde_json::to_string(&c_new).unwrap().len();
+        let snapshot = build_info_session_tree_snapshot(&lines, budget).unwrap();
+        assert!(snapshot.truncated);
+        assert_eq!(entry_ids(&snapshot.entries), vec!["u1", "a1", "u2"]);
+        assert!(entries_array_len(&snapshot.entries) <= budget);
+    }
+
+    #[test]
+    fn info_snapshot_group_billing_keeps_exact_fitting_parent_chain() {
+        let u1 = serde_json::json!({"type":"message","id":"u1","parentId":null,"message":{"role":"user","content":"q1"}});
+        let a1 = serde_json::json!({"type":"message","id":"a1","parentId":"u1","message":{"role":"assistant","content":[{"type":"text","text":"ans"}]}});
+        let u2 = serde_json::json!({"type":"message","id":"u2","parentId":"a1","message":{"role":"user","content":"q2"}});
+        let big_parent = serde_json::json!({"type":"message","id":"bigParent","parentId":"a1","message":{"role":"toolResult","content":[{"type":"text","text":"P".repeat(2000)}]}});
+        let c_new = serde_json::json!({"type":"message","id":"cNew","parentId":"bigParent","message":{"role":"assistant","content":[{"type":"text","text":"new"}]}});
+        let hdr = serde_json::json!({"type":"session","id":"hdr"});
+        let lines: Vec<SessionLine> = [
+            hdr,
+            u1.clone(),
+            a1.clone(),
+            big_parent.clone(),
+            c_new.clone(),
+            u2.clone(),
+        ]
+        .into_iter()
+        .map(session_line)
+        .collect();
+        let locked = [&u1, &a1, &u2];
+        let locked_len: usize = locked
+            .iter()
+            .map(|e| serde_json::to_string(*e).unwrap().len())
+            .sum::<usize>()
+            + (locked.len() - 1)
+            + 2;
+        // Exactly locked + bigParent + cNew (and their two separators).
+        let budget = locked_len
+            + serde_json::to_string(&big_parent).unwrap().len()
+            + 1
+            + serde_json::to_string(&c_new).unwrap().len()
+            + 1;
+        let snapshot = build_info_session_tree_snapshot(&lines, budget).unwrap();
+        assert!(snapshot.truncated); // header stayed out
+        assert_eq!(
+            entry_ids(&snapshot.entries),
+            vec!["u1", "a1", "bigParent", "cNew", "u2"]
+        );
+        assert_eq!(entries_array_len(&snapshot.entries), budget);
     }
 
     #[test]

@@ -129,15 +129,22 @@ function createPiLogoMark() {
 export class MessageRenderer {
   /**
    * @param {Element} container
-   * @param {{ sessionTreeActions?: boolean }} [options] `sessionTreeActions`
-   *   enables the Fork/Edit user-message buttons. Only the persisted main
-   *   chat (app.js) wires the `messagefork`/`messageedit` transport handlers,
+   * @param {{ sessionTreeActions?: boolean, showThinkingStepCount?: boolean }} [options]
+   *   `sessionTreeActions` enables the Fork/Edit user-message buttons. Only
+   *   the persisted main chat (app.js) wires the `messagefork`/`messageedit` transport handlers,
    *   so ephemeral surfaces (Quick/Side Chat) and the native runtime keep the
    *   default `false` and render no inert controls.
+   *   `showThinkingStepCount` appends the displayed paragraph count to
+   *   finished thinking summary titles; only the main chat opts in, so
+   *   ephemeral surfaces keep the plain summary label.
    */
-  constructor(container, { sessionTreeActions = false, scrollOwner = null } = {}) {
+  constructor(
+    container,
+    { sessionTreeActions = false, showThinkingStepCount = false, scrollOwner = null } = {},
+  ) {
     this.container = container;
     this.sessionTreeActions = sessionTreeActions;
+    this.showThinkingStepCount = showThinkingStepCount;
     // Scroll ownership (spec P3): one authority decides whether renders may
     // follow the bottom. A caller may share one owner with the tool-card
     // renderer; without one the view owns its own.
@@ -380,7 +387,8 @@ export class MessageRenderer {
   }
 
   renderThinkingBlock(thinking) {
-    const steps = splitThinkingParagraphs(thinking)
+    const paragraphs = splitThinkingParagraphs(thinking);
+    const steps = paragraphs
       .map(
         (paragraph, index) =>
           `<div class="thinking-rail-step"><div class="thinking-rail-step-title">${this.escapeHtml(thinkingStepTitle(index))}</div>${this.escapeHtml(paragraph)}</div>`,
@@ -389,7 +397,7 @@ export class MessageRenderer {
     return `<div class="thinking-block">
 <div class="thinking-toggle" data-thinking-toggle="true" role="button" tabindex="0">
 <span class="chevron"><svg width="8" height="8" viewBox="0 0 8 8" fill="currentColor"><path d="M2 1l4 3-4 3z"/></svg></span>
-<span class="thinking-label"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M12 5v13"/><path d="M6.5 9h11"/><path d="M7 13h10"/></svg> <span class="thinking-label-text">${this.escapeHtml(t("messages.thinkingSummary"))}</span></span>
+<span class="thinking-label"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M12 5v13"/><path d="M6.5 9h11"/><path d="M7 13h10"/></svg> <span class="thinking-label-text">${this.escapeHtml(this._thinkingSummaryLabel(paragraphs.length))}</span></span>
 </div>
 <div class="thinking-content thinking-rail">${steps}</div>
 </div>`;
@@ -428,10 +436,20 @@ export class MessageRenderer {
    * collapseRailThinking marks it done. Collapsed, history and legacy
    * in-content rows are summaries, and a reader re-opening one keeps the
    * summary label — it is a finished segment.
+   * Finished summaries may append the step count (see _thinkingSummaryLabel);
+   * live rows never carry one.
    */
+  _thinkingSummaryLabel(stepCount) {
+    const summary = t("messages.thinkingSummary");
+    return this.showThinkingStepCount && stepCount > 0 ? `${summary} (${stepCount})` : summary;
+  }
+
   _thinkingLabelText(block) {
     const live = block?.classList.contains("streaming-thinking") && !block.dataset.thinkingDone;
-    return t(live ? "messages.thinking" : "messages.thinkingSummary");
+    if (live) return t("messages.thinking");
+    // Rail steps in the DOM are the displayed paragraphs, so their count is
+    // the finished card's step count (0 steps keeps the plain summary).
+    return this._thinkingSummaryLabel(block?.querySelectorAll(".thinking-rail-step").length ?? 0);
   }
 
   _setupThinkingToggles(root) {
@@ -488,6 +506,10 @@ export class MessageRenderer {
     const contentEl = thinkingDiv.querySelector(".thinking-content");
     if (contentEl) {
       this._renderThinkingRail(contentEl, thinking);
+      // The label was set before the steps existed (history creation): refresh
+      // it now that the rail shows the final paragraphs.
+      const label = thinkingDiv.querySelector(".thinking-label-text");
+      if (label) label.textContent = this._thinkingLabelText(thinkingDiv);
       this.scrollToBottom();
     }
   }

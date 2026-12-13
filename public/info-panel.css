@@ -82,6 +82,7 @@
   color: var(--text-secondary);
 }
 .info-panel-truncated-notice,
+.info-panel-tree-failed,
 .info-panel-loading-notice {
   margin: 0 4px 6px;
   padding: 0 var(--space-3);

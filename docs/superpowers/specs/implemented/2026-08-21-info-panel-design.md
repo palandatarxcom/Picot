@@ -351,3 +351,19 @@ Pi 必须提供、且 Pi 拥有的能力：
 10. 验证 navigator 位于主聊天左侧、tooltip 向右、hover 时 whole rail 显示圆角背景，active tick 保持
     accent，且窄窗口不与 sidebar 或消息正文重叠。
 11. 运行相关 focused tests、`bun run check`；若改动 session transport/persistence，运行 `bun run test`。
+
+## 实施补充（2026-12-13 身份与加载契约）
+
+- **冻结身份**：Resume/Edit/Fork 与磁盘历史在发起时冻结 workspace、runtime session、instance、已确认
+  session file 与前台访问序号；桥接前（`beforeSend`）与每个异步回点均复验。采纳路由、换实例或同实例
+  确认新文件递增序号（含 A→B→A），失效 ack 不改界面、不预填、不重锚。已接受导航保留「磁盘 tip 尚未
+  代表 live leaf」标记直至同分支新消息落盘；根前空路径有效。
+- **采纳即清树**：成功采纳身份的同一时刻清旧行/选中/展开/待定位并更新文件栏；可见 Info 立即进入加载
+  并开始读取，隐藏 Info 只清归属、打开再读。准备失败或仅聚焦其他窗口不清树。
+- **四态分离**：加载中 / 成功 / 已证实为空 / 失败。双源失败显示 `infoPanel.historyLoadFailed` 失败提示
+  （同身份保留最后可信行，沿用刷新按钮），绝不以「还没有消息」冒充；失败判定不靠错误消息子串。
+- **锁定文件**：已确认文件时磁盘回退只读该文件，以 Pi 持久会话 ID 校验文件头（校验 canonical 路径与
+  bucket 归属），不合法明确报错、不悄悄换文件；路由运行时 ID 不充当文件头 ID。
+- **预算整组计费**：截断时候选与其祖先链整体计费、整组保留或舍弃；截断快照保留分支标签与提示、省略
+  可能不完整的轮数并禁用 Resume，全量快照恢复。深树一律迭代投影；加载与重绘保焦点（`preventScroll`，
+  不抢面板外焦点），控件消失时焦点落稳定标题。

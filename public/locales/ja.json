@@ -29,6 +29,7 @@
     "copied": "コピーしました",
     "copyFailed": "コピーに失敗しました",
     "sessionHistory": "セッション履歴",
+    "historyLoadFailed": "履歴を読み込めませんでした。更新で再試行してください。",
     "historyTruncated": "一部の履歴内容が読み込まれませんでした。",
     "loadingHistory": "履歴を読み込んでいます…",
     "activePath": "アクティブな分岐",

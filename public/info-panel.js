@@ -68,6 +68,12 @@ export class InfoPanel {
     // session-file fallback) is in flight. Owned by app.js's refreshInfoTree
     // sequencing: setTreeLoading only renders the current value.
     this.treeLoading = false;
+    // True after a refresh failed on both sources. Distinct from a
+    // confirmed empty history: the empty state must never claim "no
+    // messages" for a load that simply failed. Same-identity retries
+    // keep the last trusted rows under this notice; a successful paint
+    // (updateTree) or a session reset clears it.
+    this.treeLoadFailed = false;
     this.selectedEntryId = null;
     this._pendingSelectedScroll = false;
     this._copiedTimer = null;
@@ -165,6 +171,7 @@ export class InfoPanel {
     const h3 = document.createElement("h3");
     h3.className = "info-panel-title";
     h3.id = "info-panel-history-heading";
+    h3.setAttribute("tabindex", "-1");
     h3.dataset.i18n = "infoPanel.sessionHistory";
     h3.textContent = t("infoPanel.sessionHistory");
     const status = document.createElement("span");
@@ -186,7 +193,18 @@ export class InfoPanel {
     this.loadingNotice.setAttribute("role", "status");
     this.loadingNotice.hidden = true;
 
-    section.append(heading, this.truncatedNotice, this.loadingNotice, this.treeScroll);
+    this.failedNotice = document.createElement("p");
+    this.failedNotice.className = "info-panel-tree-failed";
+    this.failedNotice.setAttribute("role", "alert");
+    this.failedNotice.hidden = true;
+
+    section.append(
+      heading,
+      this.truncatedNotice,
+      this.failedNotice,
+      this.loadingNotice,
+      this.treeScroll,
+    );
     this._renderTree();
   }
 
@@ -198,7 +216,42 @@ export class InfoPanel {
    */
   setTreeLoading(loading) {
     this.treeLoading = Boolean(loading);
+    // F3: toggling loading must never rebuild rows under the reader —
+    // a rebuild destroys the focused control. The notices live outside
+    // treeScroll, so with rows on screen only they (and aria-busy)
+    // change; the empty surface still re-renders when there are no rows.
+    if (this.tree?.rows?.length) {
+      this._syncTreeNotices();
+    } else {
+      this._renderTree();
+    }
+  }
+
+  /**
+   * Mark the last refresh as failed on both sources. Existing rows stay
+   * (they are the last trusted tree for this identity); with no rows the
+   * failure notice replaces the empty state.
+   */
+  setTreeLoadFailed(failed) {
+    this.treeLoadFailed = Boolean(failed);
     this._renderTree();
+  }
+
+  /**
+   * Adoption reset (F2): the displayed tree belonged to the previous
+   * session. Drop rows, selection, expansion and pending locate, and
+   * repoint the file bar — synchronously, before any new data arrives.
+   */
+  resetTreeForNewSession(sessionFile) {
+    this.entries = [];
+    this.leafId = null;
+    this.treeTruncated = false;
+    this.treeLoadFailed = false;
+    this.selectedEntryId = null;
+    this._pendingSelectedScroll = false;
+    this.expandedBranches.clear();
+    this.updateSessionFile(sessionFile || "");
+    this._rebuildTree();
   }
 
   /** Replace the tree data (Pi-authoritative snapshot) and re-render. */
@@ -206,22 +259,25 @@ export class InfoPanel {
     this.entries = Array.isArray(entries) ? entries : [];
     this.leafId = leafId ?? null;
     this.treeTruncated = Boolean(truncated);
+    // A successful paint is a confirmed history (possibly empty): any
+    // earlier failure notice is retired.
+    this.treeLoadFailed = false;
     this._rebuildTree();
   }
 
   _rebuildTree() {
     this.tree = buildSessionTree({ entries: this.entries, leafId: this.leafId });
-    // Prune expand-state for branches that no longer exist.
+    // Prune expand-state for branches that no longer exist. Iterative:
+    // deep fork nesting must not exhaust the call stack.
     const alive = new Set();
-    const collect = (rows) => {
-      for (const row of rows) {
-        if (row.kind === "branch") {
-          alive.add(row.entryId);
-          collect(row.rows);
-        }
+    const stack = [...this.tree.rows];
+    while (stack.length > 0) {
+      const row = stack.pop();
+      if (row.kind === "branch") {
+        alive.add(row.entryId);
+        stack.push(...row.rows);
       }
-    };
-    collect(this.tree.rows);
+    }
     for (const id of [...this.expandedBranches]) {
       if (!alive.has(id)) this.expandedBranches.delete(id);
     }
@@ -232,14 +288,18 @@ export class InfoPanel {
     }
   }
 
-  _renderTree() {
-    if (!this.treeScroll) return;
-    this.treeScroll.replaceChildren();
+  /** Sync the sibling notices + aria-busy without touching row DOM. */
+  _syncTreeNotices() {
     if (this.truncatedNotice) {
       this.truncatedNotice.hidden = !this.treeTruncated;
       this.truncatedNotice.textContent = this.treeTruncated
         ? this.t("infoPanel.historyTruncated")
         : "";
+    }
+    if (this.failedNotice) {
+      const showFailed = this.treeLoadFailed && !this.treeLoading;
+      this.failedNotice.hidden = !showFailed;
+      this.failedNotice.textContent = showFailed ? this.t("infoPanel.historyLoadFailed") : "";
     }
     if (this.loadingNotice) {
       this.loadingNotice.hidden = !this.treeLoading;
@@ -250,14 +310,71 @@ export class InfoPanel {
     } else {
       this.treeScroll.removeAttribute("aria-busy");
     }
+  }
+
+  // F3: remember which panel control holds focus so a redraw can restore
+  // it (same entry/branch, same control kind) without stealing focus
+  // from outside the panel or scrolling the viewport.
+  _captureTreeFocus() {
+    const active = document.activeElement;
+    if (!active || active === document.body || !this.treeScroll?.contains(active)) return null;
+    if (active.classList?.contains("info-panel-branch-summary")) {
+      return {
+        kind: "branch-summary",
+        branchId: active.closest(".info-panel-branch")?.dataset.branchId ?? null,
+      };
+    }
+    if (active.classList?.contains("info-panel-resume")) {
+      return {
+        kind: "resume",
+        entryId: active.closest("[data-entry-id]")?.dataset.entryId ?? null,
+      };
+    }
+    const row = active.closest?.("[data-entry-id]");
+    return row ? { kind: "row", entryId: row.dataset.entryId } : { kind: "panel", entryId: null };
+  }
+
+  _restoreTreeFocus(desc) {
+    if (!desc) return;
+    let el = null;
+    if (desc.kind === "branch-summary" && desc.branchId) {
+      el = this.treeScroll.querySelector(
+        `.info-panel-branch[data-branch-id="${escapeAttribute(desc.branchId)}"] .info-panel-branch-summary`,
+      );
+    } else if (desc.kind === "resume" && desc.entryId) {
+      el = this.treeScroll.querySelector(
+        `[data-entry-id="${escapeAttribute(desc.entryId)}"] .info-panel-resume`,
+      );
+    } else if (desc.entryId) {
+      el = this.treeScroll.querySelector(`[data-entry-id="${escapeAttribute(desc.entryId)}"]`);
+    }
+    if (el) {
+      el.focus({ preventScroll: true });
+      return;
+    }
+    // The focused control vanished: park focus on the stable heading
+    // rather than dropping it to <body>.
+    this.panel.querySelector("#info-panel-history-heading")?.focus({ preventScroll: true });
+  }
+
+  _renderTree() {
+    if (!this.treeScroll) return;
+    const focusDesc = this._captureTreeFocus();
+    const scrollTop = this.treeScroll.scrollTop;
+    this.treeScroll.replaceChildren();
+    this._syncTreeNotices();
     const rows = this.tree?.rows ?? [];
     if (rows.length === 0) {
-      if (!this.treeLoading) {
+      // The empty state is a CONFIRMED result (a successful read returned
+      // no rows). While loading or after a failure the notices above own
+      // the surface instead.
+      if (!this.treeLoading && !this.treeLoadFailed) {
         const empty = document.createElement("p");
         empty.className = "info-panel-tree-empty";
         empty.textContent = this.t("infoPanel.empty");
         this.treeScroll.append(empty);
       }
+      this._restoreTreeFocus(focusDesc);
       return;
     }
     for (const row of rows) {
@@ -265,6 +382,8 @@ export class InfoPanel {
         row.kind === "branch" ? this._renderBranch(row) : this._nodeRowEl(row, true),
       );
     }
+    this.treeScroll.scrollTop = scrollTop;
+    this._restoreTreeFocus(focusDesc);
   }
 
   /**
@@ -341,8 +460,8 @@ export class InfoPanel {
     return el;
   }
 
-  /** Collapsed inactive branch: summary toggle + (expanded) subtree rows. */
-  _renderBranch(branch) {
+  /** Branch wrap + summary button (no children; _renderBranch fills them). */
+  _makeBranchWrap(branch) {
     const t = this.t;
     const wrap = document.createElement("div");
     wrap.className = "info-panel-branch";
@@ -354,17 +473,19 @@ export class InfoPanel {
     summary.className = "info-panel-branch-summary";
     summary.style.setProperty("--row-depth", String(branch.depth));
     summary.setAttribute("aria-expanded", String(expanded));
-    summary.setAttribute(
-      "aria-label",
-      `${t("infoPanel.branch")} · ${t("infoPanel.turns", { count: branch.turnCount })}`,
-    );
+    // F5: a truncated snapshot's subtree is partial — its turn count would
+    // be a fabricated number, so the label keeps only the branch tag.
+    const label = this.treeTruncated
+      ? t("infoPanel.branch")
+      : `${t("infoPanel.branch")} · ${t("infoPanel.turns", { count: branch.turnCount })}`;
+    summary.setAttribute("aria-label", label);
     const caret = document.createElement("span");
     caret.className = "info-panel-caret";
     caret.textContent = expanded ? "▾" : "▸";
     caret.setAttribute("aria-hidden", "true");
     const text = document.createElement("span");
     text.className = "info-panel-preview";
-    text.textContent = `${t("infoPanel.branch")} · ${t("infoPanel.turns", { count: branch.turnCount })}`;
+    text.textContent = label;
     summary.append(caret, text);
     summary.addEventListener("click", () => {
       if (this.expandedBranches.has(branch.entryId)) {
@@ -375,19 +496,36 @@ export class InfoPanel {
       this._renderTree();
     });
     wrap.append(summary);
+    return { wrap, expanded };
+  }
 
-    if (expanded) {
+  /** Collapsed inactive branch: summary toggle + (expanded) subtree rows.
+   * Built with an explicit worklist so deep expanded fork nesting stays
+   * off the call stack; child wraps are positioned in order at creation. */
+  _renderBranch(branch) {
+    const root = this._makeBranchWrap(branch);
+    const stack = [{ branch, wrap: root.wrap, expanded: root.expanded }];
+    while (stack.length > 0) {
+      const frame = stack.pop();
+      if (!frame.expanded) continue;
       const group = document.createElement("div");
       group.className = "info-panel-branch-group";
       group.setAttribute("role", "group");
-      for (const row of branch.rows) {
-        group.append(row.kind === "branch" ? this._renderBranch(row) : this._nodeRowEl(row));
+      const childFrames = [];
+      for (const row of frame.branch.rows) {
+        if (row.kind === "branch") {
+          const child = this._makeBranchWrap(row);
+          group.append(child.wrap);
+          childFrames.push({ branch: row, wrap: child.wrap, expanded: child.expanded });
+        } else {
+          group.append(this._nodeRowEl(row));
+        }
       }
-      wrap.append(group);
+      frame.wrap.append(group);
+      for (let i = childFrames.length - 1; i >= 0; i--) stack.push(childFrames[i]);
     }
-    return wrap;
+    return root.wrap;
   }
-
   selectEntry(entryId) {
     this.selectedEntryId = entryId == null ? null : String(entryId);
     const rows = this.treeScroll?.querySelectorAll(".info-panel-row") || [];
@@ -448,11 +586,14 @@ export class InfoPanel {
       // message anchor still “滚动主聊天” via its nearest rendered ancestor
       // — the turn that contains it. Inactive-branch rows never reach here:
       // per the same spec they carry no click-to-scroll at all.
-      let parentId = this.entries?.find((e) => e?.id === entryId)?.parentId ?? null;
-      while (parentId && !target) {
+      const byId = new Map((this.entries ?? []).filter((e) => e?.id).map((e) => [e.id, e]));
+      let parentId = byId.get(entryId)?.parentId ?? null;
+      const visitedParents = new Set();
+      while (parentId && !target && !visitedParents.has(parentId)) {
+        visitedParents.add(parentId);
         target = findAnchor(parentId);
         if (!target) {
-          parentId = this.entries?.find((e) => e?.id === parentId)?.parentId ?? null;
+          parentId = byId.get(parentId)?.parentId ?? null;
         }
       }
     }

@@ -29,6 +29,7 @@
     "copied": "Copiado",
     "copyFailed": "Error al copiar",
     "sessionHistory": "Historial de sesión",
+    "historyLoadFailed": "No se pudo cargar el historial. Usa Actualizar para reintentar.",
     "historyTruncated": "Parte del historial no se cargó.",
     "loadingHistory": "Cargando historial…",
     "activePath": "Rama activa",

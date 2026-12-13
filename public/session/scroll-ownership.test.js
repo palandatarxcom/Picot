@@ -181,3 +181,29 @@ describe("createScrollOwner", () => {
     expect(owner.isFollowing()).toBe(true); // no listener ran
   });
 });
+
+describe("scroll attribution (F8)", () => {
+  test("a token-matched scroll is attributed programmatic; a user scroll is not", () => {
+    const dom = new JSDOM("<div id='c'></div>");
+    const container = dom.window.document.getElementById("c");
+    Object.defineProperty(container, "scrollHeight", { value: 2000, configurable: true });
+    Object.defineProperty(container, "clientHeight", { value: 500, configurable: true });
+    Object.defineProperty(container, "scrollTop", { writable: true, value: 1500 });
+    const owner = createScrollOwner({ container, now: () => 1000 });
+    const scroll = () => container.dispatchEvent(new dom.window.Event("scroll"));
+    const wheel = () => container.dispatchEvent(new dom.window.WheelEvent("wheel"));
+
+    expect(typeof owner.lastScrollWasProgrammatic).toBe("function");
+    // Programmatic write lands on its recorded target.
+    owner.noteProgrammatic(900);
+    container.scrollTop = 900;
+    scroll();
+    expect(owner.lastScrollWasProgrammatic()).toBe(true);
+    // A fresh user-intent scroll elsewhere is not programmatic.
+    wheel();
+    container.scrollTop = 100;
+    scroll();
+    expect(owner.lastScrollWasProgrammatic()).toBe(false);
+    dom.window.close();
+  });
+});

@@ -29,6 +29,7 @@
     "copied": "Copied",
     "copyFailed": "Copy failed",
     "sessionHistory": "Session history",
+    "historyLoadFailed": "History failed to load — use Refresh to retry.",
     "historyTruncated": "Some history content wasn't loaded.",
     "loadingHistory": "Loading history…",
     "activePath": "Active path",
