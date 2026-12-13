@@ -132,6 +132,8 @@ runtime command 8 MiB、data request 256 KiB、host request 256 KiB。runtime co
 调整上限时必须同步评估：物理帧上限（16 MiB）、内嵌 Pi 的 RPC 帧上限（16 MiB）、
 以及 Pi 自身的图片输入预算（默认单图 4.5 MiB 编码后）。
 
+Info panel 的磁盘回退（`read_session_tree` 带 `view: "info"`）单独受 8 MiB 序列化快照预算约束（独立常量，数值同主聊天 transcript 预算）：预算内原样返回；超预算先锁定 leafId 及全部可达祖先（含隐藏条目），剩余预算从最新往回保留非活跃条目（首条放不下即停）；祖先链本身超预算时只保留行渲染预览字段，仍超限则返回明确错误，不返回断链。不带 `view` 的请求（Task Debugger）响应不变。截断快照（`truncated: true`）在面板显示「部分历史内容未加载」且不提供 Resume（局部树的末端不是真实分支叶子）；下一次全量刷新清除截断标记。
+
 ### 兼容路由的唯一实现规则
 
 `/api/*` 兼容条目是**冻结集合**：只允许继续服务已在 host 内实现的路由，不再新增 handler。

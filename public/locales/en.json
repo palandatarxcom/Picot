@@ -29,6 +29,7 @@
     "copied": "Copied",
     "copyFailed": "Copy failed",
     "sessionHistory": "Session history",
+    "historyTruncated": "Some history content wasn't loaded.",
     "activePath": "Active path",
     "branch": "Branch",
     "turns": "{count} turns",

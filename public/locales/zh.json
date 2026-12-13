@@ -29,6 +29,7 @@
     "copied": "已复制",
     "copyFailed": "复制失败",
     "sessionHistory": "会话历史",
+    "historyTruncated": "部分历史内容未加载",
     "activePath": "当前分支",
     "branch": "分支",
     "turns": "{count} 轮",

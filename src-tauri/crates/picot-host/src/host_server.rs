@@ -4496,10 +4496,27 @@ async fn dispatch(
                         .get("sessionId")
                         .and_then(Value::as_str)
                         .ok_or(("invalid_session", "sessionId is required".into()))?;
-                    let tree = state
-                        .data
-                        .read_session_tree(workspace_id, session_id)
-                        .map_err(host_data_error)?;
+                    // The Info panel opts into the bounded snapshot with
+                    // view:"info"; every other caller keeps the plain,
+                    // unbounded shape unchanged.
+                    let tree: serde_json::Value =
+                        if frame.get("view").and_then(Value::as_str) == Some("info") {
+                            serde_json::to_value(
+                                state
+                                    .data
+                                    .read_session_tree_info(workspace_id, session_id)
+                                    .map_err(host_data_error)?,
+                            )
+                            .unwrap_or(Value::Null)
+                        } else {
+                            serde_json::to_value(
+                                state
+                                    .data
+                                    .read_session_tree(workspace_id, session_id)
+                                    .map_err(host_data_error)?,
+                            )
+                            .unwrap_or(Value::Null)
+                        };
                     Ok(json!({
                         "type": "data_response",
                         "requestId": request_id,
@@ -5907,12 +5924,162 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["tree-op", "u1", "a1"]);
         assert_eq!(response["tree"]["leafId"], "a1");
+        // No view requested: the plain shape is unchanged (no truncated key).
+        assert!(response["tree"].get("truncated").is_none());
+
+        harness
+            .socket
+            .send(Message::Text(
+                json!({
+                    "type": "data_request", "protocolVersion": 2, "requestId": "tree-op-2",
+                    "operation": "read_session_tree", "view": "info",
+                    "workspaceId": harness.workspace_id,
+                    "sessionId": "tree-op"
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), harness.socket.next())
+            .await
+            .expect("reply within 5s")
+            .unwrap()
+            .unwrap();
+        let response: Value = serde_json::from_str(response.to_text().unwrap()).unwrap();
+        assert_eq!(response["type"], "data_response", "{response}");
+        assert_eq!(response["tree"]["truncated"], false);
+        assert_eq!(response["tree"]["leafId"], "a1");
+        let ids: Vec<&str> = response["tree"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["tree-op", "u1", "a1"]);
 
         let _ = harness.socket.close(None).await;
         host.stop();
         let _ = fs::remove_dir_all(temp);
     }
 
+    /// view:"info" bounds an oversized session file to the snapshot budget
+    /// (ancestor chain locked, oversized sibling dropped) under the 16 MiB
+    /// frame ceiling, while the plain request on the same file still
+    /// returns every entry unchanged.
+    #[tokio::test]
+    async fn read_session_tree_info_view_bounds_oversized_reply() {
+        use tokio_tungstenite::tungstenite::Message;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("picot-host-tree-info-op-{nonce}"));
+        let session_root = temp.join("sessions");
+        let (host, mut harness, harness_temp) =
+            desktop_harness("tree-info-op", Some(session_root.clone())).await;
+        host.state
+            .data
+            .record_pi_session_bucket(
+                &harness.workspace_id,
+                "/pi/sessions/--tree-info-op-bucket--/session.jsonl",
+            )
+            .unwrap();
+        let bucket_dir = host
+            .state
+            .data
+            .session_bucket_for_workspace(&harness.workspace_id)
+            .expect("persisted bucket");
+        fs::create_dir_all(&bucket_dir).unwrap();
+        let workspace = harness_temp.join("workspace");
+        let cwd = serde_json::to_string(&workspace.to_string_lossy()).unwrap();
+        // One oversized inactive sibling pushes the file past the 8 MiB
+        // info budget but stays under the 16 MiB frame ceiling, so the
+        // plain request still serves it whole.
+        let filler = "x".repeat(9 * 1024 * 1024);
+        fs::write(
+            bucket_dir.join("2026-01-01T00-00-00-000Z_tree-info-op.jsonl"),
+            format!(
+                "{{\"type\":\"session\",\"id\":\"tree-info-op\",\"cwd\":{cwd}}}\n\
+                 {{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"message\":{{\"role\":\"user\",\"content\":\"q\"}}}}\n\
+                 {{\"type\":\"message\",\"id\":\"big\",\"parentId\":\"u1\",\"message\":{{\"role\":\"user\",\"content\":\"{filler}\"}}}}\n\
+                 {{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"u1\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}\n"
+            ),
+        )
+        .unwrap();
+
+        async fn request_tree(
+            socket: &mut tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+            workspace_id: &str,
+            request_id: &str,
+            view: Option<&str>,
+        ) -> String {
+            let mut frame = json!({
+                "type": "data_request", "protocolVersion": 2, "requestId": request_id,
+                "operation": "read_session_tree",
+                "workspaceId": workspace_id,
+                "sessionId": "tree-info-op"
+            });
+            if let Some(view) = view {
+                frame["view"] = json!(view);
+            }
+            socket.send(Message::Text(frame.to_string())).await.unwrap();
+            let response = tokio::time::timeout(Duration::from_secs(10), socket.next())
+                .await
+                .expect("reply within 10s")
+                .unwrap()
+                .unwrap();
+            response.to_text().unwrap().to_owned()
+        }
+
+        // Plain request: unchanged, every entry, no truncated key.
+        let plain_text =
+            request_tree(&mut harness.socket, &harness.workspace_id, "plain-1", None).await;
+        let plain: Value = serde_json::from_str(&plain_text).unwrap();
+        assert_eq!(plain["type"], "data_response", "{plain}");
+        assert!(plain["tree"].get("truncated").is_none());
+        let plain_ids: Vec<&str> = plain["tree"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(plain_ids, vec!["tree-info-op", "u1", "big", "a1"]);
+
+        // Info view: bounded, truncated, ancestor chain and leaf intact,
+        // whole frame far under the 16 MiB ceiling.
+        let info_text = request_tree(
+            &mut harness.socket,
+            &harness.workspace_id,
+            "info-1",
+            Some("info"),
+        )
+        .await;
+        assert!(
+            info_text.len() < 16 * 1024 * 1024,
+            "info frame {} bytes over the ceiling",
+            info_text.len()
+        );
+        let info: Value = serde_json::from_str(&info_text).unwrap();
+        assert_eq!(info["type"], "data_response", "{info}");
+        assert_eq!(info["tree"]["truncated"], true);
+        assert_eq!(info["tree"]["leafId"], "a1");
+        let info_ids: Vec<&str> = info["tree"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(info_ids, vec!["u1", "a1"]);
+
+        let _ = harness.socket.close(None).await;
+        host.stop();
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    /// The history read consumes the sidebar-supplied `sessionFile` hint
     /// The history read consumes the sidebar-supplied `sessionFile` hint
     /// instead of rescanning the bucket by id. The hint file sits one level
     /// below the bucket (the id rescan is non-recursive), so a successful

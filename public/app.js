@@ -2581,6 +2581,7 @@ async function refreshInfoTree() {
       const response = await wsClient.sendData("read_session_tree", {
         workspaceId: target.workspaceId,
         sessionId: target.sessionId,
+        view: "info",
       });
       if (seq !== infoTreeSeq) return;
       const entries = response?.tree?.entries;
@@ -2594,6 +2595,7 @@ async function refreshInfoTree() {
         infoPanel.updateTree({
           entries,
           leafId: response?.tree?.leafId ?? null,
+          truncated: Boolean(response?.tree?.truncated),
         });
         return;
       }

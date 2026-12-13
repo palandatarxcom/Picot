@@ -29,6 +29,7 @@
     "copied": "コピーしました",
     "copyFailed": "コピーに失敗しました",
     "sessionHistory": "セッション履歴",
+    "historyTruncated": "一部の履歴内容が読み込まれませんでした。",
     "activePath": "アクティブな分岐",
     "branch": "分岐",
     "turns": "{count} ターン",

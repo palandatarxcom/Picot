@@ -116,6 +116,8 @@ Assistant 节点规则：
 - 被隐藏的非 message entry 不能破坏逻辑树的 parent/child 连接。渲染时基于 Pi 的完整原生
   tree 计算可见节点 connector，仅在视觉层跳过隐藏节点。
 
+历史加载限额（磁盘回退专用）：Pi 运行时 `get_entries` 不可用、回退读会话文件时，请求带 `view: "info"`，快照上限为 8 MiB 序列化 JSON（独立常量，数值沿用主聊天 transcript 预算）。预算内条目、顺序与 `leafId` 原样返回（`truncated: false`）。超预算时先锁定 `leafId` 及其全部可达祖先（含隐藏的 tool result、compaction 等），剩余预算从最新往回保留非活跃条目，首条放不下即停，返回时恢复文件顺序；祖先链原始内容本身超预算时，只把链上条目缩成行渲染所需的预览字段（保留 `id`/`parentId`/`type`、角色、错误状态与图片标记），仍放不下则返回明确错误，不返回断链或伪造 `leafId`。省略或缩减都标记 `truncated: true`，面板在历史标题下显示「部分历史内容未加载」，下一次全量刷新清除该标记。不带 `view` 的 `read_session_tree` 响应不变（Task Debugger 仍读全量原始条目）。
+
 ### 节点预览
 
 - User：第一条非空文本行，超长省略。
@@ -179,6 +181,8 @@ Inactive 节点没有 click-to-scroll：它们不存在于当前 transcript。�
 6. 后续普通 user message 从此 leaf 延续该 branch。
 
 只有 branch leaf 有 `Resume branch`。中间节点不能隐式代表“从这里新开 branch”，避免目标歧义。
+
+例外：快照被截断（`truncated: true`）时不提供 `Resume branch`——局部树的末端可能只是被预算切断的残片，不是真实分支叶子，拿它切分支会落到错误位置。
 
 ## Session history 点击
 
