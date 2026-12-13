@@ -4,7 +4,9 @@ use crate::daemon::app_surface::PaneOp;
 use crate::git_service::GitService;
 use crate::host_capability::HostCapabilityStore;
 use crate::host_control::{ControlHandler, HostEventSink, ProgressSink, VerifiedClientContext};
-use crate::host_data::{HostDataError, HostDataPlane, SessionSearchResult, WorkspaceSessionBucket};
+use crate::host_data::{
+    HostDataError, HostDataPlane, SessionSearchResult, WorkspaceSessionBucketResult,
+};
 use crate::host_router::{HostClientContext, HostRouter, RoutedAction, PROTOCOL_VERSION};
 use crate::metadata_store::SharedMetadataStore;
 use crate::native_pi_manager::NativePiManager;
@@ -1151,7 +1153,7 @@ async fn compat_workspace_sessions(
         .workspace_root(&workspace_id)
         .map_err(host_data_error_response)?;
     let count_only = query.mode.as_deref() == Some("count");
-    let bucket = read_workspace_session_bucket_blocking(
+    let (dir_name, sessions, session_count) = read_workspace_session_bucket_blocking(
         state.data.clone(),
         Arc::clone(&state.session_scan_permits),
         workspace_id,
@@ -1160,14 +1162,12 @@ async fn compat_workspace_sessions(
     .await?;
     Ok(Json(json!({
         "path": root,
-        "dirName": bucket.dir_name,
-        "dirNames": bucket.dir_names,
-        "sessions": bucket.sessions,
-        "sessionCount": bucket.session_count,
-        "hiddenSubagentCount": bucket.hidden_subagent_count,
-        // An unreadable directory/file: the list may be incomplete and must
-        // never read as "no history".
-        "historyIncomplete": bucket.incomplete,
+        "dirName": dir_name,
+        "sessions": sessions,
+        "sessionCount": session_count,
+        // A recorded bucket with an unknown count is an incomplete read —
+        // never "no history".
+        "historyIncomplete": session_count.is_none() && dir_name.is_some(),
     })))
 }
 
@@ -1472,7 +1472,7 @@ async fn read_workspace_session_bucket_blocking(
     session_scan_permits: Arc<Semaphore>,
     workspace_id: String,
     count_only: bool,
-) -> Result<WorkspaceSessionBucket, (StatusCode, Json<Value>)> {
+) -> Result<WorkspaceSessionBucketResult, (StatusCode, Json<Value>)> {
     let permit = session_scan_permits.acquire_owned().await.map_err(|_| {
         host_data_error_response(HostDataError::Io("session scan queue closed".to_owned()))
     })?;
@@ -4515,22 +4515,18 @@ async fn dispatch(
                         .get("countOnly")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    let bucket = read_workspace_session_bucket_blocking(
-                        state.data.clone(),
-                        Arc::clone(&state.session_scan_permits),
-                        workspace_id.to_owned(),
-                        count_only,
-                    )
-                    .await
-                    .map_err(|_| ("session_scan_failed", "Session scan failed".to_owned()))?;
-                    let WorkspaceSessionBucket {
-                        dir_name,
-                        dir_names,
-                        sessions,
-                        session_count,
-                        hidden_subagent_count,
-                        incomplete,
-                    } = bucket;
+                    let (dir_name, sessions, session_count) =
+                        read_workspace_session_bucket_blocking(
+                            state.data.clone(),
+                            Arc::clone(&state.session_scan_permits),
+                            workspace_id.to_owned(),
+                            count_only,
+                        )
+                        .await
+                        .map_err(|_| ("session_scan_failed", "Session scan failed".to_owned()))?;
+                    // A recorded bucket with an unknown count is an
+                    // incomplete read — never "no history".
+                    let history_incomplete = session_count.is_none() && dir_name.is_some();
                     Ok(json!({
                         "type": "data_response",
                         "requestId": request_id,
@@ -4538,13 +4534,9 @@ async fn dispatch(
                         "workspaceId": workspace_id,
                         "path": root.to_string_lossy(),
                         "dirName": dir_name,
-                        "dirNames": dir_names,
                         "sessions": sessions,
                         "sessionCount": session_count,
-                        "hiddenSubagentCount": hidden_subagent_count,
-                        // An unreadable directory/file: the list may be
-                        // incomplete and must never read as "no history".
-                        "historyIncomplete": incomplete,
+                        "historyIncomplete": history_incomplete,
                     }))
                 }
                 Some("read_saved_session_title") => {
@@ -4610,13 +4602,18 @@ async fn dispatch(
                         .ok_or(("invalid_session", "sessionId is required".into()))?;
                     // The Info panel opts into the bounded snapshot with
                     // view:"info"; every other caller keeps the plain,
-                    // unbounded shape unchanged.
+                    // unbounded shape unchanged. With a confirmed session
+                    // file the info read is locked to that file (header id
+                    // must match the persistent sessionId); a mismatch is
+                    // an explicit error, never a silent rescan or a null
+                    // tree masquerading as an empty history.
                     let tree: serde_json::Value =
                         if frame.get("view").and_then(Value::as_str) == Some("info") {
+                            let session_file = frame.get("sessionFile").and_then(Value::as_str);
                             serde_json::to_value(
                                 state
                                     .data
-                                    .read_session_tree_info(workspace_id, session_id)
+                                    .read_session_tree_info(workspace_id, session_id, session_file)
                                     .map_err(host_data_error)?,
                             )
                             .unwrap_or(Value::Null)
@@ -8213,7 +8210,6 @@ mod tests {
         assert_eq!(sessions[0]["name"], "History probe");
         assert_eq!(sessions[0]["firstMessage"], "hello history");
         assert_eq!(response["sessionCount"], 1);
-        assert_eq!(response["hiddenSubagentCount"], 0);
 
         harness
             .socket
@@ -8239,7 +8235,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(count_only["sessionCount"], 1);
-        assert_eq!(count_only["hiddenSubagentCount"], Value::Null);
         assert_eq!(count_only["sessions"], json!([]));
         let _ = harness.socket.close(None).await;
         host.stop();

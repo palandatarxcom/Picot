@@ -36,10 +36,6 @@ beforeEach(async () => {
             deleteWorkspaceMainSessions: "Delete all main sessions",
             deleteWorkspaceMainSessionsConfirm:
               "Delete {count} main sessions permanently? Hidden subagent sessions will be kept. This cannot be undone.",
-            noMainSessionsToDelete:
-              "No main sessions to delete; hidden subagent sessions were kept.",
-            deletedMainSessionsSubagentsKept:
-              "Deleted {count} main sessions. {hiddenCount} hidden subagent sessions were kept.",
             sessionCountPending: "Session count will be calculated after opening this workspace.",
             deleteWorkspaceNamePrompt: "Type workspace name to confirm:",
             deleteWorkspaceNameWarning: "Workspace name does not match.",

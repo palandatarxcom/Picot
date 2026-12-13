@@ -27,7 +27,6 @@ function registryProject() {
       { filePath: "/sessions/a.jsonl", name: "A", timestamp: "2026-09-18T00:00:00Z", mtime: 1 },
     ],
     sessionCount: 1,
-    hiddenSubagentCount: 0,
     runningInstances: [],
     isProvisional: false,
     source: "registry",

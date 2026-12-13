@@ -75,9 +75,6 @@ function localeStub() {
         deleteWorkspaceMainSessions: "Delete all main sessions",
         deleteWorkspaceMainSessionsConfirm:
           "Delete {count} main sessions permanently? Hidden subagent sessions will be kept. This cannot be undone.",
-        noMainSessionsToDelete: "No main sessions to delete; hidden subagent sessions were kept.",
-        deletedMainSessionsSubagentsKept:
-          "Deleted {count} main sessions. {hiddenCount} hidden subagent sessions were kept.",
         sessionCountPending: "Session count will be calculated after opening this workspace.",
         workspaceActions: "Workspace actions",
         showMore: "Show more",
@@ -210,7 +207,6 @@ describe("SessionSidebar regions", () => {
       dirName: "--work-alpha--",
       sessions: [{ filePath: "/sessions/lazy.jsonl", name: "Lazy" }],
       sessionCount: 1,
-      hiddenSubagentCount: 0,
     }));
     const sidebar = makeRegistrySidebar({ transport });
     const pinnedRow = { ...structuredClone(ROW_ALPHA), sessions: [], sessionCount: 67 };

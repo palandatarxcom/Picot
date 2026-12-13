@@ -57,18 +57,31 @@ export function createScrollOwner({
     };
   };
 
+  // Attribution of the most recent scroll event, stamped here (the owner
+  // is the first scroll listener, registered at creation) so later
+  // listeners — the history-gate auto-reveal — can tell a programmatic
+  // compensation echo from a real user scroll-up in the SAME dispatch.
+  // The stamp is per-event: consumers must read it during their own
+  // scroll handler, never recompute it after the token was consumed.
+  let lastAttribution = "other";
+
   function handleScroll() {
     const at = now();
     const top = container.scrollTop;
     if (programmatic && matchesProgrammatic(top, at)) {
       programmatic = null; // self-caused: consumed, no state change
+      lastAttribution = "programmatic";
       return;
     }
     if (programmatic) programmatic = null; // diverged: clear the token only
     if (at - userIntentAt <= ttlMs) {
       following = distanceToBottom() < thresholdPx;
+      lastAttribution = "user";
+    } else {
+      // No user intent — content growth, momentum, settling, or a layout
+      // shift anchoring already absorbed.
+      lastAttribution = "other";
     }
-    // Otherwise: no user intent — content growth, momentum, or settling.
   }
 
   const onUserIntentInput = () => {
@@ -101,6 +114,15 @@ export function createScrollOwner({
         !(programmatic && matchesProgrammatic(container.scrollTop, at))
       );
     },
+
+    /**
+     * True when the most recent scroll event was stamped programmatic by
+     * handleScroll (a recorded write or anchoring landing). Read it from
+     * a later scroll listener during the same dispatch — the next event
+     * restamps it. F8: the gate's compensation echo must not count as a
+     * second user scroll-up.
+     */
+    lastScrollWasProgrammatic: () => lastAttribution === "programmatic",
 
     /** Should new content follow the bottom? */
     isFollowing: () => following,

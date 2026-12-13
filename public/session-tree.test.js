@@ -339,3 +339,68 @@ describe("messageText", () => {
     expect(messageText(42)).toBe("");
   });
 });
+
+// ── F4: deep trees must project iteratively (no call-stack exhaustion) and
+// malformed cycles must terminate. Sizes stay far below any byte budget.
+describe("buildSessionTree deep and malformed trees (F4)", () => {
+  test("40k-node active chain projects without exhausting the stack", () => {
+    const entries = [];
+    const N = 40000;
+    for (let i = 0; i < N; i++) {
+      const id = `e${i}`;
+      const parentId = i === 0 ? null : `e${i - 1}`;
+      entries.push(i % 2 === 0 ? u(id, parentId, `q${i}`) : a(id, parentId, `ans${i}`));
+    }
+    const { rows } = buildSessionTree({ entries, leafId: `e${N - 1}` });
+    expect(rows.length).toBe(N);
+    expect(rows.at(-1).entryId).toBe(`e${N - 1}`);
+    expect(rows.at(-1).isCurrentLeaf).toBe(true);
+  });
+
+  test("a long hidden ancestor chain bridges to the next visible node", () => {
+    const entries = [u("u1", null, "start")];
+    let parent = "u1";
+    for (let i = 0; i < 20000; i++) {
+      const id = `h${i}`;
+      entries.push({
+        type: "message",
+        id,
+        parentId: parent,
+        message: { role: "toolResult", content: [] },
+      });
+      parent = id;
+    }
+    entries.push(a("a1", parent, "after hidden"));
+    const { rows } = buildSessionTree({ entries, leafId: "a1" });
+    expect(ids(rows)).toEqual(["u1*", "a1*!"]);
+  });
+
+  test("deeply nested inactive forks project without recursion limits", () => {
+    // Active head u0; inactive chain c0->c1->... where every ci also forks
+    // a side leaf si, forcing one nested branch row per level.
+    const entries = [u("u0", null, "root"), a("top", "u0", "active answer")];
+    const N = 8000;
+    entries.push(u("c0", "u0", "branch head"));
+    for (let i = 0; i < N; i++) {
+      entries.push(a(`s${i}`, `c${i}`, `side ${i}`));
+      if (i + 1 < N) entries.push(u(`c${i + 1}`, `c${i}`, `next ${i + 1}`));
+    }
+    const { rows } = buildSessionTree({ entries, leafId: "top" });
+    const branch = rows.find((r) => r.kind === "branch");
+    expect(branch).toBeTruthy();
+    let depth = 0;
+    let node = branch;
+    while (node?.kind === "branch") {
+      depth += 1;
+      node = node.rows.find((r) => r.kind === "branch");
+    }
+    expect(depth).toBeGreaterThan(N - 2);
+    expect(branchLeafIds(branch)).toContain(`s${N - 1}`);
+  });
+
+  test("a parent cycle terminates instead of looping or overflowing", () => {
+    const entries = [u("x", "y", "cycle x"), u("y", "x", "cycle y"), a("z", "x", "leaf")];
+    const { rows } = buildSessionTree({ entries, leafId: "z" });
+    expect(Array.isArray(rows)).toBe(true);
+  });
+});

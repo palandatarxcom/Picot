@@ -747,6 +747,31 @@ setupLanQr({
   replaceButtonGlyph,
   openExternalLink: (url) => void transport.openExternal(url),
 });
+let mirrorActiveSessionFile = null; // The live session file path from the TUI
+// Pi's persisted session id (file-header identity) from the accepted
+// mirror snapshot — distinct from the route runtime id. The Info disk
+// fallback validates the confirmed file's header against THIS id.
+let mirrorActivePiSessionId = null;
+// F1 foreground identity: tree/disk operations freeze the routing triple +
+// confirmed session file + foreground sequence at dispatch. Adopting a
+// different route/instance, or confirming a different file for the same
+// route, bumps the sequence — A->B->A therefore cannot resurrect an
+// operation frozen for the first A (ids alone would match again).
+// Declared before the canonical-route boot below: the startup disk fetch
+// captures identity synchronously during module evaluation.
+let foregroundSeq = 0;
+let lastForegroundTriple = "";
+let lastForegroundFile = "";
+// Session file whose transcript is currently painted (null on Welcome).
+// Edit/Fork buttons living in a stale transcript must not dispatch.
+let renderedTranscriptFile = null;
+// An accepted tree navigation leaves the file's last-message tip pointing
+// at the abandoned branch until a new message lands on the live leaf.
+// While this marker names the foreground identity, disk reads neither
+// paint nor arbitrate over pi's live leaf.
+let liveNavStaleDisk = null; // { key: string, seq: number }
+let treeNavSeq = 0;
+// Canonical workspace pages obtain host-derived runtime identity before opening
 // Canonical workspace pages obtain host-derived runtime identity before opening
 // the socket. Browser URL state never supplies instance or owner identity.
 if (wsClient.canonicalRoute) {
@@ -825,6 +850,7 @@ const messagesScrollOwner = createScrollOwner({ container: messagesElement });
 // the renderer itself stays surface-agnostic.
 const messageRenderer = new MessageRenderer(messagesElement, {
   sessionTreeActions: true,
+  showThinkingStepCount: true,
   scrollOwner: messagesScrollOwner,
 });
 const toolCardRenderer = new ToolCardRenderer(messagesElement, {
@@ -897,6 +923,7 @@ const backgroundQuestionnaires = new BackgroundQuestionnaireStore();
 const pendingQuestionsBySession = new Map();
 
 function clearConversationRenderers() {
+  teardownHistoryGate();
   // P5.1: the registry is session-scoped state; a view reset drops it so the
   // rail never lists another session's turns. Refresh immediately or the
   // rail keeps rendering the cleared registry's stale ticks until the next
@@ -1220,7 +1247,6 @@ const compactCoordinator = createCompactCoordinator({
   send: () => wsClient.send({ type: "compact" }),
   onState: () => syncCompactControls(),
 });
-let mirrorActiveSessionFile = null; // The live session file path from the TUI
 let viewingActiveSession = true; // Whether we're viewing the live session or a historical one
 // The exact session whose transcript this window has actually PAINTED, with the
 // result version it was painted at and the daemon that published it. A view
@@ -1284,6 +1310,76 @@ const oversizedTreeSessions = new Set();
 // must keep retrying the live source (架构狮 2026-12-07).
 const isTreeFrameLimitError = (text) =>
   /frame exceeded|payload|too large|protocol limit/i.test(text) || /timed out/i.test(text);
+// Session identity the displayed Info tree belongs to (runtime session +
+// session file). A refresh for a different identity clears the previous
+// session's tree instead of showing it under the loading notice.
+let infoTreeSessionKey = null;
+
+function foregroundTripleOf(id) {
+  return id
+    ? `${id.workspaceId}\n${id.sessionId}\n${id.instanceId || ""}`
+    : foregroundTripleKey(wsClient.getRuntimeTarget());
+}
+function foregroundTripleKey(target) {
+  if (!target) return "";
+  return `${target.workspaceId}\n${target.sessionId}\n${target.instanceId || ""}`;
+}
+function captureForegroundIdentity() {
+  const t = wsClient.getRuntimeTarget();
+  return {
+    workspaceId: t?.workspaceId || "",
+    sessionId: t?.sessionId || "",
+    instanceId: t?.instanceId || "",
+    sessionFile: mirrorActiveSessionFile || "",
+    renderedFile: renderedTranscriptFile,
+    seq: foregroundSeq,
+    navSeq: treeNavSeq,
+  };
+}
+function isForegroundIdentityCurrent(id) {
+  if (!id || id.seq !== foregroundSeq) return false;
+  const t = wsClient.getRuntimeTarget();
+  if (!t) return false;
+  if (
+    t.workspaceId !== id.workspaceId ||
+    t.sessionId !== id.sessionId ||
+    (t.instanceId || "") !== id.instanceId
+  ) {
+    return false;
+  }
+  // A file unknown at dispatch may be confirmed later for the same route
+  // (cold start); a known file must still be the foreground file.
+  if (id.sessionFile && mirrorActiveSessionFile !== id.sessionFile) return false;
+  return true;
+}
+function noteForegroundAdoption({ allowForkPrefill = false } = {}) {
+  const triple = foregroundTripleKey(wsClient.getRuntimeTarget());
+  const file = mirrorActiveSessionFile || "";
+  const changed =
+    (lastForegroundTriple && triple && triple !== lastForegroundTriple) ||
+    (lastForegroundFile && file && file !== lastForegroundFile);
+  if (changed) {
+    foregroundSeq += 1;
+    liveNavStaleDisk = null;
+    if (pendingPostSyncComposer && !allowForkPrefill) {
+      pendingPostSyncComposer.invalidated = true;
+    }
+  }
+  if (triple) lastForegroundTriple = triple;
+  if (file) lastForegroundFile = file;
+}
+function markLiveNavStaleDisk(id) {
+  treeNavSeq += 1;
+  liveNavStaleDisk = {
+    key: `${foregroundTripleOf(id)}\n${id.sessionFile || mirrorActiveSessionFile || ""}`,
+    seq: treeNavSeq,
+  };
+}
+function isLiveNavStaleDiskActiveFor(id) {
+  if (!liveNavStaleDisk) return false;
+  const file = id?.sessionFile || mirrorActiveSessionFile || "";
+  return liveNavStaleDisk.key === `${foregroundTripleOf(id)}\n${file}`;
+}
 let lastRenderedWelcomeWorkspacePath = null;
 let foregroundWorkspacePath = "";
 function logSessionRoute(label, details = {}) {
@@ -1357,6 +1453,8 @@ function workspacePathFromId(workspaceId) {
 }
 
 function renderWorkspaceWelcome({ force = false } = {}) {
+  teardownHistoryGate();
+  renderedTranscriptFile = null;
   const workspacePath = getCurrentWorkspacePath();
   const welcomeVisible = Boolean(document.querySelector(".welcome"));
   if (!force && welcomeVisible && lastRenderedWelcomeWorkspacePath === workspacePath) {
@@ -2656,9 +2754,34 @@ void loadHeaderOpenApps();
 const infoPanelEl = document.getElementById("info-panel");
 
 /** Correlated request/response over the shared WS command channel. */
-function wsRequest(command, timeoutMs = 15000) {
+function wsRequest(command, timeoutMs = 15000, target = null) {
   // All runtime requests use v2 correlation. No legacy broker fallback exists.
-  return wsClient.sendRuntime(command, { timeoutMs });
+  // An explicit target binds the command to a frozen routing triple so a
+  // same-document adoption cannot retarget it mid-flight.
+  return target
+    ? wsClient.sendRuntime(command, target, { timeoutMs })
+    : wsClient.sendRuntime(command, { timeoutMs });
+}
+
+/**
+ * F2 adoption seam: the moment a new foreground identity is adopted, the
+ * old Info tree stops belonging to the panel. Clear it (rows, selection,
+ * expansion, pending locate, failure state) and repoint the file bar
+ * synchronously; a visible panel enters loading and starts reading at
+ * once instead of waiting for the snapshot. A hidden panel keeps the
+ * cleared ownership — opening it re-reads. In-flight refreshes for the
+ * previous identity are invalidated by the sequence bump.
+ */
+function beginInfoTreeForAdoptedSession(sessionFile) {
+  if (!infoPanel) return;
+  infoTreeSeq += 1;
+  infoPanel.resetTreeForNewSession(sessionFile || "");
+  if (infoPanelEl && !infoPanelEl.classList.contains("hidden")) {
+    infoPanel.setTreeLoading(true);
+    void refreshInfoTree();
+  } else {
+    infoPanel.setTreeLoading(false);
+  }
 }
 
 /** Authoritative light tree refresh (entries + leafId only, no chat re-render).
@@ -2673,86 +2796,126 @@ async function refreshInfoTree() {
   if (wsClient.ws?.readyState !== 1) return;
   const target = wsClient.getRuntimeTarget();
   if (!target?.workspaceId || !target?.sessionId) return;
+  const identity = captureForegroundIdentity();
   const seq = ++infoTreeSeq;
-  // A session whose tree once exceeded a frame limit skips the runtime
-  // get_entries attempt (a timeout-sized wait per refresh) and goes
-  // straight to the budget-windowed disk source (Dr. Lin 2026-12-07).
+  const sessionKey = `${target.sessionId}\n${mirrorActiveSessionFile || ""}`;
+  if (infoTreeSessionKey !== sessionKey) {
+    infoTreeSessionKey = sessionKey;
+    // The tree on screen belongs to the previous session: clear it before
+    // loading starts so it is never shown as the new session's history.
+    // (Same-session refreshes keep their rows under the loading notice.)
+    infoPanel.updateTree({ entries: [], leafId: null });
+  }
+  infoPanel.setTreeLoading(true);
+  // A response paints only while its request still owns the panel: no newer
+  // refresh started, and the frozen foreground identity is still current.
+  // A stale completion neither paints nor touches loading/failure state.
+  const isCurrent = () => seq === infoTreeSeq && isForegroundIdentityCurrent(identity);
+  let liveOkEmpty = false;
   let runtimeError = null;
-  if (!oversizedTreeSessions.has(target.sessionId)) {
+  try {
+    // A session whose tree once exceeded a frame limit skips the runtime
+    // get_entries attempt (a timeout-sized wait per refresh) and goes
+    // straight to the budget-windowed disk source (Dr. Lin 2026-12-07).
+    if (!oversizedTreeSessions.has(target.sessionId)) {
+      try {
+        const data = await wsRequest({ type: "get_entries" });
+        if (!isCurrent()) return;
+        if (Array.isArray(data?.entries) && data.entries.length > 0) {
+          sessionDebug.tree = {
+            source: "runtime",
+            entries: data.entries.length,
+            session: target.sessionId,
+            at: Date.now(),
+          };
+          infoPanel.updateTree({ entries: data.entries, leafId: data.leafId ?? null });
+          return;
+        }
+        if (Array.isArray(data?.entries)) {
+          // A valid empty live tree is not yet proof of an empty history
+          // (fresh spawn / wrong instance also answers empty) — the locked
+          // file read below confirms or refutes it.
+          liveOkEmpty = true;
+        } else {
+          throw new Error("Runtime get_entries returned no entries");
+        }
+      } catch (error) {
+        runtimeError = error;
+        if (!isCurrent()) return;
+      }
+    }
+    if (!isCurrent()) return;
     try {
-      const data = await wsRequest({ type: "get_entries" });
-      if (seq !== infoTreeSeq) return;
-      // An empty result is not a tree (fresh spawn, wrong-instance
-      // routing): fall through to the file instead of wiping the panel.
-      if (Array.isArray(data?.entries) && data.entries.length > 0) {
+      const response = await wsClient.sendData("read_session_tree", {
+        workspaceId: target.workspaceId,
+        // With a confirmed file the read is LOCKED to it — the host
+        // validates the file's header against pi's persistent session
+        // id (never the route runtime id) and refuses to silently
+        // rescan for another file. No confirmed file yet (cold start)
+        // keeps the bucket lookup by the same persistent id.
+        sessionId: mirrorActivePiSessionId || target.sessionId,
+        sessionFile: mirrorActiveSessionFile || undefined,
+        view: "info",
+      });
+      if (!isCurrent()) return;
+      const entries = response?.tree?.entries;
+      if (Array.isArray(entries)) {
+        // Any successful read is a confirmed history — including an empty
+        // one (header-only file), which paints the empty state.
         sessionDebug.tree = {
-          source: "runtime",
-          entries: data.entries.length,
+          source: "session-file",
+          entries: entries.length,
           session: target.sessionId,
           at: Date.now(),
         };
-        infoPanel.updateTree({ entries: data.entries, leafId: data.leafId ?? null });
+        // The live attempt died on frame-limit evidence (explicit rejection
+        // or a full timeout) while the budget-windowed disk read succeeded:
+        // the tree cannot cross the live frames, so later refreshes skip the
+        // runtime source entirely. Quick RPC failures and fresh-spawn empty
+        // entries keep retrying the live source.
+        if (runtimeError && isTreeFrameLimitError(String(runtimeError?.message ?? ""))) {
+          oversizedTreeSessions.add(target.sessionId);
+        }
+        infoPanel.updateTree({
+          entries,
+          leafId: response?.tree?.leafId ?? null,
+          truncated: Boolean(response?.tree?.truncated),
+        });
         return;
       }
-      throw new Error("Runtime get_entries returned no entries");
-    } catch (error) {
-      runtimeError = error;
-    }
-  }
-  try {
-    const response = await wsClient.sendData("read_session_tree", {
-      workspaceId: target.workspaceId,
-      sessionId: target.sessionId,
-      view: "info",
-    });
-    if (seq !== infoTreeSeq) return;
-    const entries = response?.tree?.entries;
-    if (Array.isArray(entries) && entries.length > 0) {
-      sessionDebug.tree = {
-        source: "session-file",
-        entries: entries.length,
-        session: target.sessionId,
-        at: Date.now(),
-      };
-      // The live attempt died on frame-limit evidence (explicit rejection
-      // or a full timeout) while the budget-windowed disk read succeeded:
-      // the tree cannot cross the live frames, so later refreshes skip the
-      // runtime source entirely. Quick RPC failures and fresh-spawn empty
-      // entries keep retrying the live source.
-      if (runtimeError && isTreeFrameLimitError(String(runtimeError?.message ?? ""))) {
+      throw new Error("read_session_tree returned no entries");
+    } catch (fileError) {
+      if (!isCurrent()) return;
+      const runtimeText = String(runtimeError?.message ?? runtimeError ?? "");
+      const fileText = String(fileError?.message ?? fileError);
+      // Frame-limit evidence on either source means the tree cannot cross
+      // the frames: remember the session so later refreshes skip the runtime
+      // attempt instead of re-paying it every refresh.
+      if (isTreeFrameLimitError(runtimeText) || isTreeFrameLimitError(fileText)) {
         oversizedTreeSessions.add(target.sessionId);
       }
-      infoPanel.updateTree({
-        entries,
-        leafId: response?.tree?.leafId ?? null,
-        truncated: Boolean(response?.tree?.truncated),
-      });
-      return;
-    }
-    throw new Error("read_session_tree returned no entries");
-  } catch (fileError) {
-    // A stale refresh's late failure must never touch what a newer refresh
-    // already painted (架构狮 P2 2026-12-07).
-    if (seq !== infoTreeSeq) return;
-    // A session with neither a live tree nor a file (brand-new chat) has
-    // no tree anywhere: an empty panel, not a warning per sync.
-    const runtimeText = String(runtimeError?.message ?? runtimeError ?? "");
-    const fileText = String(fileError?.message ?? fileError);
-    if (runtimeText.includes("not found") || fileText.includes("not found")) {
+      // Confirmed-empty only: pi answered a valid empty live tree AND no
+      // file has been confirmed for this session yet (brand-new chat whose
+      // JSONL does not exist). Every other double failure is an explicit
+      // failure state — never the empty state, and never decided by
+      // matching error-message substrings.
+      if (liveOkEmpty && !identity.sessionFile && !mirrorActiveSessionFile) {
+        infoPanel.updateTree({ entries: [], leafId: null });
+        return;
+      }
+      console.warn("[InfoPanel] tree refresh failed:", runtimeError, fileError);
+      // History exists but is unreadable (e.g. corrupt after compaction):
+      // never keep the previous tree on the panel (Dr. Lin 2026-12-07) —
+      // clear the rows, then raise the failure notice over the empty panel.
       infoPanel.updateTree({ entries: [], leafId: null });
-      return;
+      infoPanel.setTreeLoadFailed(true);
     }
-    // Frame-limit evidence on either source means the tree cannot cross
-    // the frames: remember the session so later refreshes skip the runtime
-    // attempt instead of re-paying it every refresh.
-    if (isTreeFrameLimitError(runtimeText) || isTreeFrameLimitError(fileText)) {
-      oversizedTreeSessions.add(target.sessionId);
-    }
-    // History exists but is unreadable (e.g. corrupt after compaction):
-    // never keep the PREVIOUS session's tree on the panel (Dr. Lin
-    // 2026-12-07). The next successful refresh repopulates it.
-    console.warn("[InfoPanel] tree refresh failed:", runtimeError, fileError);
-    infoPanel.updateTree({ entries: [], leafId: null });
+  } finally {
+    // Only the newest request owns the indicator: a stale completion must
+    // not clear the loading state of the request that superseded it. This
+    // also runs while the panel is hidden, so closing mid-load still ends
+    // in a cleared state.
+    if (seq === infoTreeSeq) infoPanel.setTreeLoading(false);
   }
 }
 
@@ -2762,15 +2925,36 @@ async function refreshInfoTree() {
  * resurrect it. Re-anchor from pi's live flat entries: walk the new leaf's
  * ancestor path, rebuild the transcript source WITH entry ids (locate keeps
  * working), and let the snapshot render's tie-break keep this render. */
-async function reanchorAfterTreeNavigation() {
+function frozenBridgeOptions(identity) {
+  return {
+    target: {
+      workspaceId: identity.workspaceId,
+      sessionId: identity.sessionId,
+      instanceId: identity.instanceId,
+    },
+    beforeSend: () => {
+      if (!isForegroundIdentityCurrent(identity)) {
+        throw new Error("stale foreground identity");
+      }
+    },
+  };
+}
+
+async function reanchorAfterTreeNavigation(identity = captureForegroundIdentity()) {
   const target = wsClient.getRuntimeTarget();
   if (!target?.workspaceId || !target?.sessionId) return;
   diskHistory = null;
   try {
-    const live = await wsRequest({ type: "get_entries" });
+    const live = await wsRequest({ type: "get_entries" }, 15000, {
+      workspaceId: identity.workspaceId,
+      sessionId: identity.sessionId,
+      instanceId: identity.instanceId,
+    });
+    if (!isForegroundIdentityCurrent(identity)) return;
     const entries = Array.isArray(live?.entries) ? live.entries : [];
     const leafId = typeof live?.leafId === "string" ? live.leafId : null;
-    if (entries.length > 0 && leafId) {
+    // leafId null is the valid root-before empty path, not a failure.
+    if (entries.length > 0) {
       const byId = new Map(entries.filter((e) => typeof e?.id === "string").map((e) => [e.id, e]));
       const activeIds = new Set();
       let cursor = byId.get(leafId);
@@ -2781,21 +2965,24 @@ async function reanchorAfterTreeNavigation() {
       const pathEntries = entries.filter((e) => activeIds.has(e?.id));
       diskHistory = {
         sessionId: target.sessionId,
+        sessionFile: identity.sessionFile || mirrorActiveSessionFile || null,
+        navSeq: treeNavSeq,
+        liveNavSeq: treeNavSeq,
         messages: pathEntries
           .filter((e) => e.type === "message" && e.message)
           .map((e) => ({ ...e.message, entryId: e.id })),
       };
-      renderTranscriptEntries(pathEntries, { leafId });
+      if (leafId) renderTranscriptEntries(pathEntries, { leafId });
       // The panel's active path must follow pi's live leaf: read_session_tree
       // derives its leaf from the file tip, which still points at the
       // abandoned branch until a new message lands on the resumed one.
-      infoPanel?.updateTree({ entries, leafId });
+      if (leafId) infoPanel?.updateTree({ entries, leafId });
     }
   } catch (_error) {
     // Live entries unavailable (e.g. temporary runtime): the plain snapshot
     // below still renders the correct branch, just without anchors.
   }
-  wsClient.requestSnapshot();
+  if (isForegroundIdentityCurrent(identity)) wsClient.requestSnapshot();
 }
 
 /** Resume an inactive branch: explicit Pi-native leaf switch, never a scroll. */
@@ -2808,19 +2995,28 @@ async function handleResumeBranch(entryId) {
     messageRenderer.renderError(t("infoPanel.actionDesktopOnly"));
     return;
   }
+  const identity = captureForegroundIdentity();
   try {
     // Upstream contract: tree navigation rides the /picot-config bridge
     // (extension → pi ctx.navigateTree). A native `navigate_tree` RPC does
-    // not exist in pi 0.84.2.
-    await bridgeData("navigate_tree", { targetId: entryId, summarize: false });
+    // not exist in pi 0.84.2. The frozen identity binds dispatch and every
+    // post-ack UI effect; a stale ack changes nothing on screen.
+    await bridgeData(
+      "navigate_tree",
+      { targetId: entryId, summarize: false },
+      frozenBridgeOptions(identity),
+    );
+    if (!isForegroundIdentityCurrent(identity)) return;
+    markLiveNavStaleDisk(identity);
     // Per the design, resuming clears the composer because the old branch's
     // unsent input does not belong to the resumed branch. C4: the branch's
     // stored draft must go too, or C3's restore paths could resurrect it.
     messageInput.value = "";
     messageInput.style.height = "auto";
     void composerDraftStore.clear(composerIdentity());
-    await reanchorAfterTreeNavigation();
+    await reanchorAfterTreeNavigation(identity);
   } catch (err) {
+    if (!isForegroundIdentityCurrent(identity)) return;
     messageRenderer.renderError(t("errors.treeNavigateFailed", { error: err }));
   }
 }
@@ -3120,6 +3316,10 @@ messagesContainer.addEventListener("messagefork", async (e) => {
     messageRenderer.renderError(t("infoPanel.actionDesktopOnly"));
     return;
   }
+  // F1: buttons in a stale transcript (painted for another file than the
+  // foreground one) must never dispatch into the new route.
+  const identity = captureForegroundIdentity();
+  if (identity.renderedFile && identity.renderedFile !== mirrorActiveSessionFile) return;
   const btn = e.target.closest(".message-fork-btn");
   if (btn) {
     btn.disabled = true;
@@ -3130,7 +3330,12 @@ messagesContainer.addEventListener("messagefork", async (e) => {
     // `session_start { reason: "fork" }`; the resulting mirror_sync snapshot
     // re-renders the forked history and updates routing. We only nudge the
     // sidebar so the new forked session file appears in the list.
-    await wsRequest({ type: "fork", entryId });
+    await wsRequest({ type: "fork", entryId }, 15000, {
+      workspaceId: identity.workspaceId,
+      sessionId: identity.sessionId,
+      instanceId: identity.instanceId,
+    });
+    if (!isForegroundIdentityCurrent(identity)) return;
     refreshSidebarAfterUserPrompt();
     // Design: after a fork the composer is prefilled with the forked user
     // message's text, awaiting edits — never auto-sent. Deferred to the
@@ -3141,6 +3346,7 @@ messagesContainer.addEventListener("messagefork", async (e) => {
       messageInput.focus();
     }
   } catch (err) {
+    if (!isForegroundIdentityCurrent(identity)) return;
     messageRenderer.renderError(t("errors.forkFailed", { error: err }));
   } finally {
     if (btn) {
@@ -3164,20 +3370,31 @@ messagesContainer.addEventListener("messageedit", async (e) => {
     messageRenderer.renderError(t("infoPanel.actionDesktopOnly"));
     return;
   }
+  const identity = captureForegroundIdentity();
+  if (identity.renderedFile && identity.renderedFile !== mirrorActiveSessionFile) return;
   const btn = e.target.closest(".message-edit-btn");
   if (btn) btn.disabled = true;
   try {
     // Dispatches /picot-config navigate_tree → pi ctx.navigateTree(userEntry):
     // leaf = the user entry's parent, editorText = the original prompt. The
     // old branch's descendants become the Info tree's inactive branch.
-    await bridgeData("navigate_tree", { targetId: entryId, summarize: false });
+    // Frozen identity binds dispatch; a stale ack neither prefills nor
+    // re-anchors the session that replaced this one.
+    await bridgeData(
+      "navigate_tree",
+      { targetId: entryId, summarize: false },
+      frozenBridgeOptions(identity),
+    );
+    if (!isForegroundIdentityCurrent(identity)) return;
+    markLiveNavStaleDisk(identity);
     if (typeof text === "string") {
       messageInput.value = text;
       messageInput.style.height = "auto";
       messageInput.focus();
     }
-    await reanchorAfterTreeNavigation();
+    await reanchorAfterTreeNavigation(identity);
   } catch (err) {
+    if (!isForegroundIdentityCurrent(identity)) return;
     messageRenderer.renderError(t("errors.treeNavigateFailed", { error: err }));
     if (btn) btn.disabled = false;
   }
@@ -4464,6 +4681,12 @@ function handleMessageUpdate(event) {
 }
 
 function handleMessageEnd(message, eventSessionFile = null, entryId = null) {
+  // A live persisted message lands on pi's live leaf: the file tip now
+  // represents the current branch again, so disk reads may paint once
+  // more for this identity (F1 stale-disk marker retirement).
+  if (liveNavStaleDisk && eventSessionFile && eventSessionFile === mirrorActiveSessionFile) {
+    liveNavStaleDisk = null;
+  }
   if (message?.role === "user" && entryId) {
     // Pi persisted user entry and included leaf id. Tag live-rendered element
     // so Info-tree scroll and
@@ -5622,8 +5845,8 @@ async function listSlashCommandsViaRuntime() {
 // process owns skill discovery and settings mutation, so scopes resolve
 // against the active workspace exactly as chat does. The bridge resolves
 // { ok, data }; rpcCommand callers expect the bare data payload.
-const bridgeData = (op, params) =>
-  settingsConfigGateway.call(op, params).then((result) => {
+const bridgeData = (op, params, options = {}) =>
+  settingsConfigGateway.call(op, params, options).then((result) => {
     if (!result?.ok) throw new Error(result?.error || `${op} failed`);
     return result.data ?? {};
   });
@@ -6991,6 +7214,10 @@ async function adoptPreparedRuntimeInDocument(
   void syncSessionTabsAfterAdoption(target, sessionFile);
   mirrorActiveSessionFile = sessionFile;
   pendingMirrorSessionFile = sessionFile;
+  // F1: a user-initiated adoption invalidates operations frozen for the
+  // previous foreground identity (and any fork prefill awaiting it).
+  noteForegroundAdoption();
+  beginInfoTreeForAdoptedSession(sessionFile);
   viewingActiveSession = true;
   updateMirrorInputState();
   wsClient.subscribeRuntimeTarget(target);
@@ -7202,6 +7429,7 @@ function handleMirrorSync(data) {
     deferredMirrorSync = data;
     return;
   }
+  const fileBeforeSync = mirrorActiveSessionFile;
 
   // The broker broadcasts every upstream's `mirror_sync` to all UI clients,
   // including snapshots a *background* pi process emits on its own
@@ -7237,6 +7465,7 @@ function handleMirrorSync(data) {
   if (appliedForegroundSession && receivedSessionFile) {
     const previousMirrorFile = mirrorActiveSessionFile;
     mirrorActiveSessionFile = receivedSessionFile;
+    mirrorActivePiSessionId = data.sessionId || null;
     // Follow-ups queued before the first snapshot sit in the anonymous
     // bucket; adopt them into the session's bucket or they would never
     // render or drain (they are the oldest, so they go in front).
@@ -7250,15 +7479,16 @@ function handleMirrorSync(data) {
     restoreSessionUiState(receivedSessionFile);
     resolveAndApplyFocus();
     // An in-place switch keeps this document, so nothing re-fires the Info
-    // tab's loaders the way a full-page reload's tab restore did. Refresh it
-    // when the foreground session actually changed and the tab is visible.
+    // tab's loaders the way a full-page reload's tab restore did. The tree
+    // refresh itself runs after the routing commit below (beginInfoTree…
+    // at adoption + the post-render refresh) — never before it, where the
+    // read would capture the previous session's target.
     if (
       previousMirrorFile !== receivedSessionFile &&
       infoPanel &&
       !infoPanelEl.classList.contains("hidden")
     ) {
       taskAnalysis?.refresh();
-      void refreshInfoTree();
     }
   }
   if (!appliedForegroundSession) {
@@ -7278,6 +7508,7 @@ function handleMirrorSync(data) {
   // already rebound activeUiSessionFile and restored the saved draft, so this
   // is the first point where applying the prefill cannot be wiped — and
   // Apply the fork's explicit composer prefill after the new session is bound.
+  if (pendingPostSyncComposer?.invalidated) pendingPostSyncComposer = null;
   if (
     pendingPostSyncComposer &&
     activeUiSessionFile !== pendingPostSyncComposer.previousSessionFile
@@ -7342,6 +7573,30 @@ function handleMirrorSync(data) {
     sessionId: authoritativeSessionId,
     instanceId: data.instanceId,
   });
+  wsClient.setRoutingContext({
+    workspaceId: authoritativeWorkspaceId,
+    sessionId: authoritativeSessionId,
+    instanceId: data.instanceId,
+  });
+  // F1: a confirmed-file (or route) change bumps the foreground sequence so
+  // operations frozen for the previous identity can never land here. A
+  // pending fork prefill survives only its own fork-result sync (previous
+  // file still the fork source); user adoption already invalidated it.
+  noteForegroundAdoption({
+    allowForkPrefill:
+      pendingPostSyncComposer?.previousSessionFile === fileBeforeSync &&
+      pendingPostSyncComposer.previousSessionFile !== receivedSessionFile,
+  });
+  noteForegroundAdoption({
+    allowForkPrefill:
+      pendingPostSyncComposer?.previousSessionFile === fileBeforeSync &&
+      pendingPostSyncComposer.previousSessionFile !== receivedSessionFile,
+  });
+  // F2: a confirmed-file change ends the previous session's tree ownership
+  // now (the post-render refresh below then re-reads for the new file).
+  if (fileBeforeSync !== receivedSessionFile) {
+    beginInfoTreeForAdoptedSession(receivedSessionFile);
+  }
   widgetMirrorRegistry.handleRuntimeChange(runtimeIdForTarget(wsClient.getRuntimeTarget()));
   // Refresh the file tree whenever the mirror-synced workspace differs from
   // the one currently shown. The select path defers its load to here (via
@@ -7472,7 +7727,18 @@ function handleMirrorSync(data) {
   // compactionSummary messages) displace the anchored disk render on every
   // sync. Live growth after load streams via message events, not syncs; the
   // snapshot serves only when no disk history exists (brand-new session).
-  const diskMatches = diskHistory && diskHistory.sessionId === authoritativeSessionId;
+  const diskMatches =
+    diskHistory &&
+    diskHistory.sessionId === authoritativeSessionId &&
+    (!diskHistory.sessionFile || diskHistory.sessionFile === receivedSessionFile) &&
+    // After an accepted navigation the file tip still names the abandoned
+    // branch: a disk-sourced cache must not arbitrate. The live-path cache
+    // reanchor built from pi's entries (same navSeq) is pi-current, keep it.
+    (!isLiveNavStaleDiskActiveFor({
+      ...wsClient.getRuntimeTarget(),
+      sessionFile: receivedSessionFile,
+    }) ||
+      diskHistory.liveNavSeq === liveNavStaleDisk?.seq);
   // A truncated disk read is NOT the whole session: the host cut it at its
   // byte budget (very long sessions exceed the transport frame ceiling), so
   // the snapshot wins when it has content — otherwise the transcript would
@@ -7637,12 +7903,27 @@ function renderTranscriptEntries(entries, { leafId = null } = {}) {
  * against. Best-effort: a session whose file does not exist yet (brand-new
  * chat) keeps the snapshot as the only source. */
 async function fetchDiskHistory(target, sessionFile = null) {
+  // F1: freeze the foreground identity BEFORE the read. The reply is
+  // verified against it before anything is cached or painted — a disk
+  // reply for a session the user has since left (even A->B->A, where ids
+  // match again) must not overwrite the cache or the transcript.
+  const identity = captureForegroundIdentity();
+  if (sessionFile) identity.sessionFile = sessionFile;
   try {
     // Pass the sidebar's scanned JSONL path when known so the host skips its
     // bucket rescan; the host re-validates it and falls back to its own id
     // lookup, so a stale hint cannot fail the read.
     const data = await transport.readSessionMessages(target, sessionFile);
     const messages = Array.isArray(data?.messages) ? data.messages : [];
+    if (!isForegroundIdentityCurrent(identity) || isLiveNavStaleDiskActiveFor(identity)) {
+      sessionDebug.diskFetch = {
+        status: "stale-skipped",
+        messages: messages.length,
+        session: target.sessionId,
+        at: Date.now(),
+      };
+      return;
+    }
     if (messages.length === 0) {
       sessionDebug.diskFetch = {
         status: "empty",
@@ -7656,18 +7937,12 @@ async function fetchDiskHistory(target, sessionFile = null) {
     // reply to stay inside the transport frame ceiling). Painting that as
     // the whole session would silently hide the earlier history, so the
     // snapshot stays the source of truth for such sessions.
-    diskHistory = { sessionId: target.sessionId, messages, truncated: Boolean(data?.truncated) };
-    // The user may have switched sessions while the fetch was in flight.
-    const current = wsClient.getRuntimeTarget();
-    if (current?.sessionId !== target.sessionId) {
-      sessionDebug.diskFetch = {
-        status: "stale-skipped",
-        messages: messages.length,
-        session: target.sessionId,
-        at: Date.now(),
-      };
-      return;
-    }
+    diskHistory = {
+      sessionId: target.sessionId,
+      sessionFile: identity.sessionFile || mirrorActiveSessionFile || null,
+      messages,
+      truncated: Boolean(data?.truncated),
+    };
     // A truncated read holds only the newest turns: painting it now would
     // replace a complete transcript with a mid-conversation tail. The
     // snapshot renders the session properly; the truncated tail is kept for
@@ -7813,6 +8088,20 @@ function historyGateKey() {
   return activeUiSessionFile ?? mirrorActiveSessionFile ?? "transient";
 }
 
+/**
+ * F7 gate teardown: runs BEFORE the chat is cleared or replaced by the
+ * Welcome surface, while the old control is still the owner — drop the
+ * auto-reveal listener and cancel any in-flight load-all chain, so a
+ * queued scroll/rAF can neither throw against a detached control nor
+ * insert stale turns into the next render. The revealed count lives on
+ * the gate record and survives a same-session teardown; a session switch
+ * replaces the record outright.
+ */
+function teardownHistoryGate() {
+  disconnectGateAutoReveal();
+  if (historyGate) historyGate.loadToken += 1;
+}
+
 function buildHistoryGateControl({ remaining, onOlder, onAll }) {
   const control = document.createElement("div");
   control.className = "history-gate";
@@ -7848,19 +8137,33 @@ function buildHistoryGateControl({ remaining, onOlder, onAll }) {
  * threshold instead of sitting pinned at the top. No mounted turn below the
  * control means nothing in view can move.
  */
-function revealTurnFragment(fragment) {
-  const control = historyGate.control;
+function revealTurnFragment(fragment, gate = historyGate) {
+  // F7: only the gate record this fragment was created for may insert,
+  // and only while it is still the current, connected gate.
+  const control = gate?.control;
+  if (!control?.isConnected || historyGate !== gate) return false;
   const anchor = control.nextElementSibling;
   const anchorTop = anchor?.getBoundingClientRect().top;
   control.parentNode.insertBefore(fragment, control.nextSibling);
-  updateHistoryGateControl();
+  updateHistoryGateControl(gate);
   if (anchor?.isConnected && Number.isFinite(anchorTop)) {
-    messagesElement.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
+    const desired = messagesElement.scrollTop + (anchor.getBoundingClientRect().top - anchorTop);
+    // F8: record the actual clamped landing as programmatic BEFORE the
+    // write, so the compensation echo scroll event is stamped by the
+    // owner and never counts as a second user scroll-up.
+    const maxTop = Math.max(0, messagesElement.scrollHeight - messagesElement.clientHeight);
+    messagesScrollOwner.noteProgrammatic(Math.min(Math.max(0, desired), maxTop));
+    messagesElement.scrollTop = desired;
+  } else {
+    // Native anchoring may already have shifted the viewport for this
+    // insert; record the current landing so that layout scroll is
+    // attributed programmatic too.
+    messagesScrollOwner.noteProgrammatic(messagesElement.scrollTop);
   }
+  return true;
 }
 
-function updateHistoryGateControl() {
-  const gate = historyGate;
+function updateHistoryGateControl(gate = historyGate) {
   if (!gate?.control?.isConnected) return;
   const remaining = gate.turnCount - gate.revealedCount;
   if (remaining <= 0) {
@@ -7873,6 +8176,7 @@ function updateHistoryGateControl() {
 }
 
 function renderSessionHistory(entries, { searchQuery = "", leafId = null } = {}) {
+  renderedTranscriptFile = mirrorActiveSessionFile;
   console.log(`[History] Rendering ${entries.length} entries`);
   // P5.1: the rail's turn source is this registry, rebuilt per render. A
   // session switch therefore resets it with the transcript.
@@ -8211,23 +8515,31 @@ function renderSessionHistory(entries, { searchQuery = "", leafId = null } = {})
 
   // Batch control first, then the newest revealed turns.
   if (gateApplies) {
+    // F7: every callback binds the gate record AND control created here.
+    // A click/rAF/scroll landing after teardown, a switch, or a re-render
+    // (new control) validates identity before counting or inserting —
+    // callbacks never re-grab the global gate.
+    const gate = historyGate;
+    const controlRef = { control: null };
+    const isLiveGate = () =>
+      historyGate === gate &&
+      gate.control === controlRef.control &&
+      Boolean(gate.control?.isConnected);
     const mountOlder = (count) => {
-      const previous = historyGate.revealedCount;
-      historyGate.revealedCount = Math.min(
-        historyGate.turnCount,
-        Math.max(historyGate.revealedCount + count, count),
-      );
-      const from = Math.max(0, historyGate.turnCount - historyGate.revealedCount);
-      const to = historyGate.turnCount - previous;
+      if (!isLiveGate()) return;
+      const previous = gate.revealedCount;
+      gate.revealedCount = Math.min(gate.turnCount, Math.max(gate.revealedCount + count, count));
+      const from = Math.max(0, gate.turnCount - gate.revealedCount);
+      const to = gate.turnCount - previous;
       const fragment = document.createDocumentFragment();
-      for (let i = from; i < to; i++) historyGate.renderTurn(turns[i], fragment);
-      revealTurnFragment(fragment);
+      for (let i = from; i < to; i++) gate.renderTurn(gate.turns[i], fragment);
+      revealTurnFragment(fragment, gate);
     };
     const mountAll = () => {
-      const token = ++historyGate.loadToken;
+      if (!isLiveGate()) return;
+      const token = ++gate.loadToken;
       const mountChunk = () => {
-        const gate = historyGate;
-        if (!gate?.control?.isConnected || token !== gate.loadToken) return;
+        if (!isLiveGate() || token !== gate.loadToken) return;
         const previous = gate.revealedCount;
         gate.revealedCount = Math.min(
           gate.turnCount,
@@ -8238,25 +8550,30 @@ function renderSessionHistory(entries, { searchQuery = "", leafId = null } = {})
         // Cancellable rAF batches at the control's position, anchored (spec P2).
         const fragment = document.createDocumentFragment();
         for (let i = from; i < to; i++) gate.renderTurn(gate.turns[i], fragment);
-        revealTurnFragment(fragment);
+        revealTurnFragment(fragment, gate);
         if (gate.revealedCount < gate.turnCount) requestAnimationFrame(mountChunk);
       };
       requestAnimationFrame(mountChunk);
     };
-    historyGate.control = buildHistoryGateControl({
+    gate.control = buildHistoryGateControl({
       remaining: turns.length - revealedCount,
       onOlder: () => mountOlder(HISTORY_REVEAL_BATCH_TURNS),
       onAll: mountAll,
     });
-    messagesElement.appendChild(historyGate.control);
-    observeGateAutoReveal(messagesElement, () => {
-      mountOlder(HISTORY_REVEAL_BATCH_TURNS);
-      return historyGate.turnCount - historyGate.revealedCount;
-    });
+    controlRef.control = gate.control;
+    messagesElement.appendChild(gate.control);
+    observeGateAutoReveal(
+      messagesElement,
+      () => {
+        if (!isLiveGate()) return 0;
+        mountOlder(HISTORY_REVEAL_BATCH_TURNS);
+        return gate.turnCount - gate.revealedCount;
+      },
+      { isProgrammaticScroll: () => messagesScrollOwner.lastScrollWasProgrammatic() },
+    );
   } else {
+    teardownHistoryGate();
     historyGate.control = null;
-    historyGate.loadToken += 1; // cancel any in-flight load-all batches
-    disconnectGateAutoReveal();
   }
   historyGate.revealedCount = searchRender
     ? historyGate.revealedCount // a search render never shrinks the reveal

@@ -183,10 +183,6 @@ export function mergeRegistryWorkspaces(
       dirName: previousRow?.dirName ?? null,
       sessions: carriedSessions,
       sessionCount: typeof previousRow?.sessionCount === "number" ? previousRow.sessionCount : null,
-      hiddenSubagentCount:
-        typeof previousRow?.hiddenSubagentCount === "number"
-          ? previousRow.hiddenSubagentCount
-          : null,
       runningInstances: instances,
       isProvisional: false,
       source: "registry",
