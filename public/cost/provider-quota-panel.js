@@ -476,24 +476,22 @@ export function createProviderQuotaPanel(seams, { locale }) {
     name.textContent = providerDisplayName(provider);
     const rows = document.createElement("div");
     rows.className = "quota-rows";
-    for (let index = 0; index < 2; index += 1) {
-      // Two-line shape matching the real rows: an empty top line and a
-      // shimmering full-width bar below it.
-      const row = document.createElement("div");
-      row.className = "quota-row";
-      const top = document.createElement("div");
-      top.className = "quota-row-top";
-      const label = document.createElement("span");
-      label.className = "quota-row-label quota-skeleton-label";
-      top.append(label);
-      const bar = document.createElement("div");
-      bar.className = "quota-bar";
-      const fill = document.createElement("div");
-      fill.className = "quota-bar-fill is-loading";
-      bar.append(fill);
-      row.append(top, bar);
-      rows.append(row);
-    }
+    // One progress bar per provider: an empty top line and a shimmering
+    // full-width bar below it.
+    const row = document.createElement("div");
+    row.className = "quota-row";
+    const top = document.createElement("div");
+    top.className = "quota-row-top";
+    const label = document.createElement("span");
+    label.className = "quota-row-label quota-skeleton-label";
+    top.append(label);
+    const bar = document.createElement("div");
+    bar.className = "quota-bar";
+    const fill = document.createElement("div");
+    fill.className = "quota-bar-fill is-loading";
+    bar.append(fill);
+    row.append(top, bar);
+    rows.append(row);
     card.append(name, rows);
     return card;
   }

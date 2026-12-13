@@ -3172,7 +3172,7 @@ html.macos-overlay .settings-drag-region {
 
 /* Skeleton bars are an indeterminate progress indicator: a solid segment
    travels across the track, the same "a probe is in flight" signal the Refresh
-   button's label gives. Transform-only on purpose — a skeleton page draws ~22
+   button's label gives. Transform-only on purpose — a skeleton page draws ~10
    of these at once, and the previous gradient sweep repainted every one of
    them on every frame. */
 .quota-bar-fill.is-loading {
