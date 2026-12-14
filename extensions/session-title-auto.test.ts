@@ -24,7 +24,7 @@ function createHarness(generateTitle: (prompt: string) => Promise<string>) {
   registerAutomaticSessionTitle(pi as never, { generateTitle });
   return {
     pi,
-    run: (prompt: string) => beforeAgentStart?.({ prompt }, {}),
+    run: (prompt: string) => beforeAgentStart?.({ messageType: "user", prompt }, {}),
     fire: (event: unknown) => beforeAgentStart?.(event, {}),
   };
 }

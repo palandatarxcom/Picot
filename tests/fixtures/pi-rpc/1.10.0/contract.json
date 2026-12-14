@@ -1,5 +1,5 @@
 {
-  "version": "1.7.0",
+  "version": "1.10.0",
   "commands": [
     "get_state",
     "get_commands",
@@ -21,6 +21,6 @@
     "thinkingLevel"
   ],
   "commandSources": ["extension", "prompt", "skill"],
-  "eventTypes": ["entry_appended", "extension_ui_request"],
+  "eventTypes": ["extension_ui_request"],
   "promptAcceptance": true
 }
