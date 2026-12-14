@@ -46,7 +46,8 @@
     "lint:fix": "biome lint --write . --unsafe",
     "format": "biome format .",
     "format:fix": "biome format --write .",
-    "check": "biome check . && bun run check:design",
+    "check": "biome check . && bun run check:design && bun run check:types",
+    "check:types": "tsc -p extensions/tsconfig.json",
     "check:fix": "biome check --write . --unsafe --formatter-enabled=false --linter-enabled=false && bun run check:design:fix",
     "check:design": "bun scripts/check-design-css.mjs",
     "check:design:fix": "bun scripts/check-design-css.mjs --fix",
@@ -100,13 +101,14 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.5.2",
-    "@earendil-works/pi-coding-agent": "0.84.2",
+    "@earendil-works/pi-coding-agent": "1.10.0",
     "@tauri-apps/cli": "^2.11.2",
     "@vitest/coverage-istanbul": "3.2.4",
     "esbuild": "^0.28.0",
     "husky": "^9.1.7",
     "jsdom": "^26.1.0",
     "ttf2woff2": "8.0.1",
+    "typescript": "5.9.3",
     "vitest": "^3.2.4"
   },
   "allowScripts": {
