@@ -24,8 +24,10 @@ self-contained binary, real-time antivirus scanning, small-file reads on NTFS).
 |---|---|
 | Bundled Pi | 1.7.0 (`src-tauri/resources/pi/pi.exe`, 129 MB) |
 | Agent dir | `~/.pi/agent`, real state |
-| Global packages | 33 entries in `settings.json` (11 `npm:`, 22 `git:`) |
+| Global packages | 30 entries in `settings.json` (11 `npm:`, 19 `git:`) |
+| Skills from packages | 140 `SKILL.md` across 16 of the 19 git packs |
 | `~/.pi/agent/npm` | 200 MB |
+| `~/.pi/agent/git` | 72 MB |
 | Models / providers | 31 available models, 42 providers |
 | Model prefs file | `~/.pi/agent/picot-models.json`, 5.4 KB, 30 visibility + 30 health entries |
 
@@ -52,6 +54,38 @@ the tree changed.
 | `list_model_catalog` #1 (`--no-extensions`) | 45 ms |
 | `list_model_catalog` warm, repeated | 1 – 3 ms |
 | 600 sync `existsSync` + `readFileSync` on the 5.4 KB prefs file | 646 ms (≈1.1 ms/read) |
+
+Ablation on a copy of the agent dir (same machine, 3 boots per row, median):
+
+| Package set loaded at boot | Time |
+|---|---|
+| none (`packages: []`) | **1.4 – 1.9 s** |
+| 19 git skill packs only | 10.6 s |
+| all 30 packages (11 npm + 19 git) | 12.2 s |
+| 5 largest git skill packs only (84 skills) | 2.2 – 5.9 s |
+
+Per-run variance is ±3 s, so only the gaps above median-sized sets are
+meaningful. The gap that survives: the 19 git skill packs carry roughly 9 s of
+the boot, the 11 npm extensions roughly 1.6 s.
+
+### After the package cleanup
+
+The package set was trimmed from 30 to 14 (8 npm + 19→6 git packs; 140→46
+skills; `npm/` 200→53 MB, `git/` 72→21 MB). Re-measured on a fresh copy:
+
+| Package set loaded at boot | Before cleanup | After cleanup |
+|---|---|---|
+| none (`packages: []`) | 1.4 – 1.9 s | 1.1 s |
+| skill packs only | 10.6 s (19 packs) | 1.6 – 1.7 s (6 packs) |
+| extension set only | — | 3.4 – 3.8 s (8 npm) |
+| everything installed | 12.2 s | 3.9 – 4.1 s |
+
+The first boot against a freshly copied tree read 11.2 s — a cold-file effect
+(antivirus first scan of the new copy), not a package cost.
+
+Package load is now ~2.9 s instead of ~10.8 s. The remaining cost sits in the
+npm extensions (`pi-subagents` 10.9 MB and `context-mode` 6.7 MB dominate);
+the surviving skill packs cost ~0.6 s together.
 
 Two signals matter:
 
@@ -82,10 +116,15 @@ On the landing page the same cost is paid again per `spawn_config_runtime`
 
 ## Contributing factors, in descending order
 
-1. **Global package load per runtime boot.** Every runtime — session, config,
-   ephemeral — loads all 33 packages. `native_pi_manager.rs:119-145` builds the
-   launch arguments and passes no flag that reduces that work.
-2. **pi-lens init.** `--no-lens` alone removed ~2 s of boot on this machine.
+1. **Package and skill load per runtime boot.** Every runtime — session, config,
+   ephemeral — loads every installed package and skill (30 packages / 140 skills
+   at the time of measurement, 14 / 46 after the cleanup).
+   `native_pi_manager.rs:119-145` builds the launch arguments and passes no flag
+   that reduces that work. The 19 git skill packs carry roughly 9 s of it; the
+   11 npm extensions roughly 1.6 s.
+2. **pi-lens init.** `--no-lens` alone removed ~2 s of boot on this machine,
+   which is consistent with it being the largest npm extension (26.8 MB) and the
+   only one that starts helper processes.
 3. **Windows process and file overhead.** A 129 MB self-contained binary adds
    ~1.3 s before any Pi code runs; antivirus scanning and NTFS small-file reads
    make the 200 MB `node_modules` walk several times slower than on macOS.
@@ -148,13 +187,51 @@ cross-process staleness.
 Expected effect: removes a linear cost that is invisible at 30 models and
 material at several hundred.
 
-## Note on package count
+## Which installed packages are dispensable
 
-Most of the 22 `git:` packages are company-owned, enterprise skill packs. They
-carry little or no npm dependency tree, so they add case-loading rather than
-module resolution. The 11 `npm:` packages are community open-source extensions
-and are where the module-load time actually goes. Trimming npm packages reduces
-every runtime's boot linearly; trimming git skill packs helps much less.
+The 19 `git:` packages are company-owned enterprise packs: 16 of them ship 140
+skills between them, two ship code extensions (`datarx-anydoc-pi`,
+`datarx-safety-guard-pi`), one ships agent definitions. They have almost no npm
+dependency tree, but they are **not** cheap: loading 140 skill files on Windows
+is what costs ~9 s per boot. The 11 `npm:` community extensions cost ~1.6 s
+together.
+
+So trimming for boot speed means cutting pack and skill count, not npm trees.
+
+### npm extensions (11 installed, ~1.6 s together)
+
+| Package | Size | Role | Verdict |
+|---|---|---|---|
+| `pi-lens` | 26.8 MB | LSP, linters, formatters, structural analysis; spawns helper processes | Largest single item, ~2 s of boot. Keep only if you code inside Picot |
+| `pi-subagents` | 10.9 MB | Sub-agent delegation, scripted workflows | Keep: Picot has a subagent activity poller, so it is a wired feature |
+| `context-mode` | 6.7 MB | Sandboxed execution, FTS index, `ctx_*` tools, hooks | Overlaps `pi-vcc`; keep one, not both |
+| `pi-vcc` | 0.3 MB | Conversation compactor / recall | Overlaps `context-mode` and Picot's own compaction. Cheap, but redundant if `context-mode` stays |
+| `pi-open-tui` | 0.4 MB | Terminal TUI skin | Dispensable in a GUI app; removes work for zero loss |
+| `pi-caveman` | 0.03 MB | Prompt rules only | Installed twice (same repo as `npm:` and `git:`) — one entry is pure duplication |
+| `@ff-labs/pi-fff` | 0.1 MB | Fast file/content search | Keep: near-zero cost, replaces slow search |
+| `@juicesharp/rpiv-ask-user-question` | 0.3 MB | Structured questionnaire tool | Keep |
+| `@juicesharp/rpiv-advisor` | 0.1 MB | Second-opinion escalation | Keep |
+| `@juicesharp/rpiv-todo` | 0.1 MB | Task list tool | Keep |
+| `@dietrichgebert/ponytail` | 0.3 MB | Prompt rules only, no runtime work | Keep |
+
+### git skill packs (19 installed, ~9 s together)
+
+Ranked by how little the work in this repo needs them:
+
+| Pack | Skills | Note |
+|---|---|---|
+| `datarx-health-analyzer` | 14 | Personal health suite (sleep, nutrition, TCM, travel, fitness). Nothing to do with RWE or Picot development |
+| `datarx-sales-marketing` | 2 | Competitive analysis and research; keep only if that work happens here |
+| `datarx-project-management` | 2 | 立项书 / 会议纪要; keep only if PM work happens here |
+| `datarx-anydoc-pi` | 1 | Code extension, 8.1 MB; keep only if Office documents must be read |
+| `datarx-academic-research` | 6 | Overlaps `datarx-medsci` (29) and `datarx-writings` (19) |
+| `datarx-clinic-epidemiology-practice` | 6 | Overlaps `datarx-stats` (18) and `datarx-medsci` |
+
+Cost scales with pack and skill count, roughly 0.5 s per pack on this machine
+(9 s over 18 packs), but single-run variance is ±3 s, so treat per-pack numbers
+as approximate. Disabling is reversible per scope from Settings → Extensions
+(`set_pi_package_disabled`), so packs can be switched off for a trial period
+without uninstalling.
 
 ## Verification plan for any fix
 
