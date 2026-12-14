@@ -70,6 +70,7 @@ import {
   showSettingsSaveError,
   showSettingsSaveSuccess,
 } from "./settings/save-status.js";
+import { setupSessionManagementPage } from "./settings/session-management-page.js";
 import { setupSettingsConfig } from "./settings/settings-config.js";
 import { setupSkillsInstallTab } from "./settings/skills-install-tab.js";
 import { setupSkillsPage } from "./settings/skills-page.js";
@@ -435,6 +436,9 @@ const LANDING_FUNCTIONAL_SETTINGS_TABS = new Set([
   "models",
   "mcp",
   "configuration",
+  // index.html is shared with the workspace shell, so a tab shipped there must
+  // be listed here or the landing shell silently falls back to General.
+  "sessions",
 ]);
 
 function buildLandingThemeGrid() {
@@ -552,6 +556,13 @@ const environmentPage = setupEnvironmentPage({
   openExternal: (url) => transport.openExternal(url),
 });
 
+// Session management is host control-plane work as well (scan, rename, archive
+// and handoff are owner-scoped ops), so it runs unchanged in the landing shell.
+const sessionManagementPage = setupSessionManagementPage({
+  container: document.getElementById("settings-sessions"),
+  transport,
+});
+
 function selectLandingSettingsTab(tabKey) {
   const target = LANDING_FUNCTIONAL_SETTINGS_TABS.has(tabKey) ? tabKey : "general";
   // Same lifecycle as the workspace shell: the daemon section polls while the
@@ -574,6 +585,11 @@ function selectLandingSettingsTab(tabKey) {
     void environmentPage.activate();
   } else {
     environmentPage.leave();
+  }
+  if (target === "sessions") {
+    void sessionManagementPage.activate();
+  } else {
+    sessionManagementPage.leave();
   }
   if (target === "usage") {
     // Same lazy-load contract as the workspace shell: the dashboard fetches
@@ -923,7 +939,7 @@ let landingQuotaPanel = null;
   const { quotaLocaleBundle } = await import("./cost/quota-locale.js");
   landingQuotaPanel = createProviderQuotaPanel(
     {
-      container: () => document.getElementById("settings-provider-quota"),
+      container: () => globalThis.document?.getElementById("settings-provider-quota") ?? null,
       gateway: landingConfig.configGateway,
       dataTransport: transport,
     },

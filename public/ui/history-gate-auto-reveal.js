@@ -10,11 +10,17 @@ export const AUTO_REVEAL_THRESHOLD_PX = 96;
 
 let scroller = null;
 let reveal = null;
+let isProgrammaticScroll = null;
 let chainToken = 0;
 
 const onScroll = () => {
   if (!scroller || !reveal) return;
   if (scroller.scrollTop > AUTO_REVEAL_THRESHOLD_PX) return;
+  // F8: the reveal's own compensation writes scrollTop, and browsers echo
+  // that programmatic landing back as a scroll event. The owner stamps
+  // per-event attribution (its listener runs first); an echo must not
+  // start — or restart — a batch. Only a real user scroll-up reveals.
+  if (isProgrammaticScroll?.()) return;
   // One batch per scroll arrival. While the transcript still does not fill
   // the viewport the chain continues one batch per animation frame, serially;
   // a later arrival invalidates the chain via the token.
@@ -36,11 +42,13 @@ const onScroll = () => {
  * batch and returns the remaining folded-turn count. Re-observing replaces
  * the previous listener and cancels its chain.
  */
-export function observeGateAutoReveal(root, revealFn) {
+export function observeGateAutoReveal(root, revealFn, options = {}) {
   disconnectGateAutoReveal();
   if (!root || typeof revealFn !== "function") return;
   scroller = root;
   reveal = revealFn;
+  isProgrammaticScroll =
+    typeof options?.isProgrammaticScroll === "function" ? options.isProgrammaticScroll : null;
   root.addEventListener("scroll", onScroll, { passive: true });
 }
 
@@ -50,4 +58,5 @@ export function disconnectGateAutoReveal() {
   scroller?.removeEventListener("scroll", onScroll);
   scroller = null;
   reveal = null;
+  isProgrammaticScroll = null;
 }

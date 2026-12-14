@@ -53,6 +53,7 @@
 //! | A3 | 3336, 3353 | `pick_folder_core(&app)` — 3336 is skill-source add, 3353 the plain `pick_folder` op; both are the same dialog | forwarded | [`AppSurface::pick_folder`] |
 //! | A4 | 3359 | `pick_image_files_core(&app, initial_dir)` | forwarded | [`AppSurface::pick_image_files`] |
 //! | A5 | 3367–3374 | `save_session_export_core(&app, &host_origin, &export_url, &file_name, arg_str("initialDir"))` | forwarded | [`AppSurface::save_session_export`] — **the `initial_dir` argument is preserved** (the plan's sketch omits it; dropping it would regress the save dialog's start directory) |
+//! | A5b | new | `save_text_file_core` (handoff brief: native save dialog + write in one place) | forwarded | [`AppSurface::save_text_file`] (suggested_name, contents, initial_dir) — the path never travels over the wire, so this is not a general "write anywhere" row |
 //! | A6 | 3403–3406 | `app.get_webview_window(&label).open_devtools()` | forwarded | [`AppSurface::open_devtools`] (label) |
 //! | A7 | 4034 | `check_for_update_core(&app)` | forwarded | [`AppSurface::check_for_update`] |
 //! | A8 | 4036 | `download_and_install_update_core(&app, progress)` | forwarded | [`AppSurface::download_and_install_update`] (progress) |
@@ -310,6 +311,21 @@ pub trait AppSurface: Send + Sync {
         file_name: &str,
         initial_dir: Option<String>,
     ) -> Result<Value, String>;
+
+    /// Save user-authored Markdown through the native save dialog. The dialog
+    /// and the write live app-side, so the WebView cannot turn this into a
+    /// general "write anywhere" RPC. `Ok(Null)` when the user cancels.
+    ///
+    /// Default: unavailable in a runtime without a desktop shell.
+    async fn save_text_file(
+        &self,
+        suggested_name: &str,
+        contents: &str,
+        initial_dir: Option<String>,
+    ) -> Result<Value, String> {
+        let _ = (suggested_name, contents, initial_dir);
+        Err("Saving files is unavailable in this runtime".to_string())
+    }
 
     /// Row A7 — updater check; `Ok(Null)` when up to date.
     async fn check_for_update(&self) -> Result<Value, String>;

@@ -51,6 +51,8 @@ export class TerminalPanel {
     this.availability = "ready";
     this.unavailable = false;
     this.availabilityRetry = null;
+    /** Stall hint: independent of `availability`, so it never gates new tabs. */
+    this.stallNotice = false;
     /** Availability copy retained so a later mount can render it (plan §4). */
     this.availabilityMessage = "";
     this.availabilityRetryLabel = "";
@@ -153,6 +155,7 @@ export class TerminalPanel {
     // The attachment state can land before the panel exists (a Remote page
     // resolves capability during startup), so re-render what was stored.
     this._renderAvailability();
+    this._renderStallNotice();
   }
 
   _watchHeaderHeight(panelContainer) {
@@ -340,6 +343,32 @@ export class TerminalPanel {
     this.availabilityMessage = message;
     this.availabilityRetryLabel = retryLabel;
     this._renderAvailability();
+  }
+
+  /**
+   * Surface a stall hint: the attachment stopped making progress. It is
+   * guidance, not an availability state, so it leaves `availability` and
+   * `unavailable` (the new-tab gate) untouched.
+   */
+  showStallNotice() {
+    this.stallNotice = true;
+    this._renderStallNotice();
+  }
+
+  clearStallNotice() {
+    this.stallNotice = false;
+    this._renderStallNotice();
+  }
+
+  _renderStallNotice() {
+    this.bodyEl?.querySelector("[data-terminal-stall]")?.remove();
+    if (!this.stallNotice || !this.bodyEl) return;
+    const el = document.createElement("div");
+    el.className = "terminal-start-error";
+    el.dataset.terminalStall = "";
+    el.setAttribute("role", "status");
+    el.textContent = t("terminal.stallNotice");
+    this.bodyEl.prepend(el);
   }
 
   /** Render the stored availability state into the panel body (if mounted). */
@@ -759,5 +788,6 @@ export class TerminalPanel {
     this.toggleEl?.setAttribute("title", toggleLabel);
     this._renderTabBar();
     this._renderAvailability();
+    this._renderStallNotice();
   }
 }

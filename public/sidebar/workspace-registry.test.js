@@ -607,7 +607,6 @@ describe("registry cache invalidation wiring", () => {
             dirName: path === "/work/alpha" ? "-work-alpha" : null,
             sessions: url.searchParams.has("countOnly") ? [] : visibleSessions,
             sessionCount: visibleSessions.length,
-            hiddenSubagentCount: 0,
           };
         },
       },

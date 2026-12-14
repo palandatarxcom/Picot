@@ -42,8 +42,8 @@ use crate::{
     cache_optimizer_config, caveman_config, environment_mirror, environment_probe, fff_config,
     git_pi_runner, goal_config, host_credentials, host_data, host_ephemeral, host_models,
     host_router, host_skills, lens_config, package_manager, pi_path, ponytail_config,
-    project_trust, rpiv_config, search_env_config, skill_install, vcc_config, windows_child,
-    workspace_controls,
+    project_trust, rpiv_config, search_env_config, session_handoff, session_management,
+    skill_install, vcc_config, windows_child, workspace_controls,
 };
 use serde_json::{json, Map, Value};
 use std::fs::{self, File};
@@ -270,6 +270,15 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         let canonical =
                             fs::canonicalize(&cwd).map_err(|e| format!("Invalid cwd: {e}"))?;
                         let session_path = arg_str("sessionPath");
+                        // Admission is held for the whole preparation: a rename or
+                        // archive that starts after this point sees the open and
+                        // skips the file, and one already holding the file refuses
+                        // this open. Dropping the guard before the runtime exists
+                        // would let a mutation take a protection snapshot without it.
+                        let _admission = match session_path.as_deref() {
+                            Some(path) => Some(session_management::Admission::begin_open(path)?),
+                            None => None,
+                        };
                         // Registry authority: only registered workspace roots may
                         // become native workspace targets (fail closed otherwise).
                         let workspace_id = metadata
@@ -1036,11 +1045,310 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         if name.trim().is_empty() || name.trim().chars().count() > 200 {
                             return Err("Name must be 1-200 characters".to_string());
                         }
+                        // Same admission contract as the management page's
+                        // rename: reserve the path BEFORE the full-daemon
+                        // protection snapshot and hold the reservation until
+                        // the write is done, so no open or handoff can slip
+                        // between the check and the append. Unknown
+                        // protection refuses the write.
+                        let _reservation =
+                            session_management::Reservation::acquire(&canonical.to_string_lossy())?;
+                        let protection =
+                            session_protection(&runtimes, &owner_registry, &metadata, &root);
+                        if let Some(error) = protection_error(&protection) {
+                            return Err(error);
+                        }
+                        if protection
+                            .paths
+                            .contains(&canonical.to_string_lossy().into_owned())
+                        {
+                            return Err("Session is protected while running or open".to_string());
+                        }
                         data.append_session_info_name(&canonical, name.trim())
                             .map_err(|error| format!("Session rename failed: {error:?}"))?;
                         Ok(
                             serde_json::json!({ "ok": true, "filePath": file_path, "name": name.trim() }),
                         )
+                    }
+                    "session_management_catalog" => {
+                        require_native_owner(&ctx)?;
+                        let scope = session_scope()?;
+                        let session_root = scope.root().to_string_lossy().into_owned();
+                        let runtimes = runtimes.clone();
+                        let owner_registry = owner_registry.clone();
+                        let metadata = metadata.clone();
+                        // The store scan (and per-file canonicalization in the
+                        // protection snapshot) is blocking filesystem work:
+                        // keep it off the async worker.
+                        let (projects, protection) = tokio::task::spawn_blocking(move || {
+                            let projects = session_management::scan_scope(&scope)
+                                .map_err(|error| format!("Session scan failed: {error}"))?;
+                            let protection = session_protection(
+                                &runtimes,
+                                &owner_registry,
+                                &metadata,
+                                scope.root(),
+                            );
+                            Ok::<_, String>((projects, protection))
+                        })
+                        .await
+                        .map_err(|error| format!("Session scan task failed: {error}"))??;
+                        Ok(json!({
+                            "sessionRoot": session_root,
+                            "projects": projects,
+                            "protectedPaths": protection.paths.into_iter().collect::<Vec<_>>(),
+                            "protectionUnknown": protection.unresolved.len(),
+                        }))
+                    }
+                    "session_management_rename" => {
+                        require_native_owner(&ctx)?;
+                        let file_path = arg_str("filePath").ok_or("filePath is required")?;
+                        let name = arg_str("name").ok_or("name is required")?;
+                        let trimmed = name.trim();
+                        if trimmed.is_empty() || trimmed.chars().count() > 200 {
+                            return Err("Name must be 1-200 characters".to_string());
+                        }
+                        let scope = session_scope()?;
+                        let canonical = managed_session_path(&scope, &file_path)?;
+                        // Reserve BEFORE the protection snapshot: an open that
+                        // completes in between would otherwise be invisible to it.
+                        let _reservation = session_management::Reservation::acquire(&canonical)?;
+                        let protection =
+                            session_protection(&runtimes, &owner_registry, &metadata, scope.root());
+                        if let Some(error) = protection_error(&protection) {
+                            return Err(error);
+                        }
+                        if protection.paths.contains(&canonical) {
+                            return Err("Session is protected while running or open".to_string());
+                        }
+                        host_data::HostDataPlane::new(metadata.clone())
+                            .with_session_root(session_store_root()?)
+                            .append_session_info_name(Path::new(&canonical), trimmed)
+                            .map_err(|error| format!("Session rename failed: {error:?}"))?;
+                        Ok(json!({ "ok": true, "filePath": canonical, "name": trimmed }))
+                    }
+                    "session_management_transcript" => {
+                        require_native_owner(&ctx)?;
+                        let file_path = arg_str("filePath").ok_or("filePath is required")?;
+                        let scope = session_scope()?;
+                        let canonical = managed_session_path(&scope, &file_path)?;
+                        let transcript = session_management::transcript_file(
+                            Path::new(&canonical),
+                            SESSION_MANAGEMENT_TRANSCRIPT_MESSAGES,
+                            Some(SESSION_MANAGEMENT_TRANSCRIPT_MESSAGE_CHARS),
+                        )
+                        .map_err(|error| format!("Session history unreadable: {error}"))?;
+                        serde_json::to_value(transcript).map_err(|error| error.to_string())
+                    }
+                    "session_handoff_generate" => {
+                        require_native_owner(&ctx)?;
+                        let file_path = arg_str("filePath").ok_or("filePath is required")?;
+                        let scope = session_scope()?;
+                        let canonical = managed_session_path(&scope, &file_path)?;
+                        if session_handoff::in_flight(&canonical) {
+                            return Err(
+                                "A handoff is already being generated for this session".to_string()
+                            );
+                        }
+                        let header = host_data::parse_session_header(Path::new(&canonical))
+                            .ok_or("Session is unavailable")?;
+                        let binary = pi_launch::resolve_bundled_pi(&static_dir)?;
+                        let agent_root = pi_launch::resolve_pi_agent_root()?;
+                        // The model is Pi's persisted default, passed explicitly:
+                        // an unusable default is reported instead of letting Pi
+                        // substitute another model.
+                        let model = session_handoff::resolve_default_model(&binary, &agent_root)?;
+                        // An empty session has nothing to hand off; refusing here
+                        // avoids paying for a model call that cannot say anything.
+                        let (recent, _) = session_management::transcript(Path::new(&canonical), 1)
+                            .map_err(|error| format!("Session history unreadable: {error}"))?;
+                        if recent.is_empty() {
+                            return Err(
+                                "This session has no user or assistant messages to hand off"
+                                    .to_string(),
+                            );
+                        }
+                        // Pi reads the transcript itself with the `read` tool:
+                        // the prompt carries only the path, so no history is
+                        // pasted into a single message and nothing is truncated.
+                        let project = header.cwd.clone();
+                        let role_cwd = PathBuf::from(project.clone().unwrap_or_default());
+                        let run_cwd = if role_cwd.is_dir() {
+                            role_cwd
+                        } else {
+                            std::env::temp_dir()
+                        };
+                        let model_id = model.id.clone();
+                        let generated = tokio::task::spawn_blocking(move || {
+                            session_handoff::generate_for_session(
+                                &binary, &run_cwd, &canonical, &model_id,
+                            )
+                        })
+                        .await
+                        .map_err(|error| format!("Handoff task failed: {error}"))??;
+                        Ok(json!({ "context": generated, "filePath": file_path }))
+                    }
+                    "session_handoff_new_session" => {
+                        require_native_owner(&ctx)?;
+                        let file_path = arg_str("filePath").ok_or("filePath is required")?;
+                        let context = arg_str("context").ok_or("context is required")?;
+                        if context.trim().is_empty() {
+                            return Err("The handoff context is empty".to_string());
+                        }
+                        let scope = session_scope()?;
+                        let canonical = managed_session_path(&scope, &file_path)?;
+                        let header = host_data::parse_session_header(Path::new(&canonical))
+                            .ok_or("Session is unavailable")?;
+                        let project = header.cwd.ok_or("Session has no project directory")?;
+                        let project_dir = PathBuf::from(&project);
+                        if !project_dir.is_dir() {
+                            return Err(
+                                "Project directory is unavailable; a new session cannot be created"
+                                    .to_string(),
+                            );
+                        }
+                        let binary = pi_launch::resolve_bundled_pi(&static_dir)?;
+                        let agent_root = pi_launch::resolve_pi_agent_root()?;
+                        let model = session_handoff::resolve_default_model(&binary, &agent_root)?;
+                        let run_dir = project_dir.clone();
+                        let prompt = context.clone();
+                        let model_id = model.id.clone();
+                        // The created session is bound by the exact identity
+                        // Pi streamed for this run (its JSON session header),
+                        // never by diffing the store: a same-project file that
+                        // merely appeared is not proof this call created it.
+                        // The lookup reads headers, so it stays on the
+                        // blocking pool with the run itself.
+                        let (created, session_file) = tokio::task::spawn_blocking(move || {
+                            let created = session_handoff::create_session(
+                                &binary, &run_dir, &prompt, &model_id,
+                            );
+                            let session_file = created
+                                .as_ref()
+                                .ok()
+                                .and_then(|created| created.session_id.as_deref())
+                                .and_then(|id| {
+                                    session_management::find_session_file_by_id(
+                                        &scope,
+                                        id,
+                                        &project_dir,
+                                    )
+                                });
+                            (created, session_file)
+                        })
+                        .await
+                        .map_err(|error| format!("Handoff task failed: {error}"))?;
+                        let created = created.map_err(|error| {
+                            format!(
+                                "New session was not created or could not be identified: {error}"
+                            )
+                        })?;
+                        Ok(match (created.error, session_file) {
+                            (None, Some(path)) => {
+                                json!({ "sessionFile": path.to_string_lossy(), "error": null })
+                            }
+                            // A created session that failed to receive the message
+                            // must be reported as created, not as a no-op.
+                            (Some(error), Some(path)) => {
+                                json!({ "sessionFile": path.to_string_lossy(), "error": error })
+                            }
+                            (Some(error), None) => {
+                                return Err(format!(
+                                    "The new session could not be identified (it may have been created): {error}"
+                                ));
+                            }
+                            (None, None) => {
+                                return Err(
+                                    "Pi finished but the created session could not be identified in the project"
+                                        .to_string(),
+                                );
+                            }
+                        })
+                    }
+                    "session_handoff_save" => {
+                        require_native_owner(&ctx)?;
+                        let contents = arg_str("contents").ok_or("contents is required")?;
+                        if contents.trim().is_empty() {
+                            return Err("The handoff context is empty".to_string());
+                        }
+                        let suggested =
+                            arg_str("suggestedName").unwrap_or_else(|| "handoff.md".to_string());
+                        let suggested =
+                            if suggested.ends_with(".md") || suggested.ends_with(".markdown") {
+                                suggested
+                            } else {
+                                format!("{suggested}.md")
+                            };
+                        app_surface
+                            .save_text_file(&suggested, &contents, arg_str("initialDir"))
+                            .await
+                    }
+                    "session_management_archive_preview" => {
+                        require_native_owner(&ctx)?;
+                        let requested = session_management_selection(&args)?;
+                        let scope = session_scope()?;
+                        let runtimes = runtimes.clone();
+                        let owner_registry = owner_registry.clone();
+                        let metadata = metadata.clone();
+                        // Blocking scan + snapshot off the async worker; the
+                        // plan stays a pure function of that snapshot.
+                        let plan = tokio::task::spawn_blocking(move || {
+                            let projects = session_management::scan_scope(&scope)
+                                .map_err(|error| format!("Session scan failed: {error}"))?;
+                            let protection = session_protection(
+                                &runtimes,
+                                &owner_registry,
+                                &metadata,
+                                scope.root(),
+                            );
+                            if let Some(error) = protection_error(&protection) {
+                                return Err(error);
+                            }
+                            Ok::<_, String>(session_management::plan_archive(
+                                &projects,
+                                &requested,
+                                &protection.paths,
+                            ))
+                        })
+                        .await
+                        .map_err(|error| format!("Session scan task failed: {error}"))??;
+                        serde_json::to_value(plan).map_err(|error| error.to_string())
+                    }
+                    "session_management_archive" => {
+                        require_native_owner(&ctx)?;
+                        let requested = session_management_selection(&args)?;
+                        let scope = session_scope()?;
+                        let runtimes = runtimes.clone();
+                        let owner_registry = owner_registry.clone();
+                        let metadata = metadata.clone();
+                        // Scan, reservations, snapshot and the file moves are
+                        // blocking work: run the whole admission sequence on
+                        // the blocking pool. The order inside
+                        // `archive_with_admission` is unchanged (reserve the
+                        // group, then snapshot, then move), so no open can
+                        // complete between the snapshot and the move.
+                        let execution = tokio::task::spawn_blocking(move || {
+                            let archive_root = scope.root().to_path_buf();
+                            session_management::archive_with_admission(
+                                &scope,
+                                &requested,
+                                move || {
+                                    let protection = session_protection(
+                                        &runtimes,
+                                        &owner_registry,
+                                        &metadata,
+                                        &archive_root,
+                                    );
+                                    match protection_error(&protection) {
+                                        Some(error) => Err(error),
+                                        None => Ok(protection.paths),
+                                    }
+                                },
+                            )
+                        })
+                        .await
+                        .map_err(|error| format!("Session archive task failed: {error}"))??;
+                        serde_json::to_value(execution).map_err(|error| error.to_string())
                     }
                     "session_delete_batch" => {
                         require_native_owner(&ctx)?;
@@ -1071,6 +1379,45 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                             );
                         let (allowed_paths, rejected_paths) =
                             filter_session_delete_paths(&file_paths, &metadata);
+                        // Same admission contract as rename/archive, per
+                        // authorized path: reserve every path first, then
+                        // take ONE full-daemon protection snapshot while the
+                        // reservations are held, and keep holding them until
+                        // the deletes finish — no open or handoff can slip
+                        // between the check and the write, in any window.
+                        let reserved = session_management::reserve_paths(&allowed_paths);
+                        let protection = session_protection(
+                            &runtimes,
+                            &owner_registry,
+                            &metadata,
+                            &dirs::home_dir()
+                                .ok_or("Session unavailable")?
+                                .join(".pi/agent/sessions"),
+                        );
+                        let protection_unknown = protection_error(&protection);
+                        // Partition the authorized paths before any write:
+                        // busy (open/handoff/mutation in flight) and
+                        // unknowable protection are per-path failures in
+                        // `errors`; snapshot-protected paths are reported in
+                        // `running` (active elsewhere) and never deleted.
+                        let mut deletable: Vec<String> = Vec::new();
+                        let mut protected_paths: Vec<String> = Vec::new();
+                        let mut failed_paths: Vec<String> = Vec::new();
+                        for path in &allowed_paths {
+                            if reserved.busy.contains(path) || protection_unknown.is_some() {
+                                failed_paths.push(path.clone());
+                                continue;
+                            }
+                            let canonical = fs::canonicalize(path)
+                                .map(|canonical| canonical.to_string_lossy().into_owned());
+                            match canonical {
+                                Ok(canonical) if protection.paths.contains(&canonical) => {
+                                    protected_paths.push(path.clone())
+                                }
+                                Ok(_) => deletable.push(path.clone()),
+                                Err(_) => failed_paths.push(path.clone()),
+                            }
+                        }
                         let running = runtimes
                             .running_targets()
                             .into_iter()
@@ -1081,15 +1428,22 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                             })
                             .collect::<Vec<_>>();
                         let mut result = data
-                            .delete_session_batch(&allowed_paths, &running)
+                            .delete_session_batch(&deletable, &running)
                             .map_err(|error| format!("Session deletion failed: {error:?}"))?;
-                        // Rejected paths are deletion failures, not silent
+                        // Refused paths are deletion failures, not silent
                         // drops: the sidebar treats a path absent from
                         // `errors` as deleted, and a silently dropped path
                         // would resurrect the session after refresh.
-                        if !rejected_paths.is_empty() {
+                        let refused: Vec<String> =
+                            failed_paths.into_iter().chain(rejected_paths).collect();
+                        if !refused.is_empty() {
                             if let Some(errors) = result["errors"].as_array_mut() {
-                                errors.extend(rejected_paths.into_iter().map(Value::String));
+                                errors.extend(refused.into_iter().map(Value::String));
+                            }
+                        }
+                        if !protected_paths.is_empty() {
+                            if let Some(running) = result["running"].as_array_mut() {
+                                running.extend(protected_paths.into_iter().map(Value::String));
                             }
                         }
                         Ok(result)
@@ -1506,6 +1860,15 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         let canonical_target = fs::canonicalize(&target_cwd)
                             .map_err(|e| format!("Invalid targetCwd: {e}"))?;
                         let session_path = arg_str("sessionPath");
+                        // Admission is held for the whole preparation: a rename or
+                        // archive that starts after this point sees the open and
+                        // skips the file, and one already holding the file refuses
+                        // this open. Dropping the guard before the runtime exists
+                        // would let a mutation take a protection snapshot without it.
+                        let _admission = match session_path.as_deref() {
+                            Some(path) => Some(session_management::Admission::begin_open(path)?),
+                            None => None,
+                        };
                         let persisted_session_id = session_path
                             .as_deref()
                             .map(|path| {
@@ -2773,6 +3136,130 @@ pub fn filter_session_delete_paths(
         }
     }
     (allowed, rejected)
+}
+/// Detail-view transcript cap: a management page shows a bounded slice, and
+/// the reply says when older turns or long messages were shortened.
+const SESSION_MANAGEMENT_TRANSCRIPT_MESSAGES: usize = 60;
+const SESSION_MANAGEMENT_TRANSCRIPT_MESSAGE_CHARS: usize = 20_000;
+
+fn session_store_root() -> Result<PathBuf, String> {
+    let home = dirs::home_dir().ok_or("Session store is unavailable")?;
+    Ok(home.join(".pi/agent/sessions"))
+}
+
+/// The default store plus every configured pi-subagents child root. Every
+/// session-management op reads and writes through this scope, so a configured
+/// root is manageable, not just listable.
+fn session_scope() -> Result<session_management::SessionScope, String> {
+    let root = session_store_root()?;
+    let child_roots = pi_launch::resolve_pi_agent_root()
+        .map(|agent| session_management::configured_child_roots(&agent))
+        .unwrap_or_default();
+    Ok(session_management::SessionScope::new(&root, &child_roots))
+}
+
+/// A session path is authorized by the session scope boundary and by a
+/// parseable header, never by the workspace registry: the managed scope
+/// deliberately includes projects that are not registered workspaces.
+fn managed_session_path(
+    scope: &session_management::SessionScope,
+    file: &str,
+) -> Result<String, String> {
+    let canonical = fs::canonicalize(file).map_err(|_| "Session is unavailable".to_string())?;
+    if !session_management::is_managed_session_in_scope(scope, &canonical) {
+        return Err("Session is outside the managed session scope".to_string());
+    }
+    if host_data::parse_session_header(&canonical).is_none() {
+        return Err("Session is unavailable".to_string());
+    }
+    Ok(canonical.to_string_lossy().into_owned())
+}
+
+fn session_management_selection(args: &Value) -> Result<Vec<String>, String> {
+    args.get("filePaths")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "filePaths is required".to_string())?
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "filePaths must be strings".to_string())
+        })
+        .collect()
+}
+
+/// Sessions that must not be renamed or archived: every runtime the daemon is
+/// running (any owner), every window's current session, and every handoff in
+/// flight. A runtime or window whose session file cannot be identified is
+/// reported as unresolved, never skipped — the spec forbids treating a missing
+/// record as proof of safety.
+fn session_protection(
+    runtimes: &crate::native_pi_manager::NativePiManager,
+    owner_registry: &WindowOwnerRegistry,
+    metadata: &SharedMetadataStore,
+    root: &Path,
+) -> session_management::Protection {
+    let data =
+        host_data::HostDataPlane::new(metadata.clone()).with_session_root(root.to_path_buf());
+    let mut identities = Vec::new();
+    for target in runtimes.running_targets() {
+        // Side/quick chats and the workspace-free config runtime are not session
+        // store files; they can never be selected in the session manager.
+        if target.workspace_id.is_empty()
+            || target
+                .session_id
+                .starts_with(host_ephemeral::EPHEMERAL_SESSION_PREFIX)
+        {
+            continue;
+        }
+        let label = format!("runtime {}", target.session_id);
+        let resolved = runtimes
+            .session_file_for(&target)
+            .or_else(|| data.session_file_path(&target.workspace_id, &target.session_id))
+            .and_then(|file| fs::canonicalize(file).ok());
+        identities.push(match resolved {
+            Some(file) => Ok((label, file)),
+            None => Err(label),
+        });
+    }
+    for entry in owner_registry.mirror_snapshot() {
+        let Some(route) = entry.session_route else {
+            continue;
+        };
+        let segments = route
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .collect::<Vec<_>>();
+        let label = format!("window {}", entry.owner);
+        let resolved = match segments.as_slice() {
+            [workspaces, workspace_id, sessions, session_id]
+                if *workspaces == "workspaces" && *sessions == "sessions" =>
+            {
+                if session_id.starts_with(host_ephemeral::EPHEMERAL_SESSION_PREFIX) {
+                    continue;
+                }
+                data.session_file_path(workspace_id, session_id)
+                    .and_then(|file| fs::canonicalize(file).ok())
+            }
+            _ => None,
+        };
+        identities.push(match resolved {
+            Some(file) => Ok((label, file)),
+            None => Err(label),
+        });
+    }
+    session_management::fold_protection(session_handoff::in_flight_paths(), identities)
+}
+
+fn protection_error(protection: &session_management::Protection) -> Option<String> {
+    (!protection.unresolved.is_empty()).then(|| {
+        format!(
+            "Picot cannot identify {} open or running session(s) ({}), so this operation is blocked",
+            protection.unresolved.len(),
+            protection.unresolved.join(", ")
+        )
+    })
 }
 
 fn extract_session_cwd(session_path: &PathBuf) -> Option<String> {

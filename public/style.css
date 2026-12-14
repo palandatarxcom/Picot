@@ -2617,6 +2617,16 @@ html.macos-overlay .settings-drag-region {
   gap: var(--space-1-5);
 }
 
+/* Group separator in the settings nav: a hairline with its own spacing, so the
+   daily / advanced / usage groups read apart without adding copy. */
+.settings-nav-divider {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: var(--space-1) 0;
+  width: 100%;
+  flex: 0 0 auto;
+}
+
 .settings-nav-title {
   font-size: var(--font-size-lg);
   color: var(--text-primary);
@@ -3162,7 +3172,7 @@ html.macos-overlay .settings-drag-region {
 
 /* Skeleton bars are an indeterminate progress indicator: a solid segment
    travels across the track, the same "a probe is in flight" signal the Refresh
-   button's label gives. Transform-only on purpose — a skeleton page draws ~22
+   button's label gives. Transform-only on purpose — a skeleton page draws ~10
    of these at once, and the previous gradient sweep repainted every one of
    them on every frame. */
 .quota-bar-fill.is-loading {
@@ -11888,6 +11898,22 @@ html.macos-overlay .file-preview-tabs-bar {
 .settings-value-btn.is-primary:disabled {
   opacity: var(--disabled-opacity);
   cursor: not-allowed;
+}
+
+/* The Subagents detail save is its card's main action: accent fill, even
+   though page-level saves are otherwise secondary glass. Placed after the
+   demotion rule so the fill wins, and after the secondary hover group so the
+   highlight keeps the accent identity. */
+.settings-panel .subagents-view .subagents-save:not(:disabled) {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg-solid);
+}
+
+.settings-panel .subagents-view .subagents-save:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--accent) 90%, var(--bg-solid));
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--text-primary));
+  color: var(--bg-solid);
 }
 
 /* The config-editor dialog lives inside the Settings overlay but is a dialog:

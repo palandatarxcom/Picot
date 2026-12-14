@@ -41,7 +41,7 @@ pub mod wire {
     /// multi-window §6.3 `focus_window` and §7 `notification_activated` ops
     /// appended (the table predates multi-window; the fixture in
     /// `tests/admin_surface.rs` pins this list).
-    pub const SURFACE_OPS: [&str; 14] = [
+    pub const SURFACE_OPS: [&str; 15] = [
         "open_workspace_window",
         "open_devtools",
         "close_window",
@@ -56,6 +56,7 @@ pub mod wire {
         "download_and_install_update",
         "focus_window",
         "notification_activated",
+        "save_text_file",
     ];
 
     pub const OP_OPEN_WORKSPACE_WINDOW: &str = SURFACE_OPS[0];
@@ -72,6 +73,7 @@ pub mod wire {
     pub const OP_DOWNLOAD_AND_INSTALL_UPDATE: &str = SURFACE_OPS[11];
     pub const OP_FOCUS_WINDOW: &str = SURFACE_OPS[12];
     pub const OP_NOTIFICATION_ACTIVATED: &str = SURFACE_OPS[13];
+    pub const OP_SAVE_TEXT_FILE: &str = SURFACE_OPS[14];
 
     pub const ARG_HOST_ORIGIN: &str = "hostOrigin";
     pub const ARG_TARGET: &str = "target";
@@ -82,6 +84,8 @@ pub mod wire {
     pub const ARG_INITIAL_DIR: &str = "initialDir";
     pub const ARG_EXPORT_URL: &str = "exportUrl";
     pub const ARG_FILE_NAME: &str = "fileName";
+    pub const ARG_SUGGESTED_NAME: &str = "suggestedName";
+    pub const ARG_CONTENTS: &str = "contents";
     pub const ARG_OP: &str = "op";
     pub const ARG_ERROR: &str = "error";
     pub const ARG_PAYLOAD: &str = "payload";
@@ -239,6 +243,25 @@ impl AppSurface for AdminForwardingSurface {
         self.forward(
             wire::OP_PICK_IMAGE_FILES,
             json!({ wire::ARG_INITIAL_DIR: initial_dir }),
+        )
+        .await
+    }
+
+    /// Row A5b: user-authored Markdown. The app shows the native save dialog and
+    /// writes the file itself, so the daemon never names the path.
+    async fn save_text_file(
+        &self,
+        suggested_name: &str,
+        contents: &str,
+        initial_dir: Option<String>,
+    ) -> Result<Value, String> {
+        self.forward(
+            wire::OP_SAVE_TEXT_FILE,
+            json!({
+                wire::ARG_SUGGESTED_NAME: suggested_name,
+                wire::ARG_CONTENTS: contents,
+                wire::ARG_INITIAL_DIR: initial_dir,
+            }),
         )
         .await
     }

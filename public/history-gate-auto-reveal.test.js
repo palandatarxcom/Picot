@@ -163,3 +163,17 @@ test("re-observing replaces the previous listener", () => {
   second.dispatchEvent(new Event("scroll"));
   expect(revealSecond).toHaveBeenCalledTimes(1);
 });
+
+// ── F8: a programmatic (compensation-echo) scroll arrival must not start a
+// second reveal batch; only a real user scroll toward the top does.
+test("F8: programmatic scroll arrivals do not reveal; user arrivals do", () => {
+  const root = makeScroller({ scrollTop: 0, scrollHeight: 3000, clientHeight: 800 });
+  let programmatic = true;
+  const reveal = vi.fn(() => 3);
+  observeGateAutoReveal(root, reveal, { isProgrammaticScroll: () => programmatic });
+  root.dispatchEvent(new Event("scroll"));
+  expect(reveal).not.toHaveBeenCalled();
+  programmatic = false;
+  root.dispatchEvent(new Event("scroll"));
+  expect(reveal).toHaveBeenCalledTimes(1);
+});

@@ -9,6 +9,8 @@ const t = (key, params = {}) => {
     "infoPanel.copied": "Copied",
     "infoPanel.copyFailed": "Copy failed",
     "infoPanel.sessionHistory": "Session history",
+    "infoPanel.historyTruncated": "Some history content wasn't loaded.",
+    "infoPanel.loadingHistory": "Loading history…",
     "infoPanel.activePath": "Active path",
     "infoPanel.branch": "Branch",
     "infoPanel.turns": "{count} turns",
@@ -357,6 +359,95 @@ describe("InfoPanel session history", () => {
       ).length,
     ).toBe(1);
   });
+  test("a truncated snapshot shows the partial-history notice under the heading", () => {
+    const { info, panel } = makePanel();
+    info.updateTree({ entries, leafId: "jwtA", truncated: true });
+    const notice = panel.querySelector(".info-panel-truncated-notice");
+    expect(notice).not.toBeNull();
+    expect(notice.hidden).toBe(false);
+    expect(notice.textContent).toBe("Some history content wasn't loaded.");
+    const heading = panel.querySelector(".info-panel-history-heading");
+    expect(heading.nextElementSibling).toBe(notice);
+  });
+
+  test("a truncated snapshot offers no Resume for inactive leaves", () => {
+    const { info, panel } = makePanel();
+    info.updateTree({ entries, leafId: "jwtA", truncated: true });
+    panel.querySelector(".info-panel-branch-summary").click();
+    const inactive = [...panel.querySelectorAll(".info-panel-row.inactive")];
+    expect(inactive.map((r) => r.dataset.entryId)).toEqual(["cookie", "cookieA"]);
+    expect(panel.querySelector(".info-panel-resume")).toBeNull();
+  });
+
+  test("a full refresh clears the truncated notice and restores Resume", () => {
+    const { info, panel } = makePanel();
+    info.updateTree({ entries, leafId: "jwtA", truncated: true });
+    expect(panel.querySelector(".info-panel-truncated-notice").hidden).toBe(false);
+    info.updateTree({ entries, leafId: "jwtA" });
+    expect(panel.querySelector(".info-panel-truncated-notice").hidden).toBe(true);
+    panel.querySelector(".info-panel-branch-summary").click();
+    expect(panel.querySelector(".info-panel-resume")).not.toBeNull();
+  });
+
+  test("a truncated snapshot's active rows still locate by entryId", () => {
+    const scrollIntoView = vi.fn();
+    const target = document.createElement("div");
+    target.dataset.entryId = "jwt";
+    target.scrollIntoView = scrollIntoView;
+    document.body.append(target);
+    try {
+      const { info, panel } = makePanel();
+      info.updateTree({ entries, leafId: "jwtA", truncated: true });
+      const row = [...panel.querySelectorAll(".info-panel-row.active")].find(
+        (r) => r.dataset.entryId === "jwt",
+      );
+      row.click();
+      expect(scrollIntoView).toHaveBeenCalledWith({ behavior: "smooth", block: "center" });
+    } finally {
+      target.remove();
+    }
+  });
+
+  test("loading with no tree shows the loading notice instead of the empty state", () => {
+    const { info, panel } = makePanel();
+    info.setTreeLoading(true);
+    const notice = panel.querySelector(".info-panel-loading-notice");
+    expect(notice).not.toBeNull();
+    expect(notice.hidden).toBe(false);
+    expect(notice.textContent).toBe("Loading history…");
+    expect(notice.getAttribute("role")).toBe("status");
+    expect(panel.querySelector(".info-panel-tree-empty")).toBeNull();
+    expect(panel.querySelector(".info-panel-tree-scroll").getAttribute("aria-busy")).toBe("true");
+  });
+
+  test("clearing loading restores the empty state", () => {
+    const { info, panel } = makePanel();
+    info.setTreeLoading(true);
+    info.setTreeLoading(false);
+    expect(panel.querySelector(".info-panel-loading-notice").hidden).toBe(true);
+    expect(panel.querySelector(".info-panel-tree-empty").textContent).toBe("No messages yet");
+    expect(panel.querySelector(".info-panel-tree-scroll").hasAttribute("aria-busy")).toBe(false);
+  });
+
+  test("loading over an existing tree keeps the rows visible", () => {
+    const { info, panel } = makePanel();
+    info.updateTree({ entries, leafId: "jwtA" });
+    info.setTreeLoading(true);
+    expect(panel.querySelector(".info-panel-loading-notice").hidden).toBe(false);
+    expect(panel.querySelectorAll(".info-panel-row.active").length).toBe(4);
+    info.setTreeLoading(false);
+    expect(panel.querySelector(".info-panel-loading-notice").hidden).toBe(true);
+    expect(panel.querySelectorAll(".info-panel-row.active").length).toBe(4);
+  });
+
+  test("the truncated notice survives a loading cycle", () => {
+    const { info, panel } = makePanel();
+    info.updateTree({ entries, leafId: "jwtA", truncated: true });
+    info.setTreeLoading(true);
+    expect(panel.querySelector(".info-panel-truncated-notice").hidden).toBe(false);
+    info.setTreeLoading(false);
+    expect(panel.querySelector(".info-panel-truncated-notice").hidden).toBe(false);
+  });
 });
 
 describe("InfoPanel selection", () => {
@@ -532,5 +623,76 @@ describe("InfoPanel selection", () => {
     // A rebuild with the ghost id still absent stays silent and keeps latching.
     expect(() => info.updateTree({ entries, leafId: "jwtA" })).not.toThrow();
     expect(panel.querySelectorAll(".info-panel-row.selected")).toHaveLength(0);
+  });
+});
+
+// ── F3/F5: loading toggles and redraws must preserve focus and row identity;
+// truncated snapshots omit incomplete turn counts (Resume already disabled).
+describe("InfoPanel focus retention and truncated counts (F3/F5)", () => {
+  function threeEntries() {
+    return [u("u1", null, "first"), a("a1", "u1", "answer"), u("u2", "a1", "second")];
+  }
+
+  test("F3: setTreeLoading does not destroy the focused row node", () => {
+    const { info, panel } = makePanel();
+    document.body.append(panel);
+    try {
+      info.updateTree({ entries: threeEntries(), leafId: "u2" });
+      const row = panel.querySelector('[data-entry-id="a1"]');
+      expect(row.tagName).toBe("BUTTON");
+      row.focus();
+      expect(document.activeElement).toBe(row);
+      info.setTreeLoading(true);
+      expect(document.activeElement).toBe(row);
+      expect(row.isConnected).toBe(true);
+      info.setTreeLoading(false);
+      expect(document.activeElement).toBe(row);
+    } finally {
+      panel.remove();
+    }
+  });
+
+  test("F3: a same-session redraw restores focus to the same entry control", () => {
+    const { info, panel } = makePanel();
+    document.body.append(panel);
+    try {
+      info.updateTree({ entries: threeEntries(), leafId: "u2" });
+      panel.querySelector('[data-entry-id="u1"]').focus();
+      info.updateTree({ entries: threeEntries(), leafId: "u2" });
+      expect(document.activeElement?.dataset?.entryId).toBe("u1");
+    } finally {
+      panel.remove();
+    }
+  });
+
+  test("F3: a redraw never steals focus from outside the panel", () => {
+    const { info } = makePanel();
+    const outside = document.createElement("button");
+    document.body.append(outside);
+    info.updateTree({ entries: threeEntries(), leafId: "u2" });
+    outside.focus();
+    info.updateTree({ entries: threeEntries(), leafId: "u2" });
+    expect(document.activeElement).toBe(outside);
+    outside.remove();
+  });
+
+  test("F5: a truncated tree shows the branch label without an incomplete turn count", () => {
+    const { info, panel } = makePanel();
+    const entries = [
+      u("u1", null, "root"),
+      a("a1", "u1", "active"),
+      u("b1", "a1", "side branch question"),
+      a("b2", "b1", "side answer"),
+    ];
+    info.updateTree({ entries, leafId: "a1", truncated: true });
+    const summary = panel.querySelector(".info-panel-branch-summary");
+    expect(summary).toBeTruthy();
+    expect(summary.textContent).toContain("Branch");
+    expect(summary.textContent).not.toContain("turns");
+    expect(panel.querySelector(".info-panel-resume")).toBeNull();
+    // Full snapshot restores count and Resume eligibility (on expand).
+    info.updateTree({ entries, leafId: "a1", truncated: false });
+    const full = panel.querySelector(".info-panel-branch-summary");
+    expect(full.textContent).toContain("turns");
   });
 });

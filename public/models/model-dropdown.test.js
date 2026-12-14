@@ -13,11 +13,18 @@ function t(key) {
     "models.allEnabled": "All enabled",
     "models.addScoped": "Pin",
     "models.removeScoped": "Unpin",
+    "models.historicalNotice": "Last known list — waiting for the live runtime.",
   };
   return dict[key] ?? key;
 }
 
-function setup({ models = [], gateway = null, unavailable = false } = {}) {
+function setup({
+  models = [],
+  gateway = null,
+  unavailable = false,
+  stale = false,
+  liveModels = null,
+} = {}) {
   const doc = globalThis.document;
   const dropdown = doc.createElement("div");
   const menu = doc.createElement("div");
@@ -30,12 +37,13 @@ function setup({ models = [], gateway = null, unavailable = false } = {}) {
     doc,
     dropdown,
     menu,
-    loadModels: () => models,
+    loadModels: liveModels ?? (() => models),
     isSelected: (m) => m.id === "claude-3",
     onPick,
     configGateway: gateway,
     onOpenSettingsClick,
     modelsUnavailable: unavailable,
+    modelsStale: stale,
     close,
     t,
   });
@@ -132,5 +140,126 @@ describe("openModelDropdownMenu", () => {
     // After the toggle both models are pinned: two items live in the pinned section.
     const pinnedSectionItems = menu.querySelectorAll(".model-dropdown-section")[0].parentElement;
     expect(pinnedSectionItems.querySelectorAll(".model-dropdown-item")).toHaveLength(2);
+  });
+  it("renders cached rows as historical and refuses to pick one", () => {
+    const { menu, onPick } = setup({
+      models: [{ id: "claude-3", provider: "anthropic" }],
+      stale: true,
+    });
+    expect(menu.querySelector(".model-dropdown-stale-notice").textContent).toBe(
+      "Last known list — waiting for the live runtime.",
+    );
+    const item = menu.querySelector(".model-dropdown-item");
+    expect(item.getAttribute("aria-disabled")).toBe("true");
+    item.click();
+    // A cached row must not stand in for a live switch.
+    expect(onPick).not.toHaveBeenCalled();
+  });
+
+  it("offers no pin control on historical rows", async () => {
+    const gateway = {
+      call: vi.fn(async () => ({ ok: true, data: { modelIds: [] } })),
+    };
+    const { menu } = setup({
+      models: [{ id: "claude-3", provider: "anthropic" }],
+      gateway,
+      stale: true,
+    });
+    await vi.waitFor(() => {
+      expect(gateway.call).toHaveBeenCalledWith("list_scoped_models");
+    });
+    expect(menu.querySelector(".model-dropdown-star")).toBeNull();
+    expect(gateway.call).not.toHaveBeenCalledWith("set_scoped_model", expect.anything());
+  });
+
+  it("keeps live rows interactive without the historical notice", () => {
+    const { menu, onPick } = setup({ models: [{ id: "claude-3", provider: "anthropic" }] });
+    expect(menu.querySelector(".model-dropdown-stale-notice")).toBeNull();
+    const item = menu.querySelector(".model-dropdown-item");
+    expect(item.getAttribute("aria-disabled")).toBeNull();
+    item.click();
+    expect(onPick).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("openModelDropdownMenu before the scoped reply", () => {
+  beforeEach(() => {
+    globalThis.document.body.replaceChildren();
+  });
+
+  it("paints the rows it already holds while list_scoped_models is still in flight", () => {
+    // A gateway that never answers: every assertion below runs before any reply.
+    const gateway = { call: vi.fn(() => new Promise(() => {})) };
+    const { menu } = setup({
+      models: [
+        { id: "claude-3", provider: "anthropic" },
+        { id: "gpt-4o", provider: "openai" },
+      ],
+      gateway,
+      stale: true,
+    });
+    expect(gateway.call).toHaveBeenCalledWith("list_scoped_models");
+    expect(menu.querySelectorAll(".model-dropdown-item")).toHaveLength(2);
+    // Still historical until the live list replaces them.
+    expect(menu.querySelector(".model-dropdown-item").getAttribute("aria-disabled")).toBe("true");
+  });
+
+  it("fills the pinned section once the scoped reply lands", async () => {
+    let resolveScoped;
+    const gateway = {
+      call: vi.fn((op) =>
+        op === "list_scoped_models"
+          ? new Promise((resolve) => {
+              resolveScoped = resolve;
+            })
+          : Promise.resolve({ ok: true, data: { modelIds: [] } }),
+      ),
+    };
+    const { menu } = setup({
+      models: [
+        { id: "claude-3", provider: "anthropic" },
+        { id: "gpt-4o", provider: "openai" },
+      ],
+      gateway,
+    });
+    // Before the reply the rows are already there, in the unscoped section.
+    expect(menu.querySelectorAll(".model-dropdown-item")).toHaveLength(2);
+    expect(menu.querySelectorAll(".model-dropdown-section")).toHaveLength(1);
+    resolveScoped({ ok: true, data: { modelIds: ["anthropic/claude-3"] } });
+    await vi.waitFor(() => {
+      expect(menu.querySelectorAll(".model-dropdown-section")).toHaveLength(2);
+    });
+    expect(menu.querySelectorAll(".model-dropdown-section")[0].textContent).toBe("Pinned");
+  });
+});
+
+describe("openModelDropdownMenu refresh", () => {
+  beforeEach(() => {
+    globalThis.document.body.replaceChildren();
+  });
+
+  it("drops the historical treatment when the live catalog lands", () => {
+    const gateway = { call: vi.fn(() => new Promise(() => {})) };
+    let models = [{ id: "claude-cached", provider: "anthropic" }];
+    const { menu, ctrl, onPick } = setup({
+      models,
+      gateway,
+      stale: true,
+      liveModels: () => models,
+    });
+    // Before the refresh this is exactly the pre-fix menu: cached rows, frozen
+    // as historical, no pick.
+    expect(menu.querySelector(".model-dropdown-stale-notice")).not.toBeNull();
+    expect(menu.querySelector(".model-dropdown-item").getAttribute("aria-disabled")).toBe("true");
+
+    models = [{ id: "claude-live", provider: "anthropic" }];
+    ctrl.refresh({ modelsStale: false });
+
+    expect(menu.querySelector(".model-dropdown-stale-notice")).toBeNull();
+    const item = menu.querySelector(".model-dropdown-item");
+    expect(item.textContent).toContain("claude-live");
+    expect(item.getAttribute("aria-disabled")).toBeNull();
+    item.click();
+    expect(onPick).toHaveBeenCalledWith(expect.objectContaining({ id: "claude-live" }));
   });
 });

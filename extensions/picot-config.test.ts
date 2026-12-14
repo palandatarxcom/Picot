@@ -23,6 +23,17 @@ vi.mock("@earendil-works/pi-coding-agent", () => ({
 vi.mock("./session-title", () => ({
   generateTitleForSession: vi.fn().mockResolvedValue("Generated title"),
 }));
+// Counts reads of the preferences file so the catalog build's read count is
+// observable: the build used to read it twice per model.
+const prefsReadCount = vi.hoisted(() => ({ reads: 0 }));
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  const readFileSync = ((file: unknown, ...rest: unknown[]) => {
+    if (typeof file === "string" && file.endsWith("picot-models.json")) prefsReadCount.reads += 1;
+    return (actual.readFileSync as (...args: unknown[]) => unknown)(file, ...rest);
+  }) as typeof actual.readFileSync;
+  return { ...actual, readFileSync };
+});
 
 const tempHomes: string[] = [];
 
@@ -930,6 +941,194 @@ describe("picot config model catalog caching", () => {
     expect(registry.refresh).toHaveBeenCalled();
     await handlePicotConfig("list_model_catalog", {}, ctx);
     expect(registry.getAvailable).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("picot config model catalog preferences snapshot", () => {
+  // buildModelCatalog used to call isVisible()/getHealth() per model, each of
+  // which re-read and re-parsed picot-models.json. It now takes one snapshot
+  // after the opt-in migration. The read count is the contract, so count it
+  // instead of timing it.
+  function fakeRegistry(modelCount: number) {
+    const models = Array.from({ length: modelCount }, (_, index) => ({
+      provider: "my-relay",
+      id: `model-${index}`,
+      api: "openai-completions",
+      baseUrl: "https://relay.example.com/v1",
+    }));
+    return {
+      getAll: () => models,
+      getAvailable: vi.fn(async () =>
+        models.map((model) => ({ provider: model.provider, id: model.id })),
+      ),
+      getProviderAuthStatus: () => ({ configured: true }),
+      getProviderDisplayName: () => "my-relay",
+      refresh: vi.fn(async () => undefined),
+      getApiKeyForProvider: async () => "sk-test",
+    };
+  }
+
+  function prefsPath(home: string) {
+    return join(home, ".pi", "agent", "picot-models.json");
+  }
+
+  function writePrefs(home: string, content: unknown) {
+    mkdirSync(dirname(prefsPath(home)), { recursive: true });
+    writeFileSync(prefsPath(home), JSON.stringify(content), "utf8");
+  }
+
+  function modelsOf(result: unknown) {
+    return (
+      result as {
+        data: {
+          providers: {
+            provider: string;
+            models: {
+              id: string;
+              visible: boolean;
+              health: unknown;
+              available: boolean;
+              name?: string;
+              contextWindow?: number;
+            }[];
+          }[];
+        };
+      }
+    ).data.providers.flatMap((provider) => provider.models);
+  }
+
+  async function buildAndCount(homeKind: "new" | "marked", modelCount: number) {
+    const { home, handlePicotConfig } = await loadConfigWithTempHome();
+    if (homeKind === "marked")
+      writePrefs(home, { visibility: {}, health: {}, migratedOptIn: true });
+    const before = prefsReadCount.reads;
+    const result = await handlePicotConfig(
+      "list_model_catalog",
+      {},
+      {
+        modelRegistry: fakeRegistry(modelCount) as never,
+      },
+    );
+    return { reads: prefsReadCount.reads - before, result, home };
+  }
+
+  it("reads the preferences file once for a brand-new agent dir, whatever the model count", async () => {
+    const { reads, result, home } = await buildAndCount("new", 40);
+    expect(result.ok).toBe(true);
+    // Nothing to migrate, so the only read is the snapshot the builder indexes.
+    expect(reads).toBe(1);
+    // New users stay opt-in: the migration only stamps the marker.
+    expect(modelsOf(result).every((model) => model.visible === false)).toBe(true);
+    expect(JSON.parse(readFileSync(prefsPath(home), "utf8")).migratedOptIn).toBe(true);
+  });
+
+  it("does not scale preference reads with the number of models", async () => {
+    const small = await buildAndCount("marked", 3);
+    const large = await buildAndCount("marked", 60);
+    expect(small.result.ok).toBe(true);
+    expect(large.result.ok).toBe(true);
+    // One read for the migration check plus the snapshot; the old code paid
+    // two reads per model on top of that.
+    expect(small.reads).toBeLessThanOrEqual(2);
+    expect(large.reads).toBe(small.reads);
+  });
+
+  it("takes the snapshot after the legacy visibility migration", async () => {
+    const { home, handlePicotConfig } = await loadConfigWithTempHome();
+    // Legacy file: health only, no visibility entries, no marker. Pre-flip
+    // users saw every available model, so the migration enables them.
+    writePrefs(home, { health: { "my-relay/model-0": { status: "healthy" } } });
+    const before = prefsReadCount.reads;
+    const result = await handlePicotConfig(
+      "list_model_catalog",
+      {},
+      {
+        modelRegistry: fakeRegistry(2) as never,
+      },
+    );
+
+    // A snapshot read before the migration would report every model hidden.
+    expect(modelsOf(result).map((model) => model.visible)).toEqual([true, true]);
+    expect(prefsReadCount.reads - before).toBe(2);
+  });
+
+  it("falls back to an empty snapshot for unparseable preferences", async () => {
+    const { home, handlePicotConfig } = await loadConfigWithTempHome();
+    mkdirSync(dirname(prefsPath(home)), { recursive: true });
+    writeFileSync(prefsPath(home), "{ not json", "utf8");
+
+    const result = await handlePicotConfig(
+      "list_model_catalog",
+      {},
+      {
+        modelRegistry: fakeRegistry(2) as never,
+      },
+    );
+
+    expect(result.ok).toBe(true);
+    // Unreadable legacy file: the migration still bulk-enables the available set.
+    expect(modelsOf(result).map((model) => model.visible)).toEqual([true, true]);
+    expect(modelsOf(result).map((model) => model.health)).toEqual([
+      { status: "unknown" },
+      { status: "unknown" },
+    ]);
+  });
+
+  it("normalizes stored health and drops an invalid status", async () => {
+    const { home, handlePicotConfig } = await loadConfigWithTempHome();
+    writePrefs(home, {
+      visibility: { "my-relay/model-0": true },
+      health: {
+        "my-relay/model-0": {
+          status: "unhealthy",
+          checkedAt: "2026-01-02T03:04:05.000Z",
+          latencyMs: 12,
+          error: "boom",
+        },
+        "my-relay/model-1": { status: "bogus", latencyMs: 7 },
+      },
+      migratedOptIn: true,
+    });
+
+    const result = await handlePicotConfig(
+      "list_model_catalog",
+      {},
+      {
+        modelRegistry: fakeRegistry(2) as never,
+      },
+    );
+
+    const models = modelsOf(result);
+    expect(models[0]).toEqual({
+      provider: "my-relay",
+      id: "model-0",
+      name: undefined,
+      contextWindow: undefined,
+      available: true,
+      visible: true,
+      health: {
+        status: "unhealthy",
+        checkedAt: "2026-01-02T03:04:05.000Z",
+        latencyMs: 12,
+        error: "boom",
+      },
+    });
+    // An unknown status degrades to unknown, exactly like the accessor did.
+    expect(models[1].health).toEqual({ status: "unknown" });
+  });
+
+  it("keeps one snapshot per build instead of caching preferences across builds", async () => {
+    const { home, handlePicotConfig } = await loadConfigWithTempHome();
+    writePrefs(home, { visibility: {}, health: {}, migratedOptIn: true });
+    const registry = fakeRegistry(2);
+    const ctx = { modelRegistry: registry as never };
+
+    expect(modelsOf(await handlePicotConfig("list_model_catalog", {}, ctx))[0].visible).toBe(false);
+    // An out-of-process edit must show up on the next build (cache miss).
+    writePrefs(home, { visibility: { "my-relay/model-0": true }, health: {}, migratedOptIn: true });
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 10_000);
+    expect(modelsOf(await handlePicotConfig("list_model_catalog", {}, ctx))[0].visible).toBe(true);
+    vi.mocked(Date.now).mockRestore();
   });
 });
 

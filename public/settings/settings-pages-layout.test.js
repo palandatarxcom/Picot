@@ -183,17 +183,43 @@ describe("settings page split", () => {
       "skills",
       "mcp",
       "subagents",
-      // Environment sits at the end of the feature group, before the advanced
-      // configuration and usage entries.
-      "environment",
       "configuration",
       // The daemon is infrastructure for advanced work, so it sits with the
       // advanced entries rather than ahead of the everyday feature tabs.
       "daemon",
+      // Session management follows the daemon.
+      "sessions",
+      // Environment sits just before the usage dashboard.
+      "environment",
       "usage",
     ]);
 
+    // Two hairlines split the nav into: general+appearance / advanced / usage.
+    const navChildren = [...document.querySelector(".settings-nav").children];
+    const dividerIndexes = navChildren
+      .map((node, index) => (node.classList.contains("settings-nav-divider") ? index : -1))
+      .filter((index) => index >= 0);
+    expect(dividerIndexes).toHaveLength(2);
+    const tabBefore = (index) =>
+      navChildren
+        .slice(0, index)
+        .reverse()
+        .find((node) => node.classList.contains("settings-nav-item"))?.dataset.settingsTab;
+    const tabAfter = (index) =>
+      navChildren.slice(index + 1).find((node) => node.classList.contains("settings-nav-item"))
+        ?.dataset.settingsTab;
+    expect([tabBefore(dividerIndexes[0]), tabAfter(dividerIndexes[0])]).toEqual([
+      "appearance",
+      "models",
+    ]);
+    expect([tabBefore(dividerIndexes[1]), tabAfter(dividerIndexes[1])]).toEqual([
+      "sessions",
+      "environment",
+    ]);
+
     expect(document.querySelector('[data-settings-panel="subagents"]')).not.toBeNull();
+    expect(document.querySelector('[data-settings-panel="sessions"]')).not.toBeNull();
+    expect(appJs).toContain('if (targetTabKey === "sessions")');
     expect(appJs).toContain('if (targetTabKey === "subagents")');
     // Native MCP (Pi 0.99+) ships with the runtime: the nav entry is
     // statically visible, no adapter-detection gate.

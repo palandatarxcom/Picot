@@ -123,67 +123,117 @@ export function buildSessionTree({ entries, leafId } = {}) {
     }
   }
 
-  /** Visible children of a full-tree entry, bridging through hidden entries.
-   * Cycle-guarded: malformed parent chains can loop. */
-  // Only final assistant answers belong in Session history. Pi may persist
-  // several assistant entries for one turn (thinking/tool work followed by a
-  // final answer); identify the last text-bearing assistant before the next
-  // visible user message without exposing process detail.
-  const finalAssistantIds = new Set();
   const isVisibleUser = (entry) => entry?.type === "message" && entry.message?.role === "user";
   const isTextAssistant = (entry) => {
     if (entry?.type !== "message" || entry.message?.role !== "assistant") return false;
-    const text = messageText(entry.message.content);
-    return Boolean(text.trim());
+    return Boolean(messageText(entry.message.content).trim());
   };
-  const markFinalAssistant = (entry) => {
-    if (!isTextAssistant(entry)) return;
-    const seen = new Set([entry.id]);
-    const stack = [...(childrenOf.get(entry.id) ?? [])];
-    while (stack.length > 0) {
-      const child = stack.pop();
-      if (!child || seen.has(child.id)) continue;
-      seen.add(child.id);
-      if (isVisibleUser(child)) continue; // user bounds that path's turn; scan siblings
-      if (isTextAssistant(child)) return;
-      stack.push(...(childrenOf.get(child.id) ?? []));
-    }
-    finalAssistantIds.add(entry.id);
-  };
-  for (const entry of list) markFinalAssistant(entry);
+  const isUserMessage = (entry) => entry?.type === "message" && entry.message?.role === "user";
 
+  // F4: one iterative post-order pass over the full tree computes both
+  // subtree user counts (branch turnCount) and final-assistant marks, so
+  // deep chains neither overflow the stack nor rescan subtrees per node.
+  // Only final assistant answers belong in Session history: a text
+  // assistant is final when no other text assistant sits in its subtree
+  // before the next visible user message bounds the turn.
+  const subtreeUserCount = new Map();
+  const hasTextAssistantBelow = new Map();
+  {
+    const state = new Map(); // id -> 1 visiting | 2 done
+    const order = [];
+    for (const start of roots) {
+      if (state.has(start.id)) continue;
+      const stack = [[start, false]];
+      while (stack.length > 0) {
+        const [entry, expanded] = stack.pop();
+        if (!entry || typeof entry.id !== "string") continue;
+        if (expanded) {
+          state.set(entry.id, 2);
+          order.push(entry);
+          continue;
+        }
+        if (state.get(entry.id) === 2) continue;
+        if (state.get(entry.id) === 1) continue;
+        state.set(entry.id, 1);
+        stack.push([entry, true]);
+        for (const child of childrenOf.get(entry.id) ?? []) stack.push([child, false]);
+      }
+    }
+    // Entries unreachable from roots sit on parent cycles; fold them in
+    // too so counts/marks stay total (their projection stays empty).
+    for (const entry of list) {
+      if (!entry || typeof entry.id !== "string" || byId.get(entry.id) !== entry) continue;
+      if (state.has(entry.id)) continue;
+      const stack = [[entry, false]];
+      while (stack.length > 0) {
+        const [node, expanded] = stack.pop();
+        if (!node || typeof node.id !== "string") continue;
+        if (expanded) {
+          state.set(node.id, 2);
+          order.push(node);
+          continue;
+        }
+        if (state.get(node.id) === 2) continue;
+        if (state.get(node.id) === 1) continue;
+        state.set(node.id, 1);
+        stack.push([node, true]);
+        for (const child of childrenOf.get(node.id) ?? []) stack.push([child, false]);
+      }
+    }
+    // `order` is post-order (children before parents) except cycle
+    // back-edges, which contribute nothing — malformed data only.
+    for (const entry of order) {
+      let count = isUserMessage(entry) ? 1 : 0;
+      let hasText = false;
+      for (const child of childrenOf.get(entry.id) ?? []) {
+        count += subtreeUserCount.get(child.id) ?? 0;
+        if (isVisibleUser(child)) continue;
+        if (isTextAssistant(child) || hasTextAssistantBelow.get(child.id)) hasText = true;
+      }
+      subtreeUserCount.set(entry.id, count);
+      hasTextAssistantBelow.set(entry.id, hasText);
+    }
+  }
+  const finalAssistantIds = new Set();
+  for (const entry of list) {
+    if (!entry || typeof entry.id !== "string" || byId.get(entry.id) !== entry) continue;
+    if (isTextAssistant(entry) && !hasTextAssistantBelow.get(entry.id)) {
+      finalAssistantIds.add(entry.id);
+    }
+  }
+
+  // Visible children, bridging through hidden entries. Iterative DFS
+  // pre-order (an explicit stack keeps deep chains off the call stack);
+  // memoized per buildSessionTree call.
+  const visibleCache = new Map();
   const visibleChildren = (entryId) => {
+    const cacheKey = entryId === null ? "" : entryId;
+    const cached = visibleCache.get(cacheKey);
+    if (cached) return cached;
     const out = [];
     const seen = new Set();
-    const walk = (id) => {
-      for (const child of childrenOf.get(id) ?? []) {
-        if (seen.has(child.id)) continue;
-        seen.add(child.id);
-        const cls = classifyEntry(child);
-        if (
-          cls &&
-          (cls.role !== "assistant" || cls.statusOnly || finalAssistantIds.has(child.id))
-        ) {
-          out.push({ entry: child, cls });
-        } else {
-          walk(child.id);
-        }
-      }
+    const stack = [];
+    const pushKids = (id) => {
+      const kids = childrenOf.get(id) ?? [];
+      for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
     };
     if (entryId === null) {
-      for (const root of roots) {
-        if (seen.has(root.id)) continue;
-        seen.add(root.id);
-        const cls = classifyEntry(root);
-        if (cls && (cls.role !== "assistant" || cls.statusOnly || finalAssistantIds.has(root.id))) {
-          out.push({ entry: root, cls });
-        } else {
-          walk(root.id);
-        }
-      }
+      for (let i = roots.length - 1; i >= 0; i--) stack.push(roots[i]);
     } else {
-      walk(entryId);
+      pushKids(entryId);
     }
+    while (stack.length > 0) {
+      const entry = stack.pop();
+      if (!entry || seen.has(entry.id)) continue;
+      seen.add(entry.id);
+      const cls = classifyEntry(entry);
+      if (cls && (cls.role !== "assistant" || cls.statusOnly || finalAssistantIds.has(entry.id))) {
+        out.push({ entry, cls });
+      } else {
+        pushKids(entry.id);
+      }
+    }
+    visibleCache.set(cacheKey, out);
     return out;
   };
 
@@ -191,21 +241,6 @@ export function buildSessionTree({ entries, leafId } = {}) {
   // final answer followed only by tool bookkeeping is still a resumable leaf;
   // a later visible user/assistant node keeps it on the branch spine.
   const hasVisibleChildren = (entryId) => visibleChildren(entryId).length > 0;
-
-  /** Turn count of an inactive subtree INCLUDING its head: user message
-   * entries, hidden or not. The divergent prompt itself is a turn. */
-  const turnCount = (headEntry, entryId) => {
-    let count = headEntry?.type === "message" && headEntry.message?.role === "user" ? 1 : 0;
-    const stack = [entryId];
-    while (stack.length > 0) {
-      const id = stack.pop();
-      for (const child of childrenOf.get(id) ?? []) {
-        if (child?.type === "message" && child.message?.role === "user") count += 1;
-        stack.push(child.id);
-      }
-    }
-    return count;
-  };
 
   const nodeRow = (entry, cls, depth, isActive) => ({
     kind: "node",
@@ -223,20 +258,22 @@ export function buildSessionTree({ entries, leafId } = {}) {
     isFullLeaf: !hasVisibleChildren(entry.id),
   });
 
-  /**
-   * Rows for a whole inactive subtree headed by `head` (a visible entry off
-   * the active path). The head's spine renders inline as a linear chain;
-   * only a genuine fork inside the dead subtree (a node with ≥2 visible
-   * children) splits into nested collapsed summaries — leaf children stay
-   * inline, deeper children become their own branch rows. Cycle-guarded.
-   */
-  const branchRow = (head, headCls, depth) => {
+  // Branch rows are created as placeholders and filled by an explicit
+  // worklist: deep fork nesting stays off the call stack while row order
+  // (position in the parent's rows) is fixed at creation time.
+  const branchWorklist = [];
+  const makeBranchRow = (head, headCls, depth) => ({
+    kind: "branch",
+    entryId: head.id, // fork head — the summary row anchors here
+    previewText: headCls.previewText,
+    depth,
+    turnCount: subtreeUserCount.get(head.id) ?? 0,
+    rows: [nodeRow(head, headCls, depth + 1, false)],
+  });
+  const fillBranchRow = (row, head, depth) => {
     // The branch group container is the ONLY visual nesting level: the head
     // and its linear spine render flat at depth + 1 (mirroring the active
-    // path's flat depth 0); each nested fork adds exactly one more level via
-    // its own branchRow. A per-node increment here re-created the staircase
-    // defect inside every expanded inactive branch.
-    const subRows = [nodeRow(head, headCls, depth + 1, false)];
+    // path's flat depth 0); each nested fork adds exactly one more level.
     const seen = new Set([head.id]);
     let current = head;
     const d = depth + 1;
@@ -246,56 +283,71 @@ export function buildSessionTree({ entries, leafId } = {}) {
       for (const { entry } of kids) seen.add(entry.id);
       if (kids.length === 1) {
         const { entry: kid, cls } = kids[0];
-        subRows.push(nodeRow(kid, cls, d, false));
+        row.rows.push(nodeRow(kid, cls, d, false));
         current = kid;
         continue;
       }
       for (const { entry: kid, cls } of kids) {
-        if (hasVisibleChildren(kid.id)) subRows.push(branchRow(kid, cls, d));
-        else subRows.push(nodeRow(kid, cls, d, false));
+        if (hasVisibleChildren(kid.id)) {
+          const childRow = makeBranchRow(kid, cls, d);
+          row.rows.push(childRow);
+          branchWorklist.push({ row: childRow, head: kid, depth: d });
+        } else {
+          row.rows.push(nodeRow(kid, cls, d, false));
+        }
       }
       break;
     }
-    return {
-      kind: "branch",
-      entryId: head.id, // fork head — the summary row anchors here
-      previewText: headCls.previewText,
-      depth,
-      turnCount: turnCount(head, head.id),
-      rows: subRows,
-    };
   };
 
   // Top level: the active path renders flat (depth 0), so every branch
   // forking off it anchors at depth 0 too — nesting increases only inside
-  // expanded branch groups (branchRow recursion), never from the fork
-  // point's position along the active path.
+  // expanded branch groups, never from the fork point's position along the
+  // active path. Explicit iterator stack keeps deep chains iterative.
   const rows = [];
-  const walkActive = (entryId) => {
-    for (const { entry, cls } of visibleChildren(entryId)) {
-      if (activePathIds.has(entry.id)) {
-        rows.push(nodeRow(entry, cls, 0, true));
-        walkActive(entry.id);
-      } else {
-        rows.push(branchRow(entry, cls, 0));
-      }
+  const walkStack = [{ entryId: null, kids: null, index: 0 }];
+  while (walkStack.length > 0) {
+    const frame = walkStack[walkStack.length - 1];
+    if (!frame.kids) frame.kids = visibleChildren(frame.entryId);
+    if (frame.index >= frame.kids.length) {
+      walkStack.pop();
+      continue;
     }
-  };
-  walkActive(null, 0);
+    const { entry, cls } = frame.kids[frame.index++];
+    if (activePathIds.has(entry.id)) {
+      rows.push(nodeRow(entry, cls, 0, true));
+      walkStack.push({ entryId: entry.id, kids: null, index: 0 });
+    } else {
+      const branch = makeBranchRow(entry, cls, 0);
+      rows.push(branch);
+      branchWorklist.push({ row: branch, head: entry, depth: 0 });
+    }
+  }
+  while (branchWorklist.length > 0) {
+    const { row, head, depth } = branchWorklist.pop();
+    fillBranchRow(row, head, depth);
+  }
 
   return { activePathIds, rows };
 }
 
 /**
  * Inactive full-tree leaves inside a branch row (candidates for Resume),
- * recursing into nested branch summaries. Order: DFS as rendered.
+ * in DFS as-rendered order. Iterative: deep fork nesting must not exhaust
+ * the call stack.
  */
 export function branchLeafIds(branchRowData) {
   if (branchRowData?.kind !== "branch") return [];
   const out = [];
-  for (const row of branchRowData.rows ?? []) {
-    if (row.kind === "node" && row.isFullLeaf) out.push(row.entryId);
-    else if (row.kind === "branch") out.push(...branchLeafIds(row));
+  const stack = [...(branchRowData.rows ?? [])].reverse();
+  while (stack.length > 0) {
+    const row = stack.pop();
+    if (row.kind === "node") {
+      if (row.isFullLeaf) out.push(row.entryId);
+    } else if (row.kind === "branch") {
+      const kids = row.rows ?? [];
+      for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    }
   }
   return out;
 }

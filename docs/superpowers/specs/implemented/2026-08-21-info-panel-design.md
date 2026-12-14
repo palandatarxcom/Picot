@@ -116,6 +116,8 @@ Assistant 节点规则：
 - 被隐藏的非 message entry 不能破坏逻辑树的 parent/child 连接。渲染时基于 Pi 的完整原生
   tree 计算可见节点 connector，仅在视觉层跳过隐藏节点。
 
+历史加载限额（磁盘回退专用）：Pi 运行时 `get_entries` 不可用、回退读会话文件时，请求带 `view: "info"`，快照上限为 8 MiB 序列化 JSON（独立常量，数值沿用主聊天 transcript 预算）。预算内条目、顺序与 `leafId` 原样返回（`truncated: false`）。超预算时先锁定 `leafId` 及其全部可达祖先（含隐藏的 tool result、compaction 等），剩余预算从最新往回保留非活跃条目，首条放不下即停，返回时恢复文件顺序；祖先链原始内容本身超预算时，只把链上条目缩成行渲染所需的预览字段（保留 `id`/`parentId`/`type`、角色、错误状态与图片标记），仍放不下则返回明确错误，不返回断链或伪造 `leafId`。省略或缩减都标记 `truncated: true`，面板在历史标题下显示「部分历史内容未加载」，下一次全量刷新清除该标记。不带 `view` 的 `read_session_tree` 响应不变（Task Debugger 仍读全量原始条目）。
+
 ### 节点预览
 
 - User：第一条非空文本行，超长省略。
@@ -179,6 +181,8 @@ Inactive 节点没有 click-to-scroll：它们不存在于当前 transcript。�
 6. 后续普通 user message 从此 leaf 延续该 branch。
 
 只有 branch leaf 有 `Resume branch`。中间节点不能隐式代表“从这里新开 branch”，避免目标歧义。
+
+例外：快照被截断（`truncated: true`）时不提供 `Resume branch`——局部树的末端可能只是被预算切断的残片，不是真实分支叶子，拿它切分支会落到错误位置。
 
 ## Session history 点击
 
@@ -347,3 +351,19 @@ Pi 必须提供、且 Pi 拥有的能力：
 10. 验证 navigator 位于主聊天左侧、tooltip 向右、hover 时 whole rail 显示圆角背景，active tick 保持
     accent，且窄窗口不与 sidebar 或消息正文重叠。
 11. 运行相关 focused tests、`bun run check`；若改动 session transport/persistence，运行 `bun run test`。
+
+## 实施补充（2026-12-13 身份与加载契约）
+
+- **冻结身份**：Resume/Edit/Fork 与磁盘历史在发起时冻结 workspace、runtime session、instance、已确认
+  session file 与前台访问序号；桥接前（`beforeSend`）与每个异步回点均复验。采纳路由、换实例或同实例
+  确认新文件递增序号（含 A→B→A），失效 ack 不改界面、不预填、不重锚。已接受导航保留「磁盘 tip 尚未
+  代表 live leaf」标记直至同分支新消息落盘；根前空路径有效。
+- **采纳即清树**：成功采纳身份的同一时刻清旧行/选中/展开/待定位并更新文件栏；可见 Info 立即进入加载
+  并开始读取，隐藏 Info 只清归属、打开再读。准备失败或仅聚焦其他窗口不清树。
+- **四态分离**：加载中 / 成功 / 已证实为空 / 失败。双源失败显示 `infoPanel.historyLoadFailed` 失败提示
+  （同身份保留最后可信行，沿用刷新按钮），绝不以「还没有消息」冒充；失败判定不靠错误消息子串。
+- **锁定文件**：已确认文件时磁盘回退只读该文件，以 Pi 持久会话 ID 校验文件头（校验 canonical 路径与
+  bucket 归属），不合法明确报错、不悄悄换文件；路由运行时 ID 不充当文件头 ID。
+- **预算整组计费**：截断时候选与其祖先链整体计费、整组保留或舍弃；截断快照保留分支标签与提示、省略
+  可能不完整的轮数并禁用 Resume，全量快照恢复。深树一律迭代投影；加载与重绘保焦点（`preventScroll`，
+  不抢面板外焦点），控件消失时焦点落稳定标题。

@@ -1,0 +1,341 @@
+/* ABOUTME: Settings · session management page styles (spacing/size tokens only). */
+
+.session-management {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.sm-alert {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3);
+  border: 1px solid var(--warning);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+}
+
+/* .sm-alert sets display: flex, which overrides the UA [hidden] rule; without
+   this the page renders an empty alert box when no directory is unavailable. */
+.sm-alert[hidden] {
+  display: none;
+}
+
+.sm-alert p,
+.sm-summary,
+.sm-footnote,
+.sm-subline,
+.sm-project-path {
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  margin: 0;
+}
+
+.sm-controls {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: var(--space-3);
+  align-items: end;
+}
+
+.sm-control,
+.sm-range label {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+}
+
+.sm-range {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.sm-selection {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  font-size: var(--font-size-sm);
+}
+
+.sm-tree {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.sm-project {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.sm-project-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-3);
+  background: var(--bg-glass);
+}
+
+/* Disclosure control for the project card: the whole name/path line toggles,
+   so a folded card still shows which project it is. */
+.sm-project-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 1 1 12rem;
+  min-width: 0;
+  padding: var(--space-1) 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sm-project-toggle:hover .sm-project-path,
+.sm-project-toggle:hover strong {
+  color: var(--text-primary);
+}
+
+.sm-caret {
+  display: inline-block;
+  width: 0;
+  height: 0;
+  border-left: 4px solid currentColor;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  transition: transform var(--duration) var(--ease);
+}
+
+.sm-caret.is-open {
+  transform: rotate(90deg);
+}
+
+.sm-child-toggle {
+  gap: var(--space-1);
+}
+
+.sm-children {
+  display: flex;
+  flex-direction: column;
+}
+
+.sm-project-status {
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  color: var(--warning);
+  font-size: var(--font-size-sm);
+}
+
+.sm-row {
+  display: grid;
+  grid-template-columns: auto auto 1fr auto auto auto auto;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-top: 1px solid var(--border);
+}
+
+.sm-row.is-child {
+  padding-inline-start: var(--space-6);
+}
+
+.sm-copy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+  min-width: 0;
+}
+
+.sm-title {
+  color: var(--text-primary);
+  font-size: var(--font-size-md);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sm-kind,
+.sm-state,
+.sm-time {
+  color: var(--text-dim);
+  font-size: var(--font-size-sm);
+  white-space: nowrap;
+}
+
+.sm-actions {
+  display: flex;
+  gap: var(--space-1);
+}
+
+.sm-rename {
+  display: flex;
+  gap: var(--space-1);
+  align-items: center;
+}
+
+.sm-rename .ui-input {
+  flex: 1;
+}
+
+.sm-orphan-head {
+  padding: var(--space-2) var(--space-3);
+  border-top: 1px solid var(--border);
+  color: var(--text-dim);
+  font-size: var(--font-size-sm);
+}
+
+.sm-empty,
+.sm-feedback {
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+/* The settings dialog card (.dialog) supplies surface, border, radius, shadow
+   and the max height; this page only widens it and restores the centering the
+   global `* { margin: 0 }` reset removes from the native modal dialog. */
+.sm-dialog {
+  margin: auto;
+  max-width: 640px;
+  width: min(640px, 92vw);
+  padding: 0;
+}
+
+.sm-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-6);
+}
+
+.sm-plan,
+.sm-skipped ul {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: 0;
+  padding-inline-start: var(--space-4);
+  font-size: var(--font-size-sm);
+}
+
+.sm-plan li {
+  display: flex;
+  gap: var(--space-2);
+  align-items: baseline;
+}
+
+.sm-cascade {
+  color: var(--accent-text);
+  font-size: var(--font-size-sm);
+}
+
+.sm-skipped {
+  color: var(--warning);
+  font-size: var(--font-size-sm);
+}
+
+.sm-detail {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: var(--space-1) var(--space-3);
+  font-size: var(--font-size-sm);
+}
+
+.sm-detail dt {
+  color: var(--text-dim);
+}
+
+.sm-detail dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.sm-detail-message {
+  white-space: pre-wrap;
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+}
+
+.sm-transcript {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.sm-message {
+  margin: 0;
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: var(--font-size-sm);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.sm-message.is-user {
+  background: var(--user-bubble);
+  color: var(--user-bubble-text);
+}
+
+.sm-message-role {
+  display: block;
+  margin-bottom: var(--space-1);
+  color: var(--text-dim);
+  font-size: var(--font-size-sm);
+}
+
+.sm-warning {
+  color: var(--warning);
+  font-size: var(--font-size-sm);
+  margin: 0;
+}
+
+/* The custom range and the reversed-range hint need the whole row: sharing a
+   narrow cell with the reset action used to push the reset button over the date
+   inputs. The reset action itself stays compact and left-aligned. */
+.sm-controls > .sm-range,
+.sm-controls > .sm-warning {
+  grid-column: 1 / -1;
+}
+
+.sm-filter-reset {
+  justify-self: start;
+}
+
+.sm-textarea {
+  width: 100%;
+  min-height: 200px;
+  resize: vertical;
+}
+
+.sm-project-select {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin-inline-start: auto;
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+}
+
+/* In-dialog archive outcome: one line per moved / failed / skipped item. */
+.sm-result {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+}
+
+.sm-result p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}

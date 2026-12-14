@@ -33,6 +33,19 @@ pub enum NativeCleanupStage {
 
 const MAX_RPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+/// Extensions the landing Config runtime loads explicitly.
+///
+/// `--no-extensions` also drops the built-in extensions, so each one the config
+/// plane depends on is named back (docs/settings.md): `builtin:mcp` keeps MCP
+/// support, `builtin:llama.cpp` the llama.cpp provider, `builtin:codemode` and
+/// `builtin:tool-search` the remaining built-in semantics.
+const CONFIG_RUNTIME_EXTENSIONS: [&str; 4] = [
+    "builtin:mcp",
+    "builtin:llama.cpp",
+    "builtin:codemode",
+    "builtin:tool-search",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeRuntimeType {
     Primary,
@@ -118,9 +131,23 @@ pub struct LaunchDescription {
 impl NativeLaunchSpec {
     pub fn command_description(&self) -> LaunchDescription {
         let mut args = Vec::new();
+        // The Config runtime answers configuration ops and never runs a user
+        // turn: skip every discovered and configured extension so a user
+        // package (lens, subagents, UI add-ons) cannot slow down or break the
+        // landing plane. Explicit `--extension` still loads under this flag.
+        let config_runtime = matches!(self.runtime_type, NativeRuntimeType::Config);
+        if config_runtime {
+            args.push("--no-extensions".into());
+        }
         for extension in &self.extensions {
             args.push("--extension".into());
             args.push(extension.to_string_lossy().into_owned());
+        }
+        if config_runtime {
+            for extension in CONFIG_RUNTIME_EXTENSIONS {
+                args.push("--extension".into());
+                args.push(extension.into());
+            }
         }
         args.extend(["--mode".into(), "rpc".into()]);
         // pi-subagents gates `subagent` behind `subagents_enable` on Pi >= 0.86.1;

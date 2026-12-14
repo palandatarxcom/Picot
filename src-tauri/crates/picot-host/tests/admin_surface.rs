@@ -167,6 +167,7 @@ fn surface_op_names_match_the_protocol_table() {
             "download_and_install_update",
             "focus_window",
             "notification_activated",
+            "save_text_file",
         ]
     );
 }
@@ -439,6 +440,27 @@ async fn forwarded_rows_carry_their_arguments_on_the_wire() {
             "ownerId": "o1",
             "workspaceGeneration": 4,
         })
+    );
+    outcome.expect("the op completes");
+
+    // save_text_file (row A5b) carries the content and the suggested name; the
+    // app picks the path, so no path travels over the wire.
+    let call = {
+        let surface = Arc::clone(&surface);
+        async move {
+            surface
+                .save_text_file("handoff.md", "## brief", Some("/tmp/exports".to_string()))
+                .await
+        }
+    };
+    let (frame, outcome) = round_trip(&mut app, call).await;
+    assert_eq!(frame["op"], "save_text_file");
+    assert_eq!(frame["args"]["suggestedName"], "handoff.md");
+    assert_eq!(frame["args"]["contents"], "## brief");
+    assert_eq!(frame["args"]["initialDir"], "/tmp/exports");
+    assert!(
+        frame["args"].get("path").is_none(),
+        "no caller-supplied path"
     );
     outcome.expect("the op completes");
 

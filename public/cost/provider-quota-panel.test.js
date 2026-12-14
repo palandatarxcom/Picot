@@ -465,6 +465,10 @@ test("a load in flight spins the Refresh glyph, and stops once it settles", asyn
   expect(container.querySelector(".quota-bar-fill.is-loading")).not.toBeNull();
   expect(container.querySelector(".quota-refresh-btn svg.is-spinning")).not.toBeNull();
   expect(container.getAttribute("aria-busy")).toBe("true");
+  // One progress bar per provider skeleton, not two.
+  for (const card of container.querySelectorAll(".quota-card.is-skeleton")) {
+    expect(card.querySelectorAll(".quota-bar-fill.is-loading")).toHaveLength(1);
+  }
 
   release();
   await pending;

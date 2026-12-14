@@ -1,0 +1,1014 @@
+<!-- ABOUTME: Offline Picot Settings prototype for managing fictional projects and sessions. -->
+<!-- ABOUTME: All actions use in-memory sample data only; no real session files, APIs, or Pi runtimes are read or changed. -->
+<!doctype html>
+<html lang="zh-CN" data-theme="night">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Picot · 会话管理原型</title>
+  <style>
+    /* Picot Dusk tokens, copied from public/style-theme.css and settings geometry from public/style.css. */
+    :root {
+      color-scheme: dark;
+      --canvas: #212121;
+      --sidebar: #282826;
+      --surface: rgba(255,255,255,.04);
+      --surface-hover: rgba(255,255,255,.06);
+      --surface-active: rgba(255,255,255,.08);
+      --raised: #30302e;
+      --text: rgba(255,255,255,.88);
+      --secondary: rgba(255,255,255,.5);
+      --dim: rgba(255,255,255,.3);
+      --accent: #a0a0a0;
+      --accent-text: #c0c0c0;
+      --border: rgba(255,255,255,.06);
+      --border-hover: rgba(255,255,255,.1);
+      --border-bright: rgba(255,255,255,.14);
+      --warning: #fbbf24;
+      --danger: #f87171;
+      --success: #34d399;
+      --space-1: 4px;
+      --space-2: 8px;
+      --space-3: 12px;
+      --space-4: 16px;
+      --space-5: 20px;
+      --space-6: 24px;
+      --radius-xs: 4px;
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 16px;
+      --dialog-shadow: 0 24px 80px rgb(0 0 0 / 30%);
+      --ease: cubic-bezier(.2,0,0,1);
+    }
+    * { box-sizing: border-box; }
+    html, body { width: 100%; min-width: 320px; min-height: 100%; margin: 0; }
+    body {
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow-x: hidden;
+      background: var(--canvas);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Noto Sans SC", sans-serif;
+      font-size: 14px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+    button, input, select, textarea { font: inherit; }
+    button { color: inherit; touch-action: manipulation; }
+    button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visible {
+      outline: 2px solid var(--accent-text);
+      outline-offset: 2px;
+    }
+    [hidden] { display: none !important; }
+    .skip-link { position: fixed; z-index: 30; top: 8px; left: 8px; transform: translateY(-150%); padding: 8px 12px; border-radius: var(--radius-sm); background: var(--text); color: var(--canvas); }
+    .skip-link:focus { transform: translateY(0); }
+    .prototype-note {
+      min-height: 29px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 4px 12px;
+      border-bottom: 1px solid var(--border);
+      background: #292927;
+      color: var(--secondary);
+      font-size: 11px;
+      line-height: 1.4;
+      text-align: center;
+    }
+    .prototype-note strong { color: var(--accent-text); font-weight: 600; }
+    .settings-shell { display: grid; min-height: calc(100vh - 29px); grid-template-columns: 272px minmax(0,1fr); grid-template-rows: 32px minmax(0,1fr); }
+    .drag-strip { grid-column: 1 / -1; grid-row: 1; }
+    .settings-nav {
+      grid-column: 1;
+      grid-row: 2;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px 12px 12px;
+      border-right: 1px solid var(--border);
+      background: color-mix(in srgb, var(--surface) 70%, transparent);
+    }
+    .nav-title { margin: 2px 0 8px; padding: 0 8px; font-size: 16px; font-weight: 600; }
+    .nav-item, .nav-back {
+      min-height: 36px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 0 10px;
+      border: 1px solid transparent;
+      border-radius: var(--radius-md);
+      background: transparent;
+      color: var(--secondary);
+      text-align: left;
+      text-decoration: none;
+    }
+    .nav-item { cursor: default; }
+    .nav-item.is-active { border-color: var(--border); background: var(--surface); color: var(--accent-text); }
+    .nav-icon { width: 16px; height: 16px; flex: 0 0 auto; color: currentColor; opacity: .82; }
+    .nav-back { margin-top: auto; cursor: pointer; }
+    .nav-back:hover { background: var(--surface-hover); color: var(--text); }
+    .settings-content { grid-column: 2; grid-row: 2; min-width: 0; padding: 25px 28px 44px; overflow: auto; }
+    .page { width: min(100%, 1040px); margin: 0 auto; }
+    .page-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; margin-bottom: 15px; }
+    .page-heading h1 { margin: 0; font-size: 20px; line-height: 1.3; font-weight: 620; letter-spacing: -.012em; }
+    .page-heading p { max-width: 66ch; margin: 5px 0 0; color: var(--secondary); font-size: 12px; }
+    .sample-label { flex: 0 0 auto; padding: 3px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--dim); font-size: 11px; }
+    .directory-alert {
+      display: flex;
+      align-items: flex-start;
+      gap: 11px;
+      margin: 0 0 17px;
+      padding: 11px 13px;
+      border: 1px solid color-mix(in srgb, var(--danger) 32%, transparent);
+      border-radius: var(--radius-sm);
+      background: color-mix(in srgb, var(--danger) 8%, transparent);
+    }
+    .alert-mark { width: 20px; height: 20px; flex: 0 0 auto; display: grid; place-items: center; border-radius: 50%; background: color-mix(in srgb, var(--danger) 18%, transparent); color: var(--danger); font-size: 12px; font-weight: 700; }
+    .directory-alert strong { display: block; margin: 0 0 2px; color: #ffaaa2; font-size: 12px; }
+    .directory-alert p { margin: 0; color: var(--secondary); font-size: 11px; line-height: 1.55; }
+    .summary-line { display: flex; flex-wrap: wrap; gap: 8px 20px; margin: 0 0 15px; color: var(--secondary); font-size: 11px; }
+    .summary-line strong { color: var(--text); font-weight: 560; font-variant-numeric: tabular-nums; }
+    .controls { display: grid; grid-template-columns: minmax(200px,1.6fr) minmax(118px,.72fr) minmax(144px,.9fr) auto; align-items: end; gap: 9px; margin: 0 0 12px; }
+    .control { min-width: 0; display: grid; gap: 5px; }
+    .control label { color: var(--secondary); font-size: 11px; }
+    .input, .select {
+      width: 100%;
+      min-height: 36px;
+      padding: 0 10px;
+      border: 1px solid var(--border-hover);
+      border-radius: var(--radius-sm);
+      background: rgba(255,255,255,.035);
+      color: var(--text);
+    }
+    .input::placeholder { color: var(--dim); }
+    .select { appearance: auto; }
+    .control-search { position: relative; }
+    .control-search .input { padding-left: 33px; }
+    .search-mark { position: absolute; left: 11px; bottom: 10px; width: 15px; height: 15px; color: var(--dim); pointer-events: none; }
+    .date-range { grid-column: 1 / -1; display: grid; grid-template-columns: auto minmax(130px,1fr) auto minmax(130px,1fr); align-items: center; gap: 8px; padding: 9px 11px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
+    .date-range label, .date-range span { color: var(--secondary); font-size: 11px; }
+    .date-range input { min-width: 0; min-height: 32px; padding: 0 8px; border: 1px solid var(--border-hover); border-radius: var(--radius-xs); background: #2b2b2b; color: var(--text); }
+    .control-reset { min-height: 36px; padding: 0 10px; border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; color: var(--secondary); cursor: pointer; }
+    .control-reset:hover:not(:disabled) { background: var(--surface-hover); color: var(--text); }
+    .control-reset:disabled { opacity: .35; cursor: not-allowed; }
+    .selection-bar { min-height: 43px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 5px 9px; margin: 0 0 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
+    .selection-info { color: var(--secondary); font-size: 12px; }
+    .selection-info strong { color: var(--text); font-weight: 600; }
+    .selection-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .button {
+      min-height: 32px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 0 10px;
+      border: 1px solid var(--border-hover);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 12px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .button:hover:not(:disabled) { border-color: var(--border-bright); background: var(--surface-hover); }
+    .button:active:not(:disabled) { opacity: .75; }
+    .button:disabled { opacity: .42; cursor: not-allowed; }
+    .button-primary { border-color: #a7a7a7; background: #a0a0a0; color: #181818; font-weight: 600; }
+    .button-primary:hover:not(:disabled) { border-color: #c0c0c0; background: #b5b5b5; }
+    .button-danger { border-color: color-mix(in srgb, var(--danger) 36%, transparent); background: color-mix(in srgb, var(--danger) 9%, transparent); color: #ffaaa2; }
+    .button-quiet { border-color: transparent; background: transparent; color: var(--secondary); }
+    .button-small { min-height: 28px; padding: 0 8px; font-size: 11px; }
+    .feedback { min-height: 0; margin: 0 0 10px; }
+    .feedback:not(:empty) { padding: 9px 11px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--secondary); font-size: 12px; }
+    .feedback.is-error { border-color: color-mix(in srgb, var(--danger) 30%, transparent); color: #ffaaa2; }
+    .feedback.is-success { border-color: color-mix(in srgb, var(--success) 30%, transparent); color: #8de4b8; }
+    .list-head { display: grid; grid-template-columns: 24px minmax(0,1fr) 105px 112px minmax(100px,1fr) 108px; align-items: center; gap: 10px; min-height: 32px; padding: 0 9px; border-bottom: 1px solid var(--border); color: var(--dim); font-size: 10px; }
+    .list-head label { display: flex; align-items: center; }
+    .list-head span:last-child { grid-column: 5 / span 2; }
+    input[type="checkbox"] { width: 15px; height: 15px; margin: 0; accent-color: #b7b7b7; }
+    .group-list { margin: 0; padding: 0; list-style: none; }
+    .project-group { border-bottom: 1px solid var(--border); }
+    .project-heading {
+      min-height: 46px;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 8px 9px;
+      background: rgba(255,255,255,.018);
+    }
+    .project-select { width: 40px; height: 40px; flex: 0 0 auto; display: flex; align-items: center; justify-content: center; }
+    .project-glyph { width: 17px; height: 17px; flex: 0 0 auto; color: var(--secondary); }
+    .project-copy { min-width: 0; flex: 1; display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 9px; }
+    .project-name { color: var(--text); font-size: 12px; font-weight: 600; }
+    .project-path { min-width: 0; color: var(--dim); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; overflow-wrap: anywhere; }
+    .project-count { flex: 0 0 auto; color: var(--dim); font-size: 10px; font-variant-numeric: tabular-nums; }
+    .directory-status { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px; padding: 2px 6px; border: 1px solid var(--border); border-radius: var(--radius-xs); color: var(--secondary); font-size: 10px; }
+    .directory-status.is-unavailable { border-color: color-mix(in srgb, var(--danger) 32%, transparent); color: #ffaaa2; }
+    .session-list { margin: 0; padding: 0 0 6px; list-style: none; }
+    .session-list.nested { padding: 0 0 2px 26px; }
+    .session-node { margin: 0; padding: 0; list-style: none; }
+    .session-row {
+      min-height: 43px;
+      display: grid;
+      grid-template-columns: 24px minmax(0,1fr) 105px 112px minmax(100px,1fr) 108px;
+      align-items: center;
+      gap: 10px;
+      padding: 4px 9px;
+      border-top: 1px solid rgba(255,255,255,.025);
+    }
+    .session-row:hover { background: rgba(255,255,255,.025); }
+    .session-row.is-child { position: relative; }
+    .session-row.is-child::before { position: absolute; left: -12px; top: -1px; bottom: 21px; width: 1px; background: var(--border-hover); content: ""; }
+    .session-row.is-child::after { position: absolute; left: -12px; top: 20px; width: 12px; height: 1px; background: var(--border-hover); content: ""; }
+    .check-cell { display: flex; align-items: center; justify-content: center; }
+    .check-cell input:disabled { opacity: .36; }
+    .session-copy { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+    .title-line { min-width: 0; display: flex; align-items: center; gap: 7px; }
+    .session-title { min-width: 0; overflow: hidden; color: var(--text); font-size: 12px; font-weight: 540; text-overflow: ellipsis; white-space: nowrap; }
+    .session-type { flex: 0 0 auto; padding: 1px 5px; border: 1px solid var(--border); border-radius: var(--radius-xs); color: var(--secondary); font-size: 9px; line-height: 1.4; }
+    .session-subline { overflow: hidden; color: var(--dim); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+    .kind-cell { color: var(--secondary); font-size: 10px; }
+    .activity-cell { color: var(--secondary); font-size: 10px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .state-cell { min-width: 0; display: flex; flex-wrap: wrap; gap: 4px; }
+    .state-tag { max-width: 100%; overflow: hidden; padding: 2px 6px; border: 1px solid var(--border); border-radius: var(--radius-xs); color: var(--secondary); font-size: 9px; line-height: 1.3; text-overflow: ellipsis; white-space: nowrap; }
+    .state-tag.is-running { border-color: color-mix(in srgb, var(--success) 26%, transparent); color: #8de4b8; }
+    .state-tag.is-open { border-color: color-mix(in srgb, var(--accent) 30%, transparent); color: var(--accent-text); }
+    .state-tag.is-external { border-color: color-mix(in srgb, var(--warning) 30%, transparent); color: #f5d58b; }
+    .state-tag.is-protected { color: #ffaaa2; border-color: color-mix(in srgb, var(--danger) 24%, transparent); }
+    .row-actions { display: flex; justify-content: flex-end; gap: 4px; }
+    .row-actions .button { min-width: 54px; }
+    .row-actions .button-rename { min-width: 46px; }
+    .session-row.is-disabled .session-title, .session-row.is-disabled .kind-cell, .session-row.is-disabled .activity-cell { color: var(--dim); }
+    .rename-editor { display: flex; align-items: center; gap: 5px; min-width: 0; }
+    .rename-editor input { width: min(100%,340px); min-height: 30px; padding: 0 7px; border: 1px solid var(--border-hover); border-radius: var(--radius-xs); background: #2b2b2b; color: var(--text); }
+    .rename-error { grid-column: 2 / -1; color: #ffaaa2; font-size: 10px; }
+    .orphan-heading { display: flex; align-items: center; gap: 7px; padding: 9px 9px 5px; color: var(--secondary); font-size: 10px; font-weight: 600; letter-spacing: .02em; }
+    .orphan-heading small { color: var(--dim); font-size: 10px; font-weight: 400; letter-spacing: 0; }
+    .empty-state { padding: 28px 14px; color: var(--secondary); font-size: 12px; text-align: center; }
+    .empty-state strong { display: block; margin-bottom: 3px; color: var(--text); font-weight: 560; }
+    .page-footnote { margin: 12px 0 0; color: var(--dim); font-size: 10px; line-height: 1.55; }
+
+    dialog {
+      width: min(630px,calc(100vw - 28px));
+      max-height: min(790px,calc(100dvh - 28px));
+      padding: 0;
+      overflow: auto;
+      border: 1px solid var(--border-hover);
+      border-radius: var(--radius-lg);
+      background: #282826;
+      color: var(--text);
+      box-shadow: var(--dialog-shadow);
+    }
+    dialog::backdrop { background: rgba(0,0,0,.58); }
+    dialog[open] { animation: dialog-in 140ms var(--ease) both; }
+    @keyframes dialog-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+    .dialog-content { padding: 20px; }
+    .dialog-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; margin-bottom: 14px; }
+    .dialog-header h2 { margin: 0; font-size: 17px; font-weight: 600; line-height: 1.35; }
+    .dialog-subtitle { margin: 4px 0 0; color: var(--secondary); font-size: 11px; }
+    .icon-button { width: 36px; height: 36px; flex: 0 0 auto; display: grid; place-items: center; border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; color: var(--secondary); cursor: pointer; }
+    .icon-button:hover { border-color: var(--border); background: var(--surface-hover); color: var(--text); }
+    .dialog-icon { width: 16px; height: 16px; }
+    .preview-summary { display: flex; flex-wrap: wrap; gap: 7px 16px; padding: 9px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); color: var(--secondary); font-size: 11px; }
+    .preview-summary strong { color: var(--text); font-variant-numeric: tabular-nums; }
+    .preview-section { margin-top: 15px; }
+    .preview-section h3 { margin: 0 0 7px; color: var(--secondary); font-size: 11px; font-weight: 600; }
+    .preview-list { margin: 0; padding: 0; list-style: none; }
+    .preview-item { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 7px 0; border-bottom: 1px solid rgba(255,255,255,.035); }
+    .preview-item:last-child { border-bottom: 0; }
+    .preview-item-copy { min-width: 0; }
+    .preview-item-copy strong { display: block; color: var(--text); font-size: 11px; font-weight: 550; overflow-wrap: anywhere; }
+    .preview-item-copy small { display: block; margin-top: 1px; color: var(--dim); font-size: 10px; }
+    .preview-label { flex: 0 0 auto; align-self: center; padding: 2px 6px; border: 1px solid var(--border); border-radius: var(--radius-xs); color: var(--secondary); font-size: 9px; }
+    .preview-label.is-filtered-out { border-color: color-mix(in srgb,var(--warning) 30%,transparent); color: #f5d58b; }
+    .preview-label.is-protected { border-color: color-mix(in srgb,var(--danger) 27%,transparent); color: #ffaaa2; }
+    .result-list { margin: 0; padding: 0; list-style: none; }
+    .result-item { display: grid; grid-template-columns: 62px minmax(0,1fr); gap: 8px; padding: 8px 0; border-bottom: 1px solid rgba(255,255,255,.035); font-size: 11px; }
+    .result-item:last-child { border-bottom: 0; }
+    .result-status { font-weight: 600; }
+    .result-item.is-success .result-status { color: #8de4b8; }
+    .result-item.is-failure .result-status { color: #ffaaa2; }
+    .result-copy strong { display: block; color: var(--text); font-weight: 550; }
+    .result-copy small { display: block; color: var(--secondary); font-size: 10px; }
+    .callout { display: flex; align-items: flex-start; gap: 8px; margin-top: 12px; padding: 9px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--secondary); font-size: 11px; line-height: 1.55; }
+    .callout.is-warning { border-color: color-mix(in srgb,var(--warning) 28%,transparent); background: color-mix(in srgb,var(--warning) 6%,transparent); color: #e8d7a4; }
+    .callout.is-danger { border-color: color-mix(in srgb,var(--danger) 28%,transparent); color: #ffaaa2; }
+    .callout strong { color: var(--text); }
+    .dialog-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding-top: 16px; margin-top: 14px; border-top: 1px solid var(--border); }
+    .footer-note { max-width: 42ch; color: var(--dim); font-size: 10px; line-height: 1.45; }
+    .dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; margin-left: auto; }
+    .demo-action { font-size: 10px; }
+    .detail-meta { display: grid; grid-template-columns: 105px minmax(0,1fr); gap: 6px 12px; margin: 13px 0 0; padding: 12px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); font-size: 11px; }
+    .detail-meta dt { color: var(--secondary); }
+    .detail-meta dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
+    .detail-message { margin: 13px 0 0; }
+    .detail-message h3 { margin: 0 0 5px; font-size: 11px; font-weight: 600; }
+    .detail-message p { margin: 0; color: var(--secondary); font-size: 11px; line-height: 1.65; }
+    .detail-actions { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 15px; }
+    .handoff-mode { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+    .mode-option { min-height: 36px; display: inline-flex; align-items: center; gap: 7px; padding: 0 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--secondary); cursor: pointer; }
+    .mode-option:has(input:checked) { border-color: var(--border-bright); background: var(--surface); color: var(--text); }
+    .mode-option input { accent-color: #b7b7b7; }
+    .form-label { display: block; margin: 10px 0 5px; color: var(--secondary); font-size: 11px; }
+    .draft-textarea { width: 100%; min-height: 112px; resize: vertical; padding: 9px 10px; border: 1px solid var(--border-hover); border-radius: var(--radius-sm); background: rgba(255,255,255,.035); color: var(--text); font-size: 12px; line-height: 1.6; }
+    .handoff-context { min-height: 220px; max-height: 42vh; }
+    .handoff-warning { margin-top: 10px; }
+    .mode-option:has(input:disabled) { opacity: .48; cursor: not-allowed; }
+    .handoff-generation-actions { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 10px; }
+    .file-path { width: 100%; min-height: 36px; padding: 6px 9px; border: 1px solid var(--border-hover); border-radius: var(--radius-sm); background: rgba(255,255,255,.035); color: var(--accent-text); font-family: ui-monospace,SFMono-Regular,Menlo,monospace; font-size: 10px; }
+    .file-preview { max-height: 190px; overflow: auto; margin: 10px 0 0; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: rgba(0,0,0,.14); color: var(--secondary); font: 11px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .handoff-status { min-height: 18px; margin-top: 7px; color: var(--secondary); font-size: 10px; }
+    .handoff-status.is-success { color: #8de4b8; }
+    .handoff-status.is-error { color: #ffaaa2; }
+    .prototype-warning { margin-top: 10px; color: var(--dim); font-size: 10px; line-height: 1.5; }
+
+    @media (max-width: 1060px) {
+      .settings-content { padding-inline: 20px; }
+      .page { width: 100%; }
+      .list-head, .session-row { grid-template-columns: 22px minmax(0,1fr) 80px 100px minmax(80px,1fr) 96px; gap: 7px; }
+      .list-head span:last-child { grid-column: 5 / span 2; }
+      .row-actions .button { min-width: 48px; padding-inline: 6px; }
+      .row-actions .button-rename { min-width: 42px; }
+    }
+    @media (max-width: 920px) {
+      .settings-shell { grid-template-columns: minmax(0,1fr); grid-template-rows: 32px auto minmax(0,1fr); }
+      .settings-nav { position: sticky; top: 0; z-index: 2; grid-column: 1; grid-row: 2; flex-direction: row; align-items: center; gap: 4px; overflow-x: auto; padding: 7px 12px; border-right: 0; border-bottom: 1px solid var(--border); background: rgba(33,33,33,.96); }
+      .nav-title { flex: 0 0 auto; margin: 0 7px 0 0; padding: 0 5px; font-size: 14px; }
+      .nav-item { min-height: 32px; flex: 0 0 auto; padding: 0 9px; font-size: 11px; }
+      .nav-icon { display: none; }
+      .nav-back { display: none; }
+      .settings-content { grid-column: 1; grid-row: 3; padding: 20px 18px 36px; }
+    }
+    @media (max-width: 680px) {
+      .prototype-note { justify-content: flex-start; padding-inline: 9px; font-size: 10px; }
+      .settings-content { padding: 17px 12px 30px; }
+      .page-header { margin-bottom: 12px; }
+      .page-heading h1 { font-size: 18px; }
+      .sample-label { display: none; }
+      .directory-alert { padding: 9px 10px; }
+      .controls { grid-template-columns: minmax(0,1fr) minmax(118px,.8fr); gap: 8px; }
+      .control-search { grid-column: 1 / -1; }
+      .control-reset { justify-self: start; }
+      .date-range { grid-template-columns: auto minmax(0,1fr); }
+      .date-range span { display: none; }
+      .selection-bar { align-items: flex-start; }
+      .selection-actions { width: 100%; justify-content: flex-end; }
+      .list-head { display: none; }
+      .project-heading { flex-wrap: wrap; gap: 6px 8px; }
+      .project-copy { flex-basis: calc(100% - 64px); }
+      .project-count { margin-left: 25px; }
+      .session-row { grid-template-columns: 22px minmax(0,1fr) auto; gap: 5px 8px; padding: 7px 7px; }
+      .session-copy { grid-column: 2; }
+      .kind-cell, .activity-cell, .state-cell { grid-column: 2 / -1; margin-left: 0; }
+      .kind-cell { display: none; }
+      .activity-cell { color: var(--dim); }
+      .state-cell { grid-row: 3; }
+      .row-actions { grid-column: 3; grid-row: 1; }
+      .row-actions .button { min-height: 30px; min-width: 46px; }
+      .session-row.is-child { margin-left: 20px; }
+      .session-list.nested { padding-left: 8px; }
+      .orphan-heading { padding-top: 10px; }
+      .rename-error { grid-column: 2 / -1; }
+      .dialog-content { padding: 16px; }
+      .dialog-footer { align-items: flex-start; }
+      .detail-meta { grid-template-columns: 88px minmax(0,1fr); }
+    }
+    @media (max-width: 380px) {
+      .settings-nav { padding-inline: 7px; }
+      .nav-title { margin-right: 1px; font-size: 12px; }
+      .nav-item { padding-inline: 7px; font-size: 10px; }
+      .controls { grid-template-columns: 1fr; }
+      .control-search { grid-column: 1; }
+      .selection-actions .button { padding-inline: 7px; font-size: 11px; }
+      .dialog-actions { width: 100%; }
+      .dialog-actions .button { flex: 1; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">跳到会话清单</a>
+  <p class="prototype-note" role="note"><strong>交互原型 · 虚构数据</strong>　不连接 API、Pi/runtime，不读取真实会话或本地目录；操作只改变页面内存，刷新即重置。</p>
+  <div class="settings-shell">
+    <div class="drag-strip" aria-hidden="true"></div>
+    <nav class="settings-nav" aria-label="Picot 设置">
+      <div class="nav-title">设置</div>
+      <div class="nav-item"><svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.7" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 4.5v3.8l2.4 1.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>通用</div>
+      <div class="nav-item"><svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.7" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 2.5v11M2.5 8h11" stroke="currentColor" stroke-width="1.1"/></svg>外观</div>
+      <div class="nav-item"><svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.4 4.2h11.2M2.4 8h11.2M2.4 11.8h11.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="5" cy="4.2" r="1" fill="var(--sidebar)" stroke="currentColor"/><circle cx="10.8" cy="8" r="1" fill="var(--sidebar)" stroke="currentColor"/></svg>模型</div>
+      <div class="nav-item"><svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.1 2.8H3.4v10.4h1.7M10.9 2.8h1.7v10.4h-1.7M9.2 4.5 6.8 11.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>扩展包</div>
+      <div class="nav-item">Skills</div>
+      <div class="nav-item">MCP</div>
+      <div class="nav-item">子代理</div>
+      <div class="nav-item">环境配置</div>
+      <div class="nav-item">高级配置</div>
+      <div class="nav-item">Daemon</div>
+      <div class="nav-item">用量</div>
+      <div class="nav-item is-active" aria-current="page"><svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3.2h10v2.4H3zM3 7h10v2.4H3zM3 10.8h6.5v2H3z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><circle cx="11.6" cy="11.8" r="1.2" fill="currentColor"/></svg>会话管理</div>
+      <div class="nav-back" aria-hidden="true"><span>‹</span>返回 Picot</div>
+    </nav>
+    <main class="settings-content" id="main-content">
+      <div class="page">
+        <header class="page-header">
+          <div class="page-heading">
+            <h1>会话管理</h1>
+            <p>集中查看所有项目中的主会话、子会话与孤立会话。查看、改名或预览归档影响。</p>
+          </div>
+          <span class="sample-label">设置 · 全项目</span>
+        </header>
+
+        <aside class="directory-alert" role="status" aria-label="项目目录不可用警告">
+          <span class="alert-mark" aria-hidden="true">!</span>
+          <div><strong>有项目目录不可用</strong><p>“旧版城市数据管线”所在目录当前无法访问。会话仍可查看、改名或归档，但不能在原项目创建新会话。</p></div>
+        </aside>
+
+        <div class="summary-line" aria-label="清单摘要"><span><strong id="project-total">3</strong> 个项目</span><span><strong id="session-total">11</strong> 个会话</span><span><strong id="protected-total">4</strong> 个受保护项</span><span>所有时间以 <strong>2026-12-05</strong> 为示例基准</span></div>
+
+        <section class="controls" aria-label="搜索和筛选">
+          <div class="control control-search">
+            <label for="session-search">按会话或项目名称搜索</label>
+            <svg class="search-mark" viewBox="0 0 16 16" aria-hidden="true"><circle cx="6.8" cy="6.8" r="4.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="m10.2 10.2 3 3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+            <input class="input" id="session-search" type="search" placeholder="搜索名称" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="control"><label for="kind-filter">会话类型</label><select class="select" id="kind-filter"><option value="all">全部类型</option><option value="main">主会话</option><option value="child">子会话</option><option value="orphan">孤立会话</option></select></div>
+          <div class="control"><label for="activity-filter">最后活动</label><select class="select" id="activity-filter"><option value="all">全部时间</option><option value="90">超过 90 天</option><option value="custom">自定义范围</option></select></div>
+          <div class="control"><label for="directory-filter">项目目录</label><select class="select" id="directory-filter"><option value="all">全部项目</option><option value="unavailable">目录不可用</option></select></div>
+          <button class="control-reset" id="reset-filters" type="button" disabled>清除筛选</button>
+          <div class="date-range" id="custom-range" hidden>
+            <label for="date-from">从</label><input id="date-from" type="date" value="2026-09-06" max="2026-12-05">
+            <span>至</span><input id="date-to" type="date" value="2026-12-05" max="2026-12-05" aria-label="结束日期">
+          </div>
+        </section>
+
+        <div class="selection-bar" aria-label="批量操作">
+          <div class="selection-info" id="selection-status" aria-live="polite">已选择 <strong>0</strong> 项</div>
+          <div class="selection-actions">
+            <button class="button button-quiet button-small" id="clear-selection" type="button" disabled>清空选择</button>
+            <button class="button button-danger" id="archive-selected" type="button" disabled><span aria-hidden="true">↧</span>预览归档</button>
+          </div>
+        </div>
+
+        <div class="feedback" id="feedback" role="status" aria-live="polite"></div>
+        <div class="list-head">
+          <label><input id="select-visible" type="checkbox" aria-label="选择当前可归档项目"></label><span>项目 / 会话</span><span>类型</span><span>最后活动</span><span>状态 / 操作</span>
+        </div>
+        <div id="session-tree" aria-label="按项目分组的会话清单"></div>
+        <p class="page-footnote">归档不是系统垃圾箱：原型不提供归档后查看、恢复或删除入口。预览确认只演示单次确认；此页面不会移动或删除文件，也不会连接外部 Pi。</p>
+      </div>
+    </main>
+  </div>
+
+  <dialog id="archive-dialog" aria-labelledby="archive-title">
+    <div class="dialog-content">
+      <header class="dialog-header"><div><h2 id="archive-title">归档预览</h2><p class="dialog-subtitle" id="archive-subtitle"></p></div><button class="icon-button" type="button" data-close="archive-dialog" aria-label="关闭预览"><svg class="dialog-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button></header>
+      <div id="archive-content"></div>
+      <footer class="dialog-footer"><div class="footer-note">归档不是系统垃圾箱。此原型无恢复、浏览归档或删除入口。</div><div class="dialog-actions"><button class="button button-quiet" type="button" data-close="archive-dialog">返回清单</button><button class="button button-quiet demo-action" id="simulate-partial" type="button">演示部分失败</button><button class="button button-primary" id="confirm-archive" type="button">确认归档</button></div></footer>
+    </div>
+  </dialog>
+
+  <dialog id="detail-dialog" aria-labelledby="detail-title">
+    <div class="dialog-content" id="detail-content"></div>
+  </dialog>
+
+  <dialog id="handoff-dialog" aria-labelledby="handoff-title">
+    <div class="dialog-content">
+      <header class="dialog-header"><div><h2 id="handoff-title">移交主会话</h2><p class="dialog-subtitle" id="handoff-subtitle"></p></div><button class="icon-button" type="button" data-close="handoff-dialog" aria-label="关闭移交"><svg class="dialog-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button></header>
+      <fieldset style="padding:0;border:0;margin:0"><legend class="form-label">移交目标</legend><div class="handoff-mode"><label class="mode-option"><input type="radio" name="handoff-target" value="file" checked>保存为文件</label><label class="mode-option"><input type="radio" name="handoff-target" value="new-session" title="项目目录不可用，不能在原项目创建新会话">生成新会话</label></div></fieldset>
+      <p class="prototype-warning" id="handoff-new-session-unavailable" hidden>新会话输出已禁用：项目目录不可用，不能在原项目创建新会话。</p>
+      <div class="callout is-warning handoff-warning" id="handoff-cost-note"><span aria-hidden="true">$</span><span><strong>模型费用提示：</strong>生成「要移交的上下文」会调用 Picot 当前配置的默认模型，可能产生费用。确认创建新会话后，默认模型会在后台自动发送编辑后的上下文。此处仅用虚构数据模拟，不会调用模型或产生实际费用。</span></div>
+      <div class="handoff-generation-actions" id="handoff-generation-actions"><button class="button button-primary" id="generate-handoff" type="button">模拟模型生成</button><button class="button" id="fail-handoff" type="button">演示生成失败</button></div>
+      <section id="handoff-result" hidden><label class="form-label" for="handoff-context">要移交的上下文</label><textarea class="draft-textarea handoff-context" id="handoff-context" spellcheck="false" aria-describedby="handoff-context-hint"></textarea><p class="prototype-warning" id="handoff-context-hint">模型根据虚构的主会话样例生成，可编辑后保存为文件或发送到新会话。</p></section>
+      <section id="handoff-send-failure" hidden role="alert" aria-live="assertive"><div class="callout is-danger"><span aria-hidden="true">!</span><span><strong>新会话已创建，首条消息发送失败。</strong>原因：模拟默认模型连接在发送首条消息时中断。新会话仍保留，但没有收到这条上下文；上方编辑内容已保留，且不会自动重试。</span></div></section>
+      <section id="handoff-file-panel">
+        <label class="form-label" for="handoff-file-path">保存位置（Markdown）</label><input class="file-path" id="handoff-file-path" type="text" autocomplete="off" aria-describedby="handoff-file-hint">
+        <p class="prototype-warning" id="handoff-file-hint">默认建议原项目目录；目录不可用时使用其他位置。原型路径仅供演示，可编辑。</p>
+        <div class="dialog-actions" style="margin-top:10px"><button class="button button-primary" id="save-file" type="button" disabled>模拟保存文件</button></div>
+        <pre class="file-preview" id="file-preview" hidden></pre>
+      </section>
+      <section id="handoff-new-session-panel" hidden>
+        <div class="callout"><span aria-hidden="true">↗</span><span>确认后会在原项目后台创建新会话，并由默认模型把编辑后的上下文作为首条用户消息发送。<strong>不会打开页签。</strong></span></div>
+        <div class="dialog-actions" style="margin-top:10px"><button class="button button-primary" id="create-new-session" type="button" disabled>确认并创建新会话</button><button class="button button-quiet demo-action" id="fail-new-session-send" type="button" disabled>演示已创建后发送失败</button></div>
+      </section>
+      <div class="handoff-status" id="handoff-status" role="status" aria-live="polite"></div>
+      <p class="prototype-warning">原型只用虚构数据模拟模型生成、文件保存和后台新会话输出，不读取真实会话、不调用模型、不写入文件或启动 Pi。</p>
+      <footer class="dialog-footer"><div class="footer-note">来源会话内容均为虚构样例。</div><div class="dialog-actions"><button class="button" type="button" data-close="handoff-dialog">完成</button></div></footer>
+    </div>
+  </dialog>
+
+  <script>
+    // Static fictional fixtures only. Do not add disk, session, transport, or Pi access here.
+    const TODAY = '2026-12-05';
+    const workspaces = [
+      { id:'harbor', name:'港湾气象汇总', path:'/Users/demo/Projects/harbor-metrics', available:true, sessions:[
+        { id:'h-main', title:'合并日汇总字段', kind:'main', date:'2026-12-04', runtime:false, openTab:false, externalUnknown:false, parentId:null, summary:'整理站点逐日数据的汇总字段，保持现有名称与下游报表兼容。', failDemo:false },
+        { id:'h-live', title:'核对迟到数据处理', kind:'child', date:'2026-12-04', runtime:true, working:true, openTab:false, externalUnknown:false, parentId:'h-main', summary:'检查延迟到达的站点记录是否进入正确的日期窗口。', failDemo:false },
+        { id:'h-tab', title:'梳理月报差异', kind:'child', date:'2026-11-30', runtime:false, openTab:true, externalUnknown:false, parentId:'h-main', summary:'对照月报中的字段差异与样例导出。', failDemo:false },
+        { id:'h-external', title:'检查旧导入脚本', kind:'child', date:'2026-09-28', runtime:false, openTab:false, externalUnknown:true, parentId:'h-main', summary:'记录旧导入脚本的转换规则，尚未验证外部 Pi 是否打开该文件。', failDemo:false },
+        { id:'h-old', title:'确认季度报表字段', kind:'child', date:'2026-08-20', runtime:false, openTab:false, externalUnknown:false, parentId:'h-main', summary:'归纳季度报表所需的历史字段映射。', failDemo:true },
+        { id:'h-notes', title:'整理站点数据说明', kind:'main', date:'2026-10-14', runtime:false, openTab:false, externalUnknown:false, parentId:null, summary:'整理港湾站点、单位和数据来源的说明。', failDemo:false },
+        { id:'h-orphan', title:'无父会话的临时笔记', kind:'orphan', date:'2026-12-01', runtime:false, openTab:false, externalUnknown:false, parentId:'missing-parent-7', missingParent:true, summary:'Pi 记录的父会话标识在当前项目发现范围内不存在。此项按孤立会话单独展示，不级联其他会话。', failDemo:false }
+      ]},
+      { id:'city', name:'城市指标清洗', path:'/Users/demo/Projects/city-indicators', available:true, sessions:[
+        { id:'c-main', title:'检查入库指标边界', kind:'main', date:'2026-11-21', runtime:false, openTab:false, externalUnknown:false, parentId:null, summary:'复核入库指标的边界条件与空值处理。', failDemo:false },
+        { id:'c-child', title:'对照字段说明', kind:'child', date:'2026-09-01', runtime:false, openTab:false, externalUnknown:false, parentId:'c-main', summary:'将最近一次字段变更与说明文档逐项对照。', failDemo:true, failureReason:'模拟权限错误：该样例目标不可写。' }
+      ]},
+      { id:'legacy', name:'旧版城市数据管线', path:'/Volumes/Research/legacy-city-pipeline', available:false, unavailableReason:'项目目录不可用', sessions:[
+        { id:'l-main', title:'排查旧版导入校验', kind:'main', date:'2026-12-02', runtime:false, openTab:false, externalUnknown:false, parentId:null, summary:'检查历史导入流程中的格式校验步骤。', failDemo:false },
+        { id:'l-child', title:'核验迁移字段差异', kind:'child', date:'2026-12-01', runtime:false, openTab:false, externalUnknown:false, parentId:'l-main', summary:'对照迁移前后的示例字段。', failDemo:false }
+      ]}
+    ];
+
+    const selected = new Set(['c-main']);
+    let editingId = null;
+    let renameError = '';
+    let pendingPreview = null;
+    let handoffState = { sessionId:null, status:'idle', resultText:'', error:'', newSessionCreated:false };
+    let handoffGenerationTimer = null;
+    const $ = (id) => document.getElementById(id);
+    const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (char) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[char]));
+    const getWorkspace = (workspaceId) => workspaces.find((item) => item.id === workspaceId);
+    const findSession = (sessionId) => {
+      for (const workspace of workspaces) {
+        const session = workspace.sessions.find((item) => item.id === sessionId);
+        if (session) return { workspace, session };
+      }
+      return null;
+    };
+    const daysAgo = (date) => Math.floor((Date.parse(`${TODAY}T00:00:00Z`) - Date.parse(`${date}T00:00:00Z`)) / 86400000);
+    const shortDate = (date) => date.replaceAll('-', '.');
+    const labelForKind = (kind) => ({ main:'主会话', child:'子会话', orphan:'孤立会话' })[kind] || '会话';
+    const isIndividuallyProtected = (session) => session.runtime || session.openTab || (handoffState.status === 'generating' && handoffState.sessionId === session.id);
+    const isProtected = (workspace, session) => isIndividuallyProtected(session);
+    const isArchiveBlocked = (workspace, session) => isProtected(workspace,session) || (session.kind === 'main' && descendants(workspace,session).some(isIndividuallyProtected));
+    function allSessions() { return workspaces.flatMap((workspace) => workspace.sessions.map((session) => ({ workspace, session }))); }
+    function activeFilters() {
+      return $('session-search').value.trim().toLocaleLowerCase() || $('kind-filter').value !== 'all' || $('activity-filter').value !== 'all' || $('directory-filter').value !== 'all';
+    }
+    function matches(session, workspace) {
+      const search = $('session-search').value.trim().toLocaleLowerCase();
+      if (search && !session.title.toLocaleLowerCase().includes(search) && !workspace.name.toLocaleLowerCase().includes(search)) return false;
+      const kind = $('kind-filter').value;
+      if (kind !== 'all' && session.kind !== kind) return false;
+      const activity = $('activity-filter').value;
+      if ($('directory-filter').value === 'unavailable' && workspace.available) return false;
+      if (activity === '90' && daysAgo(session.date) <= 90) return false;
+      if (activity === 'custom') {
+        const from = $('date-from').value;
+        const to = $('date-to').value;
+        if (from && session.date < from) return false;
+        if (to && session.date > to) return false;
+      }
+      return true;
+    }
+    function rowStateMarkup(workspace, session) {
+      const tags = [];
+      if (handoffState.status === 'generating' && handoffState.sessionId === session.id) tags.push('<span class="state-tag is-protected">handoff 生成中 · 受保护</span>');
+      else if (session.kind === 'main' && descendants(workspace,session).some(isIndividuallyProtected)) tags.push('<span class="state-tag is-protected">子会话受保护 · 主会话组跳过</span>');
+      else if (session.runtime) tags.push(`<span class="state-tag is-running">${session.working ? 'runtime 正在运行' : 'runtime 已连接'} · 受保护</span>`);
+      else if (session.openTab) tags.push('<span class="state-tag is-open">打开页签 · 受保护</span>');
+      else if (session.externalUnknown) tags.push('<span class="state-tag is-external">外部 Pi 状态未知</span>');
+      else tags.push('<span class="state-tag">可归档</span>');
+      return tags.join('');
+    }
+    function sessionRow(workspace, session, { nested=false, parentName='' } = {}) {
+      const protectedItem = isProtected(workspace, session);
+      const archiveBlocked = isArchiveBlocked(workspace,session);
+      const disabled = protectedItem || session.archived;
+      const checked = selected.has(session.id);
+      const isEditing = editingId === session.id;
+      const subline = session.kind === 'orphan'
+        ? '父会话未找到 · 单独处理，不触发级联'
+        : session.kind === 'child' && parentName
+          ? `主会话：${parentName}${session.externalUnknown ? ' · Picot 无法判断外部 Pi 是否仍打开' : ''}`
+          : session.summary;
+      const nameContent = isEditing
+        ? `<div class="rename-editor"><input type="text" maxlength="100" value="${escapeHtml(session.title)}" id="rename-input-${escapeHtml(session.id)}" aria-label="${escapeHtml(`将“${session.title}”改名`)}"><button class="button button-small" type="button" data-action="save-rename" data-id="${escapeHtml(session.id)}">保存</button><button class="button button-quiet button-small" type="button" data-action="cancel-rename" data-id="${escapeHtml(session.id)}">取消</button></div>${renameError ? `<div class="rename-error" role="alert">${escapeHtml(renameError)}</div>` : ''}`
+        : `<div class="title-line"><span class="session-title">${escapeHtml(session.title)}</span><span class="session-type">${labelForKind(session.kind)}</span></div><span class="session-subline">${escapeHtml(subline)}</span>`;
+      const actionMarkup = isEditing
+        ? ''
+        : `<div class="row-actions"><button class="button button-small" type="button" data-action="view" data-id="${escapeHtml(session.id)}">查看</button><button class="button button-quiet button-small button-rename" type="button" data-action="rename" data-id="${escapeHtml(session.id)}" ${disabled ? 'disabled title="该项目或会话受保护，暂不可改名"' : ''}>改名</button></div>`;
+      return `<div class="session-row ${nested ? 'is-child' : ''} ${disabled ? 'is-disabled' : ''}" data-session-id="${escapeHtml(session.id)}">
+        <span class="check-cell"><input type="checkbox" data-select-id="${escapeHtml(session.id)}" aria-label="选择 ${escapeHtml(session.title)}" ${checked ? 'checked' : ''} ${archiveBlocked || session.archived ? 'disabled' : ''}></span>
+        <div class="session-copy">${nameContent}</div>
+        <span class="kind-cell">${labelForKind(session.kind)}</span>
+        <time class="activity-cell" datetime="${escapeHtml(session.date)}">${shortDate(session.date)} · ${daysAgo(session.date)} 天前</time>
+        <div class="state-cell">${rowStateMarkup(workspace, session)}</div>${actionMarkup}
+      </div>`;
+    }
+    function renderWorkspace(workspace) {
+      const eligible = workspace.sessions.filter((session) => matches(session, workspace) && !session.archived);
+      if (eligible.length === 0) return '';
+      const visibleIds = new Set(eligible.map((session) => session.id));
+      const visibleMains = workspace.sessions.filter((session) => session.kind === 'main' && visibleIds.has(session.id));
+      const mainMarkup = visibleMains.map((main) => {
+        const children = workspace.sessions.filter((session) => session.kind === 'child' && session.parentId === main.id && visibleIds.has(session.id));
+        const childList = children.length ? `<ul class="session-list nested" aria-label="${escapeHtml(`${main.title} 的子会话`)}">${children.map((child) => `<li class="session-node">${sessionRow(workspace, child, { nested:true, parentName:main.title })}</li>`).join('')}</ul>` : '';
+        return `<li class="session-node">${sessionRow(workspace, main)}${childList}</li>`;
+      }).join('');
+      const looseVisible = eligible.filter((session) => session.kind === 'child' && !visibleMains.some((main) => main.id === session.parentId));
+      const orphanVisible = workspace.sessions.filter((session) => session.kind === 'orphan' && visibleIds.has(session.id));
+      const looseMarkup = looseVisible.map((session) => {
+        const parent = workspace.sessions.find((candidate) => candidate.id === session.parentId);
+        return `<li class="session-node">${sessionRow(workspace, session, { nested:false, parentName:parent?.title || '父会话当前被筛选' })}</li>`;
+      }).join('');
+      const orphanMarkup = orphanVisible.length
+        ? `<li><div class="orphan-heading">孤立会话 <small>父会话缺失，单项管理</small></div><ul class="session-list">${orphanVisible.map((session) => `<li class="session-node">${sessionRow(workspace, session)}</li>`).join('')}</ul></li>`
+        : '';
+      if (!mainMarkup && !looseMarkup && !orphanMarkup) return '';
+      const status = workspace.available
+        ? '<span class="directory-status"><span aria-hidden="true">●</span>目录可用</span>'
+        : '<span class="directory-status is-unavailable"><span aria-hidden="true">!</span>目录不可用</span>';
+      return `<section class="project-group" aria-labelledby="project-${escapeHtml(workspace.id)}">
+        <header class="project-heading"><label class="project-select"><input type="checkbox" data-select-project="${escapeHtml(workspace.id)}" aria-label="选择 ${escapeHtml(workspace.name)} 当前筛选范围内可归档的会话"></label><svg class="project-glyph" viewBox="0 0 18 18" aria-hidden="true"><path d="M2 5.2h5l1.3 1.5H16v7.5H2z" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/><path d="M2 6.7h14" stroke="currentColor" stroke-width="1"/></svg>
+          <div class="project-copy"><span class="project-name" id="project-${escapeHtml(workspace.id)}">${escapeHtml(workspace.name)}</span><code class="project-path">${escapeHtml(workspace.path)}</code></div>${status}<span class="project-count">${eligible.length} 项</span></header>
+        <ul class="session-list" aria-label="${escapeHtml(`${workspace.name} 的会话`)}">${mainMarkup}${looseMarkup}${orphanMarkup}</ul>
+      </section>`;
+    }
+    function updateSummary() {
+      const items = allSessions().filter(({session}) => !session.archived);
+      $('project-total').textContent = String(workspaces.length);
+      $('session-total').textContent = String(items.length);
+      $('protected-total').textContent = String(items.filter(({workspace,session}) => isProtected(workspace,session)).length);
+    }
+    function updateSelectionUi() {
+      const checkedCount = selected.size;
+      $('selection-status').innerHTML = `已选择 <strong>${checkedCount}</strong> 项`;
+      $('clear-selection').disabled = checkedCount === 0;
+      $('archive-selected').disabled = checkedCount === 0;
+      const visibleEligible = allSessions().filter(({workspace,session}) => !session.archived && matches(session,workspace) && !isArchiveBlocked(workspace,session));
+      const visibleSelected = visibleEligible.filter(({session}) => selected.has(session.id)).length;
+      const selectAll = $('select-visible');
+      selectAll.disabled = visibleEligible.length === 0;
+      selectAll.checked = visibleEligible.length > 0 && visibleSelected === visibleEligible.length;
+      selectAll.indeterminate = visibleSelected > 0 && visibleSelected < visibleEligible.length;
+      $('session-tree').querySelectorAll('[data-select-project]').forEach((checkbox) => {
+        const workspace = getWorkspace(checkbox.dataset.selectProject);
+        const projectEligible = workspace?.sessions.filter((session) => !session.archived && matches(session,workspace) && !isArchiveBlocked(workspace,session)) || [];
+        const projectSelected = projectEligible.filter((session) => selected.has(session.id)).length;
+        checkbox.disabled = projectEligible.length === 0;
+        checkbox.checked = projectEligible.length > 0 && projectSelected === projectEligible.length;
+        checkbox.indeterminate = projectSelected > 0 && projectSelected < projectEligible.length;
+      });
+      $('reset-filters').disabled = !activeFilters();
+    }
+    function render() {
+      const tree = workspaces.map(renderWorkspace).join('');
+      $('session-tree').innerHTML = tree || '<div class="empty-state"><strong>没有符合条件的会话</strong>调整搜索名称、类型或最后活动范围后重试。</div>';
+      updateSummary();
+      updateSelectionUi();
+      $('session-tree').querySelectorAll('[data-select-id]').forEach((checkbox) => checkbox.addEventListener('change', () => {
+        if (checkbox.checked) selected.add(checkbox.dataset.selectId); else selected.delete(checkbox.dataset.selectId);
+        updateSelectionUi();
+      }));
+      $('session-tree').querySelectorAll('[data-select-project]').forEach((checkbox) => checkbox.addEventListener('change', () => {
+        const workspace = getWorkspace(checkbox.dataset.selectProject);
+        if (!workspace) return;
+        for (const session of workspace.sessions) {
+          if (session.archived || isArchiveBlocked(workspace,session) || !matches(session,workspace)) continue;
+          if (checkbox.checked) selected.add(session.id); else selected.delete(session.id);
+        }
+        render();
+      }));
+      $('session-tree').querySelectorAll('[data-action]').forEach((button) => button.addEventListener('click', () => runRowAction(button.dataset.action, button.dataset.id)));
+      $('session-tree').querySelectorAll('[id^="rename-input-"]').forEach((input) => {
+        input.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter') { event.preventDefault(); saveRename(input.id.replace('rename-input-', '')); }
+          if (event.key === 'Escape') { editingId = null; renameError = ''; render(); }
+        });
+        if (editingId && input.id === `rename-input-${editingId}`) input.focus();
+      });
+    }
+    function say(message, kind='') {
+      const feedback = $('feedback');
+      feedback.textContent = message;
+      feedback.className = `feedback${kind ? ` is-${kind}` : ''}`;
+    }
+    function runRowAction(action, id) {
+      const found = findSession(id);
+      if (!found) return;
+      if (action === 'view') openDetails(found.workspace, found.session);
+      if (action === 'rename') { editingId = id; renameError = ''; render(); }
+      if (action === 'save-rename') saveRename(id);
+      if (action === 'cancel-rename') { editingId = null; renameError = ''; render(); }
+    }
+    function saveRename(id) {
+      const found = findSession(id);
+      const input = $(`rename-input-${id}`);
+      const value = input?.value.trim() || '';
+      if (!found || !input) return;
+      if (isProtected(found.workspace, found.session)) {
+        renameError = '该会话当前受保护，不能改名。'; render(); return;
+      }
+      if (!value) { renameError = '名称不能为空。'; render(); return; }
+      if (value.length > 100) { renameError = '名称最多 100 个字符。'; render(); return; }
+      found.session.title = value;
+      editingId = null;
+      renameError = '';
+      say('已更新虚构样例名称。没有写入任何文件。', 'success');
+      render();
+    }
+    function openDialog(dialog) {
+      if (typeof dialog.showModal === 'function') dialog.showModal();
+      else dialog.setAttribute('open','');
+    }
+    function closeDialog(dialog) {
+      if (typeof dialog.close === 'function' && dialog.open) dialog.close();
+      else dialog.removeAttribute('open');
+    }
+    function openDetails(workspace, session) {
+      const blocked = isProtected(workspace, session);
+      const groupArchiveBlocked = isArchiveBlocked(workspace,session) && !blocked;
+      const allowHandoff = session.kind === 'main';
+      $('detail-content').innerHTML = `<header class="dialog-header"><div><h2 id="detail-title">${escapeHtml(session.title)}</h2><p class="dialog-subtitle">${escapeHtml(workspace.name)} / ${labelForKind(session.kind)}</p></div><button class="icon-button" type="button" data-close="detail-dialog" aria-label="关闭详情"><svg class="dialog-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button></header>
+        <div class="callout"><span aria-hidden="true">i</span><span>以下会话摘要是虚构示例，不来自任何本地文件或真实对话。</span></div>
+        <dl class="detail-meta"><dt>项目目录</dt><dd>${escapeHtml(workspace.path)}${workspace.available ? '' : ' · 当前不可用'}</dd><dt>会话类型</dt><dd>${labelForKind(session.kind)}</dd><dt>最后活动</dt><dd>${shortDate(session.date)} · ${daysAgo(session.date)} 天前</dd><dt>保护状态</dt><dd>${blocked ? handoffState.status === 'generating' && handoffState.sessionId === session.id ? 'handoff 生成中' : session.runtime ? (session.working ? 'runtime 正在运行' : 'runtime 已连接') : '会话在打开的页签中' : groupArchiveBlocked ? '子会话受保护，主会话组不可归档' : '未发现 Picot runtime 或打开页签'}</dd></dl>
+        <section class="detail-message"><h3>虚构摘要</h3><p>${escapeHtml(session.summary)}</p></section>
+        ${allowHandoff ? '<div class="detail-actions"><button class="button button-primary" id="open-handoff" type="button">移交主会话</button></div>' : ''}
+        <p class="prototype-warning">查看只展示静态样例；不会读取 transcript、项目文件或 runtime 状态。</p>`;
+      openDialog($('detail-dialog'));
+      $('detail-content').querySelectorAll('[data-close="detail-dialog"]').forEach((button) => button.addEventListener('click', () => closeDialog($('detail-dialog'))));
+      $('open-handoff')?.addEventListener('click', () => { closeDialog($('detail-dialog')); openHandoff(workspace, session); });
+    }
+    function descendants(workspace, mainSession) {
+      const found = [];
+      const queue = [mainSession.id];
+      const visited = new Set(queue);
+      while (queue.length) {
+        const parentId = queue.shift();
+        for (const child of workspace.sessions.filter((item) => item.parentId === parentId && item.kind !== 'orphan')) {
+          if (visited.has(child.id)) continue;
+          visited.add(child.id);
+          found.push(child);
+          queue.push(child.id);
+        }
+      }
+      return found;
+    }
+    function collectArchivePreview() {
+      const targets = new Map();
+      const protectedItems = new Map();
+      let cascadeCount = 0;
+      for (const id of selected) {
+        const found = findSession(id);
+        if (!found) continue;
+        const {workspace,session} = found;
+        const additions = [session];
+        if (session.kind === 'main') {
+          const children = descendants(workspace,session);
+          cascadeCount += children.length;
+          additions.push(...children);
+        }
+        if (session.kind === 'main' && additions.some((item) => isProtected(workspace,item))) {
+          for (const item of additions) protectedItems.set(`${workspace.id}:${item.id}`, {workspace,session:item});
+          continue;
+        }
+        for (const item of additions) {
+          const key = `${workspace.id}:${item.id}`;
+          if (isProtected(workspace,item)) protectedItems.set(key,{workspace,session:item});
+          else targets.set(key,{workspace,session:item,wasCascade:item.id !== session.id,outsideFilter:item.id !== session.id && !matches(item,workspace)});
+        }
+      }
+      for (const key of protectedItems.keys()) targets.delete(key);
+      return { targets:[...targets.values()], protectedItems:[...protectedItems.values()], cascadeCount };
+    }
+    function previewList(items, {protectedList=false}={}) {
+      if (!items.length) return '<p class="prototype-warning">没有此类项目。</p>';
+      return `<ul class="preview-list">${items.map(({workspace,session,wasCascade=false,outsideFilter=false}) => {
+        const age = daysAgo(session.date);
+        const detail = `${escapeHtml(workspace.name)} · ${labelForKind(session.kind)} · ${shortDate(session.date)} · ${age} 天前`;
+        const label = protectedList ? (session.runtime ? 'runtime 保护' : session.openTab ? '页签保护' : session.kind === 'main' && descendants(workspace,session).some(isIndividuallyProtected) ? '子会话保护' : '目录不可用') : outsideFilter ? '筛选外级联' : wasCascade ? '级联项' : '直接选择';
+        return `<li class="preview-item"><div class="preview-item-copy"><strong>${escapeHtml(session.title)}</strong><small>${detail}</small></div><span class="preview-label ${protectedList ? 'is-protected' : outsideFilter ? 'is-filtered-out' : ''}">${label}</span></li>`;
+      }).join('')}</ul>`;
+    }
+    function openArchivePreview() {
+      const data = collectArchivePreview();
+      if (!data.targets.length && !data.protectedItems.length) { say('当前选择中没有可归档项目。','error'); return; }
+      pendingPreview = data;
+      $('simulate-partial').hidden = false;
+      $('confirm-archive').hidden = false;
+      $('simulate-partial').disabled = data.targets.length < 2;
+      $('archive-dialog').querySelector('.dialog-footer [data-close="archive-dialog"]').textContent = '返回清单';
+      $('archive-subtitle').textContent = `所选 ${selected.size} 项 · 预览仅列本次可归档项与被保护项`;
+      const outsideFilterCascades = data.targets.filter(({outsideFilter}) => outsideFilter);
+      $('archive-content').innerHTML = `<div class="preview-summary"><span>待归档 <strong>${data.targets.length}</strong> 项</span><span>发现级联子会话 <strong>${data.cascadeCount}</strong> 项</span><span>受保护并跳过 <strong>${data.protectedItems.length}</strong> 项</span></div>
+        <section class="preview-section"><h3>本次归档清单</h3>${previewList(data.targets)}</section>
+        ${outsideFilterCascades.length ? `<section class="preview-section"><h3>筛选范围外，仍将级联</h3>${previewList(outsideFilterCascades)}</section>` : ''}
+        ${data.protectedItems.length ? `<section class="preview-section"><h3>受保护，未纳入归档</h3>${previewList(data.protectedItems,{protectedList:true})}</section>` : ''}
+        <div class="callout is-warning" role="note"><span aria-hidden="true">!</span><span><strong>外部 Pi 状态未知。</strong>Picot 只能识别 Picot 管理的 runtime 与当前打开页签，不能确认独立启动的 Pi 或子代理是否仍在使用这些会话。请在继续前自行确认。</span></div>
+        ${data.protectedItems.length ? '<div class="callout is-danger"><span aria-hidden="true">⌑</span><span>受保护的会话及其主会话组不会被归档。</span></div>' : ''}
+        <div class="callout"><span aria-hidden="true">i</span><span>归档只处理已发现的会话，可能有未发现的子会话；不会物理删除会话文件。此原型确认后只从当前清单隐藏样例。</span></div>`;
+      $('confirm-archive').disabled = data.targets.length === 0;
+      $('confirm-archive').textContent = `确认归档 ${data.targets.length} 项`;
+      openDialog($('archive-dialog'));
+    }
+    function archiveResultList(outcomes) {
+      return `<section class="preview-section"><h3>逐项处理结果</h3><ul class="result-list">${outcomes.map(({workspace,session,ok,reason}) => `<li class="result-item ${ok ? 'is-success' : 'is-failure'}"><span class="result-status">${ok ? '成功' : '失败'}</span><span class="result-copy"><strong>${escapeHtml(session.title)}</strong><small>${escapeHtml(workspace.name)} · ${escapeHtml(reason)}</small></span></li>`).join('')}</ul></section>`;
+    }
+    function completeArchive({partial=false}={}) {
+      if (!pendingPreview) return;
+      const candidates = pendingPreview.targets;
+      const failed = partial && candidates.length ? candidates.find(({session}) => session.failDemo) || candidates[candidates.length - 1] : null;
+      const succeeded = candidates.filter((candidate) => !failed || candidate.session.id !== failed.session.id);
+      succeeded.forEach(({session}) => { session.archived = true; selected.delete(session.id); });
+      if (failed) {
+        selected.delete(failed.session.id);
+        if (failed.session.kind === 'child' && failed.session.parentId && succeeded.some(({session}) => session.id === failed.session.parentId)) {
+          failed.session.kind = 'orphan';
+          failed.session.missingParent = true;
+        }
+      }
+      const outcomes = candidates.map((candidate) => {
+        const ok = !failed || candidate.session.id !== failed.session.id;
+        const reason = ok ? '虚构样例已从当前清单隐藏；没有移动或删除文件。' : candidate.session.failureReason || '模拟权限错误：目标归档位置不可写，样例仍留在清单中。';
+        return {...candidate,ok,reason};
+      });
+      const failureNote = failed?.session.kind === 'orphan'
+        ? `父会话已隐藏，失败子会话现在是孤立会话，可单独选择处理。${matches(failed.session,failed.workspace) ? '' : '当前筛选会隐藏该孤立项，清除筛选后即可查看。'}`
+        : '已成功项不会回滚；失败项仍留在清单中。';
+      $('archive-subtitle').textContent = failed ? '模拟部分失败：每项结果与原因如下' : '模拟归档完成：每项结果如下';
+      $('archive-content').innerHTML = `<div class="preview-summary"><span>成功 <strong>${succeeded.length}</strong> 项</span><span>失败 <strong>${failed ? 1 : 0}</strong> 项</span></div>${archiveResultList(outcomes)}${failed ? `<div class="callout is-danger"><span aria-hidden="true">!</span><span>${failureNote}</span></div>` : ''}<div class="callout"><span aria-hidden="true">i</span><span>以上只改变原型内存样例，不执行文件操作。</span></div>`;
+      $('simulate-partial').hidden = true;
+      $('confirm-archive').hidden = true;
+      $('archive-dialog').querySelector('.dialog-footer [data-close="archive-dialog"]').textContent = '关闭结果';
+      pendingPreview = null;
+      say(failed ? `部分归档模拟完成：${succeeded.length} 项成功，1 项失败。详见逐项结果。` : `归档模拟完成：${succeeded.length} 项成功。详见逐项结果。`, failed ? 'error' : 'success');
+      render();
+    }
+    function openHandoff(workspace, session) {
+      if (handoffState.status === 'generating' || handoffState.status === 'creating-session') return;
+      handoffState = { sessionId:session.id, status:'idle', resultText:'', error:'', newSessionCreated:false };
+      $('handoff-subtitle').textContent = `${workspace.name} / ${session.title}`;
+      $('handoff-file-path').value = workspace.available
+        ? `${workspace.path}/handoff/session-handoff.md`
+        : '/Users/demo/Documents/session-handoff.md';
+      const newSession = document.querySelector('input[name="handoff-target"][value="new-session"]');
+      if (newSession) newSession.disabled = !workspace.available;
+      $('handoff-new-session-unavailable').hidden = workspace.available;
+      $('file-preview').hidden = true;
+      $('file-preview').textContent = '';
+      $('handoff-context').value = '';
+      document.querySelector('input[name="handoff-target"][value="file"]').checked = true;
+      setHandoffTarget('file');
+      renderHandoffState();
+      openDialog($('handoff-dialog'));
+    }
+    function setHandoffTarget(target) {
+      const isFile = target === 'file';
+      $('handoff-file-panel').hidden = !isFile;
+      $('handoff-new-session-panel').hidden = isFile;
+    }
+    function renderHandoffState() {
+      const generating = handoffState.status === 'generating';
+      const creating = handoffState.status === 'creating-session';
+      const busy = generating || creating;
+      const hasContext = ['ready','creating-session','created','send-failed'].includes(handoffState.status);
+      const finished = handoffState.newSessionCreated && ['created','send-failed'].includes(handoffState.status);
+      const found = findSession(handoffState.sessionId);
+      const canCreate = Boolean(found?.workspace.available);
+      $('handoff-generation-actions').hidden = busy;
+      $('handoff-result').hidden = !hasContext;
+      $('handoff-send-failure').hidden = handoffState.status !== 'send-failed' || !handoffState.newSessionCreated;
+      $('handoff-context').value = hasContext ? handoffState.resultText : '';
+      $('handoff-context').disabled = busy || handoffState.status === 'created';
+      document.querySelectorAll('input[name="handoff-target"]').forEach((input) => {
+        input.disabled = busy || (input.value === 'new-session' && !canCreate);
+      });
+      $('save-file').disabled = !hasContext || busy || !$('handoff-file-path').value.trim();
+      $('create-new-session').disabled = handoffState.status !== 'ready' || !canCreate || busy || finished || !handoffState.resultText.trim();
+      $('fail-new-session-send').disabled = handoffState.status !== 'ready' || !canCreate || busy || finished || !handoffState.resultText.trim();
+      const status = $('handoff-status');
+      const succeeded = ['ready','created'].includes(handoffState.status) && !busy;
+      const failed = ['failed','send-failed'].includes(handoffState.status);
+      status.className = `handoff-status${succeeded ? ' is-success' : failed ? ' is-error' : ''}`;
+      status.setAttribute('aria-busy', String(busy));
+      status.textContent = generating
+        ? '正在模拟默认模型生成「要移交的上下文」…'
+        : creating
+          ? '正在模拟后台创建新会话并发送首条消息…'
+          : handoffState.status === 'created'
+            ? '已模拟在后台创建新会话，并用默认模型自动发送编辑后的上下文。未打开页签。'
+            : handoffState.status === 'send-failed'
+              ? `新会话已在后台创建，但首条消息发送失败。${handoffState.error}编辑后的上下文仍保留在上方；此演示不提供重试。`
+              : handoffState.status === 'ready'
+                ? '虚构交接内容已生成，可编辑后选择输出方式。'
+                : failed ? handoffState.error : '';
+      $('handoff-dialog').querySelectorAll('[data-close="handoff-dialog"]').forEach((button) => { button.disabled = busy; });
+    }
+    function makeHandoffResult(session) {
+      return `# 要移交的上下文\n\n## 目标\n继续完成“${session.title}”相关工作，并保持已有报表字段兼容。\n\n## 已完成工作\n${session.summary}\n\n## 关键决策\n保留现有字段与处理边界；先用样例验证，再处理未经确认的差异。\n\n## 当前状态\n核心整理已完成，仍需检查迟到数据与重复记录的边界。\n\n## 未解决问题\n迟到数据应归入哪个日期窗口，尚待对照现有规则核实。\n\n## 下一步\n1. 对照字段说明检查边界样例。\n2. 标记需要人工确认的差异。\n3. 确认后再决定是否调整处理流程。`;
+    }
+    function simulateHandoffGeneration(shouldFail=false) {
+      if (handoffState.status === 'generating' || handoffState.status === 'creating-session') return;
+      const found = findSession(handoffState.sessionId);
+      if (!found) return;
+      handoffState.status = 'generating';
+      handoffState.resultText = '';
+      handoffState.error = '';
+      handoffState.newSessionCreated = false;
+      $('file-preview').hidden = true;
+      $('file-preview').textContent = '';
+      renderHandoffState();
+      render();
+      handoffGenerationTimer = setTimeout(() => {
+        handoffGenerationTimer = null;
+        if (shouldFail) {
+          handoffState.status = 'failed';
+          handoffState.error = '模拟生成失败：样例会话内容超过可用上下文限制。源会话保留，可重试。';
+        } else {
+          handoffState.status = 'ready';
+          handoffState.resultText = makeHandoffResult(found.session);
+        }
+        renderHandoffState();
+        render();
+      }, 850);
+    }
+    function simulateNewSessionCreation(failDuringSend=false) {
+      const found = findSession(handoffState.sessionId);
+      if (!found || !found.workspace.available || handoffState.status !== 'ready' || !handoffState.resultText.trim()) return;
+      handoffState.resultText = $('handoff-context').value;
+      handoffState.status = 'creating-session';
+      handoffState.error = '';
+      handoffState.newSessionCreated = false;
+      renderHandoffState();
+      setTimeout(() => {
+        handoffState.newSessionCreated = true;
+        if (failDuringSend) {
+          handoffState.status = 'send-failed';
+          handoffState.error = '原因：模拟默认模型连接在发送首条消息时中断。';
+        } else {
+          handoffState.status = 'created';
+        }
+        renderHandoffState();
+      }, 850);
+    }
+    function updateHandoffOutputs() {
+      const hasContext = ['ready','creating-session','created','send-failed'].includes(handoffState.status);
+      const found = findSession(handoffState.sessionId);
+      const canCreate = handoffState.status === 'ready' && Boolean(found?.workspace.available) && Boolean(handoffState.resultText.trim());
+      $('save-file').disabled = !hasContext || !$('handoff-file-path').value.trim();
+      $('create-new-session').disabled = !canCreate;
+      $('fail-new-session-send').disabled = !canCreate;
+    }
+    document.querySelectorAll('input[name="handoff-target"]').forEach((input) => input.addEventListener('change', () => setHandoffTarget(input.value)));
+    $('generate-handoff').addEventListener('click', () => simulateHandoffGeneration());
+    $('fail-handoff').addEventListener('click', () => simulateHandoffGeneration(true));
+    $('handoff-context').addEventListener('input', (event) => {
+      handoffState.resultText = event.currentTarget.value;
+      $('file-preview').hidden = true;
+      $('file-preview').textContent = '';
+      $('handoff-status').textContent = '上下文已编辑。选择输出方式继续。';
+      $('handoff-status').className = 'handoff-status';
+      updateHandoffOutputs();
+    });
+    $('handoff-file-path').addEventListener('input', updateHandoffOutputs);
+    $('save-file').addEventListener('click', () => {
+      const found = findSession(handoffState.sessionId);
+      const path = $('handoff-file-path').value.trim();
+      if (!found || handoffState.status !== 'ready' || !path) return;
+      $('file-preview').textContent = `# Session handoff\n\nSource: ${found.session.title}\nProject: ${found.workspace.name}\nDate: ${TODAY}\nOutput: ${path}\n\n${handoffState.resultText}`;
+      $('file-preview').hidden = false;
+      $('handoff-status').textContent = `已模拟保存到 ${path}。原型未写入磁盘。`;
+      $('handoff-status').className = 'handoff-status is-success';
+    });
+    $('create-new-session').addEventListener('click', () => simulateNewSessionCreation());
+    $('fail-new-session-send').addEventListener('click', () => simulateNewSessionCreation(true));
+    document.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', () => closeDialog($(button.dataset.close))));
+    $('archive-selected').addEventListener('click', openArchivePreview);
+    $('confirm-archive').addEventListener('click', () => completeArchive());
+    $('simulate-partial').addEventListener('click', () => completeArchive({partial:true}));
+    $('clear-selection').addEventListener('click', () => { selected.clear(); say('已清空选择。'); render(); });
+    $('select-visible').addEventListener('change', (event) => {
+      for (const {workspace,session} of allSessions()) {
+        if (!session.archived && matches(session,workspace) && !isArchiveBlocked(workspace,session)) {
+          if (event.target.checked) selected.add(session.id); else selected.delete(session.id);
+        }
+      }
+      render();
+    });
+    ['session-search','kind-filter','activity-filter','directory-filter','date-from','date-to'].forEach((id) => $(id).addEventListener(id === 'session-search' ? 'input' : 'change', () => {
+      $('custom-range').hidden = $('activity-filter').value !== 'custom';
+      render();
+    }));
+    $('reset-filters').addEventListener('click', () => {
+      $('session-search').value = '';
+      $('kind-filter').value = 'all';
+      $('activity-filter').value = 'all';
+      $('directory-filter').value = 'all';
+      $('custom-range').hidden = true;
+      render();
+    });
+    $('session-search').addEventListener('input', () => say(''));
+    $('activity-filter').addEventListener('change', () => { if ($('activity-filter').value === '90') say('“超过 90 天”按 2026-12-05 的原型基准计算。'); });
+    $('detail-dialog').addEventListener('click', (event) => { if (event.target === $('detail-dialog')) closeDialog($('detail-dialog')); });
+    $('archive-dialog').addEventListener('click', (event) => { if (event.target === $('archive-dialog')) closeDialog($('archive-dialog')); });
+    $('handoff-dialog').addEventListener('click', (event) => { if (event.target === $('handoff-dialog') && !['generating','creating-session'].includes(handoffState.status)) closeDialog($('handoff-dialog')); });
+    $('handoff-dialog').addEventListener('cancel', (event) => { if (['generating','creating-session'].includes(handoffState.status)) event.preventDefault(); });
+
+    render();
+  </script>
+</body>
+</html>
