@@ -79,6 +79,7 @@ beforeEach(async () => {
     "text/html",
   );
   document.documentElement.replaceChildren(...fixture.documentElement.childNodes);
+  document.cookie = "picot-chat-interface-applied=classic; Path=/";
   const storage = new Map();
   const storageApi = {
     getItem: (key) => storage.get(key) ?? null,

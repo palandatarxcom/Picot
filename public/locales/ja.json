@@ -421,7 +421,8 @@
     "updateAll": "すべて更新（{count}）",
     "updatingAll": "拡張機能を更新中 {done}/{total}…",
     "updatedAllMessage": "{count} 個の拡張機能を更新しました。",
-    "updatedAllWithFailures": "{count} 個を更新、{failed} 個が失敗しました。"
+    "updatedAllWithFailures": "{count} 個を更新、{failed} 個が失敗しました。",
+    "projectReadOnly": "このプロジェクトがインストールしたものです。Pi が読み込み、Picot はグローバルインストールのみ管理します。"
   },
   "actions": {
     "retry": "再試行",
@@ -611,6 +612,7 @@
   "landing": {
     "hint": "サイドバーからセッションを選ぶか、ワークスペースの + をクリックして新しいセッションを開始してください。",
     "addHost": "リモートホストを追加",
+    "migrationFailed": "デーモンの再起動でこのウィンドウを移行できなかったため、ここで開き直しました。",
     "addHostPlaceholder": "ホストの接続オファーを貼り付け",
     "addHostSubmit": "追加",
     "addHostPending": "新しいホスト、キー {fingerprint}。信頼しますか？",
@@ -687,6 +689,7 @@
     "renameErrorServer": "セッション名を変更できませんでした。再試行してください。",
     "renameRetry": "再試行",
     "newChat": "{path}で新しいチャット",
+    "newSessionIn": "{path}で新しいセッション",
     "openProject": "+ プロジェクトを追加",
     "justNow": "たった今",
     "minutesAgo": "{minutes}分前",
@@ -704,6 +707,12 @@
     "deleteWorkspaceSessions": "すべてのセッションを削除",
     "deleteWorkspaceSessionsConfirm": "セッション {count} 件を完全に削除しますか？この操作は元に戻せません。",
     "deleteWorkspaceMainSessions": "すべてのメインセッションを削除",
+    "closeProject": "プロジェクトを閉じる",
+    "closeProjectConfirm": "{workspace} を閉じますか？このプロジェクトで開いているすべてのタブと実行中のセッションを停止し（Side Chat を含む）、一覧から削除します。セッション履歴は保持されます。",
+    "closeProjectWorking": "このプロジェクトではまだセッションが実行中です。閉じると停止し、未完了のターンは破棄されます。",
+    "closeProjectFailed": "プロジェクトを閉じられませんでした。何も削除されていません。再試行してください。",
+    "closeProjectPartial": "プロジェクトを閉じる処理が完了しませんでした：{reason}。停止できなかったタブと実行中のセッションは保持されています。",
+    "closeProjectClosed": "{workspace} を閉じました。",
     "deleteWorkspaceMainSessionsConfirm": "メインセッション {count} 件を完全に削除しますか？非表示のサブエージェントセッションは保持されます。",
     "sessionCountPending": "このワークスペースを開くとセッション数が計算されます。",
     "deleteWorkspaceNamePrompt": "確認のためワークスペース名を入力してください：",
@@ -1206,7 +1215,8 @@
         "needsAuthHint": "このサーバーはサインインが必要です。「グローバル」タブで行ってください。このプロジェクト項目は公開設定のみを上書きします。"
       },
       "noSession": "MCP 設定に使用できるアクティブなセッションがありません。",
-      "targetChanged": "MCP リクエストの送信前にワークスペースが変わりました。"
+      "targetChanged": "MCP リクエストの送信前にワークスペースが変わりました。",
+      "projectReadOnly": "プロジェクト固有の MCP 設定は Pi がこのワークスペースから読み込みます。Picot は参照表示のみで、変更するにはプロジェクトファイルを直接編集してください。"
     },
     "usage": "使用量",
     "quota": "クォータ",
@@ -1494,7 +1504,8 @@
       "refresh": "更新",
       "retry": "再試行",
       "scopeSummary": "{skills}個のスキル · {packages}個の拡張パッケージ",
-      "title": "拡張パッケージのスキル"
+      "title": "拡張パッケージのスキル",
+      "projectReadOnly": "プロジェクト固有のパッケージは Pi がこのワークスペースから読み込みます。Picot はグローバルインストールのみ管理します。"
     },
     "providers": {
       "addTitle": "プロバイダーを追加",
@@ -1585,7 +1596,15 @@
     "chat": {
       "title": "チャット",
       "fontSize": "フォントサイズ",
-      "fontSizeDescription": "チャットメッセージの文字サイズ。"
+      "fontSizeDescription": "チャットメッセージの文字サイズ。",
+      "interfaceMode": "チャット画面",
+      "interfaceModeDescription": "次回起動時のセッション画面を選択します。",
+      "interfaceModeClassic": "クラシック（セッション一覧）",
+      "interfaceModeTabs": "タブ（プロジェクト別）",
+      "interfaceModeNextLaunch": "次回の起動時に反映されます。",
+      "interfaceModeSaveFailed": "画面の選択を保存できませんでした: {reason}",
+      "interfaceModeUnknown": "不明",
+      "interfaceModeReadFailed": "保存済みの画面の選択を読み取れませんでした。設定を開き直すと再試行します。"
     },
     "fontLevel": {
       "small": "小",
@@ -2016,9 +2035,16 @@
     "back": "戻る",
     "newTask": "新しいタスク",
     "showMore": "もっと表示",
-    "focusedExisting": "このセッションは別のウィンドウで開いています。そのウィンドウにフォーカスしました",
+    "controlTakenOver": "制御は別のウィンドウに移りました。このプロジェクトはここでは読み取り専用です。",
+    "focusToTakeBack": "このウィンドウをフォーカスすると自動で制御を取り戻します。",
+    "takeBackControl": "制御を取り戻す",
     "sessionStopped": "このセッションは停止されました",
-    "sessionEnded": "このセッションは終了しました"
+    "sessionEnded": "このセッションは終了しました",
+    "restoredNotice": {
+      "interrupted": "前回のタスク実行中にプロセスが終了しました。中断した可能性があります。自動再開はしていません。",
+      "unknown": "前回のタスク状態を確認できませんでした。中断した可能性があります。自動再開はしていません。",
+      "reconnected": "タスクは実行中です。再接続しました。"
+    }
   },
   "migrated": {
     "index": {
@@ -2135,5 +2161,84 @@
     "aiFailed": "分析に失敗しました。",
     "aiNoTurns": "このセッションにはまだ分析できる内容がありません。メッセージを送ってから再試行してください。",
     "aiBusy": "現在のタスクが終わると利用できます"
+  },
+  "tabs": {
+    "empty": "開いているセッションはありません",
+    "openAction": "セッションを開く",
+    "newAction": "新しいセッション",
+    "untitled": "無題のセッション",
+    "closeAction": "{name} を閉じる",
+    "status": {
+      "working": "実行中",
+      "idle": "待機中（現在のタブ）",
+      "unread": "完了・未読",
+      "failed": "失敗（開いて確認してください）",
+      "waiting": "回答または承認待ち",
+      "none": "待機中",
+      "unknown": "タスク状態は不明"
+    },
+    "taskStatus": {
+      "waiting": "回答待ち",
+      "failed": "失敗",
+      "working": "実行中",
+      "unread": "完了",
+      "idle": "待機中",
+      "noProject": "プロジェクト未選択",
+      "incomplete": "タスク状態は未確認",
+      "projectLabel": "{name}：{status}"
+    },
+    "openTitle": "セッションを開く",
+    "openClose": "閉じる",
+    "openSearchPlaceholder": "セッション名を検索",
+    "openLoading": "セッションを読み込み中…",
+    "openRetry": "再試行",
+    "openMore": "さらに読み込む",
+    "openEmpty": {
+      "no-history": "このプロジェクトにはまだセッション履歴がありません。",
+      "all-open": "このプロジェクトのセッションはすべて開いています。",
+      "no-match": "検索に一致するセッション名はありません。",
+      "bucket-unknown": "このプロジェクトの履歴の場所はまだ登録されていません。",
+      "incomplete": "履歴を完全に読み取れませんでした。これは履歴が無いことを意味しません。再度開いて再スキャンしてください。"
+    },
+    "renameTitle": "セッション名を変更",
+    "renameLabel": "セッション名",
+    "renameAction": "名前を変更",
+    "renameActionFor": "{name} の名前を変更",
+    "renameSave": "保存",
+    "renameInvalid": "名前は 1〜200 文字で指定してください。",
+    "deleteTitle": "このセッションを完全に削除しますか？",
+    "deleteWarning": "この操作は取り消せません。",
+    "deleteAction": "削除",
+    "deleteActionFor": "{name} を完全に削除",
+    "deleteConfirm": "{name} のセッションファイルを完全に削除しますか？元に戻せません。プロジェクトのファイルは削除されません。",
+    "deleteConfirmAction": "完全に削除",
+    "deleteFailed": "セッションファイルは削除されませんでした。",
+    "dialogCancel": "キャンセル",
+    "notice": {
+      "revisionConflict": "別ウィンドウでタブが変更されたため、保存済みの状態を表示しています。",
+      "saveFailed": "タブの位置を保存できませんでした。",
+      "activateFailed": "このセッションを開けませんでした: {reason}",
+      "stopFailed": "ランタイムを停止できませんでした: {reason}",
+      "stateUnknown": "ランタイムの状態を確認できないため、タブは開いたままです。",
+      "remoteRuntimeUntouched": "タブを閉じました。リモート接続ではランタイムを停止できないため、このセッションはバックグラウンドで動作を続けます。",
+      "busyNotClosable": "このセッションは実行中のため閉じられません。",
+      "closeUnavailable": "この接続ではランタイムを停止できないため、タブを閉じる操作はありません。",
+      "activateFailedReason": {
+        "notAdopted": "このセッションは現在のランタイムになりませんでした（中止・他ウィンドウにフォーカス・起動失敗）"
+      },
+      "stopInProgress": "このセッションは終了処理中です。完了までお待ちください。"
+    },
+    "busyTitle": "実行中のタスクを停止しますか？",
+    "busyMessage": "{name} はまだ実行中です。タブを閉じると停止し、元に戻せません。",
+    "remoteManageUnavailable": "セッションの管理にはデスクトップアプリが必要です。",
+    "deleteFailedReason": {
+      "running": "このセッションは使用中のため削除されませんでした。",
+      "indeterminate": "実行中セッションのファイルを確認できないため、何も削除していません。",
+      "failed": "セッションファイルは削除されませんでした。"
+    },
+    "newUnavailable": "この接続では独立したセッションを開始できないため、新しいセッションは作成しませんでした。",
+    "restoreUnavailable": "前回のタブのセッションを復元できませんでした。一覧からセッションを開いてください。",
+    "selectProjectFirst": "先にプロジェクトを選択してください。",
+    "openIncomplete": "一部の履歴を読み取れませんでした。この一覧は不完全な可能性があります。"
   }
 }

@@ -108,6 +108,7 @@ async function makeSidebar({
             removedFromListStillRunning:
               "Removed from the list; a window is still running — the row disappears once it closes.",
             removeDisabledCurrent: "Cannot remove the current workspace",
+            addFailed: "Could not add project",
           },
         }),
       };
@@ -425,6 +426,35 @@ describe("add / remove / pin registry flows", () => {
     expect(onRegisterWorkspace).toHaveBeenCalledWith("/work/gamma");
     expect(transport.listWorkspaces).not.toHaveBeenCalled();
     expect(sidebar.expandedWorkspaces.has("ws:uuid-3")).toBe(true);
+  });
+
+  // Dr. Lin 2026-12-04 field report: the first "add project" did nothing at all
+  // when the folder dialog stayed open too long — the picker rejected and this
+  // catch turned every failure into the same silence a cancel produces. Only an
+  // empty answer is a cancel; a rejection must be visible.
+  test("a picker failure is reported instead of passing as a cancel", async () => {
+    const { sidebar, transport, notices } = await makeSidebar({ rows: REGISTRY_ROWS });
+    transport.pickFolder.mockRejectedValue(
+      new Error("app surface unavailable for pick_folder: the app did not answer within 5000ms"),
+    );
+
+    await sidebar.addProjectViaPicker();
+
+    expect(transport.addWorkspace).not.toHaveBeenCalled();
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toContain("Could not add project");
+    // The reason survives: "nothing happened" is not a diagnosis.
+    expect(notices[0]).toContain("did not answer within 5000ms");
+  });
+
+  test("cancelling the picker stays quiet and registers nothing", async () => {
+    const { sidebar, transport, notices } = await makeSidebar({ rows: REGISTRY_ROWS });
+    transport.pickFolder.mockResolvedValue(null);
+
+    await sidebar.addProjectViaPicker();
+
+    expect(transport.addWorkspace).not.toHaveBeenCalled();
+    expect(notices).toEqual([]);
   });
 
   test("re-adding an existing project still starts a new session", async () => {

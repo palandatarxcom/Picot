@@ -176,6 +176,10 @@ export function buildSidebarWorkspaceGroup({
   workspacePath,
   sessionCount = 0,
   expanded = false,
+  entryOnly = false,
+  current = false,
+  metaPath = "",
+  taskState = null,
   onToggle = null,
   onNewChat = null,
   onContextMenu = null,
@@ -189,6 +193,7 @@ export function buildSidebarWorkspaceGroup({
 }) {
   const group = document.createElement("div");
   group.className = "project-group workspace-group";
+  if (current) group.classList.add("tabs-current");
   if (workspaceId) {
     group.dataset.workspaceId = workspaceId;
   }
@@ -202,12 +207,66 @@ export function buildSidebarWorkspaceGroup({
   nameEl.className = "project-name workspace-name";
   nameEl.textContent = folderName;
   if (workspacePath) {
-    nameEl.title = displayNativePath(workspacePath);
+    const fullPath = displayNativePath(workspacePath);
+    if (entryOnly) {
+      // Tabbed rows name the project AND its full directory on hover, over the
+      // whole non-control area of the row: name, path, folder icon and the
+      // blank space between them (Dr. Lin field report: only the name
+      // answered). The row's buttons keep their own tooltip and aria-label.
+      header.title = `${folderName}\n${fullPath}`;
+    } else {
+      // The classic row keeps its single-line, path-only tooltip.
+      nameEl.title = fullPath;
+    }
   }
-  header.appendChild(nameEl);
+  // Tabbed rows carry the project's real directory under the name; the classic
+  // row keeps its single-line header untouched.
+  if (metaPath) {
+    const copy = document.createElement("span");
+    copy.className = "workspace-copy";
+    copy.appendChild(nameEl);
+    if (metaPath) {
+      const pathEl = document.createElement("span");
+      pathEl.className = "workspace-path";
+      pathEl.textContent = displayNativePath(metaPath);
+      copy.appendChild(pathEl);
+    }
+    header.appendChild(copy);
+  } else {
+    header.appendChild(nameEl);
+  }
 
   const countEl = document.createElement("span");
   countEl.className = "project-count workspace-count";
+  // Tabbed interface: the row's own task rollup over every session of the
+  // project. Only a KNOWN state draws a light; an unconfirmed rollup keeps the
+  // last known colour and marks it in its label, and an unknown one draws
+  // nothing at all — never a grey placeholder ring (spec §2.2.2/§2.2.4).
+  const taskLight = taskState?.state ?? null;
+  if (taskLight) {
+    const state = taskLight;
+    const dot = document.createElement("span");
+    dot.className = "project-task-dot";
+    dot.dataset.state = state ?? "none";
+    dot.setAttribute("role", "img");
+    const words = t(`tabs.taskStatus.${state ?? "idle"}`);
+    const label = taskState.incomplete ? `${words} — ${t("tabs.taskStatus.incomplete")}` : words;
+    dot.title = label;
+    dot.setAttribute(
+      "aria-label",
+      t("tabs.taskStatus.projectLabel", {
+        name: folderName,
+        status: label,
+      }),
+    );
+    header.appendChild(dot);
+  } else if (taskState?.incomplete) {
+    // No known state, so no light: the row itself says the rollup is
+    // unconfirmed in its existing tooltip, with no new visible text
+    // (spec §2.2.4).
+    const note = t("tabs.taskStatus.incomplete");
+    header.title = header.title ? `${header.title}\n${note}` : note;
+  }
   const countKnown = typeof sessionCount === "number";
   countEl.textContent = countKnown ? String(sessionCount) : "—";
   if (!countKnown) countEl.setAttribute("aria-label", t("sidebar.sessionCountPending"));
@@ -279,7 +338,30 @@ export function buildSidebarWorkspaceGroup({
     renderSessions(sessionsContainer);
   }
 
-  wireDisclosure(header, sessionsContainer, expanded, onToggle);
+  if (entryOnly) {
+    // Tabs mode: the row is an entry action, not a disclosure. Without an
+    // aria-expanded flip the folder icon never toggles on click.
+    header.setAttribute("role", "button");
+    header.tabIndex = 0;
+    if (current) header.setAttribute("aria-current", "page");
+    // The folder icon reads the project's open tab set: a project with no open
+    // tab shows the closed folder, one with tabs the open one. The row still
+    // never folds (collapsed is used for the icon only).
+    header.classList.toggle("collapsed", sessionCount === 0);
+    const enter = () => onToggle?.(true);
+    header.addEventListener("click", (event) => {
+      if (event.target.closest("button")) return;
+      enter();
+    });
+    header.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      enter();
+    });
+    sessionsContainer.classList.add("collapsed");
+  } else {
+    wireDisclosure(header, sessionsContainer, expanded, onToggle);
+  }
 
   group.appendChild(sessionsContainer);
 

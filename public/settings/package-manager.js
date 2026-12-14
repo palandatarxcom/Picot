@@ -70,9 +70,6 @@ export function setupPackageManager({
   transport,
   nativeAvailable = () => false,
   t,
-  getWorkspaceId,
-  getSessionId,
-  onRestarted,
   configGateway = null,
 }) {
   const groupsEl = root.getElementById("pkg-manager-groups");
@@ -83,7 +80,6 @@ export function setupPackageManager({
   let packages = [];
   let selectedKey = null;
   let busyKey = null;
-  let restarting = false;
   let updatingAll = false;
   let pendingLoad = null;
   let notice = null;
@@ -286,9 +282,11 @@ export function setupPackageManager({
       "aria-label",
       pkg.disabled ? t("extensions.enablePackage") : t("extensions.disablePackage"),
     );
-    toggle.disabled = busy;
+    // Project installs belong to Pi's own project settings: read-only here.
+    const readOnly = pkg.scope === "project";
+    toggle.disabled = busy || readOnly;
     toggle.appendChild(root.createElement("span"));
-    toggle.addEventListener("click", () => setDisabled(pkg, key));
+    if (!readOnly) toggle.addEventListener("click", () => setDisabled(pkg, key));
     header.appendChild(toggle);
     const scope = root.createElement("span");
     scope.className = "pkg-manager-scope";
@@ -310,12 +308,22 @@ export function setupPackageManager({
     const actions = root.createElement("div");
     actions.className = "settings-extension-actions pkg-manager-actions";
     const update = button(root, t("extensions.update"), {
-      disabled: busy || pkg.updateAvailable !== true,
+      disabled: busy || readOnly || pkg.updateAvailable !== true,
     });
-    update.addEventListener("click", () => updatePackage(pkg, key));
-    const remove = button(root, t("extensions.remove"), { danger: true, disabled: busy });
-    remove.addEventListener("click", () => removePackage(pkg, key));
+    if (!readOnly) update.addEventListener("click", () => updatePackage(pkg, key));
+    const remove = button(root, t("extensions.remove"), {
+      danger: true,
+      disabled: busy || readOnly,
+    });
+    if (!readOnly) remove.addEventListener("click", () => removePackage(pkg, key));
     actions.append(update, remove);
+    if (readOnly) {
+      const note = root.createElement("div");
+      note.className = "pkg-manager-source";
+      note.dataset.note = "project-read-only";
+      note.textContent = t("extensions.projectReadOnly");
+      actions.appendChild(note);
+    }
     detailEl.appendChild(actions);
 
     const status = root.createElement("div");
@@ -371,8 +379,13 @@ export function setupPackageManager({
     parent.appendChild(row);
   }
 
+  /** Project installs are read-only here, so they never join a batch. */
+  function updatablePackages() {
+    return packages.filter((pkg) => pkg.updateAvailable === true && pkg.scope !== "project");
+  }
+
   function updateCount() {
-    return packages.filter((pkg) => pkg.updateAvailable === true).length;
+    return updatablePackages().length;
   }
 
   function renderFooter() {
@@ -388,28 +401,21 @@ export function setupPackageManager({
       ? RESOURCE_GROUPS.map(([key, label]) => `${totals[key]} ${label}`).join(" · ")
       : t("extensions.noPackagesSummary");
     footerEl.appendChild(summary);
-    const reload = button(
-      root,
-      restarting ? t("extensions.reloadingAgent") : t("extensions.reloadAgent"),
-      { disabled: !packages.length || Boolean(busyKey) || restarting || updatingAll },
-    );
-    reload.id = "pkg-manager-reload-btn";
-    reload.addEventListener("click", restartRuntime);
     const updatable = updateCount();
     const updateAllBtn = button(root, t("extensions.updateAll", { count: updatable }), {
-      disabled: updatingAll || restarting || Boolean(busyKey) || updatable === 0,
+      disabled: updatingAll || Boolean(busyKey) || updatable === 0,
     });
     updateAllBtn.id = "pkg-manager-update-all-btn";
     updateAllBtn.addEventListener("click", () => void updateAll());
     const refresh = button(root, t("extensions.refresh"), {
-      disabled: updatingAll || restarting,
+      disabled: updatingAll,
     });
     refresh.addEventListener("click", () => load());
-    footerEl.append(reload, updateAllBtn, refresh);
+    footerEl.append(updateAllBtn, refresh);
   }
 
   async function setDisabled(pkg, key) {
-    if (busyKey || updatingAll) return;
+    if (busyKey || updatingAll || pkg.scope === "project") return;
     busyKey = key;
     render();
     try {
@@ -428,7 +434,7 @@ export function setupPackageManager({
   }
 
   async function updatePackage(pkg, key) {
-    if (busyKey || updatingAll) return;
+    if (busyKey || updatingAll || pkg.scope === "project") return;
     busyKey = key;
     render();
     try {
@@ -447,8 +453,8 @@ export function setupPackageManager({
   }
 
   async function updateAll() {
-    if (busyKey || restarting || updatingAll) return;
-    const targets = packages.filter((pkg) => pkg.updateAvailable === true);
+    if (busyKey || updatingAll) return;
+    const targets = updatablePackages();
     if (!targets.length) return;
     updatingAll = true;
     render();
@@ -474,7 +480,7 @@ export function setupPackageManager({
   }
 
   async function removePackage(pkg, key) {
-    if (busyKey || updatingAll) return;
+    if (busyKey || updatingAll || pkg.scope === "project") return;
     busyKey = key;
     render();
     try {
@@ -486,27 +492,6 @@ export function setupPackageManager({
       notice = errorText(error);
     } finally {
       busyKey = null;
-      render();
-    }
-  }
-
-  async function restartRuntime() {
-    if (restarting || busyKey || updatingAll) return;
-    // The host resolves the workspace and active session from the authenticated
-    // owner, so a missing client-side session id must not block the reload.
-    const workspaceId = getWorkspaceId?.() || "";
-    const sessionId = getSessionId?.() || "";
-    restarting = true;
-    notice = t("extensions.reloadingAgent");
-    render();
-    try {
-      await transport.restartRuntime(workspaceId, sessionId);
-      notice = null;
-      onRestarted?.();
-    } catch (error) {
-      notice = errorText(error);
-    } finally {
-      restarting = false;
       render();
     }
   }

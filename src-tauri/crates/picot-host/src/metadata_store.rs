@@ -115,6 +115,16 @@ pub struct MetadataStore {
     runtime_audit_events: Vec<String>,
 }
 
+/// Outcome of one run-observation write.
+///
+/// `Stale` is not a failure: it means a newer runtime for the same session owns
+/// the record, so the fact was correctly dropped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ObservationWrite {
+    Applied,
+    Stale,
+}
+
 /// App-level single store handle. One SQLite connection per process; every
 /// consumer (RemoteAuth pairing, broker workspace/preference controls,
 /// lifecycle touch) shares this exact instance.
@@ -227,6 +237,7 @@ impl MetadataStore {
         // exist at every accepted schema level.
         if current >= WRITTEN_SCHEMA_VERSION {
             self.ensure_workspace_session_bucket_column()?;
+            self.ensure_workspace_session_dirs_table()?;
             self.ensure_paired_devices_owner_column()?;
             self.ensure_reset_credit_operations_table()?;
             self.sweep_abandoned_reset_credits()?;
@@ -316,6 +327,7 @@ impl MetadataStore {
         // Public-owned additions apply to every accepted schema level, so a
         // freshly migrated database needs the same existence-based pass.
         self.ensure_workspace_session_bucket_column()?;
+        self.ensure_workspace_session_dirs_table()?;
         self.ensure_paired_devices_owner_column()?;
         self.ensure_reset_credit_operations_table()?;
         self.sweep_abandoned_reset_credits()?;
@@ -380,6 +392,27 @@ impl MetadataStore {
     /// payloads. The id doubles as the upstream redeem_request_id idempotency
     /// key, so an unresolved (pending|ambiguous) row must be REUSED, not
     /// replaced — a fresh uuid would double-spend the credit.
+    /// Every Pi session directory this project is known to own (additive,
+    /// existence-based like the session_bucket column). `workspaces.
+    /// session_bucket` stays the Pi-authoritative PRIMARY directory and keeps
+    /// its single-value format, so existing readers and older clients are
+    /// untouched; a project whose history is split across several directories
+    /// (Pi encodes `path.resolve(cwd)`, so an alias spelling such as
+    /// `/tmp/x` vs `/private/tmp/x` is a different directory) lists them here.
+    fn ensure_workspace_session_dirs_table(&self) -> Result<(), String> {
+        self.connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS workspace_session_dirs (
+                    workspace_id TEXT NOT NULL,
+                    dir_name TEXT NOT NULL,
+                    discovered_at INTEGER NOT NULL,
+                    PRIMARY KEY (workspace_id, dir_name)
+                );",
+            )
+            .map_err(|error| format!("Cannot create Picot workspace session dirs: {error}"))?;
+        Ok(())
+    }
+
     fn ensure_reset_credit_operations_table(&self) -> Result<(), String> {
         self.connection
             .execute_batch(
@@ -530,6 +563,7 @@ impl MetadataStore {
                     )
                     .map_err(|error| format!("Cannot prune Picot workspace row: {error}"))?;
                 if deleted > 0 {
+                    self.forget_workspace_session_dirs(&row.workspace_id)?;
                     removed.push(RemovedWorkspace {
                         workspace_id: row.workspace_id.clone(),
                         canonical_path: row.canonical_path.clone(),
@@ -643,7 +677,87 @@ impl MetadataStore {
                 params![workspace_id, session_bucket],
             )
             .map_err(|error| format!("Cannot update Picot workspace session bucket: {error}"))?;
+        // Pi only reports its own directory; merged history from another
+        // spelling must survive (append, never replace the set).
+        self.add_workspace_session_dir(workspace_id, session_bucket)?;
         Ok(changed == 1)
+    }
+
+    /// Fill an EMPTY bucket from Picot's own directory detection (a project
+    /// added with existing Pi history). Never replaces a value Pi reported:
+    /// `get_state.sessionFile` stays authoritative, so the `session_bucket IS
+    /// NULL` guard also lets a concurrent Pi write win.
+    pub fn set_workspace_session_bucket_detected(
+        &mut self,
+        workspace_id: &str,
+        session_bucket: &str,
+    ) -> Result<bool, String> {
+        if !Self::is_valid_session_bucket_name(session_bucket) {
+            return Err("invalid_session_bucket".to_string());
+        }
+        let changed = self
+            .connection
+            .execute(
+                "UPDATE workspaces
+                 SET session_bucket = ?2
+                 WHERE workspace_id = ?1 AND session_bucket IS NULL",
+                params![workspace_id, session_bucket],
+            )
+            .map_err(|error| format!("Cannot update Picot workspace session bucket: {error}"))?;
+        self.add_workspace_session_dir(workspace_id, session_bucket)?;
+        Ok(changed == 1)
+    }
+
+    /// Append one Pi session directory this project owns. Additive: a
+    /// directory is never removed by a later Pi report, so an alias-spelling
+    /// directory found once stays listable after Pi reports its own primary.
+    pub fn add_workspace_session_dir(
+        &mut self,
+        workspace_id: &str,
+        dir_name: &str,
+    ) -> Result<bool, String> {
+        if !Self::is_valid_session_bucket_name(dir_name) {
+            return Err("invalid_session_bucket".to_string());
+        }
+        let changed = self
+            .connection
+            .execute(
+                "INSERT OR IGNORE INTO workspace_session_dirs
+                    (workspace_id, dir_name, discovered_at)
+                 VALUES (?1, ?2, ?3)",
+                params![workspace_id, dir_name, Self::now_secs()],
+            )
+            .map_err(|error| format!("Cannot record Picot workspace session dir: {error}"))?;
+        Ok(changed == 1)
+    }
+
+    /// Directories recorded for one workspace, in discovery order.
+    pub fn workspace_session_dirs(&self, workspace_id: &str) -> Result<Vec<String>, String> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT dir_name FROM workspace_session_dirs
+                 WHERE workspace_id = ?1
+                 ORDER BY discovered_at ASC, dir_name ASC",
+            )
+            .map_err(|error| format!("Cannot read Picot workspace session dirs: {error}"))?;
+        let rows = statement
+            .query_map([workspace_id], |row| row.get::<_, String>(0))
+            .map_err(|error| format!("Cannot read Picot workspace session dirs: {error}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Cannot read Picot workspace session dirs: {error}"))
+    }
+
+    /// A registry row is going away: its directory set goes with it, in the
+    /// caller's transaction, so no orphan row can keep claiming a directory.
+    fn forget_workspace_session_dirs(&mut self, workspace_id: &str) -> Result<(), String> {
+        self.connection
+            .execute(
+                "DELETE FROM workspace_session_dirs WHERE workspace_id = ?1",
+                [workspace_id],
+            )
+            .map_err(|error| format!("Cannot clear Picot workspace session dirs: {error}"))?;
+        Ok(())
     }
 
     /// Remove a registry row. Returns whether a row was deleted. Sessions and
@@ -656,6 +770,71 @@ impl MetadataStore {
                 [workspace_id],
             )
             .map_err(|error| format!("Cannot remove Picot workspace row: {error}"))?;
+        if deleted > 0 {
+            self.forget_workspace_session_dirs(workspace_id)?;
+        }
+        Ok(deleted > 0)
+    }
+
+    /// Close a project: drop its open-tab record, the "last workspace" pointer
+    /// while it still names this project, and the registry row — all in ONE
+    /// SQLite transaction, so a half-closed project can never be observed (the
+    /// list row gone while its tab record revives on the next write, or the
+    /// reverse). Returns whether the registry row existed. Session files,
+    /// directories and other projects' records are untouched.
+    pub fn close_project_records(&mut self, workspace_id: &str) -> Result<bool, String> {
+        let tab_key = format!("ui.sessionTabs.project.{workspace_id}");
+        let last_key = "ui.sessionTabs.lastWorkspace";
+        let transaction = self
+            .connection
+            .transaction()
+            .map_err(|error| format!("Cannot open Picot project close transaction: {error}"))?;
+        transaction
+            .execute("DELETE FROM preferences WHERE key = ?1", [&tab_key])
+            .map_err(|error| format!("Cannot clear Picot tab record: {error}"))?;
+        // Only the pointer that still names THIS project goes: another
+        // project's recovery position is not this close's to drop.
+        let last_json: Option<String> = transaction
+            .query_row(
+                "SELECT value_json FROM preferences WHERE key = ?1",
+                [last_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| format!("Cannot read Picot preference: {error}"))?;
+        let last_names_this_project = last_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+            .and_then(|value| {
+                value
+                    .get("workspaceId")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|id| id == workspace_id)
+            })
+            .unwrap_or(false);
+        if last_names_this_project {
+            transaction
+                .execute("DELETE FROM preferences WHERE key = ?1", [last_key])
+                .map_err(|error| format!("Cannot clear Picot last-workspace pointer: {error}"))?;
+        }
+        // The directory set belongs to the row: it goes in the same
+        // transaction, so a closed project can never leave a directory claim
+        // behind for a re-registered project to inherit.
+        transaction
+            .execute(
+                "DELETE FROM workspace_session_dirs WHERE workspace_id = ?1",
+                [workspace_id],
+            )
+            .map_err(|error| format!("Cannot clear Picot workspace session dirs: {error}"))?;
+        let deleted = transaction
+            .execute(
+                "DELETE FROM workspaces WHERE workspace_id = ?1",
+                [workspace_id],
+            )
+            .map_err(|error| format!("Cannot remove Picot workspace row: {error}"))?;
+        transaction
+            .commit()
+            .map_err(|error| format!("Cannot commit Picot project close: {error}"))?;
         Ok(deleted > 0)
     }
 
@@ -940,7 +1119,7 @@ impl MetadataStore {
         // `relay.*` joins `runtime.*` as reserved (spec relay-phase2 §2.3):
         // the public preference face must not reach the daemon identity
         // secret or the relay enable state.
-        if key.starts_with("runtime.") || key.starts_with("relay.") {
+        if key.starts_with("runtime.") || key.starts_with("relay.") || key.starts_with("run.") {
             return Err("reserved preference namespace".to_string());
         }
         Ok(())
@@ -999,8 +1178,98 @@ impl MetadataStore {
         Ok(deleted > 0)
     }
 
+    /// Persist one host-observed run fact for a session.
+    ///
+    /// Minimal by design (spec §5.2): identity, last observed lifecycle state
+    /// and an optional reason. No prompt, transcript or tool arguments. The key
+    /// namespace is internal — the public preference face reserves `runtime.`
+    /// and `relay.`, and `run.` is not exposed through it.
+    pub fn record_session_run_observation(
+        &self,
+        observation: &serde_json::Value,
+    ) -> Result<ObservationWrite, String> {
+        let workspace_id = observation
+            .get("workspaceId")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("workspaceId is required")?;
+        let session_id = observation
+            .get("sessionId")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("sessionId is required")?;
+        let key = Self::session_run_observation_key(workspace_id, session_id)?;
+        // A binding generation orders the instances that owned one history: a
+        // teardown from the previous runtime must never overwrite the facts of
+        // the one that replaced it. The comparison uses the host-assigned
+        // generation, never a UUID ordering or a wall clock.
+        let incoming = observation
+            .get("bindingGeneration")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if let Some(previous) = self.read_preference(&key)? {
+            let current = previous
+                .get("bindingGeneration")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            if current > incoming {
+                // Older binding: the row stays as the newer runtime left it.
+                return Ok(ObservationWrite::Stale);
+            }
+        }
+        self.write_preference(&key, observation)?;
+        Ok(ObservationWrite::Applied)
+    }
+
+    /// Last host-observed run fact for a session, if one was ever recorded.
+    pub fn session_run_observation(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<Option<serde_json::Value>, String> {
+        self.read_preference(&Self::session_run_observation_key(
+            workspace_id,
+            session_id,
+        )?)
+    }
+
+    fn session_run_observation_key(workspace_id: &str, session_id: &str) -> Result<String, String> {
+        for value in [workspace_id, session_id] {
+            if value.is_empty()
+                || value.len() > 200
+                || value.contains('/')
+                || value.contains('\\')
+                || value.contains("..")
+                || value.contains('\0')
+            {
+                return Err("invalid session run observation identity".to_string());
+            }
+        }
+        Ok(format!("run.observation.{workspace_id}.{session_id}"))
+    }
+
+    /// Read-modify-write one preference inside a single store call, so two
+    /// windows cannot both read revision N and both write N+1. The shared
+    /// `Arc<Mutex<MetadataStore>>` serializes every caller (all windows share
+    /// this daemon), which makes the comparison and the write one step.
+    ///
+    /// The closure receives the current value (`None` when absent) and returns
+    /// the value to store; returning `Err` aborts without writing, which is how
+    /// callers report a revision conflict.
+    pub fn pref_update<F>(&self, key: &str, update: F) -> Result<serde_json::Value, String>
+    where
+        F: FnOnce(Option<serde_json::Value>) -> Result<serde_json::Value, String>,
+    {
+        Self::validate_public_preference_key(key)?;
+        let current = self.read_preference(key)?;
+        let next = update(current)?;
+        self.write_preference(key, &next)?;
+        Ok(next)
+    }
+
     pub fn pref_list(&self, prefix: &str) -> Result<BTreeMap<String, serde_json::Value>, String> {
-        if prefix.starts_with("runtime.") || prefix.starts_with("relay.") {
+        if prefix.starts_with("runtime.")
+            || prefix.starts_with("relay.")
+            || prefix.starts_with("run.")
+        {
             return Err("reserved preference namespace".to_string());
         }
         // Escape LIKE metacharacters so caller-supplied prefixes match
@@ -1023,7 +1292,10 @@ impl MetadataStore {
         for entry in mapped {
             let (key, json) =
                 entry.map_err(|error| format!("Cannot list Picot preferences: {error}"))?;
-            if key.starts_with("runtime.") || key.starts_with("relay.") {
+            // Reserved namespaces stay invisible even in an unfiltered list:
+            // `run.` holds host-produced run facts the page must not read or
+            // overwrite through the public face.
+            if key.starts_with("runtime.") || key.starts_with("relay.") || key.starts_with("run.") {
                 continue;
             }
             let value: serde_json::Value = serde_json::from_str(&json)
@@ -1078,8 +1350,8 @@ fn token_hash(token: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AddWorkspaceError, MetadataStore, RemovedWorkspace, WorkspaceLookupError, SCHEMA_VERSION,
-        WRITTEN_SCHEMA_VERSION,
+        AddWorkspaceError, MetadataStore, ObservationWrite, RemovedWorkspace, WorkspaceLookupError,
+        SCHEMA_VERSION, WRITTEN_SCHEMA_VERSION,
     };
     use rusqlite::Connection;
     use std::fs;
@@ -1637,6 +1909,126 @@ mod tests {
         assert_eq!(not_dir.unwrap_err().code(), "not_a_directory");
     }
 
+    /// The directory set is additive: Pi's own report never drops a directory
+    /// already discovered for the project, and removing/closing/pruning the
+    /// project takes the whole set with it.
+    #[test]
+    fn workspace_session_dirs_append_without_loss_and_cascade_on_removal() {
+        let (_guard, mut store) = fresh_store("picot.sqlite3");
+        let dir = _guard.0.join("project");
+        fs::create_dir_all(&dir).unwrap();
+        let (row, _) = store.add_workspace(&dir).unwrap();
+
+        assert!(store
+            .add_workspace_session_dir(&row.workspace_id, "--alias-bucket--")
+            .unwrap());
+        assert!(
+            !store
+                .add_workspace_session_dir(&row.workspace_id, "--alias-bucket--")
+                .unwrap(),
+            "the same directory is recorded once"
+        );
+        // Pi reports ITS directory: the primary column moves, the alias stays.
+        assert!(store
+            .set_workspace_session_bucket_from_pi(&row.workspace_id, "--pi-bucket--")
+            .unwrap());
+        let dirs = store.workspace_session_dirs(&row.workspace_id).unwrap();
+        assert!(
+            dirs.contains(&"--alias-bucket--".to_string())
+                && dirs.contains(&"--pi-bucket--".to_string()),
+            "Pi's report must not erase an already-known directory: {dirs:?}"
+        );
+
+        assert!(store.remove_workspace(&row.workspace_id).unwrap());
+        assert!(store
+            .workspace_session_dirs(&row.workspace_id)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn closing_and_pruning_a_project_clear_its_directory_set() {
+        let (_guard, mut store) = fresh_store("picot.sqlite3");
+        let closed = _guard.0.join("closed");
+        let pruned = _guard.0.join("pruned");
+        fs::create_dir_all(&closed).unwrap();
+        fs::create_dir_all(&pruned).unwrap();
+        let (closed_row, _) = store.add_workspace(&closed).unwrap();
+        let (pruned_row, _) = store.add_workspace(&pruned).unwrap();
+        store
+            .add_workspace_session_dir(&closed_row.workspace_id, "--closed-bucket--")
+            .unwrap();
+        store
+            .add_workspace_session_dir(&pruned_row.workspace_id, "--pruned-bucket--")
+            .unwrap();
+
+        assert!(store
+            .close_project_records(&closed_row.workspace_id)
+            .unwrap());
+        assert!(store
+            .workspace_session_dirs(&closed_row.workspace_id)
+            .unwrap()
+            .is_empty());
+
+        fs::remove_dir_all(&pruned).unwrap();
+        store.list_workspaces_and_prune().unwrap();
+        assert!(store
+            .workspace_session_dirs(&pruned_row.workspace_id)
+            .unwrap()
+            .is_empty());
+    }
+
+    /// Detection fills only an EMPTY bucket: a value Pi reported stays, so the
+    /// two writers cannot fight over one column.
+    #[test]
+    fn detected_session_bucket_never_replaces_the_pi_reported_one() {
+        let (_guard, mut store) = fresh_store("picot.sqlite3");
+        let dir = _guard.0.join("project");
+        fs::create_dir_all(&dir).unwrap();
+        let (row, _) = store.add_workspace(&dir).unwrap();
+
+        assert!(
+            store
+                .set_workspace_session_bucket_detected(&row.workspace_id, "--detected--")
+                .unwrap(),
+            "an empty column accepts the detected directory"
+        );
+        assert_eq!(
+            store
+                .get_workspace(&row.workspace_id)
+                .unwrap()
+                .unwrap()
+                .session_bucket
+                .as_deref(),
+            Some("--detected--")
+        );
+
+        // Pi speaks afterwards: its report replaces the detected value.
+        assert!(store
+            .set_workspace_session_bucket_from_pi(&row.workspace_id, "--from-pi--")
+            .unwrap());
+        assert!(
+            !store
+                .set_workspace_session_bucket_detected(&row.workspace_id, "--second-guess--")
+                .unwrap(),
+            "detection must not overwrite Pi's report"
+        );
+        assert_eq!(
+            store
+                .get_workspace(&row.workspace_id)
+                .unwrap()
+                .unwrap()
+                .session_bucket
+                .as_deref(),
+            Some("--from-pi--")
+        );
+
+        // Malformed names are rejected by the same validator.
+        assert!(store
+            .set_workspace_session_bucket_detected(&row.workspace_id, "../escape")
+            .is_err());
+    }
+
     #[test]
     fn list_prune_reports_missing_directories_but_never_touches_files() {
         let (_guard, mut store) = fresh_store("picot.sqlite3");
@@ -1835,6 +2227,195 @@ mod tests {
             "reserved preference namespace"
         );
         assert!(store.pref_list("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_older_binding_generation_cannot_overwrite_a_newer_runtime() {
+        let (_temp, store) = fresh_store("run-generations.sqlite");
+        let record = |generation: u64, state: &str| {
+            serde_json::json!({
+                "workspaceId": "ws-1",
+                "sessionId": "session-a",
+                "instanceId": format!("instance-{generation}"),
+                "state": state,
+                "bindingGeneration": generation,
+            })
+        };
+        assert_eq!(
+            store
+                .record_session_run_observation(&record(5, "working"))
+                .unwrap(),
+            ObservationWrite::Applied
+        );
+        // The previous runtime's teardown arrives late: it must not rewrite the
+        // facts of the runtime that replaced it.
+        assert_eq!(
+            store
+                .record_session_run_observation(&record(3, "stopped"))
+                .unwrap(),
+            ObservationWrite::Stale
+        );
+        let stored = store
+            .session_run_observation("ws-1", "session-a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored["bindingGeneration"], 5);
+        assert_eq!(stored["state"], "working");
+
+        // A newer binding (a later spawn) does replace it.
+        assert_eq!(
+            store
+                .record_session_run_observation(&record(6, "settled"))
+                .unwrap(),
+            ObservationWrite::Applied
+        );
+        let stored = store
+            .session_run_observation("ws-1", "session-a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored["state"], "settled");
+    }
+
+    #[test]
+    fn the_public_preference_face_cannot_touch_host_run_facts() {
+        // Run observations are host-produced facts (spec §5.2). A WebView that
+        // could write them would forge an "interrupted"/"settled" claim.
+        let (_temp, store) = fresh_store("run-namespace.sqlite");
+        let key = "run.observation.ws-1.session-a";
+        assert_eq!(
+            store.pref_get(key).unwrap_err(),
+            "reserved preference namespace"
+        );
+        assert_eq!(
+            store
+                .pref_set(key, &serde_json::json!({ "state": "settled" }))
+                .unwrap_err(),
+            "reserved preference namespace"
+        );
+        assert_eq!(
+            store.pref_delete(key).unwrap_err(),
+            "reserved preference namespace"
+        );
+        assert_eq!(
+            store.pref_list("run.").unwrap_err(),
+            "reserved preference namespace"
+        );
+        // The host's own writer still works.
+        store
+            .record_session_run_observation(&serde_json::json!({
+                "workspaceId": "ws-1",
+                "sessionId": "session-a",
+                "instanceId": "i",
+                "state": "settled",
+            }))
+            .unwrap();
+        assert!(store
+            .session_run_observation("ws-1", "session-a")
+            .unwrap()
+            .is_some());
+        // Listing every preference must not leak the internal row either.
+        let listed = store.pref_list("").unwrap();
+        assert!(!listed.keys().any(|key| key.starts_with("run.")));
+    }
+
+    #[test]
+    fn session_run_observations_round_trip_per_session_and_reject_bad_ids() {
+        let (_temp, store) = fresh_store("run-observations.sqlite");
+        assert_eq!(
+            store.session_run_observation("ws-1", "session-a").unwrap(),
+            None
+        );
+
+        let record = serde_json::json!({
+            "workspaceId": "ws-1",
+            "sessionId": "session-a",
+            "instanceId": "instance-1",
+            "state": "working",
+            "reason": null,
+            "observedAt": "2026-11-29T00:00:00.000Z",
+        });
+        store.record_session_run_observation(&record).unwrap();
+        assert_eq!(
+            store.session_run_observation("ws-1", "session-a").unwrap(),
+            Some(record)
+        );
+        // Another session keeps its own row (no cross-session bleed).
+        assert_eq!(
+            store.session_run_observation("ws-1", "session-b").unwrap(),
+            None
+        );
+
+        // Identity components that could escape the key namespace are refused.
+        for (workspace, session) in [("ws/1", "s"), ("ws", "s/1"), ("ws", "../s"), ("", "s")] {
+            assert!(
+                store
+                    .record_session_run_observation(&serde_json::json!({
+                        "workspaceId": workspace,
+                        "sessionId": session,
+                        "instanceId": "i",
+                        "state": "working",
+                    }))
+                    .is_err(),
+                "{workspace}/{session} must be refused"
+            );
+        }
+        // The reserved public faces stay closed to this internal namespace.
+        assert_eq!(
+            store
+                .pref_get("run.observation.ws-1.session-a")
+                .unwrap_err(),
+            "reserved preference namespace"
+        );
+    }
+
+    #[test]
+    fn pref_update_is_atomic_and_aborts_without_writing() {
+        let (_temp, store) = fresh_store("pref-update.sqlite");
+        let key = "ui.sessionTabs.project.ws-1";
+
+        // First write: no current value, revision bumps 0 -> 1.
+        let next = store
+            .pref_update(key, |current| {
+                assert_eq!(current, None);
+                Ok(serde_json::json!({ "revision": 1, "tabs": [] }))
+            })
+            .unwrap();
+        assert_eq!(next["revision"], 1);
+
+        // A conflicting expectation aborts: the stored value is untouched.
+        let conflict = store.pref_update(key, |current| {
+            let revision = current
+                .as_ref()
+                .and_then(|value| value.get("revision"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            assert_eq!(revision, 1);
+            Err("revision_conflict".to_string())
+        });
+        assert_eq!(conflict.unwrap_err(), "revision_conflict");
+        assert_eq!(store.pref_get(key).unwrap().unwrap()["revision"], 1);
+
+        // A matching expectation writes revision 2.
+        store
+            .pref_update(key, |current| {
+                let revision = current
+                    .as_ref()
+                    .and_then(|value| value.get("revision"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                assert_eq!(revision, 1);
+                Ok(serde_json::json!({ "revision": 2, "tabs": [] }))
+            })
+            .unwrap();
+        assert_eq!(store.pref_get(key).unwrap().unwrap()["revision"], 2);
+
+        // The reserved namespaces stay closed through this entry point too.
+        assert_eq!(
+            store
+                .pref_update("runtime.native_origin", |_| Ok(serde_json::json!(1)))
+                .unwrap_err(),
+            "reserved preference namespace"
+        );
     }
 
     #[test]
@@ -2123,5 +2704,91 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(foreign, 1, "reset must not touch unknown tables");
+    }
+
+    #[test]
+    fn close_project_records_clears_tabs_and_row_and_spares_other_projects() {
+        let (_guard, mut store) = fresh_store("close-project.sqlite3");
+        let alpha_dir = temp_dir().join("alpha");
+        fs::create_dir_all(&alpha_dir).unwrap();
+        let beta_dir = temp_dir().join("beta");
+        fs::create_dir_all(&beta_dir).unwrap();
+        let (alpha, _) = store.add_workspace(&alpha_dir).unwrap();
+        let (beta, _) = store.add_workspace(&beta_dir).unwrap();
+        let alpha_id = alpha.workspace_id;
+        let beta_id = beta.workspace_id;
+        store
+            .pref_set(
+                &format!("ui.sessionTabs.project.{alpha_id}"),
+                &serde_json::json!({
+                    "revision": 2,
+                    "tabs": [{"sessionId": "a-1", "sessionFile": "/sessions/a.jsonl"}],
+                    "activeSessionId": "a-1",
+                }),
+            )
+            .unwrap();
+        let beta_tabs = serde_json::json!({
+            "revision": 3,
+            "tabs": [{"sessionId": "b-1"}],
+            "activeSessionId": "b-1",
+        });
+        store
+            .pref_set(&format!("ui.sessionTabs.project.{beta_id}"), &beta_tabs)
+            .unwrap();
+        // The pointer names ANOTHER project: closing alpha must leave it alone.
+        store
+            .pref_set(
+                "ui.sessionTabs.lastWorkspace",
+                &serde_json::json!({"workspaceId": beta_id}),
+            )
+            .unwrap();
+
+        assert!(store.close_project_records(&alpha_id).unwrap());
+
+        assert!(store.get_workspace(&alpha_id).unwrap().is_none());
+        assert!(store.get_workspace(&beta_id).unwrap().is_some());
+        assert!(store
+            .pref_get(&format!("ui.sessionTabs.project.{alpha_id}"))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store
+                .pref_get(&format!("ui.sessionTabs.project.{beta_id}"))
+                .unwrap()
+                .unwrap(),
+            beta_tabs
+        );
+        assert_eq!(
+            store
+                .pref_get("ui.sessionTabs.lastWorkspace")
+                .unwrap()
+                .unwrap(),
+            serde_json::json!({"workspaceId": beta_id})
+        );
+    }
+
+    #[test]
+    fn close_project_records_drops_the_pointer_that_names_the_closed_project() {
+        let (_guard, mut store) = fresh_store("close-project-pointer.sqlite3");
+        let dir = temp_dir().join("only");
+        fs::create_dir_all(&dir).unwrap();
+        let (row, _) = store.add_workspace(&dir).unwrap();
+        let workspace_id = row.workspace_id;
+        store
+            .pref_set(
+                "ui.sessionTabs.lastWorkspace",
+                &serde_json::json!({"workspaceId": workspace_id}),
+            )
+            .unwrap();
+
+        assert!(store.close_project_records(&workspace_id).unwrap());
+
+        assert!(store
+            .pref_get("ui.sessionTabs.lastWorkspace")
+            .unwrap()
+            .is_none());
+        // A second close finds nothing: the end state is the same either way,
+        // which is why the host reports it as closed rather than as a failure.
+        assert!(!store.close_project_records(&workspace_id).unwrap());
     }
 }

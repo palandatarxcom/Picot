@@ -43,18 +43,11 @@ export function setupNotificationWindowEvents({ handleSessionSelect, transport, 
     document.addEventListener(OPEN_EVENT, (event) => {
       const { cwd, sessionFile } = event.detail || {};
       if (!cwd || !sessionFile) return;
-      transport
-        .openWorkspace(cwd, { sessionPath: sessionFile, openWindow: true })
-        .then((result) => {
-          if (result?.focusedExisting && typeof onNotice === "function") {
-            onNotice(t("workspace.focusedExisting"));
-          }
-        })
-        .catch(() => {
-          if (typeof onNotice === "function") {
-            onNotice(t("sidebar.openInNewWindowFailed"));
-          }
-        });
+      transport.openWorkspace(cwd, { sessionPath: sessionFile, openWindow: true }).catch(() => {
+        if (typeof onNotice === "function") {
+          onNotice(t("sidebar.openInNewWindowFailed"));
+        }
+      });
     });
   }
 }

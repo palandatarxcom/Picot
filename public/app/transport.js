@@ -264,6 +264,13 @@ export class WsTransport {
   stopWorkspace(workspaceId) {
     return this._control("workspace_close", { workspaceId });
   }
+  // Tabbed interface: close a project as a whole — stop everything it holds
+  // open (agent sessions and Side Chats), clear its tab record and drop its
+  // registry row. Session files are kept. `workspace.remove` stays
+  // list-removal-only and `workspace_close` stays runtime-stop-only.
+  projectClose(workspaceId) {
+    return this._control("project_close", { workspaceId });
+  }
 
   setWorkspacePinned(workspaceId, pinned) {
     return this._control("workspace.pin", { workspaceId, pinned });
@@ -500,12 +507,50 @@ export class WsTransport {
     });
   }
 
+  readSavedSessionTitle(workspaceId, sessionId, sessionFile) {
+    return this.wsClient.sendData("read_saved_session_title", {
+      workspaceId,
+      sessionId,
+      sessionFile,
+    });
+  }
+
   sessionRename(filePath, name) {
     return this._control("session_rename", { filePath, name });
   }
 
   sessionDeleteBatch(filePaths) {
     return this._control("session_delete_batch", { filePaths });
+  }
+
+  /**
+   * Tabbed interface: run one complete history scan for a project and record
+   * every directory it owns. Native-only (management face) — the remote shell
+   * reads the registered directories and must surface "possibly incomplete"
+   * instead of calling this.
+   */
+  historyDiscover(workspaceId) {
+    return this._control("workspace.history_discover", { workspaceId });
+  }
+
+  /** Tabbed interface only: permanent (unlink) session-file deletion. */
+  sessionDeletePermanent(filePaths) {
+    return this._control("session_delete_permanent", { filePaths });
+  }
+
+  /** Tabbed interface: revision-checked tab set write (atomic in the daemon). */
+  sessionTabsPut({ workspaceId, expectedRevision, tabs, activeSessionId }) {
+    return this._control("session_tabs_put", {
+      workspaceId,
+      expectedRevision,
+      tabs,
+      activeSessionId,
+    });
+  }
+
+  /** Tabbed interface: the last host-observed run state for a session. */
+  sessionRunObservation(workspaceId, sessionId) {
+    return this._control("session_run_observation_get", { workspaceId, sessionId });
   }
 
   sessionManagementCatalog() {
@@ -638,6 +683,28 @@ export class WsTransport {
     return this._control("runtime_instances", {});
   }
 
+  /**
+   * Desktop only: report the read watermark of a session this window has
+   * activated (spec §2.2.5). No content proof travels with it.
+   */
+  /**
+   * Desktop only: which recorded session files exist on disk
+   * (`present` | `absent` | `unknown`). Used to tell a brand-new session whose
+   * path Pi announced but never wrote apart from real history.
+   */
+  sessionFilesStatus({ filePaths }) {
+    return this._control("session_files_status", { filePaths });
+  }
+
+  sessionTaskViewed({ workspaceId, sessionId, resultEpoch, incarnation }) {
+    return this._control("session_task_viewed", {
+      workspaceId,
+      sessionId,
+      resultEpoch,
+      incarnation,
+    });
+  }
+
   // Agent/config text files are host-owned: the read/write keeps the exact bytes
   // the editor showed, and the lock + atomic replace stay in `host_config`.
   agentTextFileGet(name, scope = "global") {
@@ -766,15 +833,23 @@ export class WsTransport {
         sessionPath: options.sessionPath ?? null,
         forceNewSession: options.forceNewSession ?? false,
         reuseExisting: options.reuseExisting ?? false,
+        // Empty-project entry: bind only, never select or spawn a runtime.
+        bindOnly: options.bindOnly ?? false,
       },
       { timeoutMs: SPAWN_TIMEOUT_MS },
     );
   }
-  commitWorkspaceTransition(transitionGeneration) {
-    return this._control("workspace_transition_commit", { transitionGeneration });
+  commitWorkspaceTransition(transitionGeneration, { permitId } = {}) {
+    return this._control("workspace_transition_commit", {
+      transitionGeneration,
+      ...(permitId ? { permitId } : {}),
+    });
   }
-  cancelWorkspaceTransition(transitionGeneration) {
-    return this._control("workspace_transition_cancel", { transitionGeneration });
+  cancelWorkspaceTransition(transitionGeneration, { permitId } = {}) {
+    return this._control("workspace_transition_cancel", {
+      transitionGeneration,
+      ...(permitId ? { permitId } : {}),
+    });
   }
   approveWindowClose(requestId) {
     return this._control("window_close_approve", { requestId });

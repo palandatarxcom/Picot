@@ -39,6 +39,14 @@ function extractOauthEnvelope(message) {
 
 const TERMINAL_EVENTS = new Set(["complete", "failed", "cancelled", "expired"]);
 
+// The bridge streams `oauth_login_<kind>` events; older adapters used the bare
+// kind. Terminal detection must accept both or a finished flow never settles.
+function terminalKind(event) {
+  const type = String(event?.type ?? "");
+  const short = type.startsWith("oauth_login_") ? type.slice("oauth_login_".length) : type;
+  return TERMINAL_EVENTS.has(short) ? short : null;
+}
+
 /**
  * Session registry for OAuth login flows over the config transport.
  *
@@ -50,10 +58,19 @@ const TERMINAL_EVENTS = new Set(["complete", "failed", "cancelled", "expired"]);
  * matching session are dropped — other windows subscribed to the same target
  * never render them (design §5 convergence rule).
  */
-export function createOauthGateway({ runtime, getTarget }) {
+export function createOauthGateway({ runtime, getTarget, onOperationChange = null }) {
   const pending = new Map();
   let activeHandler = null;
   let nextRequestId = 1;
+  // A login operation outlives its start command (device flow streams events),
+  // so the runtime needs its own signal to keep the instance alive.
+  let operationId = null;
+
+  function setOperation(next) {
+    const changed = (next !== null) !== (operationId !== null);
+    operationId = next;
+    if (changed) onOperationChange?.(operationId !== null);
+  }
 
   function send(commandFrame, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
     const target = getTarget();
@@ -112,6 +129,11 @@ export function createOauthGateway({ runtime, getTarget }) {
           ? { success: true, data: payload.data ?? {} }
           : { success: false, error: payload.error },
       );
+      // A start response names the operation the dialog will follow.
+      const started = payload?.data?.operationId;
+      if (payload?.ok && typeof started === "string" && started.length > 0) {
+        setOperation(started);
+      }
       return true;
     }
     const event = envelope.event;
@@ -124,16 +146,46 @@ export function createOauthGateway({ runtime, getTarget }) {
     }
     // Terminal events complete the flow: settle the originating request if
     // still pending and drop the subscription so later frames are swallowed.
-    if (TERMINAL_EVENTS.has(event.type)) {
+    const terminal = terminalKind(event);
+    if (terminal) {
       const entry = pending.get(envelope.configId);
       if (entry) {
         clearTimeout(entry.timer);
         pending.delete(envelope.configId);
-        entry.resolve({ success: true, data: { state: event.type } });
+        entry.resolve({ success: true, data: { state: terminal } });
       }
       activeHandler = null;
+      setOperation(null);
     }
     return true;
+  }
+
+  /**
+   * Retire this gateway's transport: settle every in-flight request and hand
+   * the live dialog a terminal failure carrying its operation id. Without it a
+   * dialog waits for events from a runtime that no longer exists — its Cancel
+   * becomes a no-op at the backend and the panel stays on "preparing" forever.
+   */
+  function abort(reason = "OAuth transport retired") {
+    const hadOperation = operationId !== null;
+    for (const [id, entry] of [...pending]) {
+      pending.delete(id);
+      clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
+    }
+    const handler = activeHandler;
+    activeHandler = null;
+    const abortedOperation = operationId;
+    setOperation(null);
+    if (handler && hadOperation) {
+      try {
+        handler({
+          event: { type: "oauth_login_failed", message: reason, operationId: abortedOperation },
+        });
+      } catch (error) {
+        console.warn("[OauthGateway] abort handler failed:", error);
+      }
+    }
   }
 
   return {
@@ -148,9 +200,16 @@ export function createOauthGateway({ runtime, getTarget }) {
     subscribe(handler) {
       activeHandler = handler;
       return () => {
-        if (activeHandler === handler) activeHandler = null;
+        if (activeHandler !== handler) return;
+        activeHandler = null;
+        // The dialog is gone: nothing can consume the flow any more, so stop
+        // holding the runtime for it. The backend expires the operation on its
+        // own timer.
+        setOperation(null);
       };
     },
+    /** Retire the transport: settle pending requests and end the operation. */
+    abort,
     /** Test/diagnostic hook: number of in-flight requests. */
     size() {
       return pending.size;

@@ -20,7 +20,7 @@ const enMessages = JSON.parse(readFileSync(join(process.cwd(), "public/locales/e
 const wsInstances = [];
 let snapshots = new Map(); // native sessionId -> { sessionFile, streaming }
 let preparedTargets = new Map(); // sessionPath -> native sessionId
-let prepareResponse = null; // per-test prepare reply override (e.g. focusedExisting)
+let prepareResponse = null; // per-test prepare reply override
 let instancesData = [];
 let sequence = 0;
 
@@ -526,39 +526,3 @@ test("switching sessions sends the sidebar's scanned file path with the history 
   // surface as an unhandled `document is not defined` rejection.
   await settle(120);
 });
-
-test("a focused-away prepare shows a notice instead of switching", async () => {
-  // The daemon focused the holder's window (multi-window §6.3): this window
-  // must not navigate, commit, or surface a transition error — only tell the
-  // user where the session went.
-  prepareResponse = {
-    classification: "same",
-    focusedExisting: true,
-    workspaceId: "w1",
-    sessionId: "s2",
-  };
-  await import("./app.js?switch-focused-existing");
-  await settle();
-  const pushState = vi.spyOn(window.history, "pushState");
-  await switchTo(S2);
-  await settle();
-  const ws = wsInstances.at(-1);
-  expect(ws.sent.some((frame) => frame.operation === "workspace_transition_commit")).toBe(false);
-  expect(pushState).not.toHaveBeenCalled();
-  expect(document.querySelector(".error-message")).toBeNull();
-  // The notice renders through an async chain that CPU saturation can push
-  // past the fixed settle() above; waitFor polls instead of racing the clock.
-  await vi.waitFor(
-    () => {
-      const notice = [...document.querySelectorAll(".system-message")].find((el) =>
-        el.textContent.includes("another window"),
-      );
-      expect(notice).toBeTruthy();
-    },
-    // Default 1000ms still times out under full machine saturation.
-    { timeout: 5000 },
-  );
-  await settle(120);
-  // 20s budget: vitest's 5s default kills the test under full-machine
-  // saturation before the waitFor above can observe anything.
-}, 20_000);

@@ -72,9 +72,18 @@ class FakeWebSocket extends EventTarget {
   static diskTruncated = false;
   // Test fixture: tree served for read_session_tree requests.
   static treeData = null;
+  // When set, read_session_tree replies this error text with ok:false —
+  // the shape the host swaps in when the payload exceeds the frame limit.
+  static treeError = null;
   // Test fixture: payload for runtime get_entries requests. "fail" forces
   // the fallback to the disk data plane.
   static getEntriesData = null;
+  // When set, runtime get_entries replies this error text with ok:false —
+  // the shape a frame-limit rejection takes on the live tree source.
+  static getEntriesReject = null;
+  // When set, read_session_tree replies are parked for this many ms — lets a
+  // test hold an OLD refresh's disk answer while a NEWER refresh completes.
+  static treeDelayMs = 0;
   // Test fixtures: hold get_entries / read_session_tree replies until the
   // test releases them, so in-flight loading states are observable. Held
   // replies capture the payload as of send time, in send order.
@@ -224,6 +233,15 @@ class FakeWebSocket extends EventTarget {
       return;
     }
     if (frame.type === "runtime_request" && frame.command?.type === "get_entries") {
+      if (FakeWebSocket.getEntriesReject) {
+        this.reply({
+          type: "runtime_response",
+          requestId: frame.requestId,
+          ok: false,
+          error: FakeWebSocket.getEntriesReject,
+        });
+        return;
+      }
       const fail = FakeWebSocket.getEntriesData === "fail";
       const replyFrame = {
         type: "runtime_response",
@@ -254,17 +272,32 @@ class FakeWebSocket extends EventTarget {
         else this.reply(replyFrame);
         return;
       }
-      if (frame.operation === "read_session_tree" && FakeWebSocket.treeData) {
-        const replyFrame = {
-          type: "data_response",
-          requestId: frame.requestId,
-          ok: true,
-          tree: FakeWebSocket.treeData,
-        };
+      if (frame.operation === "read_session_tree") {
+        // Capture the fixture at request time: a parked reply answers with
+        // the state the host had WHEN ASKED, not whenever it finally lands.
+        const treeError = FakeWebSocket.treeError;
+        const treeData = FakeWebSocket.treeData;
+        const replyFrame = treeError
+          ? {
+              type: "data_response",
+              requestId: frame.requestId,
+              ok: false,
+              error: treeError,
+            }
+          : {
+              type: "data_response",
+              requestId: frame.requestId,
+              ok: true,
+              tree: treeData,
+            };
+        const reply = () => this.reply(replyFrame);
         if (FakeWebSocket.holdTree) {
-          FakeWebSocket.heldTree.push(() => this.reply(replyFrame));
+          FakeWebSocket.heldTree.push(reply);
+        } else if (FakeWebSocket.treeDelayMs > 0) {
+          // Park the answer when a test holds this refresh's disk reply open.
+          setTimeout(reply, FakeWebSocket.treeDelayMs);
         } else {
-          this.reply(replyFrame);
+          reply();
         }
         return;
       }
@@ -634,6 +667,243 @@ test("a runtime with no live tree falls back to the session file", async () => {
     expect(notice.hidden).toBe(false);
   } finally {
     FakeWebSocket.getEntriesData = null;
+    FakeWebSocket.treeData = null;
+  }
+});
+
+test("an unreadable history clears the panel instead of keeping the previous session's tree", async () => {
+  // Corrupt-after-compaction shape: the runtime serves no entries AND the
+  // session file yields no tree. The panel must never keep showing the
+  // PREVIOUS session's history (Dr. Lin 2026-12-07).
+  FakeWebSocket.getEntriesData = {
+    entries: [
+      {
+        type: "message",
+        id: "p1",
+        parentId: null,
+        message: { role: "user", content: [{ type: "text", text: "previous session question" }] },
+      },
+    ],
+    leafId: "p1",
+  };
+  try {
+    await import("./app.js?tree-failure-clears");
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => {
+      expect(document.getElementById("info-panel")?.textContent).toContain(
+        "previous session question",
+      );
+    });
+    FakeWebSocket.getEntriesData = "fail";
+    FakeWebSocket.treeData = null;
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => {
+      expect(document.getElementById("info-panel")?.textContent).not.toContain(
+        "previous session question",
+      );
+    });
+  } finally {
+    FakeWebSocket.getEntriesData = null;
+    FakeWebSocket.treeData = null;
+  }
+});
+
+test("a payload-limited session skips the runtime tree on later refreshes", async () => {
+  // Dr. Lin 2026-12-07 real session: the live tree frame exceeds the RPC
+  // limit and the disk response exceeds the outbound limit. After one such
+  // round-trip, later refreshes go straight to the disk source instead of
+  // re-paying the runtime attempt every time.
+  FakeWebSocket.getEntriesData = "fail";
+  FakeWebSocket.treeError = "Outbound payload exceeds protocol limit";
+  try {
+    await import("./app.js?tree-skip-live");
+    const socket = FakeWebSocket.instances.at(-1);
+    document.getElementById("file-sidebar-info-tab").click();
+    const getEntries = () =>
+      socket.sent.filter(
+        (frame) => frame.type === "runtime_request" && frame.command?.type === "get_entries",
+      );
+    await vi.waitFor(() => expect(getEntries().length).toBeGreaterThanOrEqual(1));
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    socket.sent.length = 0;
+    document.getElementById("file-sidebar-info-tab").click();
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(getEntries().length).toBe(0);
+    expect(
+      socket.sent.some(
+        (frame) => frame.type === "data_request" && frame.operation === "read_session_tree",
+      ),
+    ).toBe(true);
+  } finally {
+    FakeWebSocket.getEntriesData = null;
+    FakeWebSocket.treeError = null;
+  }
+});
+
+test("a stale refresh's late failure cannot wipe a newer refresh's tree", async () => {
+  // Refresh A parks its disk reply; refresh B completes with the live tree.
+  // When A's failure finally lands it must do nothing: the seq guard keeps
+  // B's fresh tree on the panel (架构狮 P2, 2026-12-07).
+  FakeWebSocket.getEntriesData = "fail";
+  FakeWebSocket.treeError = "Outbound payload exceeds protocol limit";
+  FakeWebSocket.treeDelayMs = 250;
+  try {
+    await import("./app.js?tree-stale-failure");
+    const socket = FakeWebSocket.instances.at(-1);
+    document.getElementById("file-sidebar-info-tab").click();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    // Newer refresh: the runtime now serves; the disk fixture is moot.
+    FakeWebSocket.getEntriesData = {
+      entries: [
+        {
+          type: "message",
+          id: "n1",
+          parentId: null,
+          message: { role: "user", content: [{ type: "text", text: "newer live tree" }] },
+        },
+      ],
+      leafId: "n1",
+    };
+    FakeWebSocket.treeError = null;
+    FakeWebSocket.treeDelayMs = 0;
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => {
+      expect(document.getElementById("info-panel")?.textContent).toContain("newer live tree");
+    });
+    // A's captured failure lands now.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(document.getElementById("info-panel")?.textContent).toContain("newer live tree");
+    expect(socket.sent.length).toBeGreaterThan(0);
+  } finally {
+    FakeWebSocket.getEntriesData = null;
+    FakeWebSocket.treeError = null;
+    FakeWebSocket.treeDelayMs = 0;
+  }
+});
+
+test("a live frame-limit rejection downgrades to disk and skips later live attempts", async () => {
+  // Dr. Lin's 22 MiB session: the live tree frame cannot cross the RPC
+  // limit while the budget-windowed disk tail succeeds. The session must
+  // land in the oversized set on the FIRST refresh, so later refreshes go
+  // straight to disk instead of re-paying the live attempt (架构狮 P2).
+  FakeWebSocket.getEntriesReject = "Pi RPC frame exceeded 16777216 bytes";
+  FakeWebSocket.treeData = {
+    entries: [
+      {
+        type: "message",
+        id: "d1",
+        parentId: null,
+        message: { role: "user", content: [{ type: "text", text: "disk tail window" }] },
+      },
+    ],
+    leafId: "d1",
+  };
+  try {
+    await import("./app.js?tree-live-reject-downgrade");
+    const socket = FakeWebSocket.instances.at(-1);
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => {
+      expect(document.getElementById("info-panel")?.textContent).toContain("disk tail window");
+    });
+    const getEntries = () =>
+      socket.sent.filter(
+        (frame) => frame.type === "runtime_request" && frame.command?.type === "get_entries",
+      );
+    // Concurrent refreshes (tab click + snapshot sync) may each attempt the
+    // live source before the first disk downgrade marks the session.
+    expect(getEntries().length).toBeGreaterThanOrEqual(1);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    socket.sent.length = 0;
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => {
+      expect(document.getElementById("info-panel")?.textContent).toContain("disk tail window");
+    });
+    expect(getEntries().length).toBe(0);
+  } finally {
+    FakeWebSocket.getEntriesReject = null;
+    FakeWebSocket.treeData = null;
+  }
+});
+
+test("a transient live failure downgrades to disk but keeps trying the live source", async () => {
+  // 架构狮 P2 re-review: a quick RPC failure (spawn raced, transient
+  // unavailability) is NOT a frame limit. The panel downgrades to the disk
+  // tree for this refresh, and the next refresh must still attempt the
+  // live source.
+  FakeWebSocket.getEntriesReject = "Prepared session runtime is unavailable";
+  FakeWebSocket.treeData = {
+    entries: [
+      {
+        type: "message",
+        id: "t1",
+        parentId: null,
+        message: { role: "user", content: [{ type: "text", text: "transient disk tree" }] },
+      },
+    ],
+    leafId: "t1",
+  };
+  try {
+    await import("./app.js?tree-transient-live");
+    const socket = FakeWebSocket.instances.at(-1);
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => {
+      expect(document.getElementById("info-panel")?.textContent).toContain("transient disk tree");
+    });
+    const getEntries = () =>
+      socket.sent.filter(
+        (frame) => frame.type === "runtime_request" && frame.command?.type === "get_entries",
+      );
+    const afterFirst = getEntries().length;
+    expect(afterFirst).toBeGreaterThanOrEqual(1);
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => {
+      expect(getEntries().length).toBeGreaterThan(afterFirst);
+    });
+  } finally {
+    FakeWebSocket.getEntriesReject = null;
+    FakeWebSocket.treeData = null;
+  }
+});
+
+test("a full live timeout downgrades to disk and skips later live attempts", async () => {
+  // The observed shape of a frame-dropped live tree (pi drops the oversized
+  // reply, the pending request never resolves): a full client timeout.
+  // That is the frame-limit signal, so the session is marked and later
+  // refreshes go straight to disk. The text is rejected instantly here to
+  // keep the test fast; the production path waits out the timer first.
+  FakeWebSocket.getEntriesReject = 'Runtime command "get_entries" timed out';
+  FakeWebSocket.treeData = {
+    entries: [
+      {
+        type: "message",
+        id: "o1",
+        parentId: null,
+        message: { role: "user", content: [{ type: "text", text: "timeout disk tree" }] },
+      },
+    ],
+    leafId: "o1",
+  };
+  try {
+    await import("./app.js?tree-timeout-downgrade");
+    const socket = FakeWebSocket.instances.at(-1);
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => {
+      expect(document.getElementById("info-panel")?.textContent).toContain("timeout disk tree");
+    });
+    const getEntries = () =>
+      socket.sent.filter(
+        (frame) => frame.type === "runtime_request" && frame.command?.type === "get_entries",
+      );
+    expect(getEntries().length).toBeGreaterThanOrEqual(1);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    socket.sent.length = 0;
+    document.getElementById("file-sidebar-info-tab").click();
+    await vi.waitFor(() => {
+      expect(document.getElementById("info-panel")?.textContent).toContain("timeout disk tree");
+    });
+    expect(getEntries().length).toBe(0);
+  } finally {
+    FakeWebSocket.getEntriesReject = null;
     FakeWebSocket.treeData = null;
   }
 });
@@ -1329,7 +1599,7 @@ function infoFailedNotice() {
   return document.getElementById("info-panel")?.querySelector(".info-panel-tree-failed");
 }
 
-test("F6: double-source failure shows the failure notice, keeps last trusted rows, recovers", async () => {
+test("F6: double-source failure shows the failure notice, clears stale rows, recovers", async () => {
   FakeWebSocket.getEntriesData = {
     entries: [treeEntry("a1", "session A question")],
     leafId: "a1",
@@ -1346,11 +1616,13 @@ test("F6: double-source failure shows the failure notice, keeps last trusted row
     await vi.waitFor(() => {
       expect(infoLoadingNotice().hidden).toBe(true);
     });
-    // Failure is explicit — never the empty state — and A's rows survive.
+    // Failure is explicit — never the empty state. The stale rows are
+    // cleared (multi-tab retention: an unreadable history never keeps
+    // showing the previous tree), superseding main's retain-rows rule.
     const failed = infoFailedNotice();
     expect(failed).toBeTruthy();
     expect(failed.hidden).toBe(false);
-    expect(document.getElementById("info-panel").textContent).toContain("session A question");
+    expect(document.getElementById("info-panel").textContent).not.toContain("session A question");
     expect(document.getElementById("info-panel").textContent).not.toContain("No messages yet");
     // Recovery: a successful refresh clears the failure notice.
     FakeWebSocket.getEntriesData = {

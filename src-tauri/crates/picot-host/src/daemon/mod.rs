@@ -257,6 +257,45 @@ impl DaemonState {
         // runtime. The registry is untouched; the landing page is the first
         // view (the landing owner is the app's, see the Step-3 exception list).
         let runtimes = NativePiManager::new(256);
+        // Host-observed run facts (spec §5.2): written from the runtime event
+        // pump and the stop/crash paths, never by a WebView. A failed write is
+        // remembered so recovery degrades to `unknown` instead of trusting a
+        // record it could not update.
+        {
+            // The closure owns its handle: it outlives this function and runs
+            // on the runtime event pump.
+            let writer = Arc::clone(&shared_metadata);
+            // The sink owns the failure counter: a write it could not persist
+            // must downgrade the fact to "unknown" for every later reader.
+            let failures = runtimes.observation_failure_counter();
+            runtimes.set_session_run_observer(Arc::new(move |observation| {
+                let payload = serde_json::json!({
+                    "workspaceId": observation.workspace_id,
+                    "sessionId": observation.session_id,
+                    "instanceId": observation.instance_id,
+                    "state": observation.state,
+                    "reason": observation.reason,
+                    "observedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    "bindingGeneration": observation.binding_generation,
+                });
+                let Ok(store) = writer.lock() else {
+                    // No write happened: the fact cannot be trusted later, so it
+                    // must degrade to `unknown` rather than stay "unrecorded".
+                    failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    log::warn!("[picot] session run observation skipped: metadata lock unavailable");
+                    return;
+                };
+                match store.record_session_run_observation(&payload) {
+                    // A stale write is not a failure: a newer runtime owns the
+                    // record and the fact was correctly dropped.
+                    Ok(_) => {}
+                    Err(_) => {
+                        failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        log::warn!("[picot] session run observation write failed");
+                    }
+                }
+            }));
+        }
         let remote_auth = Arc::new(Mutex::new(RemoteAuth::new(Arc::clone(&shared_metadata))));
         let ephemeral_registry = Arc::new(EphemeralRegistry::default());
         runtimes.set_ephemeral_registry(ephemeral_registry.clone()); // Keep one native host-control authority. Host-origin v2 dispatch
@@ -299,6 +338,17 @@ impl DaemonState {
         let officecli_watches = Arc::new(OfficecliWatchRuntime::new());
         host.set_officecli_watches(officecli_watches.clone());
         let host_events = host.event_sink();
+        // Task facts for the tabbed interface (spec §2.2.3): one native
+        // broadcast per fact change, so every window can roll up another
+        // window's waiting/finished state without ever seeing a dialog body.
+        {
+            let sink = host_events.clone();
+            runtimes.set_task_fact_observer(Arc::new(move |fact| {
+                // Desktop windows only: a paired device reads the same counts
+                // through `runtime_instances` and cannot answer or confirm.
+                sink.broadcast_desktop_event(fact);
+            }));
+        }
         terminals.set_event_sink({
             let host_events = host_events.clone();
             Arc::new(move |owner, event| {

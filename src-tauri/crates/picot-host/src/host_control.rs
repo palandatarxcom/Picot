@@ -39,6 +39,11 @@ pub struct HostEventSink {
 #[derive(Clone, Debug)]
 pub struct OwnerEvent {
     pub owner: Option<OwnerId>,
+    /// Desktop windows only. Task facts stay inside the machine's own windows:
+    /// a paired device gets the same counts from `runtime_instances`, but it is
+    /// never pushed a fact it cannot act on and must not be counted on to
+    /// reconcile (spec §2.2.3).
+    pub desktop_only: bool,
     pub value: Value,
 }
 
@@ -51,6 +56,7 @@ impl HostEventSink {
         self.sender
             .send(OwnerEvent {
                 owner: Some(owner.clone()),
+                desktop_only: false,
                 value,
             })
             .is_ok()
@@ -66,12 +72,57 @@ impl HostEventSink {
 
     pub fn broadcast_native_event(&self, value: Value) -> usize {
         self.sender
-            .send(OwnerEvent { owner: None, value })
+            .send(OwnerEvent {
+                owner: None,
+                desktop_only: false,
+                value,
+            })
+            .map(|_| 1)
+            .unwrap_or(0)
+    }
+
+    /// Every desktop window, never a paired device: the push carries facts a
+    /// device neither sends nor reconciles.
+    pub fn broadcast_desktop_event(&self, value: Value) -> usize {
+        self.sender
+            .send(OwnerEvent {
+                owner: None,
+                desktop_only: true,
+                value,
+            })
             .map(|_| 1)
             .unwrap_or(0)
     }
 
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<OwnerEvent> {
         self.sender.subscribe()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_only_broadcasts_are_marked_and_owner_events_are_not() {
+        let (sender, mut receiver) = broadcast::channel(8);
+        let sink = HostEventSink::new(sender);
+        // Task facts: the machine's own windows only.
+        sink.broadcast_desktop_event(serde_json::json!({ "type": "session_task_fact" }));
+        let event = receiver.try_recv().expect("one fact");
+        assert!(event.desktop_only);
+        assert!(event.owner.is_none());
+
+        // Registry/global pushes keep reaching every authenticated client.
+        sink.broadcast_native_event(serde_json::json!({ "type": "registry_changed" }));
+        let event = receiver.try_recv().expect("one registry push");
+        assert!(!event.desktop_only);
+
+        // Owner events stay owner-scoped and are not desktop-only.
+        let owner = OwnerId::from_string("owner-a".to_string());
+        assert!(sink.send_owner_event(&owner, serde_json::json!({ "type": "git_status" })));
+        let event = receiver.try_recv().expect("one owner event");
+        assert!(!event.desktop_only);
+        assert_eq!(event.owner.as_ref().map(OwnerId::as_str), Some("owner-a"));
     }
 }

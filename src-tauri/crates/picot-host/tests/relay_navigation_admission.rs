@@ -1457,6 +1457,7 @@ async fn device_navigation_keeps_management_and_host_control_closed() {
         "workspace.add",
         "workspace.remove",
         "workspace_close",
+        "project_close",
         "preference_get",
         "host_health",
     ] {

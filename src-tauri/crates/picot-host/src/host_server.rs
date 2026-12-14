@@ -345,7 +345,9 @@ impl HostServer {
         auth: Arc<Mutex<RemoteAuth>>,
         metadata: SharedMetadataStore,
     ) -> Result<Self, String> {
-        let session_root = dirs::home_dir().map(|home| home.join(".pi/agent/sessions"));
+        // Pi's own write root (PI_CODING_AGENT_DIR aware): reading a different
+        // root would hide every session a configured agent dir holds.
+        let session_root = crate::pi_launch::resolve_pi_sessions_root();
         Self::start_with_session_root(static_dir, runtimes, auth, metadata, session_root).await
     }
 
@@ -1163,6 +1165,9 @@ async fn compat_workspace_sessions(
         "dirName": dir_name,
         "sessions": sessions,
         "sessionCount": session_count,
+        // A recorded bucket with an unknown count is an incomplete read —
+        // never "no history".
+        "historyIncomplete": session_count.is_none() && dir_name.is_some(),
     })))
 }
 
@@ -1476,7 +1481,8 @@ async fn read_workspace_session_bucket_blocking(
         data.read_workspace_session_bucket(&workspace_id, count_only)
     })
     .await
-    .map_err(|_| host_data_error_response(HostDataError::Io("session scan failed".to_owned())))
+    .map_err(|_| host_data_error_response(HostDataError::Io("session scan failed".to_owned())))?
+    .map_err(host_data_error_response)
 }
 
 async fn list_sessions_blocking(
@@ -1967,7 +1973,9 @@ pub(crate) async fn run_session<S, E>(
 
     let mut runtime_events = state.runtimes.subscribe();
     let mut host_events = state.host_events.subscribe();
-    let mut subscriptions = HashSet::new();
+    // Instance ids: the runtime's stable identity, which a take-over
+    // (owner/generation move) leaves intact.
+    let mut subscriptions: HashSet<String> = HashSet::new();
     let client_context = state
         .router
         .lock()
@@ -2324,7 +2332,11 @@ pub(crate) async fn run_session<S, E>(
                                     },
                                 );
                                 if let Some(target) = target.filter(|target| desktop_owner && runtime_target_is_live(&state, target)) {
-                                subscriptions.insert(target.clone());
+                                // Subscriptions key on the runtime's stable identity.
+                                // A take-over moves owner and generation but never
+                                // the instance, and the stream a window is already
+                                // watching must survive that move (design §7).
+                                subscriptions.insert(target.instance_id.clone());
                                 // Pending blocking dialogs replay only to the
                                 // subscriber whose workspace generation still matches
                                 // (upstream extension_ui_requires_owner semantics).
@@ -2409,31 +2421,26 @@ pub(crate) async fn run_session<S, E>(
             host_event = host_events.recv() => {
                 match host_event {
                     Ok(event)
-                        if client_context.as_ref().is_some_and(|context| {
-                            // Owner events (git_status, git_diff, git_command_failed)
-                            // reach both principals: a desktop owner by its window
-                            // binding, a paired device by its pairing owner. The
-                            // Desktop-only gate starved the remote Git panel — the
-                            // daemon emits git results as owner events, and the
-                            // device's relay session silently dropped every one.
-                            matches!(
-                                context.kind,
-                                crate::host_router::ClientKind::Desktop
-                                    | crate::host_router::ClientKind::Remote
-                            )
-                                && event.owner.as_ref().is_none_or(|owner| {
-                                    // Desktop: owner_id; Remote: pairing owner via
-                                    // data_plane_owner. Either way, only the
-                                    // owner's own events are delivered.
-                                    context.data_plane_owner() == Some(owner.as_str())
-                                })
-                        }) => {
+                        if client_context
+                            .as_ref()
+                            .is_some_and(|context| event_reaches_client(&event, context)) => {
                             if outgoing_tx.send(outbound_message(event.value, PayloadKind::Event)).is_err() {
                                 break;
                             }
                         }
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // The owner/global stream overflowed: some fact was
+                        // dropped, so this client's task state is no longer
+                        // provable. Say so explicitly instead of letting a stale
+                        // light stand until the next unrelated read
+                        // (spec §2.2.4).
+                        if outgoing_tx
+                            .send(outbound_message(task_facts_stale_frame(), PayloadKind::Event))
+                            .is_err()
+                        {
+                            break;
+                        }
                         // This owner's outbound backlog overflowed, so the last
                         // dropped frame may have been the one that mattered (a
                         // terminal output sequence, for instance) and silence would
@@ -2462,7 +2469,7 @@ pub(crate) async fn run_session<S, E>(
             }
             event = runtime_events.recv() => {
                 match event {
-                    Ok(event) if subscriptions.contains(&event.target) => {
+                    Ok(event) if subscriptions.contains(&event.target.instance_id) => {
                         // Blocking dialogs stay scoped to the authorize_target-passing
                         // subscriber (upstream extension_ui_requires_owner): a page
                         // viewing another workspace never pops the old workspace's
@@ -2641,6 +2648,37 @@ impl crate::relay::transport::RelaySessionSink for RelaySessionBridge {
         // unregisters its internal id on the way out.
         self.sessions.lock().unwrap().remove(connection_id);
     }
+}
+
+/// "Your task facts are no longer provable": the client must reconcile against
+/// a fresh snapshot instead of trusting what it has (spec §2.2.4). Carries no
+/// facts of its own, so it can never be mistaken for one.
+pub(crate) fn task_facts_stale_frame() -> Value {
+    json!({ "type": "task_facts_stale", "reason": "lagged" })
+}
+
+/// Which authenticated clients an owner/global event reaches.
+///
+/// Owner events (git_status, git_diff, git_command_failed) reach both
+/// principals: a desktop owner by its window binding, a paired device by its
+/// pairing owner (the Desktop-only gate starved the remote Git panel — the
+/// daemon emits git results as owner events, and the device's relay session
+/// silently dropped every one). A `desktop_only` push (task facts) never
+/// reaches a paired device: those facts are the machine's own windows' state.
+fn event_reaches_client(
+    event: &crate::host_control::OwnerEvent,
+    context: &HostClientContext,
+) -> bool {
+    if event.desktop_only && !matches!(context.kind, crate::host_router::ClientKind::Desktop) {
+        return false;
+    }
+    matches!(
+        context.kind,
+        crate::host_router::ClientKind::Desktop | crate::host_router::ClientKind::Remote
+    ) && event
+        .owner
+        .as_ref()
+        .is_none_or(|owner| context.data_plane_owner() == Some(owner.as_str()))
 }
 
 fn runtime_event_frame(event: crate::native_pi_manager::NativeRuntimeEvent) -> Value {
@@ -3265,6 +3303,29 @@ fn authorize_target(
     })
 }
 
+/// Mirror subscription admission (design §7): the window a project was taken
+/// over from keeps read-only visibility of the runtimes it lost — snapshots and
+/// the event stream it is already subscribed to. Membership is host-side state
+/// the take-over records, never a claim the frame can carry, and this predicate
+/// only ever admits read faces; `authorize_target` still decides every command.
+/// It reads only the manager so admission stays provable without a host server.
+fn authorize_mirror_subscription(
+    runtimes: &NativePiManager,
+    context: Option<&HostClientContext>,
+    target: &RuntimeTarget,
+) -> bool {
+    let Some(context) = context else {
+        return false;
+    };
+    let Some(owner) = context.data_plane_owner() else {
+        return false;
+    };
+    if !crate::host_router::admits(context, crate::host_router::RequestFace::RuntimeSubscribe) {
+        return false;
+    }
+    runtimes.is_mirror(target, owner)
+}
+
 /// `workspace.bootstrap` (contract 2): resolve the routing triple for one
 /// workspace/session, exactly like the desktop-only `/v2/bootstrap` HTTP
 /// handler — and only for a runtime this principal owns.
@@ -3535,7 +3596,14 @@ async fn dispatch(
                 .ok_or(("invalid_target", "Runtime target is required".into()))?;
             let requested_target: RuntimeTarget = serde_json::from_value(target_value)
                 .map_err(|_| ("invalid_target", "Runtime target is invalid".into()))?;
-            if !authorize_target(state, context, &requested_target)
+            // A snapshot read is the one face a deposed window keeps (design
+            // §7): the mirror renders the content it lost without gaining any
+            // command. Everything else stays owner-only below.
+            let snapshot_request =
+                frame.get("type").and_then(Value::as_str) == Some("runtime_snapshot_request");
+            if !(authorize_target(state, context, &requested_target)
+                || (snapshot_request
+                    && authorize_mirror_subscription(&state.runtimes, context, &requested_target)))
                 || !runtime_target_is_live(state, &requested_target)
             {
                 // Admission diagnostics: the wire triple plus what the host
@@ -3575,7 +3643,7 @@ async fn dispatch(
                     "Runtime target is not authorized".into(),
                 ));
             }
-            if frame.get("type").and_then(Value::as_str) == Some("runtime_snapshot_request") {
+            if snapshot_request {
                 let session_id = requested_target.session_id.as_str();
                 let mut target = state
                     .runtimes
@@ -3782,7 +3850,11 @@ async fn dispatch(
                             .record_pi_session_bucket(&live_target.workspace_id, session_file);
                         if let Some(session_path) = state.data.canonical_session_file(session_file)
                         {
-                            let _ = state.runtimes.note_session_file(&live_target, session_path);
+                            let _ = state.runtimes.confirm_session_file_migration(
+                                &live_target,
+                                &operation_id,
+                                session_path,
+                            );
                         }
                     }
                 }
@@ -4452,6 +4524,9 @@ async fn dispatch(
                         )
                         .await
                         .map_err(|_| ("session_scan_failed", "Session scan failed".to_owned()))?;
+                    // A recorded bucket with an unknown count is an
+                    // incomplete read — never "no history".
+                    let history_incomplete = session_count.is_none() && dir_name.is_some();
                     Ok(json!({
                         "type": "data_response",
                         "requestId": request_id,
@@ -4461,6 +4536,38 @@ async fn dispatch(
                         "dirName": dir_name,
                         "sessions": sessions,
                         "sessionCount": session_count,
+                        "historyIncomplete": history_incomplete,
+                    }))
+                }
+                Some("read_saved_session_title") => {
+                    let session_id = frame
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .ok_or(("invalid_session", "sessionId is required".into()))?
+                        .to_owned();
+                    let session_file = frame
+                        .get("sessionFile")
+                        .and_then(Value::as_str)
+                        .ok_or(("invalid_session", "sessionFile is required".into()))?
+                        .to_owned();
+                    let data = state.data.clone();
+                    let workspace_id = workspace_id.to_owned();
+                    let title = tokio::task::spawn_blocking(move || {
+                        data.read_saved_session_title(&workspace_id, &session_id, &session_file)
+                    })
+                    .await
+                    .map_err(|_| {
+                        (
+                            "session_read_failed",
+                            "Session title read failed".to_string(),
+                        )
+                    })?
+                    .map_err(host_data_error)?;
+                    Ok(json!({
+                        "type": "data_response",
+                        "requestId": request_id,
+                        "operation": "read_saved_session_title",
+                        "title": title,
                     }))
                 }
                 Some("read_session_messages") => {
@@ -5667,8 +5774,8 @@ mod tests {
     }
 
     use super::{
-        dialog_response_allowed, outbound_message, outbound_payload_kind, read_bounded_utf8,
-        retained_session_refresh_required, HostServer,
+        authorize_mirror_subscription, dialog_response_allowed, outbound_message,
+        outbound_payload_kind, read_bounded_utf8, retained_session_refresh_required, HostServer,
     };
     use crate::host_router::HostClientContext;
     use crate::metadata_store::MetadataStore;
@@ -5676,11 +5783,63 @@ mod tests {
     use crate::remote_auth::RemoteAuth;
     use crate::runtime_coordinator::RuntimeTarget;
     use crate::transport_limits::PayloadKind;
+    use crate::window_owner::OwnerId;
     use futures_util::{SinkExt, StreamExt};
     use serde_json::{json, Value};
     use std::fs;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    /// Design §7 mirror membership is project-level: the window a take-over
+    /// displaced keeps read-only visibility of *every* runtime in that project,
+    /// not only the instance it lost. The holder switches tabs by starting
+    /// another runtime in the same workspace (new instance, owner unchanged), so
+    /// a runtime-level set would refuse the mirror's snapshot of it and the
+    /// mirror would stop following the holder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deposed_window_mirrors_every_runtime_in_the_project() {
+        let manager = NativePiManager::new(8);
+        let lost =
+            RuntimeTarget::with_owner("workspace-a", "session-a", "instance-a", "owner-a", 1);
+        let switched =
+            RuntimeTarget::with_owner("workspace-a", "session-b", "instance-b", "owner-b", 1);
+        let _lost = manager.register_in_memory(lost.clone()).unwrap();
+        let _switched = manager.register_in_memory(switched.clone()).unwrap();
+        let views = |owner: &str| {
+            let context = HostClientContext {
+                client_id: format!("client-{owner}"),
+                kind: crate::host_router::ClientKind::Desktop,
+                owner_id: Some(OwnerId::from_string(owner.to_string())),
+                device: None,
+                workspace_id: Some("workspace-a".to_string()),
+                workspace_generation: Some(1),
+            };
+            authorize_mirror_subscription(&manager, Some(&context), &switched)
+        };
+        // owner-a loses instance-a to owner-b.
+        assert!(manager.take_over_runtime_owner(
+            "owner-a",
+            "owner-b",
+            "workspace-a",
+            "session-a",
+            2
+        ));
+        assert!(views("owner-a"), "the deposed window mirrors its project");
+        assert!(!views("owner-c"), "a window that lost nothing is refused");
+        // The take-back swaps the roles: owner-a controls again, owner-b mirrors.
+        assert!(manager.take_over_runtime_owner(
+            "owner-b",
+            "owner-a",
+            "workspace-a",
+            "session-a",
+            3
+        ));
+        assert!(!views("owner-a"), "the controller is no mirror of itself");
+        assert!(
+            views("owner-b"),
+            "the newly deposed window mirrors the project"
+        );
+    }
 
     #[test]
     fn oversized_outbound_responses_keep_their_request_id() {
@@ -6149,6 +6308,29 @@ mod tests {
         let messages = response["messages"].as_array().expect("messages array");
         assert_eq!(messages.len(), 1, "{response}");
         assert_eq!(messages[0]["content"], "hello");
+
+        harness
+            .socket
+            .send(Message::Text(
+                json!({
+                    "type": "data_request", "protocolVersion": 2, "requestId": "title-op-1",
+                    "operation": "read_saved_session_title",
+                    "workspaceId": harness.workspace_id,
+                    "sessionId": "msgs-op",
+                    "sessionFile": hint_file.to_string_lossy(),
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), harness.socket.next())
+            .await
+            .expect("reply within 5s")
+            .unwrap()
+            .unwrap();
+        let response: Value = serde_json::from_str(response.to_text().unwrap()).unwrap();
+        assert_eq!(response["operation"], "read_saved_session_title");
+        assert_eq!(response["title"], "hello");
 
         let _ = harness.socket.close(None).await;
         host.stop();
@@ -9542,6 +9724,76 @@ mod tests {
         let _ = fs::remove_dir_all(temp);
     }
 
+    /// F7 boundary rule: a desktop-only fact push never reaches a paired
+    /// device, while ordinary global pushes and owner events keep their
+    /// existing reach.
+    #[test]
+    fn desktop_only_events_never_reach_a_remote_client() {
+        use crate::host_control::OwnerEvent;
+        use crate::host_router::{DevicePrincipal, HostClientContext};
+        let owner = crate::window_owner::OwnerId::from_string("owner-a".to_string());
+        let desktop = HostClientContext::desktop(
+            "desktop-1",
+            owner.clone(),
+            crate::window_owner::OwnerWorkspaceSnapshot::Registered {
+                wid: "workspace-a".into(),
+                generation: 1,
+                root: std::path::PathBuf::from("/tmp/workspace-a"),
+            },
+        );
+        let mut remote = HostClientContext::remote("remote-1");
+        remote.device = Some(DevicePrincipal {
+            device_id: "phone-1".into(),
+            owner_id: owner.as_str().to_string(),
+        });
+
+        let fact = OwnerEvent {
+            owner: None,
+            desktop_only: true,
+            value: json!({ "type": "session_task_fact" }),
+        };
+        assert!(super::event_reaches_client(&fact, &desktop));
+        assert!(
+            !super::event_reaches_client(&fact, &remote),
+            "a task fact is the windows' own state, not the phone's"
+        );
+
+        // Mirror tab pushes carry every project's tab titles and session
+        // paths (design §7) — desktop windows only, same fence as facts.
+        let tabs = OwnerEvent {
+            owner: None,
+            desktop_only: true,
+            value: json!({ "type": "project_tabs_changed" }),
+        };
+        assert!(super::event_reaches_client(&tabs, &desktop));
+        assert!(
+            !super::event_reaches_client(&tabs, &remote),
+            "a project's tab set is not the phone's business"
+        );
+
+        let global = OwnerEvent {
+            owner: None,
+            desktop_only: false,
+            value: json!({ "type": "registry_changed" }),
+        };
+        assert!(super::event_reaches_client(&global, &desktop));
+        assert!(
+            super::event_reaches_client(&global, &remote),
+            "registry stays shared"
+        );
+
+        let owner_event = OwnerEvent {
+            owner: Some(owner),
+            desktop_only: false,
+            value: json!({ "type": "git_status" }),
+        };
+        assert!(super::event_reaches_client(&owner_event, &desktop));
+        assert!(
+            super::event_reaches_client(&owner_event, &remote),
+            "paired owner keeps git"
+        );
+    }
+
     #[tokio::test]
     async fn remote_hello_resolves_the_owner_stamped_device_principal() {
         use tokio_tungstenite::tungstenite::Message;
@@ -11020,5 +11272,395 @@ mod tests {
             drop(lease);
             assert_eq!(registry.session_count("phone-a"), 0);
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Mirror subscriptions (design §7): the window a project was taken over
+    // from keeps read-only visibility of the runtime it lost — snapshots and
+    // event streams — and nothing else.
+    // -----------------------------------------------------------------------
+
+    type MirrorSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    struct MirrorFixture {
+        host: HostServer,
+        deposed: MirrorSocket,
+        holder: MirrorSocket,
+        temp: std::path::PathBuf,
+        workspace_id: String,
+    }
+
+    impl MirrorFixture {
+        fn wire_target(&self) -> Value {
+            json!({
+                "workspaceId": self.workspace_id,
+                "sessionId": "session-a",
+                "instanceId": "instance-a"
+            })
+        }
+    }
+
+    /// Two live desktop windows on one workspace, in the state a take-over
+    /// leaves behind: `owner-a` was deposed and is the runtime's mirror,
+    /// `owner-b` holds it. The take-over goes through the manager call the
+    /// prepare path uses; both windows sit at generation 0 here, so ownership
+    /// alone separates them — exactly the fact under test.
+    async fn take_over_fixture(label: &str) -> MirrorFixture {
+        use tokio_tungstenite::tungstenite::Message;
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("picot-host-mirror-{label}-{nonce}"));
+        let public = temp.join("public");
+        fs::create_dir_all(&public).unwrap();
+        fs::create_dir_all(temp.join("ws")).unwrap();
+        fs::write(public.join("index.html"), "Picot").unwrap();
+        let metadata = Arc::new(Mutex::new(
+            MetadataStore::open(&temp.join("picot.sqlite3")).unwrap(),
+        ));
+        let (row, _added) = metadata
+            .lock()
+            .unwrap()
+            .add_workspace(&temp.join("ws"))
+            .unwrap();
+        let workspace_id = row.workspace_id;
+        let auth = Arc::new(Mutex::new(RemoteAuth::new(Arc::clone(&metadata))));
+        let runtimes = NativePiManager::new(8);
+        let registry = Arc::new(crate::window_owner::WindowOwnerRegistry::default());
+        let (deposed_owner, deposed_capability) = registry
+            .create_owner_with_workspace(
+                "window-a".into(),
+                temp.join("ws").canonicalize().unwrap(),
+                0,
+                "http://127.0.0.1:1".into(),
+                Some(workspace_id.clone()),
+                crate::window_owner::TemporaryKind::DefaultStartup,
+            )
+            .unwrap();
+        let target = RuntimeTarget::with_owner(
+            workspace_id.clone(),
+            "session-a",
+            "instance-a",
+            deposed_owner.as_str(),
+            0,
+        );
+        let mut fake = runtimes.register_in_memory(target.clone()).unwrap();
+        // Answer every command the session pipeline forwards to the runtime.
+        tokio::spawn(async move {
+            while let Some(request) = fake.read_request().await {
+                let _ = fake
+                    .write_frame(json!({
+                        "id": request["id"],
+                        "type": "response",
+                        "success": true,
+                        "data": { "sessionId": "session-a" },
+                    }))
+                    .await;
+            }
+        });
+        let host = HostServer::start(public, runtimes, auth, metadata)
+            .await
+            .unwrap();
+        host.set_owner_registry(Arc::clone(&registry));
+        let (holder_owner, holder_capability) = registry
+            .create_owner_with_workspace(
+                "window-b".into(),
+                temp.join("ws").canonicalize().unwrap(),
+                0,
+                "http://127.0.0.1:1".into(),
+                Some(workspace_id.clone()),
+                crate::window_owner::TemporaryKind::DefaultStartup,
+            )
+            .unwrap();
+        assert!(host.native_manager().take_over_runtime_owner(
+            deposed_owner.as_str(),
+            holder_owner.as_str(),
+            &workspace_id,
+            "session-a",
+            0,
+        ));
+
+        // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket -- test connects only to HostServer's loopback origin
+        let ws_url = host.origin().replace("http://", "ws://") + "/v2/ws";
+        let (mut deposed, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        let (mut holder, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        for (socket, client_id, capability) in [
+            (&mut deposed, "client-a", deposed_capability.as_str()),
+            (&mut holder, "client-b", holder_capability.as_str()),
+        ] {
+            socket
+                .send(Message::Text(
+                    json!({
+                        "type": "hello", "protocolVersion": 2, "clientType": "desktop",
+                        "clientId": client_id, "desktopCapability": capability
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+            let ack: Value =
+                serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(ack["type"], "hello_ack");
+        }
+        MirrorFixture {
+            host,
+            deposed,
+            holder,
+            temp,
+            workspace_id,
+        }
+    }
+
+    /// (a) The deposed window still watches the project it lost: its
+    /// subscription is admitted and a snapshot read renders the runtime it no
+    /// longer controls.
+    #[tokio::test]
+    async fn a_deposed_window_reads_snapshots_as_a_mirror() {
+        use tokio_tungstenite::tungstenite::Message;
+        let mut fixture = take_over_fixture("snapshot").await;
+        let wire_target = fixture.wire_target();
+
+        fixture
+            .deposed
+            .send(Message::Text(
+                json!({ "type": "runtime_subscribe", "requestId": "mirror-sub", "target": wire_target })
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+        let subscribed = ws_next(&mut fixture.deposed).await;
+        assert_eq!(
+            subscribed["type"], "runtime_subscribed",
+            "a mirror keeps its event stream: {subscribed}"
+        );
+
+        fixture
+            .deposed
+            .send(Message::Text(
+                json!({
+                    "type": "runtime_snapshot_request", "requestId": "mirror-snap",
+                    "target": wire_target
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        let snapshot = loop {
+            let frame = ws_next(&mut fixture.deposed).await;
+            if frame["requestId"] == "mirror-snap" {
+                break frame;
+            }
+        };
+        assert_eq!(
+            snapshot["type"], "runtime_snapshot",
+            "the deposed window renders the runtime it lost: {snapshot}"
+        );
+        assert_eq!(snapshot["target"]["instanceId"], "instance-a");
+
+        fixture.host.stop();
+        remove_temp_dir(&fixture.temp);
+    }
+
+    /// (b) Mirror visibility is read-only: the deposed window's prompt is
+    /// refused while the holder's own prompt still reaches the runtime.
+    #[tokio::test]
+    async fn a_deposed_window_still_cannot_send_a_prompt() {
+        use tokio_tungstenite::tungstenite::Message;
+        let mut fixture = take_over_fixture("prompt").await;
+        fixture
+            .deposed
+            .send(Message::Text(
+                json!({
+                    "type": "runtime_request", "requestId": "mirror-prompt",
+                    "idempotencyKey": "mirror-prompt-key",
+                    "target": fixture.wire_target(),
+                    "command": { "type": "prompt", "message": "keep going" }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        let reply = ws_next(&mut fixture.deposed).await;
+        assert_eq!(reply["type"], "error", "{reply}");
+        assert_eq!(
+            reply["error"]["code"], "unauthorized_target",
+            "a mirror never writes: {reply}"
+        );
+
+        fixture
+            .holder
+            .send(Message::Text(
+                json!({
+                    "type": "runtime_request", "requestId": "holder-prompt",
+                    "idempotencyKey": "holder-prompt-key",
+                    "target": fixture.wire_target(),
+                    "command": { "type": "prompt", "message": "keep going" }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        let reply = ws_next(&mut fixture.holder).await;
+        assert_ne!(
+            reply["error"]["code"], "unauthorized_target",
+            "the holder keeps the writable binding: {reply}"
+        );
+
+        fixture.host.stop();
+        remove_temp_dir(&fixture.temp);
+    }
+
+    /// (c) Dialog answers stay owner-only: a mirror cannot answer the holder's
+    /// blocking dialog (`dialog_response_allowed` unchanged).
+    #[tokio::test]
+    async fn a_deposed_window_still_cannot_answer_a_dialog() {
+        use tokio_tungstenite::tungstenite::Message;
+        let mut fixture = take_over_fixture("dialog").await;
+        fixture
+            .deposed
+            .send(Message::Text(
+                json!({
+                    "type": "runtime_request", "requestId": "mirror-dialog",
+                    "target": fixture.wire_target(),
+                    "command": {
+                        "type": "extension_ui_response",
+                        "id": "dialog-1",
+                        "value": "Trust once"
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        let reply = ws_next(&mut fixture.deposed).await;
+        assert_eq!(reply["type"], "error", "{reply}");
+        assert!(
+            matches!(
+                reply["error"]["code"].as_str(),
+                Some("dialog_response_forbidden") | Some("unauthorized_target")
+            ),
+            "a mirror never answers the holder's dialog: {reply}"
+        );
+
+        fixture.host.stop();
+        remove_temp_dir(&fixture.temp);
+    }
+
+    /// (d) A take-over never severs the subscription a window already holds
+    /// (design §7): the runtime keeps its instance identity while owner and
+    /// generation move, so the event stream the deposed window subscribed to
+    /// has to keep flowing to it.
+    #[tokio::test]
+    async fn a_take_over_keeps_the_existing_subscription_streaming() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("picot-host-mirror-sub-{nonce}"));
+        let public = temp.join("public");
+        fs::create_dir_all(&public).unwrap();
+        fs::create_dir_all(temp.join("ws")).unwrap();
+        fs::write(public.join("index.html"), "Picot").unwrap();
+        let metadata = Arc::new(Mutex::new(
+            MetadataStore::open(&temp.join("picot.sqlite3")).unwrap(),
+        ));
+        let (row, _added) = metadata
+            .lock()
+            .unwrap()
+            .add_workspace(&temp.join("ws"))
+            .unwrap();
+        let workspace_id = row.workspace_id;
+        let auth = Arc::new(Mutex::new(RemoteAuth::new(Arc::clone(&metadata))));
+        let runtimes = NativePiManager::new(8);
+        let registry = Arc::new(crate::window_owner::WindowOwnerRegistry::default());
+        let root = temp.join("ws").canonicalize().unwrap();
+        let (deposed_owner, deposed_capability) = registry
+            .create_owner_with_workspace(
+                "window-a".into(),
+                root.clone(),
+                0,
+                "http://127.0.0.1:1".into(),
+                Some(workspace_id.clone()),
+                crate::window_owner::TemporaryKind::DefaultStartup,
+            )
+            .unwrap();
+        // No responder task: this test only needs the runtime's event stream.
+        let mut fake = runtimes
+            .register_in_memory(RuntimeTarget::with_owner(
+                workspace_id.clone(),
+                "session-a",
+                "instance-a",
+                deposed_owner.as_str(),
+                0,
+            ))
+            .unwrap();
+        let host = HostServer::start(public, runtimes, auth, metadata)
+            .await
+            .unwrap();
+        host.set_owner_registry(Arc::clone(&registry));
+        let (holder_owner, _holder_capability) = registry
+            .create_owner_with_workspace(
+                "window-b".into(),
+                root,
+                0,
+                "http://127.0.0.1:1".into(),
+                Some(workspace_id.clone()),
+                crate::window_owner::TemporaryKind::DefaultStartup,
+            )
+            .unwrap();
+
+        // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket -- test connects only to HostServer's loopback origin
+        let ws_url = host.origin().replace("http://", "ws://") + "/v2/ws";
+        let (mut deposed, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        ws_send(
+            &mut deposed,
+            json!({
+                "type": "hello", "protocolVersion": 2, "clientType": "desktop",
+                "clientId": "client-a", "desktopCapability": deposed_capability
+            }),
+        )
+        .await;
+        assert_eq!(ws_next(&mut deposed).await["type"], "hello_ack");
+        // Subscribe while this window still holds the runtime.
+        ws_send(
+            &mut deposed,
+            json!({
+                "type": "runtime_subscribe", "requestId": "sub-before-take-over",
+                "target": {
+                    "workspaceId": workspace_id, "sessionId": "session-a",
+                    "instanceId": "instance-a"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(ws_next(&mut deposed).await["type"], "runtime_subscribed");
+
+        // The holder takes the runtime over: same instance, new owner+generation.
+        assert!(host.native_manager().take_over_runtime_owner(
+            deposed_owner.as_str(),
+            holder_owner.as_str(),
+            &workspace_id,
+            "session-a",
+            1,
+        ));
+
+        // Ordinary activity keeps reaching the window that was already
+        // subscribed: the subscription outlives the binding it was made under.
+        fake.write_frame(json!({ "type": "agent_start" }))
+            .await
+            .unwrap();
+        let event = ws_next(&mut deposed).await;
+        assert_eq!(
+            event["event"]["type"], "agent_start",
+            "a take-over must not sever the existing subscription: {event}"
+        );
+        assert_eq!(event["target"]["instanceId"], "instance-a");
+
+        host.stop();
+        remove_temp_dir(&temp);
     }
 }

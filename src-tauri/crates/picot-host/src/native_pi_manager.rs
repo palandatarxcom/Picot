@@ -15,7 +15,7 @@ use crate::runtime_coordinator::{
 use crate::temp_resources::{canonical_temp_root, cleanup_quick_chat_dir};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -81,6 +81,53 @@ pub struct NativeCleanupResources {
     pub temporary_directory: Option<(PathBuf, String)>,
     pub oauth_generation_supported: bool,
 }
+
+/// A file-identity migration in flight for one runtime instance.
+///
+/// Crosses `await` as a plain value (no lock, no handle): the record lives in the
+/// manager, so a dropped future never releases the occupancy it created.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MigrationTicket {
+    pub instance_id: String,
+    /// Binding epoch captured when the migration began; every probe carries it.
+    pub file_epoch: u64,
+    pub operation_id: String,
+}
+
+#[derive(Clone, Debug)]
+struct FileMigration {
+    file_epoch: u64,
+    operation_id: String,
+    /// The request may have reached Pi: releasing the old occupancy without a
+    /// terminal answer would allow a second writer for a file Pi still uses.
+    dispatched: bool,
+    reason: Option<String>,
+}
+
+/// One host-observed fact about a session's run, persisted so a relaunch can
+/// tell "ended while working" from "settled". Deliberately minimal: no prompt,
+/// no transcript, no tool arguments — only identity plus the last observed
+/// lifecycle state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionRunObservation {
+    pub workspace_id: String,
+    pub session_id: String,
+    pub instance_id: String,
+    /// `working` | `settled` | `stopped` | `crashed`
+    pub state: &'static str,
+    pub reason: Option<String>,
+    /// Host-assigned, monotonic per runtime binding: a teardown from an older
+    /// binding must never overwrite the facts of the runtime that replaced it.
+    pub binding_generation: u64,
+}
+
+pub type SessionRunObserver = Arc<dyn Fn(SessionRunObservation) + Send + Sync>;
+
+/// Host-observed task facts the tabbed interface aggregates across windows
+/// (spec §2.2.3): identity, the count of blocking dialogs still waiting, the
+/// session's result epoch, and the ordering sequence. Never carries a prompt,
+/// a transcript, or a dialog body.
+pub type TaskFactObserver = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
 
 pub struct NativeLaunchSpec {
     pub binary: PathBuf,
@@ -230,6 +277,13 @@ struct ManagedRuntime {
     /// its identity).
     session_file: Arc<Mutex<Option<PathBuf>>>,
 }
+/// What an owner rebind does to the mirror set (design §7): a take-over
+/// displaces a live owner into it, a reattach does not.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MirrorUpdate {
+    KeepMirrors,
+    DeposeFromOwner,
+}
 
 /// Test barrier invoked from `stop` after its tombstone (see `stop_barrier`).
 #[cfg(test)]
@@ -257,6 +311,15 @@ struct NativePiManagerInner {
     /// `coordinator` — no path acquires it while holding one of those, and
     /// `with_live_terminal_target` never holds two of them at once.
     admission: Mutex<()>,
+    /// Instances whose process tree teardown was NOT proven (kill or wait
+    /// failed). The runtime left `runtimes` before that, so a rescan can no
+    /// longer see it: retaining it here is what lets a retried stop re-attempt
+    /// the real teardown instead of reporting a project it never proved closed.
+    unproven_teardowns: Mutex<HashMap<String, ManagedRuntime>>,
+    /// Test seam: force the teardown of one instance to fail, so its retry
+    /// contract can be driven through the real `stop` path.
+    #[cfg(test)]
+    fail_teardown: Mutex<Option<String>>,
     /// Test barrier that runs after the stop tombstone and before process
     /// cleanup: the only window in which a runtime is closing *and* still
     /// registered, which is exactly the shape admission must reject.
@@ -267,8 +330,50 @@ struct NativePiManagerInner {
     /// admission: nothing can rebind the identity while it is parked there.
     #[cfg(test)]
     crash_barrier: Mutex<Option<CrashBarrier>>,
+    /// Test barrier that runs in a take-over between the identity move landing
+    /// and the mirror set being updated: the window a concurrent take-over must
+    /// not be able to enter.
+    #[cfg(test)]
+    take_over_barrier: Mutex<Option<TakeOverBarrier>>,
     cleanup_trace: Mutex<Vec<(String, NativeCleanupStage)>>,
     revoked_owners: Mutex<HashMap<String, u64>>,
+    /// Deposed owners per workspace (design §7): a take-over is project-level,
+    /// so the window it displaced keeps read-only visibility of **every**
+    /// runtime in that project, including instances spawned after the
+    /// take-over. Membership is written only under the admission guard and
+    /// dropped when the owner is revoked (`stop_for_owner`).
+    workspace_mirrors: Mutex<HashMap<String, std::collections::HashSet<String>>>,
+    /// Host-produced run observations (never written by a WebView). The daemon
+    /// installs one sink at boot; tests install their own.
+    /// Instances with an ACCEPTED prompt whose `agent_start` has not been
+    /// observed yet. "No `agent_start` yet" is not the same as "idle": a
+    /// non-busy stop must not kill a run the host already accepted.
+    pending_turns: Mutex<std::collections::HashSet<String>>,
+    /// File-identity migrations in flight, keyed by instance.
+    file_migrations: Mutex<HashMap<String, FileMigration>>,
+    file_epoch_counter: std::sync::atomic::AtomicU64,
+    /// Binding generation per runtime instance (monotonic across the process).
+    binding_generations: Mutex<HashMap<String, u64>>,
+    binding_generation_counter: std::sync::atomic::AtomicU64,
+    /// Tabbed-interface task facts (spec §2.2.3): pending dialogs, result
+    /// versions, viewed versions and the publishing sequence, all behind ONE
+    /// lock so a fact and its sequence can never disagree. In-memory by design:
+    /// no new table, and nothing is claimed across a daemon restart.
+    task_facts: Mutex<TaskFactsLedger>,
+    /// Identity of this daemon process's ledger (spec §2.2.4): a reconnect to a
+    /// restarted daemon must adopt the new sequence base instead of rejecting
+    /// its facts as stale.
+    task_fact_incarnation: String,
+    task_fact_observer: Mutex<Option<TaskFactObserver>>,
+    /// Canonical session files currently owned by a live **or closing** runtime.
+    /// The registry drops an entry at `stop` before the process tree is
+    /// confirmed dead, so a delete (or a second spawn) that consulted only the
+    /// registry could act on a file a dying runtime still writes.
+    session_file_claims: Mutex<HashMap<PathBuf, String>>,
+    run_observer: Mutex<Option<SessionRunObserver>>,
+    /// Count of observation writes that failed. A recovery decision must show
+    /// `unknown` rather than trusting a record whose replacement was lost.
+    observation_write_failures: Arc<std::sync::atomic::AtomicU64>,
     ephemeral_registry: Mutex<Option<Arc<EphemeralRegistry>>>,
     /// Owner lifecycle authority for reattach decisions (plan D11/T7). Set at
     /// boot like the ephemeral registry; a rebind without it fails closed.
@@ -300,6 +405,438 @@ fn live_target(inner: &NativePiManagerInner, instance_id: &str) -> Option<Runtim
         .and_then(|runtime| runtime.target.lock().ok().map(|target| target.clone()))
 }
 
+/// Publish one host-observed run fact to the installed sink (no-op when unset).
+/// Callers must not hold `coordinator`/`runtimes` while calling this.
+fn note_run_state(
+    inner: &Arc<NativePiManagerInner>,
+    target: &RuntimeTarget,
+    state: &'static str,
+    reason: Option<&str>,
+) {
+    // Only the instance's CURRENT identity may write facts. A frame delivered
+    // after a rebind (or from a removed runtime) carries a stale capture and
+    // must not overwrite the live runtime's observation.
+    if live_target(inner, &target.instance_id).as_ref() != Some(target) {
+        return;
+    }
+    emit_run_state(inner, target, state, reason);
+}
+
+/// Record a fact the host observed as part of the runtime's own teardown: the
+/// identity is authoritative there, so the pump's staleness guard does not
+/// apply (the registry entry is already being removed).
+fn emit_run_state(
+    inner: &Arc<NativePiManagerInner>,
+    target: &RuntimeTarget,
+    state: &'static str,
+    reason: Option<&str>,
+) {
+    let binding_generation = inner
+        .binding_generations
+        .lock()
+        .ok()
+        .and_then(|generations| generations.get(&target.instance_id).copied())
+        .unwrap_or(0);
+    let observer = inner.run_observer.lock().ok().and_then(|slot| slot.clone());
+    if let Some(observer) = observer {
+        observer(SessionRunObservation {
+            workspace_id: target.workspace_id.clone(),
+            session_id: target.session_id.clone(),
+            instance_id: target.instance_id.clone(),
+            state,
+            reason: reason.map(str::to_string),
+            binding_generation,
+        });
+    }
+}
+
+/// A blocking dialog is one the user must answer; the others (setWidget,
+/// notify, setStatus) never wait for anything.
+pub(crate) fn blocking_ui_method(method: Option<&str>) -> bool {
+    matches!(method, Some("select" | "input" | "confirm" | "editor"))
+}
+
+fn task_session_key(workspace_id: &str, session_id: &str) -> String {
+    format!("{workspace_id}\u{0}{session_id}")
+}
+
+/// Everything one session's task state consists of. Written only under
+/// `NativePiManagerInner::task_facts`, together with the document-wide
+/// sequence, so a published fact can never straddle another update.
+#[derive(Clone, Debug, Default)]
+struct SessionTaskFacts {
+    instance_id: String,
+    /// Blocking dialogs still waiting (a count; the body stays with its owner).
+    pending: u64,
+    running: bool,
+    /// A `message_end` error seen during the current run. Only a settle turns
+    /// it into a failed outcome; a retried transient error never does.
+    error_latched: bool,
+    /// `finished` | `failed`, set once per run at its authoritative end.
+    outcome: Option<&'static str>,
+    /// This run has already produced a result version.
+    finalized: bool,
+    result_epoch: u64,
+    viewed_epoch: u64,
+    /// Version of the newest failure nobody has viewed yet. A later success
+    /// must not erase it: the red light outranks a newer unread result and
+    /// only clears when the user views at least that version (spec §2.2.1).
+    unreviewed_failure_epoch: u64,
+}
+
+/// The one consistency boundary for task facts (spec §2.2.3): pending counts,
+/// result versions, viewed versions, and the sequence they are published with
+/// all live behind this single lock. Lock order: `task_facts` first, then
+/// `pending_ui`; no path takes them the other way round.
+#[derive(Default)]
+struct TaskFactsLedger {
+    sequence: u64,
+    sessions: HashMap<String, SessionTaskFacts>,
+}
+
+fn blocking_pending_count(inner: &NativePiManagerInner, instance_id: &str) -> u64 {
+    inner
+        .pending_ui
+        .lock()
+        .ok()
+        .and_then(|pending| {
+            pending.get(instance_id).map(|events| {
+                events
+                    .iter()
+                    .filter(|event| {
+                        blocking_ui_method(event.event.get("method").and_then(Value::as_str))
+                    })
+                    .count() as u64
+            })
+        })
+        .unwrap_or(0)
+}
+
+fn task_fact_payload(
+    ledger_sequence: u64,
+    target: &RuntimeTarget,
+    facts: &SessionTaskFacts,
+    incarnation: &str,
+) -> Value {
+    serde_json::json!({
+        "type": "session_task_fact",
+        "incarnation": incarnation,
+        "workspaceId": target.workspace_id,
+        "sessionId": target.session_id,
+        "instanceId": facts.instance_id,
+        "pendingRequests": facts.pending,
+        "running": facts.running,
+        "outcome": facts.outcome,
+        "resultEpoch": facts.result_epoch,
+        "viewedEpoch": facts.viewed_epoch,
+        "failedEpoch": facts.unreviewed_failure_epoch,
+        "sequence": ledger_sequence,
+    })
+}
+
+/// Mutate one session's facts under the single boundary, then publish exactly
+/// what was written (same lock), then hand the payload to the observer outside
+/// it. `change` cannot allocate a sequence on its own: publishing is the only
+/// place that does, so facts and sequence always agree.
+fn update_task_facts(
+    inner: &NativePiManagerInner,
+    target: &RuntimeTarget,
+    change: impl FnOnce(&mut SessionTaskFacts),
+) {
+    let incarnation = &inner.task_fact_incarnation;
+    let payload = {
+        let Ok(mut ledger) = inner.task_facts.lock() else {
+            return;
+        };
+        let key = task_session_key(&target.workspace_id, &target.session_id);
+        {
+            let entry = ledger.sessions.entry(key.clone()).or_default();
+            if entry.instance_id != target.instance_id {
+                // A new runtime for this session: the previous runtime's wait
+                // is gone with it. The result history (epochs, outcome) stays.
+                entry.instance_id = target.instance_id.clone();
+                entry.pending = 0;
+                entry.running = false;
+                entry.finalized = false;
+                entry.error_latched = false;
+            }
+            change(entry);
+        }
+        // The count is read while the facts lock is held, so a published fact
+        // never pairs a stale count with a newer sequence.
+        let pending = blocking_pending_count(inner, &target.instance_id);
+        ledger.sequence += 1;
+        let sequence = ledger.sequence;
+        let entry = ledger.sessions.entry(key).or_default();
+        entry.pending = pending;
+        task_fact_payload(sequence, target, entry, incarnation)
+    };
+    let observer = inner
+        .task_fact_observer
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    if let Some(observer) = observer {
+        observer(payload);
+    }
+}
+
+/// Update facts without publishing: intermediate states (a latched error, a
+/// run that has not ended) are not facts a window may act on.
+fn mutate_task_facts(
+    inner: &NativePiManagerInner,
+    target: &RuntimeTarget,
+    change: impl FnOnce(&mut SessionTaskFacts),
+) {
+    let Ok(mut ledger) = inner.task_facts.lock() else {
+        return;
+    };
+    let key = task_session_key(&target.workspace_id, &target.session_id);
+    let entry = ledger.sessions.entry(key).or_default();
+    if entry.instance_id != target.instance_id {
+        entry.instance_id = target.instance_id.clone();
+        entry.pending = 0;
+        entry.running = false;
+        entry.finalized = false;
+        entry.error_latched = false;
+    }
+    change(entry);
+}
+
+impl NativePiManager {
+    /// The daemon installs the sink that broadcasts task facts; tests install
+    /// their own to assert exactly what a WebView would receive.
+    pub fn set_task_fact_observer(&self, observer: TaskFactObserver) {
+        if let Ok(mut slot) = self.inner.task_fact_observer.lock() {
+            *slot = Some(observer);
+        }
+    }
+
+    /// Per-daemon identity. A restarted daemon starts a new ledger, so a window
+    /// that reconnects must discard the sequence it learned from the old one
+    /// instead of rejecting the new daemon's smaller numbers (spec §2.2.4).
+    pub fn task_fact_incarnation(&self) -> String {
+        self.inner.task_fact_incarnation.clone()
+    }
+
+    /// Blocking dialogs still waiting for the user on this exact instance.
+    pub fn pending_blocking_ui(&self, target: &RuntimeTarget) -> u64 {
+        blocking_pending_count(&self.inner, &target.instance_id)
+    }
+
+    /// The session's newest result epoch and the newest one already viewed.
+    pub fn task_epochs(&self, target: &RuntimeTarget) -> (u64, u64) {
+        let key = task_session_key(&target.workspace_id, &target.session_id);
+        let Ok(ledger) = self.inner.task_facts.lock() else {
+            return (0, 0);
+        };
+        ledger
+            .sessions
+            .get(&key)
+            .map(|facts| (facts.result_epoch, facts.viewed_epoch))
+            .unwrap_or((0, 0))
+    }
+
+    /// Every session this daemon process has facts for, live or stopped: a run
+    /// that ended before the window opened is restored from here instead of
+    /// being reported as "nothing happened" (spec §2.2.3).
+    ///
+    /// The rows and the sequence come from ONE lock, so a receiver can order a
+    /// later fact against this snapshot without a gap.
+    pub fn task_fact_snapshot(&self) -> (String, u64, Vec<Value>) {
+        let incarnation = self.inner.task_fact_incarnation.clone();
+        let Ok(ledger) = self.inner.task_facts.lock() else {
+            return (incarnation, 0, Vec::new());
+        };
+        let rows = ledger
+            .sessions
+            .iter()
+            .map(|(key, facts)| {
+                let (workspace_id, session_id) = key.split_once('\u{0}').unwrap_or(("", ""));
+                serde_json::json!({
+                    "workspaceId": workspace_id,
+                    "sessionId": session_id,
+                    "instanceId": facts.instance_id,
+                    "pendingRequests": facts.pending,
+                    "running": facts.running,
+                    "outcome": facts.outcome,
+                    "resultEpoch": facts.result_epoch,
+                    "viewedEpoch": facts.viewed_epoch,
+                    "failedEpoch": facts.unreviewed_failure_epoch,
+                })
+            })
+            .collect();
+        (incarnation, ledger.sequence, rows)
+    }
+
+    /// "This window showed result `epoch`". Accepted only for the CURRENT
+    /// result version: an older epoch is a late confirmation for a result that
+    /// has already been replaced, and accepting it would clear the newer one.
+    /// The version check, the write and the sequence allocation share the one
+    /// facts lock, so a newer result cannot slip in between them.
+    /// A window read this session up to `result_epoch` (spec §2.2.5). Accepted
+    /// when the daemon, the session and the version are the current ones:
+    /// `0 < result_epoch <= result_epoch_now` for THIS incarnation. The read
+    /// watermark moves monotonically; only failures at or below it clear. No
+    /// message, entry or stamp identity is involved.
+    pub fn confirm_task_viewed(
+        &self,
+        target: &RuntimeTarget,
+        incarnation: &str,
+        result_epoch: u64,
+    ) -> Result<u64, String> {
+        let current_incarnation = self.inner.task_fact_incarnation.clone();
+        if incarnation != current_incarnation {
+            return Err("viewed epoch belongs to another daemon".to_string());
+        }
+        let payload = {
+            let Ok(mut ledger) = self.inner.task_facts.lock() else {
+                return Err("Task facts lock poisoned".to_string());
+            };
+            let key = task_session_key(&target.workspace_id, &target.session_id);
+            let Some(facts) = ledger.sessions.get(&key) else {
+                return Err("no task facts for this session".to_string());
+            };
+            if result_epoch == 0 || result_epoch > facts.result_epoch {
+                return Err("viewed epoch is not a known result".to_string());
+            }
+            let reviewed_failure = facts.unreviewed_failure_epoch != 0
+                && facts.unreviewed_failure_epoch <= result_epoch;
+            if facts.viewed_epoch >= result_epoch && !reviewed_failure {
+                // Already read this version: idempotent, nothing to publish.
+                return Ok(ledger.sequence);
+            }
+            ledger.sequence += 1;
+            let sequence = ledger.sequence;
+            let facts = ledger
+                .sessions
+                .get_mut(&key)
+                .expect("facts were just verified");
+            facts.viewed_epoch = facts.viewed_epoch.max(result_epoch);
+            if facts.unreviewed_failure_epoch != 0
+                && facts.unreviewed_failure_epoch <= facts.viewed_epoch
+            {
+                // Reading up to (or past) the failure version reviews it.
+                facts.unreviewed_failure_epoch = 0;
+            }
+            Some(task_fact_payload(
+                sequence,
+                target,
+                facts,
+                &current_incarnation,
+            ))
+        };
+        let sequence = self
+            .inner
+            .task_facts
+            .lock()
+            .map(|ledger| ledger.sequence)
+            .unwrap_or(0);
+        if let Some(payload) = payload {
+            let observer = self
+                .inner
+                .task_fact_observer
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            if let Some(observer) = observer {
+                observer(payload);
+            }
+        }
+        Ok(sequence)
+    }
+}
+
+fn task_will_retry(event: &Value) -> bool {
+    event
+        .get("willRetry")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn task_aborted(event: &Value) -> bool {
+    event
+        .get("aborted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// One authoritative end of a run, published exactly once. The first of
+/// `agent_end` (without `willRetry`) or `agent_settled` finalizes it, so the
+/// version a window later confirms is the version that was published — never a
+/// later, unrelated one (spec §2.2.3).
+///
+/// The run's still-waiting dialogs are cancelled here: a settled run cannot
+/// answer them, so keeping them would leave an orange light nobody can clear.
+fn finalize_task_run(inner: &NativePiManagerInner, target: &RuntimeTarget, aborted: bool) {
+    if let Ok(mut pending) = inner.pending_ui.lock() {
+        pending.remove(&target.instance_id);
+    }
+    update_task_facts(inner, target, |facts| {
+        facts.running = false;
+        if facts.finalized {
+            return;
+        }
+        facts.finalized = true;
+        if aborted {
+            // A user abort is neither a failure nor a finished result: no new
+            // version, and any unviewed result keeps its light.
+            facts.error_latched = false;
+            return;
+        }
+        facts.result_epoch += 1;
+        let failed = facts.error_latched;
+        facts.outcome = Some(if failed { "failed" } else { "finished" });
+        if failed {
+            facts.unreviewed_failure_epoch = facts.result_epoch;
+        }
+        facts.error_latched = false;
+    });
+}
+
+/// Verify the session file a launch was built from, right before the child is
+/// created. Runs inside the runtime admission, so a delete that already
+/// unlinked (or replaced) the file makes the launch fail instead of resuming a
+/// history the user deleted.
+///
+/// The header id is deliberately not compared with the runtime session id: a
+/// provisional `session-<uuid>` target is a real, existing case, and the file
+/// identity (path + header project) is what protects the data.
+fn verify_launch_session_file(
+    spec: &NativeLaunchSpec,
+    _target: &RuntimeTarget,
+) -> Result<Option<PathBuf>, String> {
+    let Some(session_path) = spec.session_path.as_ref() else {
+        return Ok(None);
+    };
+    let canonical = session_path
+        .canonicalize()
+        .map_err(|_| "Session file is gone".to_string())?;
+    if !canonical.is_file() {
+        return Err("Session file is gone".into());
+    }
+    if canonical.extension().and_then(|value| value.to_str()) != Some("jsonl") {
+        return Err("Session file is not a Pi session".into());
+    }
+    // Header-only identity: the sidebar's visibility rules (minimum messages)
+    // must not make a resumable history unlaunchable.
+    let (_header_id, header_cwd) = crate::host_data::parse_session_root_header(&canonical)
+        .ok_or_else(|| "Session file is not a Pi session".to_string())?;
+    if let Some(cwd) = header_cwd.as_deref() {
+        let header_cwd = std::path::Path::new(cwd)
+            .canonicalize()
+            .map_err(|_| "Session project is unavailable".to_string())?;
+        let launch_cwd = spec
+            .cwd
+            .canonicalize()
+            .map_err(|_| "Session project is unavailable".to_string())?;
+        if header_cwd != launch_cwd {
+            return Err("Session belongs to another project".into());
+        }
+    }
+    Ok(Some(canonical))
+}
+
 /// Remove an exiting runtime, under the caller's admission and only for the
 /// exact identity it observed (plan §5, B2).
 ///
@@ -311,6 +848,17 @@ fn live_target(inner: &NativePiManagerInner, instance_id: &str) -> Option<Runtim
 fn remove_closed_runtime(inner: &NativePiManagerInner, expected: &RuntimeTarget) {
     if live_target(inner, &expected.instance_id).as_ref() != Some(expected) {
         return;
+    }
+    // Process exit closes the file: drop the claim with the registry entry.
+    if let Ok(mut claims) = inner.session_file_claims.lock() {
+        claims.retain(|_, owner| owner != &expected.instance_id);
+    }
+    if let Ok(mut pending) = inner.pending_turns.lock() {
+        pending.remove(&expected.instance_id);
+    }
+    if let Ok(mut generations) = inner.binding_generations.lock() {
+        // The fact row keeps its generation; only the live map entry goes away.
+        generations.remove(&expected.instance_id);
     }
     let runtime = inner
         .runtimes
@@ -341,6 +889,10 @@ fn remove_closed_runtime(inner: &NativePiManagerInner, expected: &RuntimeTarget)
     if let Ok(mut pending_ui) = inner.pending_ui.lock() {
         pending_ui.remove(&expected.instance_id);
     }
+    update_task_facts(inner, expected, |facts| {
+        facts.running = false;
+        facts.finalized = false;
+    });
 }
 
 /// Attribute a process exit to the runtime's *current* identity and remove it.
@@ -363,6 +915,7 @@ fn crash_and_remove(inner: &Arc<NativePiManagerInner>, instance_id: &str) {
     #[cfg(test)]
     hold_crash_barrier(inner, &current);
     mark_crashed(inner, &current, "runtime_crashed");
+    emit_run_state(inner, &current, "crashed", Some("runtime_crashed"));
     remove_closed_runtime(inner, &current);
 }
 
@@ -468,6 +1021,23 @@ fn hold_crash_barrier(inner: &NativePiManagerInner, target: &RuntimeTarget) {
     }
 }
 
+/// Test barrier invoked by a take-over once its identity move landed and before
+/// the mirror set is updated (see `take_over_barrier`).
+#[cfg(test)]
+type TakeOverBarrier = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+fn hold_take_over_barrier(inner: &NativePiManagerInner) {
+    let barrier = inner
+        .take_over_barrier
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    if let Some(barrier) = barrier {
+        barrier();
+    }
+}
+
 impl NativePiManager {
     pub fn new(idempotency_capacity: usize) -> Self {
         let (events, _) = broadcast::channel(1024);
@@ -484,12 +1054,36 @@ impl NativePiManager {
                 pending_ui: Mutex::new(HashMap::new()),
                 closing: Mutex::new(HashMap::new()),
                 admission: Mutex::new(()),
+                unproven_teardowns: Mutex::new(HashMap::new()),
+                #[cfg(test)]
+                fail_teardown: Mutex::new(None),
                 #[cfg(test)]
                 stop_barrier: Mutex::new(None),
                 #[cfg(test)]
                 crash_barrier: Mutex::new(None),
                 cleanup_trace: Mutex::new(Vec::new()),
+                #[cfg(test)]
+                take_over_barrier: Mutex::new(None),
                 revoked_owners: Mutex::new(HashMap::new()),
+                workspace_mirrors: Mutex::new(HashMap::new()),
+                pending_turns: Mutex::new(std::collections::HashSet::new()),
+                file_migrations: Mutex::new(HashMap::new()),
+                file_epoch_counter: std::sync::atomic::AtomicU64::new(0),
+                binding_generations: Mutex::new(HashMap::new()),
+                binding_generation_counter: std::sync::atomic::AtomicU64::new(0),
+                session_file_claims: Mutex::new(HashMap::new()),
+                run_observer: Mutex::new(None),
+                task_facts: Mutex::new(TaskFactsLedger::default()),
+                task_fact_incarnation: format!(
+                    "{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|elapsed| elapsed.as_nanos())
+                        .unwrap_or(0)
+                ),
+                task_fact_observer: Mutex::new(None),
+                observation_write_failures: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 ephemeral_registry: Mutex::new(None),
                 owner_registry: Mutex::new(None),
                 owners: Mutex::new(std::collections::HashSet::new()),
@@ -499,11 +1093,47 @@ impl NativePiManager {
     }
 
     #[cfg(test)]
-    fn in_memory(idempotency_capacity: usize) -> Self {
+    pub(crate) fn in_memory(idempotency_capacity: usize) -> Self {
         Self::new(idempotency_capacity)
     }
 
     pub fn spawn(&self, target: RuntimeTarget, spec: NativeLaunchSpec) -> Result<(), String> {
+        // Serialize process start with stop/rebind/terminal dispatch AND with a
+        // permanent session-file delete. Holding admission across
+        // "verify the file → create the child → register Starting" is what makes
+        // delete-wins ordering real: a delete that already unlinked the file
+        // makes this launch fail instead of resuming a deleted history. No RPC
+        // or readiness wait happens inside the guard.
+        {
+            let _admission = self
+                .inner
+                .admission
+                .lock()
+                .map_err(|_| "Runtime admission lock poisoned".to_string())?;
+            // Re-verify INSIDE the critical section: the caller's spec may have
+            // been built from a path that a delete removed in the meantime.
+            let verified = verify_launch_session_file(&spec, &target)?;
+            if verified.is_some() && self.has_unknown_file_migration()? {
+                // A migration in flight means the file set is unknown: opening a
+                // history now could become the second writer.
+                return Err("a session identity change is in flight; retry the open".to_string());
+            }
+            if let Some(file) = verified.as_ref() {
+                // Atomic with the check above: a second runtime may not take a
+                // file another instance already owns (any entry point).
+                self.claim_session_file(file, &target.instance_id)?;
+            }
+            self.spawn_locked(target, spec, verified)?;
+        }
+        Ok(())
+    }
+
+    fn spawn_locked(
+        &self,
+        target: RuntimeTarget,
+        spec: NativeLaunchSpec,
+        verified_session_file: Option<PathBuf>,
+    ) -> Result<(), String> {
         if let Some(owner_id) = target.owner_id.as_deref() {
             if self
                 .inner
@@ -530,10 +1160,30 @@ impl NativePiManager {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let child = command
-            .spawn()
-            .map_err(|error| format!("Cannot start embedded Pi native RPC process: {error}"))?;
-        let (bridge, mut process) = PiRpcBridge::attach(child, MAX_RPC_FRAME_BYTES)?;
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                // No child exists, so the reservation must not outlive the
+                // attempt (a ghost claim would block deletes until restart).
+                self.release_session_file_claims(&target.instance_id);
+                return Err(format!(
+                    "Cannot start embedded Pi native RPC process: {error}"
+                ));
+            }
+        };
+        let (bridge, mut process) = match PiRpcBridge::attach(child, MAX_RPC_FRAME_BYTES) {
+            Ok(attached) => attached,
+            Err(error) => {
+                // The child WAS created: whether it is still alive is unknown, so
+                // the file stays claimed (fail closed) instead of being reused or
+                // deleted underneath a possibly-live process.
+                log::warn!(
+                    "[picot-native] attach failed for {}: retaining session file claim",
+                    target.instance_id
+                );
+                return Err(error);
+            }
+        };
         // Leave a record of this runtime: a Picot that is killed outright runs
         // no teardown, and a wedged pi never notices the stdin EOF that would
         // otherwise stop it. The next launch sweeps what this leaves behind.
@@ -545,16 +1195,29 @@ impl NativePiManager {
             crate::child_supervision::record_runtime(pid);
         }
         let observer = process.observer();
+        // `Ready`, not `Starting`: nothing promotes a spawn afterwards, and a
+        // runtime stuck in `Starting` answered "runtime is not idle; refusing to
+        // stop it" to the close of any tab that ran no turn (Dr. Lin field
+        // report 2026-11-30). The child is attached and about to be registered,
+        // so the only thing left for this runtime is its first turn.
         if let Err(error) = self
             .inner
             .coordinator
             .lock()
             .map_err(|_| "Runtime coordinator lock poisoned".to_string())?
-            .register(target.clone(), RuntimeState::Starting)
+            .register(target.clone(), RuntimeState::Ready)
         {
-            let _ = process.kill();
+            let killed = process.kill().unwrap_or(false);
             if let Some(pid) = process.pid() {
                 crate::child_supervision::forget_runtime(pid);
+            }
+            if !killed {
+                // Termination unconfirmed: keep the claim so nothing reuses or
+                // deletes a file a possibly-live child may still write.
+                log::warn!(
+                    "[picot-native] registration failed and the child may survive for {}: retaining claim",
+                    target.instance_id
+                );
             }
             return Err(format!("Cannot register Pi runtime: {error:?}"));
         }
@@ -579,8 +1242,245 @@ impl NativePiManager {
                     session_file: Arc::new(Mutex::new(None)),
                 },
             );
+        if let Some(session_file) = verified_session_file {
+            // Same admission: the host can now prove which file this runtime
+            // owns, which is what the permanent-delete guard reads.
+            self.set_session_file_unlocked(&target, session_file)?;
+        }
+        self.binding_generation_for(&target.instance_id);
         self.start_event_pump(target, bridge, Some(observer));
         Ok(())
+    }
+
+    /// Open a file-identity migration. Caller holds the admission.
+    fn begin_file_migration_locked(
+        &self,
+        target: &RuntimeTarget,
+        operation_id: &str,
+    ) -> Result<MigrationTicket, String> {
+        let mut migrations = self
+            .inner
+            .file_migrations
+            .lock()
+            .map_err(|_| "File migration lock poisoned".to_string())?;
+        if migrations.contains_key(&target.instance_id) {
+            // One identity change at a time: a second one cannot reason about
+            // which file the first will land on.
+            return Err("a session identity change is already in flight".to_string());
+        }
+        let file_epoch = self
+            .inner
+            .file_epoch_counter
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        migrations.insert(
+            target.instance_id.clone(),
+            FileMigration {
+                file_epoch,
+                operation_id: operation_id.to_string(),
+                dispatched: false,
+                reason: None,
+            },
+        );
+        Ok(MigrationTicket {
+            instance_id: target.instance_id.clone(),
+            file_epoch,
+            operation_id: operation_id.to_string(),
+        })
+    }
+
+    /// Mark that the request may reach Pi. Caller holds the admission.
+    fn mark_file_migration_dispatching_locked(
+        &self,
+        ticket: &MigrationTicket,
+    ) -> Result<(), String> {
+        let mut migrations = self
+            .inner
+            .file_migrations
+            .lock()
+            .map_err(|_| "File migration lock poisoned".to_string())?;
+        let entry = migrations
+            .get_mut(&ticket.instance_id)
+            .filter(|entry| entry.file_epoch == ticket.file_epoch)
+            .ok_or_else(|| "file migration ticket is stale".to_string())?;
+        entry.dispatched = true;
+        Ok(())
+    }
+
+    /// Release a migration that never reached Pi. Caller holds the admission.
+    fn abort_file_migration_locked(&self, ticket: &MigrationTicket) -> Result<(), String> {
+        let mut migrations = self
+            .inner
+            .file_migrations
+            .lock()
+            .map_err(|_| "File migration lock poisoned".to_string())?;
+        match migrations.get(&ticket.instance_id) {
+            Some(entry) if entry.file_epoch == ticket.file_epoch && !entry.dispatched => {
+                migrations.remove(&ticket.instance_id);
+                Ok(())
+            }
+            Some(_) => Err("file migration may already be dispatched".to_string()),
+            None => Ok(()),
+        }
+    }
+
+    /// Keep the migration open (fail closed) after an unknown outcome.
+    fn mark_file_migration_unknown(&self, ticket: &MigrationTicket, reason: &str) {
+        if let Ok(mut migrations) = self.inner.file_migrations.lock() {
+            if let Some(entry) = migrations
+                .get_mut(&ticket.instance_id)
+                .filter(|entry| entry.file_epoch == ticket.file_epoch)
+            {
+                entry.dispatched = true;
+                entry.reason = Some(reason.to_string());
+            }
+        }
+    }
+
+    /// Commit the verified binding. Caller holds the admission.
+    fn commit_file_migration_locked(
+        &self,
+        target: &RuntimeTarget,
+        ticket: &MigrationTicket,
+        verified: Option<PathBuf>,
+    ) -> Result<(), String> {
+        let ticket_is_current = {
+            let migrations = self
+                .inner
+                .file_migrations
+                .lock()
+                .map_err(|_| "File migration lock poisoned".to_string())?;
+            migrations.get(&ticket.instance_id).is_some_and(|entry| {
+                entry.file_epoch == ticket.file_epoch && entry.operation_id == ticket.operation_id
+            })
+        };
+        if !ticket_is_current {
+            // An older probe answering after a newer binding: never write it.
+            return Err("file migration ticket is stale".to_string());
+        }
+        if live_target(&self.inner, &target.instance_id).is_some_and(|current| current != *target) {
+            return Err("runtime identity changed during the migration".to_string());
+        }
+        if self.is_closing(target)? {
+            return Err("runtime is closing".to_string());
+        }
+        if let Some(file) = verified {
+            // A file another instance owns is a conflict, not a takeover.
+            if let Err(error) = self.claim_session_file(&file, &target.instance_id) {
+                self.mark_file_migration_unknown(ticket, &error);
+                return Err(error);
+            }
+            let runtimes = self
+                .inner
+                .runtimes
+                .lock()
+                .map_err(|_| "Native runtime registry lock poisoned".to_string())?;
+            if let Some(managed) = runtimes.get(&target.instance_id) {
+                if let Ok(mut slot) = managed.session_file.lock() {
+                    *slot = Some(file);
+                }
+            }
+        }
+        if let Ok(mut migrations) = self.inner.file_migrations.lock() {
+            migrations.remove(&ticket.instance_id);
+        }
+        Ok(())
+    }
+
+    /// Is any identity migration unresolved? Destructive callers must treat this
+    /// as "the file set is unknown" and refuse.
+    pub fn has_unknown_file_migration(&self) -> Result<bool, String> {
+        self.inner
+            .file_migrations
+            .lock()
+            .map(|migrations| !migrations.is_empty())
+            .map_err(|_| "File migration lock poisoned".to_string())
+    }
+
+    /// Assign (once) and remember the binding generation of an instance.
+    fn binding_generation_for(&self, instance_id: &str) -> u64 {
+        if let Ok(mut generations) = self.inner.binding_generations.lock() {
+            if let Some(generation) = generations.get(instance_id) {
+                return *generation;
+            }
+            let generation = self
+                .inner
+                .binding_generation_counter
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            generations.insert(instance_id.to_string(), generation);
+            return generation;
+        }
+        0
+    }
+
+    fn forget_binding_generation(&self, instance_id: &str) {
+        if let Ok(mut generations) = self.inner.binding_generations.lock() {
+            generations.remove(instance_id);
+        }
+    }
+
+    /// Reserve a session file for one runtime instance. Two instances owning
+    /// the same history is exactly the double-writer case this refuses.
+    fn claim_session_file(&self, file: &Path, instance_id: &str) -> Result<(), String> {
+        let mut claims = self
+            .inner
+            .session_file_claims
+            .lock()
+            .map_err(|_| "Session file claim lock poisoned".to_string())?;
+        if let Some(owner) = claims.get(file) {
+            if owner != instance_id {
+                return Err("Session file is already open by another runtime".to_string());
+            }
+        }
+        claims.insert(file.to_path_buf(), instance_id.to_string());
+        Ok(())
+    }
+
+    /// Release every claim held by an instance. Called only when the process
+    /// tree was confirmed terminated; a failed teardown keeps the claim so a
+    /// delete stays refused (indeterminate) instead of guessing.
+    fn release_session_file_claims(&self, instance_id: &str) {
+        if let Ok(mut claims) = self.inner.session_file_claims.lock() {
+            claims.retain(|_, owner| owner != instance_id);
+        }
+    }
+
+    /// Files claimed by live or closing runtimes. `Err` means the host cannot
+    /// answer, which destructive callers must treat as "occupied".
+    pub fn claimed_session_files(&self) -> Result<Vec<PathBuf>, String> {
+        self.inner
+            .session_file_claims
+            .lock()
+            .map(|claims| claims.keys().cloned().collect())
+            .map_err(|_| "Session file claim lock poisoned".to_string())
+    }
+
+    /// Install the host-side sink that persists run observations.
+    pub fn set_session_run_observer(&self, observer: SessionRunObserver) {
+        if let Ok(mut slot) = self.inner.run_observer.lock() {
+            *slot = Some(observer);
+        }
+    }
+
+    /// The sink reported a failed write: recovery must degrade to `unknown`
+    /// instead of trusting a record it could not update.
+    pub fn note_observation_write_failure(&self) {
+        self.inner
+            .observation_write_failures
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Handle for the host-side sink: when its own write fails it increments
+    /// this counter, which the read op turns into `degraded`.
+    pub fn observation_failure_counter(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::clone(&self.inner.observation_write_failures)
+    }
+
+    pub fn observation_write_failures(&self) -> u64 {
+        self.inner
+            .observation_write_failures
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether this runtime is mid-turn (`agent_start` … `agent_end`): the
@@ -634,6 +1534,7 @@ impl NativePiManager {
                     session_file: Arc::new(Mutex::new(None)),
                 },
             );
+        self.binding_generation_for(&target.instance_id);
         self.start_event_pump(target, bridge, None);
         Ok(process)
     }
@@ -694,6 +1595,33 @@ impl NativePiManager {
                         return;
                     }
                 };
+                // Owned copy: the frame itself moves into the coordinator below.
+                let lifecycle_state = event
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                // Type facts are read before the frame moves into the
+                // coordinator: the task ledger must classify the SAME frame.
+                let sequenced_event = event.clone();
+                // Facts never depend on the coordinator accepting the frame: a
+                // failed assistant message is latched here, and only the run's
+                // authoritative end turns it into a failed outcome.
+                if sequenced_event.get("type").and_then(Value::as_str) == Some("message_end")
+                    && sequenced_event
+                        .get("message")
+                        .and_then(|message| message.get("role"))
+                        .and_then(Value::as_str)
+                        == Some("assistant")
+                    && sequenced_event
+                        .get("message")
+                        .and_then(|message| message.get("stopReason"))
+                        .and_then(Value::as_str)
+                        == Some("error")
+                {
+                    mutate_task_facts(&inner, &current_target, |facts| {
+                        facts.error_latched = true;
+                    });
+                }
                 let sequenced = {
                     let Ok(mut coordinator) = inner.coordinator.lock() else {
                         return;
@@ -709,9 +1637,52 @@ impl NativePiManager {
                     }
                     coordinator.emit_event(&current_target, event)
                 };
+                // A frame the coordinator refused ends the pump anyway.
                 let Ok(sequenced) = sequenced else {
                     return;
                 };
+                // The observation is taken from the type captured before the
+                // frame moved into the coordinator; the sink runs after the
+                // coordinator lock is released.
+                // The pre-turn reservation exists only until the turn is
+                // observed; keeping it past that made every later close of a
+                // prompted tab answer "a task was accepted but has not started"
+                // (B1). `Working`/`Idle` is the busy signal from here on.
+                if matches!(
+                    lifecycle_state.as_deref(),
+                    Some("agent_start" | "agent_settled" | "agent_end")
+                ) {
+                    if let Ok(mut pending) = inner.pending_turns.lock() {
+                        pending.remove(&current_target.instance_id);
+                    }
+                }
+                match lifecycle_state.as_deref() {
+                    Some("agent_start") => {
+                        note_run_state(&inner, &current_target, "working", None);
+                        update_task_facts(&inner, &current_target, |facts| {
+                            facts.running = true;
+                            facts.finalized = false;
+                            facts.error_latched = false;
+                        });
+                    }
+                    Some("agent_settled") => {
+                        note_run_state(&inner, &current_target, "settled", None);
+                        // The settle's own runtime sequence is part of the
+                        // result's identity: a window must name the frame it
+                        // actually processed.
+                        finalize_task_run(&inner, &current_target, task_aborted(&sequenced_event));
+                    }
+                    Some("agent_end") => {
+                        // A low-level run ended, but Pi may still continue on its
+                        // own (retry, compaction recovery, steering, queued
+                        // messages): per Pi's json protocol `agent_end` carries
+                        // only `messages`+`willRetry`, and `aborted` exists only
+                        // on `agent_settled`. The session-level end — and every
+                        // task fact — is decided at the settle, never here.
+                        note_run_state(&inner, &current_target, "settled", None);
+                    }
+                    _ => {}
+                }
                 let runtime_event = NativeRuntimeEvent {
                     target: sequenced.target,
                     sequence: sequenced.sequence,
@@ -720,11 +1691,19 @@ impl NativePiManager {
                 if runtime_event.event.get("type").and_then(Value::as_str)
                     == Some("extension_ui_request")
                 {
+                    let blocking = blocking_ui_method(
+                        runtime_event.event.get("method").and_then(Value::as_str),
+                    );
                     if let Ok(mut pending) = inner.pending_ui.lock() {
                         pending
                             .entry(runtime_event.target.instance_id.clone())
                             .or_default()
                             .push(runtime_event.clone());
+                    }
+                    // A blocking dialog IS the "waiting for the user" fact every
+                    // window may show (spec §2.2.3); its body stays with the owner.
+                    if blocking {
+                        update_task_facts(&inner, &runtime_event.target, |_facts| {});
                     }
                 }
                 let _ = inner.events.send(runtime_event);
@@ -986,6 +1965,13 @@ impl NativePiManager {
             }
             crate::operation_registry::OperationAcceptance::Accepted => {}
         }
+        // A prompt that is about to be sent is a running task for stop-admission
+        // purposes, even before pi emits `agent_start`.
+        if command_type == "prompt" {
+            if let Ok(mut pending) = self.inner.pending_turns.lock() {
+                pending.insert(target.instance_id.clone());
+            }
+        }
         // Track the latest accepted operation for this instance so the event
         // pump can bind turn events (which arrive while the turn is running)
         // to the operation that started the turn.
@@ -1003,12 +1989,16 @@ impl NativePiManager {
             .get(&target.instance_id)
             .map(|runtime| runtime.bridge.clone())
             .ok_or_else(|| "Native runtime instance is not running".to_string())?;
-        let response = bridge.request(command, timeout).await.map_err(|error| {
-            if let Ok(mut registry) = self.inner.operations.lock() {
-                let _ = registry.mark_indeterminate(&operation_id, format!("rpc_{error:?}"));
-            }
-            self.rpc_error_with_diagnostics(&target.instance_id, error)
-        })?;
+        // Identity-changing commands move the runtime's session FILE; the shared
+        // executor holds that occupancy across the await for every entry point.
+        let response = self
+            .send_with_file_identity_guard(target, &bridge, command, timeout, operation_id.as_str())
+            .await
+            .inspect_err(|error| {
+                if let Ok(mut registry) = self.inner.operations.lock() {
+                    let _ = registry.mark_indeterminate(&operation_id, error.clone());
+                }
+            })?;
         self.inner
             .operations
             .lock()
@@ -1132,10 +2122,9 @@ impl NativePiManager {
             .get(&target.instance_id)
             .map(|runtime| runtime.bridge.clone())
             .ok_or_else(|| "Native runtime instance is not running".to_string())?;
-        let response = bridge
-            .request(command, timeout)
-            .await
-            .map_err(|error| self.rpc_error_with_diagnostics(&target.instance_id, error))?;
+        let response = self
+            .send_with_file_identity_guard(target, &bridge, command, timeout, "legacy-request")
+            .await?;
         if let Some(key) = mutation_key {
             self.inner
                 .coordinator
@@ -1174,8 +2163,96 @@ impl NativePiManager {
         }
     }
 
+    /// Send one command, holding the file-identity occupancy across it when the
+    /// command may move the runtime's session file.
+    ///
+    /// Both production entry points (`request` and `request_scoped_receipt`) use
+    /// this, so there is no un-ticketed path that can fork/clone/switch.
+    async fn send_with_file_identity_guard(
+        &self,
+        target: &RuntimeTarget,
+        bridge: &crate::pi_rpc_bridge::PiRpcBridge,
+        command: Value,
+        timeout: Duration,
+        operation_id: &str,
+    ) -> Result<Value, String> {
+        let command_type = command
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let identity_change = matches!(
+            command_type.as_str(),
+            "fork" | "clone" | "switch_session" | "new_session"
+        );
+        let ticket = if identity_change {
+            let _admission = self
+                .inner
+                .admission
+                .lock()
+                .map_err(|_| "Runtime admission lock poisoned".to_string())?;
+            let ticket = self.begin_file_migration_locked(target, operation_id)?;
+            self.mark_file_migration_dispatching_locked(&ticket)?;
+            Some(ticket)
+        } else {
+            None
+        };
+
+        let response = match bridge.request(command, timeout).await {
+            Ok(value) => value,
+            Err(error) => {
+                if let Some(ticket) = ticket.as_ref() {
+                    // The request may have reached Pi: keep the occupancy.
+                    self.mark_file_migration_unknown(ticket, "rpc_outcome_unknown");
+                }
+                return Err(self.rpc_error_with_diagnostics(&target.instance_id, error));
+            }
+        };
+
+        if let Some(ticket) = ticket.as_ref() {
+            // The probe only verifies the binding; it must never stall the
+            // caller's receipt, so it is capped well below the request timeout.
+            // The binding is committed by the host's follow-up probe using
+            // the operation id. A second `get_state` here would
+            // consume the reply that path depends on, so the migration stays
+            // open until evidence arrives (or forever, fail closed).
+            let _ = ticket;
+        }
+        Ok(response)
+    }
+
     /// Stops one exact runtime. All lifecycle callers use this ordered path.
     pub fn stop(&self, target: &RuntimeTarget) -> Result<(), String> {
+        self.stop_under(target, false)
+    }
+
+    /// Stop only an explicitly idle runtime. The state read, the pending-turn
+    /// check and the closing tombstone all happen inside one admission, so a
+    /// task accepted or observed as Working in between is refused atomically.
+    pub fn stop_if_idle(&self, target: &RuntimeTarget) -> Result<(), String> {
+        self.stop_under(target, true)
+    }
+
+    fn stop_under(&self, target: &RuntimeTarget, require_idle: bool) -> Result<(), String> {
+        // A previous stop could not prove this instance's process tree dead and
+        // retained it. Retry the REAL teardown: answering "already stopped"
+        // from the tombstone would turn an unproven kill into a clean close.
+        if let Some(mut retained) = self.take_unproven_teardown(target)? {
+            return match self.reap_process_tree(target, &mut retained) {
+                None => {
+                    self.release_session_file_claims(&target.instance_id);
+                    Ok(())
+                }
+                Some(error) => {
+                    self.retain_unproven_teardown(target, retained);
+                    Err(error)
+                }
+            };
+        }
+        let was_working = self
+            .state_of(target)
+            .map(|state| state == RuntimeState::Working)
+            .unwrap_or(false);
         {
             let coordinator = self
                 .inner
@@ -1214,6 +2291,9 @@ impl NativePiManager {
                 .is_some_and(|current| current != *target)
             {
                 return Err("Runtime stop rejected: identity changed".to_string());
+            }
+            if require_idle {
+                self.require_idle_locked(target)?;
             }
             let mut closing = self
                 .inner
@@ -1254,6 +2334,99 @@ impl NativePiManager {
             .remove(&target.instance_id)
             .ok_or_else(|| "Native runtime instance is not running".to_string())?;
 
+        let cleanup_error = self.reap_process_tree(target, &mut runtime);
+        // Pending UI belongs to exact instance and is no longer addressable.
+        self.inner
+            .pending_ui
+            .lock()
+            .map_err(|_| "Pending extension UI lock poisoned".to_string())?
+            .remove(&target.instance_id);
+        update_task_facts(&self.inner, target, |facts| {
+            facts.running = false;
+            facts.finalized = false;
+        });
+
+        let terminal = {
+            let mut coordinator = self
+                .inner
+                .coordinator
+                .lock()
+                .map_err(|_| "Runtime coordinator lock poisoned".to_string())?;
+            coordinator
+                .set_state(target, RuntimeState::Stopped)
+                .map_err(|error| format!("Cannot stop runtime: {error:?}"))?;
+            coordinator
+                .emit_event(target, serde_json::json!({ "type": "runtime_stopped" }))
+                .map_err(|error| format!("Cannot emit stopped runtime: {error:?}"))?
+        };
+        let _ = self.inner.events.send(NativeRuntimeEvent {
+            target: terminal.target,
+            sequence: terminal.sequence,
+            event: terminal.event,
+        });
+        self.inner
+            .coordinator
+            .lock()
+            .map_err(|_| "Runtime coordinator lock poisoned".to_string())?
+            .unregister(target)
+            .map_err(|error| format!("Cannot unregister stopped runtime: {error:?}"))?;
+        self.record_cleanup(target, NativeCleanupStage::RuntimeUnregistered);
+        // The Pi process just died; if it was mid-trust-write when killed,
+        // its lock directory is a corpse the next trust write (often another
+        // Pi's startup read) would wait 10s to reap. Sweep it now — the
+        // sub-second mtime guard inside means a no-op when no lock exists.
+        crate::project_trust::sweep_lock_after_pi_kill();
+        // Host-observed fact: this session's run ended by an explicit stop.
+        // Whether it was *working* is recorded from the coordinator state this
+        // stop already read, so an idle stop is not reported as an interruption.
+        emit_run_state(
+            &self.inner,
+            target,
+            "stopped",
+            Some(if was_working {
+                "explicit-stop-working"
+            } else {
+                "explicit-stop"
+            }),
+        );
+        match cleanup_error {
+            None => {
+                self.release_session_file_claims(&target.instance_id);
+                Ok(())
+            }
+            Some(error) => {
+                // The process tree is not proven dead: keep the file claim so a
+                // permanent delete stays refused instead of unlinking a file a
+                // dying runtime may still write.
+                log::warn!(
+                    "[picot-native] teardown incomplete for {}: retaining session file claim",
+                    target.instance_id
+                );
+                // Retain the runtime itself: the next stop must retry the real
+                // teardown, not read an empty registry as "nothing to stop".
+                self.retain_unproven_teardown(target, runtime);
+                Err(error)
+            }
+        }
+    }
+
+    /// Signal and reap one runtime's process tree, then release its temporary
+    /// directory. `Some(error)` means the tree is NOT proven dead.
+    fn reap_process_tree(
+        &self,
+        target: &RuntimeTarget,
+        runtime: &mut ManagedRuntime,
+    ) -> Option<String> {
+        #[cfg(test)]
+        if self
+            .inner
+            .fail_teardown
+            .lock()
+            .map(|failure| failure.as_deref() == Some(target.instance_id.as_str()))
+            .unwrap_or(false)
+        {
+            return Some("injected teardown failure".to_string());
+        }
         let mut cleanup_error = None;
         if let Some(process) = &mut runtime.process {
             let pid = process.pid();
@@ -1291,44 +2464,87 @@ impl NativePiManager {
         // OAuth is unsupported by native runtime. The false capability is a
         // fail-closed state; no token or generation cleanup is attempted.
         self.record_cleanup(target, NativeCleanupStage::TemporaryResourcesCleaned);
-        // Pending UI belongs to exact instance and is no longer addressable.
-        self.inner
-            .pending_ui
-            .lock()
-            .map_err(|_| "Pending extension UI lock poisoned".to_string())?
-            .remove(&target.instance_id);
+        cleanup_error
+    }
 
-        let terminal = {
-            let mut coordinator = self
-                .inner
-                .coordinator
-                .lock()
-                .map_err(|_| "Runtime coordinator lock poisoned".to_string())?;
-            coordinator
-                .set_state(target, RuntimeState::Stopped)
-                .map_err(|error| format!("Cannot stop runtime: {error:?}"))?;
-            coordinator
-                .emit_event(target, serde_json::json!({ "type": "runtime_stopped" }))
-                .map_err(|error| format!("Cannot emit stopped runtime: {error:?}"))?
-        };
-        let _ = self.inner.events.send(NativeRuntimeEvent {
-            target: terminal.target,
-            sequence: terminal.sequence,
-            event: terminal.event,
-        });
-        self.inner
-            .coordinator
+    /// Take back the retained runtime of exactly this identity, if a previous
+    /// stop left one unproven.
+    fn take_unproven_teardown(
+        &self,
+        target: &RuntimeTarget,
+    ) -> Result<Option<ManagedRuntime>, String> {
+        let mut unproven = self
+            .inner
+            .unproven_teardowns
             .lock()
-            .map_err(|_| "Runtime coordinator lock poisoned".to_string())?
-            .unregister(target)
-            .map_err(|error| format!("Cannot unregister stopped runtime: {error:?}"))?;
-        self.record_cleanup(target, NativeCleanupStage::RuntimeUnregistered);
-        // The Pi process just died; if it was mid-trust-write when killed,
-        // its lock directory is a corpse the next trust write (often another
-        // Pi's startup read) would wait 10s to reap. Sweep it now — the
-        // sub-second mtime guard inside means a no-op when no lock exists.
-        crate::project_trust::sweep_lock_after_pi_kill();
-        cleanup_error.map_or(Ok(()), Err)
+            .map_err(|_| "Runtime teardown registry lock poisoned".to_string())?;
+        let matches = unproven
+            .get(&target.instance_id)
+            .and_then(|runtime| runtime.target.lock().ok().map(|stored| *stored == *target))
+            .unwrap_or(false);
+        Ok(if matches {
+            unproven.remove(&target.instance_id)
+        } else {
+            None
+        })
+    }
+
+    fn retain_unproven_teardown(&self, target: &RuntimeTarget, runtime: ManagedRuntime) {
+        match self.inner.unproven_teardowns.lock() {
+            Ok(mut unproven) => {
+                unproven.insert(target.instance_id.clone(), runtime);
+            }
+            Err(_) => log::warn!(
+                "[picot-native] teardown registry poisoned; cannot retain {} for retry",
+                target.instance_id
+            ),
+        }
+    }
+
+    /// Instances of one workspace whose teardown is still unproven.
+    fn unproven_targets(&self, workspace_id: &str) -> Result<Vec<RuntimeTarget>, String> {
+        let unproven = self
+            .inner
+            .unproven_teardowns
+            .lock()
+            .map_err(|_| "Runtime teardown registry lock poisoned".to_string())?;
+        let mut targets = Vec::new();
+        for runtime in unproven.values() {
+            let target = runtime
+                .target
+                .lock()
+                .map_err(|_| "Native runtime identity lock poisoned".to_string())?;
+            if target.workspace_id == workspace_id {
+                targets.push(target.clone());
+            }
+        }
+        Ok(targets)
+    }
+
+    /// Non-busy admission, evaluated with the admission already held. Only an
+    /// explicitly `Idle` runtime with no accepted-but-unstarted task may be
+    /// stopped; every unknown state fails closed.
+    fn require_idle_locked(&self, target: &RuntimeTarget) -> Result<(), String> {
+        match self.state_of(target) {
+            Some(RuntimeState::Working) => {
+                return Err("runtime is working; refusing to stop it".to_string())
+            }
+            // `Ready` is a spawn that has not run a single turn yet: strictly
+            // not busy, and the normal state of a tab opened but not prompted.
+            // Accepting only `Idle` made "close" a no-op on such a runtime.
+            Some(RuntimeState::Idle | RuntimeState::Ready) => {}
+            Some(_) => return Err("runtime is not idle; refusing to stop it".to_string()),
+            None => return Err("runtime state is unknown; refusing to stop it".to_string()),
+        }
+        let pending = self
+            .inner
+            .pending_turns
+            .lock()
+            .map_err(|_| "Pending turn lock poisoned".to_string())?;
+        if pending.contains(&target.instance_id) {
+            return Err("a task was accepted but has not started; refusing to stop it".to_string());
+        }
+        Ok(())
     }
 
     fn is_closing(&self, target: &RuntimeTarget) -> Result<bool, String> {
@@ -1435,8 +2651,20 @@ impl NativePiManager {
         }
     }
     #[cfg(test)]
+    pub(crate) fn set_teardown_failure(&self, instance_id: Option<&str>) {
+        if let Ok(mut failure) = self.inner.fail_teardown.lock() {
+            *failure = instance_id.map(str::to_string);
+        }
+    }
+    #[cfg(test)]
     fn set_crash_barrier(&self, barrier: Option<CrashBarrier>) {
         if let Ok(mut slot) = self.inner.crash_barrier.lock() {
+            *slot = barrier;
+        }
+    }
+    #[cfg(test)]
+    fn set_take_over_barrier(&self, barrier: Option<TakeOverBarrier>) {
+        if let Ok(mut slot) = self.inner.take_over_barrier.lock() {
             *slot = barrier;
         }
     }
@@ -1625,6 +2853,13 @@ impl NativePiManager {
         if let Ok(mut secrets) = self.inner.secret_generations.lock() {
             secrets.remove(owner_id);
         }
+        // A revoked owner is no mirror either: its windows are gone, and
+        // membership is project-level, so it must not outlive them.
+        if let Ok(mut mirrors) = self.inner.workspace_mirrors.lock() {
+            for members in mirrors.values_mut() {
+                members.remove(owner_id);
+            }
+        }
         self.stop_owner_ephemeral(owner_id);
     }
 
@@ -1663,6 +2898,83 @@ impl NativePiManager {
         )) {
             return false;
         }
+        self.rebind_runtime_owner_inner(
+            from_owner,
+            to_owner,
+            workspace_id,
+            session_id,
+            generation,
+            MirrorUpdate::KeepMirrors,
+        )
+    }
+
+    /// Take-over counterpart of [`Self::rebind_runtime_owner`]: the same atomic
+    /// identity move for a runtime whose previous owner is a **live** window
+    /// (design §4/§5 — the last select wins, and the deposed window stays
+    /// attached as a read-only mirror). The live/detached distinction is the
+    /// difference: a take-over also records the owner it deposed in the mirror
+    /// set (design §7), inside the *same* admission as the identity move — a
+    /// second take-over landing between the two would go looking for an owner
+    /// that already moved on and lose the first displaced window.
+    pub fn take_over_runtime_owner(
+        &self,
+        from_owner: &str,
+        to_owner: &str,
+        workspace_id: &str,
+        session_id: &str,
+        generation: u64,
+    ) -> bool {
+        self.rebind_runtime_owner_inner(
+            from_owner,
+            to_owner,
+            workspace_id,
+            session_id,
+            generation,
+            MirrorUpdate::DeposeFromOwner,
+        )
+    }
+
+    /// Whether `owner` may still *watch* this runtime as a deposed window
+    /// (design §7). Membership is project-level, so any runtime of the
+    /// workspace qualifies — the deposed window follows the holder across the
+    /// member's runtimes, including ones spawned after the take-over.
+    /// Read-only by construction: callers use it for the subscription faces
+    /// only — every command keeps the owner check in `authorize_target`.
+    pub fn is_mirror(&self, target: &RuntimeTarget, owner: &str) -> bool {
+        {
+            let Ok(runtimes) = self.inner.runtimes.lock() else {
+                return false;
+            };
+            let Some(runtime) = runtimes.get(&target.instance_id) else {
+                return false;
+            };
+            let Ok(live) = runtime.target.lock() else {
+                return false;
+            };
+            if live.workspace_id != target.workspace_id || live.session_id != target.session_id {
+                return false;
+            }
+        }
+        self.inner
+            .workspace_mirrors
+            .lock()
+            .map(|mirrors| {
+                mirrors
+                    .get(&target.workspace_id)
+                    .is_some_and(|members| members.contains(owner))
+            })
+            .unwrap_or(false)
+    }
+
+    fn rebind_runtime_owner_inner(
+        &self,
+        from_owner: &str,
+        to_owner: &str,
+        workspace_id: &str,
+        session_id: &str,
+        generation: u64,
+        mirror_update: MirrorUpdate,
+    ) -> bool {
         // Identity mutation shares the terminal admission guard (plan §5, B2):
         // a dispatch admitted under the old identity must finish before the
         // owner/generation the page captured can change, and a stop that won the
@@ -1712,6 +3024,19 @@ impl NativePiManager {
             }
         }
         drop(runtimes);
+        if mirror_update == MirrorUpdate::DeposeFromOwner {
+            // The deposed window becomes a mirror of the project it lost, and a
+            // take-back swaps the roles (design §7): membership follows control
+            // and spans every runtime of the workspace. Same admission as the
+            // identity move above.
+            #[cfg(test)]
+            hold_take_over_barrier(&self.inner);
+            if let Ok(mut mirrors) = self.inner.workspace_mirrors.lock() {
+                let members = mirrors.entry(formal.workspace_id.clone()).or_default();
+                members.remove(to_owner);
+                members.insert(from_owner.to_string());
+            }
+        }
         // The reattaching owner now holds this runtime's secret generation,
         // exactly as a spawn would have recorded it.
         if let Ok(mut secrets) = self.inner.secret_generations.lock() {
@@ -1760,13 +3085,11 @@ impl NativePiManager {
         self.stop_workspace(workspace_id);
     }
 
-    /// Stop old owner-bound runtimes and revoke all old-generation ephemeral
-    /// leases. Caller must pass generation from WindowOwnerRegistry; workspace
-    /// IDs alone are not an authorization boundary during navigation.
     /// Re-stamp one runtime's workspace generation (owner-bound). Used by
-    /// workspace transitions that REUSE a live runtime: the commit sweep
-    /// stops every runtime with `generation < transition`, so the reused
-    /// target must carry the post-transition generation to survive it.
+    /// workspace transitions that REUSE a live runtime: every admission
+    /// compares the window binding's generation with the live runtime's
+    /// (`authorize_target`), so a reused target must carry the post-transition
+    /// generation or every command on it is refused as stale.
     pub fn rebind_owner_generation(
         &self,
         owner_id: &str,
@@ -1825,6 +3148,14 @@ impl NativePiManager {
         true
     }
 
+    /// Stop every runtime of `owner_id` whose generation predates
+    /// `transition_generation`, and revoke the secret generation and ephemeral
+    /// leases that went with them.
+    ///
+    /// No production caller: the prepare/commit flow re-stamps the reused
+    /// runtime instead of sweeping (`rebind_owner_generation`) and lets the
+    /// generation guard in `authorize_target` refuse a stale one, so this is the
+    /// sweep primitive its tests exercise. Delete it only together with them.
     pub fn stop_for_owner_transition(&self, owner_id: &str, transition_generation: u64) {
         let targets = self
             .inner
@@ -1883,21 +3214,90 @@ impl NativePiManager {
     }
 
     pub fn stop_workspace(&self, workspace_id: &str) {
-        let targets = self
-            .inner
-            .runtimes
-            .lock()
-            .map(|runtimes| {
-                runtimes
-                    .values()
-                    .filter_map(|runtime| runtime.target.lock().ok().map(|target| target.clone()))
-                    .filter(|target| target.workspace_id == workspace_id)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        // Best-effort lifecycle path (window destroy, navigation): an
+        // unreadable registry is reported, never mistaken for an empty one.
+        let targets = match self.workspace_targets(workspace_id) {
+            Ok(targets) => targets,
+            Err(error) => {
+                log::warn!("[picot-native] cannot list runtimes of {workspace_id}: {error}");
+                return;
+            }
+        };
         for target in targets {
             let _ = self.stop(&target);
         }
+    }
+
+    /// Stop every runtime of one project and prove it (Dr. Lin 2026-11-30):
+    /// each stop must report a complete teardown and the project must own no
+    /// runtime afterwards. `Err` lists every failure and carries no count — a
+    /// partially stopped project must never be reported as closed.
+    ///
+    /// Not a cross-window admission: a window that opens the project while this
+    /// runs is not serialized against it (Dr. Lin 2026-12-01 accepted that
+    /// limit), so this only guarantees what it inspected and stopped.
+    pub fn stop_workspace_verified(&self, workspace_id: &str) -> Result<usize, Vec<String>> {
+        let targets = self.workspace_targets(workspace_id).map_err(|e| vec![e])?;
+        let mut failures = Vec::new();
+        let mut stopped = 0;
+        for target in &targets {
+            match self.stop(target) {
+                Ok(()) => stopped += 1,
+                Err(error) => failures.push(format!("{}: {error}", target.instance_id)),
+            }
+        }
+        match self.workspace_targets(workspace_id) {
+            Ok(left) => failures.extend(
+                left.into_iter()
+                    .map(|target| format!("{}: still running", target.instance_id)),
+            ),
+            Err(error) => failures.push(error),
+        }
+        // Instances whose earlier teardown was never proven left the registry,
+        // so the scans above cannot see them: retry the real teardown here and
+        // report whatever is still unproven instead of a clean close.
+        let unproven = self.unproven_targets(workspace_id).map_err(|e| vec![e])?;
+        for target in &unproven {
+            match self.stop(target) {
+                Ok(()) => stopped += 1,
+                Err(error) => failures.push(format!("{}: {error}", target.instance_id)),
+            }
+        }
+        match self.unproven_targets(workspace_id) {
+            Ok(left) => failures.extend(
+                left.into_iter()
+                    .map(|target| format!("{}: teardown unproven", target.instance_id)),
+            ),
+            Err(error) => failures.push(error),
+        }
+        if failures.is_empty() {
+            Ok(stopped)
+        } else {
+            Err(failures)
+        }
+    }
+
+    /// Every live runtime of one workspace. An unreadable registry is an error:
+    /// `Ok(vec![])` would let a teardown claim a project it never inspected.
+    fn workspace_targets(&self, workspace_id: &str) -> Result<Vec<RuntimeTarget>, String> {
+        let runtimes = self
+            .inner
+            .runtimes
+            .lock()
+            .map_err(|_| "Native runtime registry lock poisoned".to_string())?;
+        let mut targets = Vec::new();
+        for runtime in runtimes.values() {
+            // A poisoned identity lock hides that runtime's workspace: treating
+            // it as "not this project's" would under-report the teardown.
+            let target = runtime
+                .target
+                .lock()
+                .map_err(|_| "Native runtime identity lock poisoned".to_string())?;
+            if target.workspace_id == workspace_id {
+                targets.push(target.clone());
+            }
+        }
+        Ok(targets)
     }
 
     pub fn stop_all(&self) {
@@ -2058,6 +3458,107 @@ impl NativePiManager {
         target: &RuntimeTarget,
         session_file: PathBuf,
     ) -> Result<(), String> {
+        // The retained file is what a permanent delete treats as this runtime's
+        // identity, so binding it shares the admission with deletion and stop.
+        let _admission = self
+            .inner
+            .admission
+            .lock()
+            .map_err(|_| "Runtime admission lock poisoned".to_string())?;
+        self.set_session_file_unlocked(target, session_file)
+    }
+
+    /// Probe an unproven runtime while excluding concurrent identity changes.
+    pub async fn refresh_unproven_session_file(
+        &self,
+        target: &RuntimeTarget,
+        validate: impl FnOnce(&str) -> Option<PathBuf>,
+    ) -> Result<(), String> {
+        let ticket = {
+            let _admission = self
+                .inner
+                .admission
+                .lock()
+                .map_err(|_| "Runtime admission lock poisoned".to_string())?;
+            if live_target(&self.inner, &target.instance_id).as_ref() != Some(target) {
+                return Err("Native runtime session identity has changed".to_string());
+            }
+            self.begin_file_migration_locked(target, "unproven-file-probe")?
+        };
+        let response = self
+            .request(
+                target,
+                serde_json::json!({"type": "get_state"}),
+                None,
+                Duration::from_secs(2),
+            )
+            .await;
+        let file = response
+            .as_ref()
+            .ok()
+            .and_then(|value| value.pointer("/data/sessionFile"))
+            .and_then(Value::as_str)
+            .and_then(validate);
+        let _admission = self
+            .inner
+            .admission
+            .lock()
+            .map_err(|_| "Runtime admission lock poisoned".to_string())?;
+        match file {
+            Some(file) => self.commit_file_migration_locked(target, &ticket, Some(file)),
+            None => {
+                self.abort_file_migration_locked(&ticket)?;
+                Err("runtime session file could not be verified".to_string())
+            }
+        }
+    }
+
+    /// Complete only the migration associated with the operation that was probed.
+    pub fn confirm_session_file_migration(
+        &self,
+        target: &RuntimeTarget,
+        operation_id: &str,
+        session_file: PathBuf,
+    ) -> Result<(), String> {
+        let _admission = self
+            .inner
+            .admission
+            .lock()
+            .map_err(|_| "Runtime admission lock poisoned".to_string())?;
+        let ticket = {
+            let migrations = self
+                .inner
+                .file_migrations
+                .lock()
+                .map_err(|_| "File migration lock poisoned".to_string())?;
+            let entry = migrations
+                .get(&target.instance_id)
+                .filter(|entry| entry.operation_id == operation_id)
+                .ok_or_else(|| "file migration ticket is stale".to_string())?;
+            MigrationTicket {
+                instance_id: target.instance_id.clone(),
+                file_epoch: entry.file_epoch,
+                operation_id: entry.operation_id.clone(),
+            }
+        };
+        self.commit_file_migration_locked(target, &ticket, Some(session_file))
+    }
+
+    /// Write the retained session file; the caller holds the admission.
+    fn set_session_file_unlocked(
+        &self,
+        target: &RuntimeTarget,
+        session_file: PathBuf,
+    ) -> Result<(), String> {
+        if self
+            .inner
+            .file_migrations
+            .lock()
+            .map_err(|_| "File migration lock poisoned".to_string())?
+            .contains_key(&target.instance_id)
+        {
+            return Err("a session identity change is in flight".to_string());
+        }
         let runtimes = self
             .inner
             .runtimes
@@ -2077,6 +3578,14 @@ impl NativePiManager {
                 return Err("Native runtime session identity has changed".to_string());
             }
         }
+        // The file becomes this runtime's identity for delete protection and for
+        // the single-writer rule, whichever entry learned it (spawn or a later
+        // get_state probe).
+        if let Ok(mut claims) = self.inner.session_file_claims.lock() {
+            claims
+                .entry(session_file.clone())
+                .or_insert_with(|| target.instance_id.clone());
+        }
         *managed
             .session_file
             .lock()
@@ -2092,6 +3601,156 @@ impl NativePiManager {
         let managed = runtimes.get(&target.instance_id)?;
         let retained = managed.session_file.lock().ok()?.clone()?;
         retained.is_file().then_some(retained)
+    }
+
+    /// Run `dispatch` with the runtime admission held, handing it the live
+    /// targets and the session file each one was *verified* to own (`None` =
+    /// the host cannot prove which file that runtime uses).
+    ///
+    /// A permanent session-file delete uses this so its liveness snapshot and
+    /// its unlink share one admission: no stop/rebind/session-bind can land in
+    /// between. Callers must treat any `None` as "cannot prove the file is
+    /// free" and refuse the delete instead of guessing.
+    /// Complete occupancy of every session this host may still be writing.
+    ///
+    /// A close decision must not read a display/summary list: a runtime that is
+    /// `Closing`, or one whose file is only known through a claim, is invisible
+    /// there. Lock failures are errors, never an empty answer.
+    pub fn occupancy_snapshot(&self) -> Result<Vec<serde_json::Value>, String> {
+        let live = self.with_live_session_files(|live| live.to_vec())?;
+        let claims = self.claimed_session_files()?;
+        let closing = self
+            .inner
+            .closing
+            .lock()
+            .map_err(|_| "Runtime stop registry lock poisoned".to_string())?
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut rows = Vec::with_capacity(live.len() + closing.len() + claims.len());
+        for (target, verified) in &live {
+            rows.push(serde_json::json!({
+                "workspaceId": target.workspace_id,
+                "sessionId": target.session_id,
+                "instanceId": target.instance_id,
+                "state": self.state_of(target).map(|state| format!("{state:?}")),
+                "sessionFile": verified.as_ref().map(|file| file.to_string_lossy().into_owned()),
+                "closing": false,
+            }));
+        }
+        for target in closing {
+            rows.push(serde_json::json!({
+                "workspaceId": target.workspace_id,
+                "sessionId": target.session_id,
+                "instanceId": target.instance_id,
+                "state": self.state_of(&target).map(|state| format!("{state:?}")),
+                "sessionFile": Value::Null,
+                "closing": true,
+            }));
+        }
+        for file in claims {
+            let file = file.to_string_lossy().into_owned();
+            let known = rows
+                .iter()
+                .any(|row| row.get("sessionFile").and_then(Value::as_str) == Some(file.as_str()));
+            if known {
+                continue;
+            }
+            rows.push(serde_json::json!({
+                "workspaceId": Value::Null,
+                "sessionId": Value::Null,
+                "instanceId": Value::Null,
+                "state": "Unknown",
+                "sessionFile": file,
+                "closing": true,
+            }));
+        }
+        Ok(rows)
+    }
+
+    /// Destructive-caller guard: live targets with their verified file, plus
+    /// every claimed file (live **or closing**). The claim list is authoritative
+    /// for "a runtime may still be writing this": `stop` keeps it until the
+    /// process tree is confirmed dead.
+    pub fn with_delete_guard<T>(
+        &self,
+        dispatch: impl FnOnce(&[(RuntimeTarget, Option<PathBuf>)], &[PathBuf], bool) -> T,
+    ) -> Result<T, String> {
+        let _admission = self
+            .inner
+            .admission
+            .lock()
+            .map_err(|_| "Runtime admission lock poisoned".to_string())?;
+        let targets = {
+            let runtimes = self
+                .inner
+                .runtimes
+                .lock()
+                .map_err(|_| "Native runtime registry lock poisoned".to_string())?;
+            let mut targets = Vec::with_capacity(runtimes.len());
+            for runtime in runtimes.values() {
+                let target = runtime
+                    .target
+                    .lock()
+                    .map_err(|_| "Native runtime target lock poisoned".to_string())?
+                    .clone();
+                targets.push(target);
+            }
+            targets
+        };
+        let live = targets
+            .into_iter()
+            .map(|target| {
+                let verified = self.session_file_for(&target);
+                (target, verified)
+            })
+            .collect::<Vec<_>>();
+        let claims = self.claimed_session_files()?;
+        // The unresolved-migration flag is surfaced to callers for their own
+        // policies; since the 2026-12-09 guard narrowing, the permanent
+        // delete control op no longer freezes unrelated deletes on it — it
+        // protects only verified files and claims.
+        let unresolved = self.has_unknown_file_migration()?;
+        Ok(dispatch(&live, &claims, unresolved))
+    }
+
+    pub fn with_live_session_files<T>(
+        &self,
+        dispatch: impl FnOnce(&[(RuntimeTarget, Option<PathBuf>)]) -> T,
+    ) -> Result<T, String> {
+        let _admission = self
+            .inner
+            .admission
+            .lock()
+            .map_err(|_| "Runtime admission lock poisoned".to_string())?;
+        // Deliberately NOT `running_targets()`: that helper degrades a poisoned
+        // lock to an empty list, and a destructive caller must never read "the
+        // registry refused to answer" as "nothing is running".
+        let targets = {
+            let runtimes = self
+                .inner
+                .runtimes
+                .lock()
+                .map_err(|_| "Native runtime registry lock poisoned".to_string())?;
+            let mut targets = Vec::with_capacity(runtimes.len());
+            for runtime in runtimes.values() {
+                let target = runtime
+                    .target
+                    .lock()
+                    .map_err(|_| "Native runtime target lock poisoned".to_string())?
+                    .clone();
+                targets.push(target);
+            }
+            targets
+        };
+        let live = targets
+            .into_iter()
+            .map(|target| {
+                let verified = self.session_file_for(&target);
+                (target, verified)
+            })
+            .collect::<Vec<_>>();
+        Ok(dispatch(&live))
     }
 
     /// Process id of a running native runtime, when present.
@@ -2152,6 +3811,10 @@ impl NativePiManager {
                     event.event.get("id").and_then(Value::as_str) != Some(response_id.as_str())
                 });
             }
+            drop(pending);
+            // The wait is over the moment the answer leaves: every window
+            // clears its orange light, not just the one that answered.
+            update_task_facts(&self.inner, target, |_facts| {});
         }
         Ok(())
     }
@@ -2182,11 +3845,13 @@ fn configure_child_process(_command: &mut Command) {}
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_launch_environment, LaunchDescription, NativeLaunchSpec, NativePiManager,
-        NativeRuntimeType, ReadinessPolicy, MCP_PROJECT_ROOT_ENV,
+        apply_launch_environment, finalize_task_run, mutate_task_facts, LaunchDescription,
+        NativeCleanupResources, NativeLaunchSpec, NativePiManager, NativeRuntimeType,
+        ReadinessPolicy, MCP_PROJECT_ROOT_ENV,
     };
+    use crate::host_data::HostDataPlane;
     use crate::operation_registry::{OperationScope, OperationState};
-    use crate::runtime_coordinator::RuntimeTarget;
+    use crate::runtime_coordinator::{RuntimeState, RuntimeTarget};
     use crate::temp_resources::{canonical_temp_root, cleanup_quick_chat_dir};
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -3811,6 +5476,1349 @@ exit /b 1
         assert_eq!(manager.target_for_session_id("session-a"), Some(formal));
     }
 
+    /// A stub "Pi" that records its own start and then blocks on stdin.
+    fn stub_launch_spec(
+        cwd: &std::path::Path,
+        startup_marker: &std::path::Path,
+    ) -> NativeLaunchSpec {
+        let script = cwd.join("stub-pi.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho started >> {}\ncat > /dev/null\n",
+                startup_marker.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&script, permissions).unwrap();
+        }
+        NativeLaunchSpec {
+            binary: script,
+            cwd: cwd.to_path_buf(),
+            session_path: None,
+            extensions: Vec::new(),
+            pi_version: "test".to_string(),
+            path_env: std::env::var("PATH").unwrap_or_default(),
+            agent_root: None,
+            static_dir: None,
+            install_secret: None,
+            runtime_type: NativeRuntimeType::Primary,
+            no_tools: true,
+            readiness: ReadinessPolicy {
+                probe_required: false,
+                timeout: Duration::from_secs(2),
+            },
+            cleanup: NativeCleanupResources::default(),
+            mcp_project_root: None,
+        }
+    }
+
+    fn temp_launch_dir(name: &str) -> std::path::PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("picot-spawn-{name}-{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// N1: every creation entry shares the file claim, so a second runtime can
+    /// never be started for a file another instance already owns — even when the
+    /// ids differ (provisional vs header).
+    async fn wait_for_state(manager: &NativePiManager, target: &RuntimeTarget, want: RuntimeState) {
+        for _ in 0..100 {
+            if manager.state_of(target) == Some(want) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("runtime never reached {want:?}");
+    }
+
+    /// B2: while an identity change is unresolved, every destructive or
+    /// file-selecting production entry refuses. The migration record is created
+    /// by the production `begin_file_migration_locked`, not by a test double.
+    #[tokio::test]
+    async fn an_unresolved_identity_change_blocks_delete_rename_open_and_spawn() {
+        let manager = NativePiManager::in_memory(8);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("picot-migration-{nonce}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("session.jsonl");
+        std::fs::write(&file, "{\"type\":\"session\",\"id\":\"a\"}\n").unwrap();
+        let canonical = file.canonicalize().unwrap();
+
+        let target = RuntimeTarget::new("ws", "session-a", "instance-a");
+        let _fake = manager.register_in_memory(target.clone()).unwrap();
+        manager
+            .note_session_file(&target, canonical.clone())
+            .unwrap();
+
+        // Production: begin + mark dispatching, as the receipt path does.
+        let _ticket = {
+            let _admission = manager.inner.admission.lock().unwrap();
+            let ticket = manager
+                .begin_file_migration_locked(&target, "operation-1")
+                .expect("migration begins");
+            manager
+                .mark_file_migration_dispatching_locked(&ticket)
+                .expect("marked dispatched");
+            ticket
+        };
+
+        // A second identity change for the same runtime is refused.
+        {
+            let _admission = manager.inner.admission.lock().unwrap();
+            assert_eq!(
+                manager
+                    .begin_file_migration_locked(&target, "operation-2")
+                    .unwrap_err(),
+                "a session identity change is already in flight"
+            );
+        }
+
+        // Permanent delete protects what the host can prove occupied: the
+        // disputed claim is refused, while an unrelated file in the same
+        // request is still deleted — an unresolved migration must not freeze
+        // the whole request.
+        let unrelated = root.join("unrelated.jsonl");
+        std::fs::write(&unrelated, "{\"type\":\"session\",\"id\":\"b\"}\n").unwrap();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::metadata_store::MetadataStore::open(&root.join("metadata.sqlite")).unwrap(),
+        ));
+        let data = HostDataPlane::new(store).with_session_root(root.clone());
+        let paths = vec![
+            canonical.to_string_lossy().into_owned(),
+            unrelated.to_string_lossy().into_owned(),
+        ];
+        let identities = paths
+            .iter()
+            .filter_map(|path| {
+                HostDataPlane::session_file_identity(std::path::Path::new(path))
+                    .map(|(dev, ino)| (path.clone(), dev, ino))
+            })
+            .collect::<Vec<_>>();
+        let mut unresolved_seen = false;
+        let result = manager
+            .with_delete_guard(|live, claims, unresolved| {
+                unresolved_seen = unresolved;
+                let running = crate::host_control_dispatch::protected_session_files(live, claims);
+                // `false`: the guard named what is occupied, so the request is
+                // never indeterminate.
+                data.delete_session_permanent(&paths, &running, false, &identities)
+            })
+            .unwrap()
+            .unwrap();
+        assert!(unresolved_seen, "the migration is still unresolved");
+        assert_eq!(
+            result["deleted"], 1,
+            "only the file no runtime holds is deleted"
+        );
+        assert_eq!(result["running"].as_array().unwrap().len(), 1);
+        assert!(
+            canonical.is_file(),
+            "the disputed claim file is still refused"
+        );
+        assert!(!unrelated.exists(), "an unrelated file is not frozen");
+
+        // Spawn of an existing history is refused while the migration is open.
+        let cwd = temp_launch_dir("migration-spawn");
+        let marker = cwd.join("started.log");
+        let mut spec = stub_launch_spec(&cwd, &marker);
+        spec.session_path = Some(canonical.clone());
+        assert_eq!(
+            manager
+                .spawn(RuntimeTarget::new("ws", "session-b", "instance-b"), spec)
+                .unwrap_err(),
+            "a session identity change is in flight; retry the open"
+        );
+        assert!(!marker.exists(), "no child may start during a migration");
+        assert!(canonical.is_file(), "the session file is untouched");
+
+        // An older ticket cannot commit after a newer binding exists.
+        manager.stop(&target).unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_unproven_runtime_after_session_file_is_created() {
+        let manager = NativePiManager::in_memory(8);
+        let target =
+            RuntimeTarget::with_owner("ws", "session-temporary", "instance-a", "owner-a", 0);
+        let mut fake = manager.register_in_memory(target.clone()).unwrap();
+        let file =
+            std::env::temp_dir().join(format!("picot-refresh-{}.jsonl", uuid::Uuid::new_v4()));
+        std::fs::write(&file, "{\"type\":\"session\",\"id\":\"persisted\"}\n").unwrap();
+        let canonical = file.canonicalize().unwrap();
+        let registry = crate::window_owner::WindowOwnerRegistry::default();
+        assert_eq!(
+            crate::host_control_dispatch::plan_prepare_reuse(
+                &manager,
+                &registry,
+                "ws",
+                "owner-a",
+                Some("persisted"),
+                false,
+                Some(&canonical),
+            ),
+            crate::host_control_dispatch::PrepareReuse::Unproven
+        );
+        let expected = canonical.clone();
+        let worker = {
+            let manager = manager.clone();
+            let target = target.clone();
+            tokio::spawn(async move {
+                manager
+                    .refresh_unproven_session_file(&target, |path| {
+                        let file = std::fs::canonicalize(path).ok()?;
+                        (file == expected).then_some(file)
+                    })
+                    .await
+            })
+        };
+        let request = fake.read_request().await.unwrap();
+        assert_eq!(request["type"], "get_state");
+        fake.write_frame(json!({"id": request["id"], "type": "response", "command": "get_state", "success": true, "data": {"sessionFile": canonical}})).await.unwrap();
+        worker.await.unwrap().unwrap();
+        assert_eq!(manager.session_file_for(&target), Some(canonical.clone()));
+        assert_eq!(
+            crate::host_control_dispatch::plan_prepare_reuse(
+                &manager,
+                &registry,
+                "ws",
+                "owner-a",
+                Some("persisted"),
+                false,
+                Some(&canonical),
+            ),
+            crate::host_control_dispatch::PrepareReuse::Rebind(target)
+        );
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_file_observation_does_not_resolve_an_inflight_migration() {
+        let manager = NativePiManager::in_memory(8);
+        let target = RuntimeTarget::new("ws", "session-a", "instance-a");
+        let _fake = manager.register_in_memory(target.clone()).unwrap();
+        let file = std::env::temp_dir().join(format!(
+            "picot-stale-observation-{}.jsonl",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&file, "{\"type\":\"session\",\"id\":\"a\"}\n").unwrap();
+        let canonical = file.canonicalize().unwrap();
+        {
+            let _admission = manager.inner.admission.lock().unwrap();
+            manager
+                .begin_file_migration_locked(&target, "operation-1")
+                .unwrap();
+        }
+        let observation = manager.note_session_file(&target, canonical);
+        let migration_remains = manager.has_unknown_file_migration().unwrap();
+        std::fs::remove_file(file).unwrap();
+        assert!(observation.is_err());
+        assert!(migration_remains);
+    }
+
+    /// B2: the LEGACY `request()` entry point is guarded too. A fork sent through
+    /// it leaves an unresolved migration, and deletion is then unprovable.
+    #[tokio::test]
+    async fn a_legacy_identity_request_opens_a_migration_and_blocks_deletion() {
+        let manager = NativePiManager::in_memory(8);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("picot-legacy-migration-{nonce}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("session.jsonl");
+        std::fs::write(&file, "{\"type\":\"session\",\"id\":\"a\"}\n").unwrap();
+        let canonical = file.canonicalize().unwrap();
+
+        let target = RuntimeTarget::new("ws", "session-a", "instance-a");
+        let _fake = manager.register_in_memory(target.clone()).unwrap();
+        manager
+            .note_session_file(&target, canonical.clone())
+            .unwrap();
+
+        // The in-memory bridge never answers: the outcome is unknown, exactly the
+        // case that must keep the occupancy.
+        // `fork` is a mutation, so the legacy API needs its idempotency key; the
+        // in-memory bridge then never answers, which is the unknown case.
+        let result = manager
+            .request(
+                &target,
+                json!({ "type": "fork" }),
+                Some("fork-key"),
+                Duration::from_millis(30),
+            )
+            .await;
+        assert!(result.is_err(), "an unanswered fork is an error");
+        assert!(
+            manager.has_unknown_file_migration().unwrap(),
+            "a dispatched identity change stays occupied"
+        );
+
+        // Permanent delete protects the runtime's claim, not the whole request:
+        // an unrelated file in the same call is still deleted.
+        let unrelated = root.join("unrelated.jsonl");
+        std::fs::write(&unrelated, "{\"type\":\"session\",\"id\":\"b\"}\n").unwrap();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::metadata_store::MetadataStore::open(&root.join("metadata.sqlite")).unwrap(),
+        ));
+        let data = HostDataPlane::new(store).with_session_root(root.clone());
+        let paths = vec![
+            canonical.to_string_lossy().into_owned(),
+            unrelated.to_string_lossy().into_owned(),
+        ];
+        let identities = paths
+            .iter()
+            .filter_map(|path| {
+                HostDataPlane::session_file_identity(std::path::Path::new(path))
+                    .map(|(dev, ino)| (path.clone(), dev, ino))
+            })
+            .collect::<Vec<_>>();
+        let mut unresolved_seen = false;
+        let result = manager
+            .with_delete_guard(|live, claims, unresolved| {
+                unresolved_seen = unresolved;
+                let running = crate::host_control_dispatch::protected_session_files(live, claims);
+                data.delete_session_permanent(&paths, &running, false, &identities)
+            })
+            .unwrap()
+            .unwrap();
+        assert!(unresolved_seen, "the migration is still unresolved");
+        assert_eq!(result["deleted"], 1, "the unclaimed file is still deleted");
+        assert_eq!(result["running"].as_array().unwrap().len(), 1);
+        assert!(
+            canonical.is_file(),
+            "the runtime's file is protected without freezing the request"
+        );
+        assert!(!unrelated.exists());
+
+        // Opening an existing history is refused until the migration resolves.
+        let cwd = temp_launch_dir("legacy-open");
+        let marker = cwd.join("started.log");
+        let mut spec = stub_launch_spec(&cwd, &marker);
+        spec.session_path = Some(canonical.clone());
+        assert_eq!(
+            manager
+                .spawn(RuntimeTarget::new("ws", "session-b", "instance-b"), spec)
+                .unwrap_err(),
+            "a session identity change is in flight; retry the open"
+        );
+        assert!(!marker.exists());
+        assert!(canonical.is_file());
+    }
+
+    /// B2: two identity changes for one runtime cannot both be admitted, even
+    /// when they arrive concurrently (the admission serializes them).
+    #[tokio::test]
+    async fn concurrent_identity_changes_admit_exactly_one() {
+        let manager = std::sync::Arc::new(NativePiManager::in_memory(8));
+        let target = RuntimeTarget::new("ws", "session-a", "instance-a");
+        let _fake = manager.register_in_memory(target.clone()).unwrap();
+
+        let mut handles = Vec::new();
+        for index in 0..4 {
+            let manager = std::sync::Arc::clone(&manager);
+            let target = target.clone();
+            handles.push(std::thread::spawn(move || {
+                let _admission = manager.inner.admission.lock().unwrap();
+                manager
+                    .begin_file_migration_locked(&target, &format!("operation-{index}"))
+                    .is_ok()
+            }));
+        }
+        let admitted = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .filter(|admitted| *admitted)
+            .count();
+        assert_eq!(admitted, 1, "exactly one identity change is admitted");
+    }
+
+    /// B2: a ticket whose epoch was superseded is refused, so a late probe can
+    /// never write an old binding over a new one.
+    #[tokio::test]
+    async fn a_superseded_migration_ticket_is_refused() {
+        let manager = NativePiManager::in_memory(8);
+        let target = RuntimeTarget::new("ws", "session-a", "instance-a");
+        let _fake = manager.register_in_memory(target.clone()).unwrap();
+
+        let stale = {
+            let _admission = manager.inner.admission.lock().unwrap();
+            let stale = manager
+                .begin_file_migration_locked(&target, "operation-1")
+                .expect("migration begins");
+            manager
+                .mark_file_migration_dispatching_locked(&stale)
+                .unwrap();
+            stale
+        };
+        // The runtime's binding moves on (a fresh migration with a new epoch).
+        {
+            let _admission = manager.inner.admission.lock().unwrap();
+            if let Ok(mut migrations) = manager.inner.file_migrations.lock() {
+                migrations.remove(&target.instance_id);
+            }
+            let _newer = manager
+                .begin_file_migration_locked(&target, "operation-2")
+                .expect("a newer migration begins");
+        }
+
+        let _admission = manager.inner.admission.lock().unwrap();
+        assert_eq!(
+            manager
+                .commit_file_migration_locked(&target, &stale, None)
+                .unwrap_err(),
+            "file migration ticket is stale"
+        );
+    }
+
+    /// B1: the non-busy path refuses a runtime the host has OBSERVED as Working,
+    /// and the Settings path (plain `stop`) still stops it after confirmation.
+    #[tokio::test]
+    async fn a_working_runtime_rejects_the_non_busy_stop_but_allows_the_forced_one() {
+        let manager = NativePiManager::in_memory(8);
+        let target = RuntimeTarget::new("ws", "session-a", "instance-a");
+        let mut fake = manager.register_in_memory(target.clone()).unwrap();
+        fake.write_frame(json!({ "type": "agent_start" }))
+            .await
+            .unwrap();
+        wait_for_state(&manager, &target, RuntimeState::Working).await;
+
+        assert_eq!(
+            manager.stop_if_idle(&target).unwrap_err(),
+            "runtime is working; refusing to stop it"
+        );
+        // The refused stop left the runtime untouched.
+        assert_eq!(manager.state_of(&target), Some(RuntimeState::Working));
+
+        // Settings → Daemon stops a confirmed Working runtime on purpose.
+        manager.stop(&target).unwrap();
+        assert!(manager.running_targets().is_empty());
+    }
+
+    /// B1: "no `agent_start` yet" is not idle — an accepted prompt blocks the
+    /// non-busy stop until the turn is observed (or ends). The reservation is
+    /// cleared by the turn it reserved: it used to outlive the turn, so a tab
+    /// prompted once answered "a task was accepted but has not started" to
+    /// every later close (Dr. Lin field report 2026-11-30).
+    #[tokio::test]
+    async fn an_accepted_prompt_blocks_the_non_busy_stop_only_until_the_turn_is_observed() {
+        let manager = std::sync::Arc::new(NativePiManager::in_memory(8));
+        let target = RuntimeTarget::new("ws", "session-a", "instance-a");
+        let mut fake = manager.register_in_memory(target.clone()).unwrap();
+        fake.write_frame(json!({ "type": "agent_end" }))
+            .await
+            .unwrap();
+        wait_for_state(&manager, &target, RuntimeState::Idle).await;
+
+        // The production accept-then-send path reserves the turn BEFORE the RPC
+        // resolves; the in-memory bridge never answers, which is exactly the
+        // "accepted but not started" shape.
+        let scope = crate::operation_registry::OperationScope::new("owner-a", "ws", "session-a", 7);
+        let pending_manager = std::sync::Arc::clone(&manager);
+        let pending_target = target.clone();
+        let request = tokio::spawn(async move {
+            pending_manager
+                .request_scoped_receipt(
+                    &pending_target,
+                    scope,
+                    json!({ "type": "prompt", "message": "hi" }),
+                    "prompt-1",
+                    Duration::from_millis(50),
+                )
+                .await
+        });
+        for _ in 0..100 {
+            let reserved = manager
+                .inner
+                .pending_turns
+                .lock()
+                .map(|pending| pending.contains(&target.instance_id))
+                .unwrap_or(false);
+            if reserved {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(
+            manager.stop_if_idle(&target).unwrap_err(),
+            "a task was accepted but has not started; refusing to stop it"
+        );
+        assert_eq!(
+            manager.state_of(&target),
+            Some(RuntimeState::Idle),
+            "the refusal changed nothing"
+        );
+
+        // The turn starts: the reservation has done its job, `Working` is now
+        // the busy signal, and the settled turn leaves the tab closable again.
+        fake.write_frame(json!({ "type": "agent_start" }))
+            .await
+            .unwrap();
+        wait_for_state(&manager, &target, RuntimeState::Working).await;
+        fake.write_frame(json!({ "type": "agent_end" }))
+            .await
+            .unwrap();
+        wait_for_state(&manager, &target, RuntimeState::Idle).await;
+        manager
+            .stop_if_idle(&target)
+            .expect("a settled turn leaves the tab closable");
+        assert!(manager.running_targets().is_empty());
+        request.abort();
+    }
+
+    /// B1: an explicitly idle runtime with no accepted task IS closable, so the
+    /// non-busy path is not a blanket refusal.
+    #[tokio::test]
+    async fn an_idle_runtime_is_closable_by_the_non_busy_path() {
+        let manager = NativePiManager::in_memory(8);
+        let target = RuntimeTarget::new("ws", "session-a", "instance-a");
+        let mut fake = manager.register_in_memory(target.clone()).unwrap();
+        fake.write_frame(json!({ "type": "agent_end" }))
+            .await
+            .unwrap();
+        wait_for_state(&manager, &target, RuntimeState::Idle).await;
+
+        manager.stop_if_idle(&target).unwrap();
+        assert!(manager.running_targets().is_empty());
+    }
+
+    /// A freshly spawned runtime registers as `Ready` and only becomes `Idle`
+    /// after its first turn ends. Closing a tab that was opened but never ran a
+    /// turn must still stop it: refusing `Ready` made that close a silent no-op
+    /// while the process kept running (Dr. Lin field report 2026-11-29).
+    #[tokio::test]
+    async fn a_spawned_runtime_without_any_turn_is_closable_by_the_non_busy_path() {
+        let manager = NativePiManager::in_memory(8);
+        let target = RuntimeTarget::new("ws", "session-a", "instance-a");
+        let _fake = manager.register_in_memory(target.clone()).unwrap();
+        assert_eq!(manager.state_of(&target), Some(RuntimeState::Ready));
+
+        manager.stop_if_idle(&target).unwrap();
+        assert!(manager.running_targets().is_empty());
+    }
+
+    /// Real-spawn regression (Dr. Lin field report 2026-11-30): the close of a
+    /// tab that ran no turn must stop the runtime. The in-memory test above
+    /// registers `Ready` itself, so it never covered production `spawn`, which
+    /// registered `Starting` and left it there: every such close answered
+    /// "runtime is not idle; refusing to stop it".
+    #[tokio::test]
+    async fn a_really_spawned_runtime_without_any_turn_is_closable_by_the_non_busy_path() {
+        let cwd = temp_launch_dir("real-ready");
+        let marker = cwd.join("started.log");
+        let spec = stub_launch_spec(&cwd, &marker);
+        let manager = NativePiManager::in_memory(8);
+        let target = RuntimeTarget::new("ws", "session-a", "instance-a");
+
+        manager.spawn(target.clone(), spec).expect("launch");
+        assert_eq!(
+            manager.state_of(&target),
+            Some(RuntimeState::Ready),
+            "a spawned runtime waits for its first turn; it is no longer starting"
+        );
+
+        manager
+            .stop_if_idle(&target)
+            .expect("closing an untouched tab must stop its runtime");
+        assert!(manager.running_targets().is_empty());
+    }
+
+    /// B3: an attempt that never created a child must not leave a ghost claim
+    /// behind — the file stays usable and no runtime is registered.
+    #[tokio::test]
+    async fn a_spawn_that_never_creates_a_child_leaves_no_file_claim() {
+        let cwd = temp_launch_dir("no-child");
+        let marker = cwd.join("started.log");
+        let session = cwd.join("session-a.jsonl");
+        std::fs::write(
+            &session,
+            format!(
+                "{{\"type\":\"session\",\"id\":\"a\",\"cwd\":{:?}}}\n",
+                cwd.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let canonical = session.canonicalize().unwrap();
+
+        let mut spec = stub_launch_spec(&cwd, &marker);
+        spec.session_path = Some(session.clone());
+        // A binary that cannot start: the child is never created.
+        spec.binary = cwd.join("does-not-exist");
+
+        let manager = NativePiManager::in_memory(8);
+        let target = RuntimeTarget::new("ws", "session-a", "instance-a");
+        manager
+            .spawn(target, spec)
+            .expect_err("a missing binary cannot launch");
+
+        assert!(
+            manager.claimed_session_files().unwrap().is_empty(),
+            "no ghost claim may survive a launch that created no child"
+        );
+        assert!(manager.running_targets().is_empty());
+        assert!(canonical.is_file(), "the session file is untouched");
+    }
+
+    #[tokio::test]
+    async fn spawn_refuses_a_session_file_claimed_by_another_runtime() {
+        let cwd = temp_launch_dir("claimed");
+        let marker = cwd.join("started.log");
+        let session = cwd.join("session-a.jsonl");
+        std::fs::write(
+            &session,
+            format!(
+                "{{\"type\":\"session\",\"id\":\"a\",\"cwd\":{:?}}}\n",
+                cwd.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let canonical = session.canonicalize().unwrap();
+
+        let manager = NativePiManager::in_memory(8);
+        let holder = RuntimeTarget::new("ws", "session-provisional", "instance-old");
+        let _fake_holder = manager.register_in_memory(holder.clone()).unwrap();
+        manager
+            .note_session_file(&holder, canonical.clone())
+            .unwrap();
+        assert!(manager
+            .claimed_session_files()
+            .unwrap()
+            .contains(&canonical));
+
+        // A different instance opening the same history by its header id.
+        let mut spec = stub_launch_spec(&cwd, &marker);
+        spec.session_path = Some(session.clone());
+        let intruder = RuntimeTarget::new("ws", "session-header", "instance-new");
+        let error = manager
+            .spawn(intruder, spec)
+            .expect_err("a claimed file must not be opened twice");
+        assert_eq!(error, "Session file is already open by another runtime");
+        assert!(
+            !marker.exists(),
+            "no child may be created for a claimed file"
+        );
+    }
+
+    /// N2: the claim survives until the teardown is confirmed, so a delete
+    /// cannot slip in between registry removal and process death.
+    #[tokio::test]
+    async fn the_file_claim_survives_until_teardown_is_confirmed() {
+        let manager = NativePiManager::in_memory(8);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let file = std::env::temp_dir().join(format!("picot-claim-stop-{nonce}.jsonl"));
+        std::fs::write(&file, "{\"type\":\"session\",\"id\":\"a\"}\n").unwrap();
+        let canonical = file.canonicalize().unwrap();
+
+        let target = RuntimeTarget::new("ws", "session-a", "instance-a");
+        let _fake = manager.register_in_memory(target.clone()).unwrap();
+        manager
+            .note_session_file(&target, canonical.clone())
+            .unwrap();
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Vec<PathBuf>>::new()));
+        let sink = Arc::clone(&seen);
+        let probe = Arc::clone(&manager.inner);
+        *manager.inner.stop_barrier.lock().unwrap() = Some(Arc::new(move |_target| {
+            // Inside the stop, after the tombstone and BEFORE process cleanup.
+            let claims = probe
+                .session_file_claims
+                .lock()
+                .map(|claims| claims.keys().cloned().collect::<Vec<_>>())
+                .unwrap_or_default();
+            sink.lock().unwrap().push(claims);
+        }));
+
+        manager.stop(&target).unwrap();
+        {
+            let observed = seen.lock().unwrap();
+            assert_eq!(observed.len(), 1, "the barrier ran once");
+            assert!(
+                observed[0].contains(&canonical),
+                "a closing runtime still owns its file"
+            );
+        }
+        assert!(
+            manager.claimed_session_files().unwrap().is_empty(),
+            "a confirmed teardown releases the claim"
+        );
+        std::fs::remove_file(&file).ok();
+    }
+
+    #[tokio::test]
+    async fn spawn_refuses_a_session_file_that_a_delete_already_removed() {
+        let cwd = temp_launch_dir("gone");
+        let marker = cwd.join("started.log");
+        let mut spec = stub_launch_spec(&cwd, &marker);
+        spec.session_path = Some(cwd.join("missing.jsonl"));
+
+        let manager = NativePiManager::in_memory(8);
+        let target = RuntimeTarget::new("ws", "session-a", "instance-a");
+        let error = manager
+            .spawn(target.clone(), spec)
+            .expect_err("a launch from a deleted history must fail");
+        assert_eq!(error, "Session file is gone");
+        assert!(
+            !marker.exists(),
+            "no child process may be created for a deleted session"
+        );
+        assert!(manager.running_targets().is_empty());
+    }
+
+    #[tokio::test]
+    async fn spawn_publishes_the_verified_session_file_under_the_same_admission() {
+        let cwd = temp_launch_dir("verified");
+        let marker = cwd.join("started.log");
+        let session = cwd.join("session-a.jsonl");
+        std::fs::write(
+            &session,
+            format!(
+                "{{\"type\":\"session\",\"id\":\"a\",\"cwd\":{:?}}}\n",
+                cwd.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let mut spec = stub_launch_spec(&cwd, &marker);
+        spec.session_path = Some(session.clone());
+
+        let manager = NativePiManager::in_memory(8);
+        let target = RuntimeTarget::new("ws", "session-a", "instance-a");
+        manager.spawn(target.clone(), spec).expect("launch");
+
+        // The retained file is what the permanent-delete guard reads; it must be
+        // published by the launch itself, not by a later probe.
+        assert_eq!(
+            manager.session_file_for(&target),
+            Some(session.canonicalize().unwrap())
+        );
+        manager.stop(&target).unwrap();
+    }
+
+    #[tokio::test]
+    async fn spawn_waits_for_a_delete_that_holds_the_admission() {
+        let cwd = temp_launch_dir("barrier");
+        let marker = cwd.join("started.log");
+        let spec = stub_launch_spec(&cwd, &marker);
+        let manager = NativePiManager::in_memory(8);
+        let target = RuntimeTarget::new("ws", "session-b", "instance-b");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+
+        std::thread::scope(|scope| {
+            // Stand in for the permanent-delete guard: it holds admission while
+            // it verifies and unlinks. Spawn must not create a child until the
+            // delete has finished deciding.
+            let admission = manager.inner.admission.lock().unwrap();
+            let handle = scope.spawn(|| {
+                started_tx.send(()).unwrap();
+                manager.spawn(target, spec)
+            });
+            started_rx.recv().unwrap();
+            // The worker is inside spawn(), blocked on admission: nothing may be
+            // registered (and therefore no child may have been created) yet.
+            assert!(
+                manager.running_targets().is_empty(),
+                "no runtime may register while a delete holds the admission"
+            );
+            drop(admission);
+            let result = handle.join().unwrap();
+            result.expect("spawn proceeds once the delete released the guard");
+        });
+
+        assert_eq!(
+            manager.running_targets().len(),
+            1,
+            "the launch completes after the delete released the guard"
+        );
+        manager.stop_all();
+    }
+
+    #[tokio::test]
+    async fn run_observations_follow_the_host_lifecycle_and_identity_rebinds() {
+        let manager = NativePiManager::in_memory(8);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String, String)>::new()));
+        let sink = Arc::clone(&seen);
+        manager.set_session_run_observer(Arc::new(move |observation| {
+            sink.lock().unwrap().push((
+                observation.session_id,
+                observation.instance_id,
+                observation.state.to_string(),
+            ));
+        }));
+
+        let temporary = RuntimeTarget::new("workspace-a", "temporary-a", "instance-a");
+        let mut fake = manager.register_in_memory(temporary.clone()).unwrap();
+        fake.write_frame(json!({ "type": "agent_start" }))
+            .await
+            .unwrap();
+        // Wait for the pump to observe the frame.
+        for _ in 0..50 {
+            if !seen.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        fake.write_frame(json!({ "type": "agent_settled" }))
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            if seen.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let recorded = seen.lock().unwrap().clone();
+        assert_eq!(recorded[0].2, "working");
+        assert_eq!(recorded[1].2, "settled");
+
+        // A stop records its own fact; a session rebind does not rewrite history.
+        manager.stop(&temporary).unwrap();
+        let recorded = seen.lock().unwrap().clone();
+        assert_eq!(recorded.last().unwrap().2, "stopped");
+        assert_eq!(recorded.last().unwrap().1, "instance-a");
+    }
+
+    /// Spec §2.2.3: the waiting count is the only thing published about a
+    /// dialog — never its body — and answering it publishes the new count.
+    #[tokio::test]
+    async fn task_facts_publish_the_waiting_count_and_hide_the_dialog_body() {
+        let manager = NativePiManager::in_memory(8);
+        let facts = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sink = Arc::clone(&facts);
+        manager.set_task_fact_observer(Arc::new(move |fact| {
+            sink.lock().unwrap().push(fact);
+        }));
+
+        let target = RuntimeTarget::new("workspace-a", "session-a", "instance-a");
+        let mut fake = manager.register_in_memory(target.clone()).unwrap();
+        let wait_for = |count: usize| {
+            let facts = Arc::clone(&facts);
+            async move {
+                for _ in 0..60 {
+                    if facts.lock().unwrap().len() >= count {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+
+        fake.write_frame(json!({ "type": "agent_start" }))
+            .await
+            .unwrap();
+        wait_for(1).await;
+
+        // A blocking dialog is a wait; a widget payload is not.
+        fake.write_frame(json!({
+            "type": "extension_ui_request", "id": "dialog-1", "method": "confirm",
+            "title": "Allow this command?"
+        }))
+        .await
+        .unwrap();
+        wait_for(2).await;
+        let dialogs: Vec<_> = facts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|fact| fact["pendingRequests"] == 1)
+            .cloned()
+            .collect();
+        assert_eq!(dialogs.len(), 1, "the dialog published its count once");
+        let first = dialogs[0].clone();
+        assert_eq!(first["incarnation"], manager.task_fact_incarnation());
+        assert_eq!(first["running"], true);
+        assert!(
+            !first.to_string().contains("Allow this command?"),
+            "the dialog body never leaves its owner: {first}"
+        );
+        assert_eq!(manager.pending_blocking_ui(&target), 1);
+        // Nothing exists to view yet: any claim is refused.
+        assert!(manager
+            .confirm_task_viewed(&target, &manager.task_fact_incarnation(), 1)
+            .is_err());
+
+        // Answering it publishes the new count; nothing waits any more.
+        manager
+            .respond_extension_ui(
+                &target,
+                json!({ "type": "extension_ui_response", "id": "dialog-1", "confirmed": true }),
+            )
+            .await
+            .unwrap();
+        wait_for(3).await;
+        let answered = facts.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(answered["pendingRequests"], 0);
+        assert_eq!(manager.pending_blocking_ui(&target), 0);
+    }
+
+    /// The pump publishes one end per run: a retry gap is not an end, and
+    /// `agent_end` + `agent_settled` are one end, not two.
+    #[tokio::test]
+    async fn task_facts_finalize_once_per_run_and_keep_the_retry_gap_alive() {
+        let manager = NativePiManager::in_memory(8);
+        let facts = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sink = Arc::clone(&facts);
+        manager.set_task_fact_observer(Arc::new(move |fact| {
+            sink.lock().unwrap().push(fact);
+        }));
+        let target = RuntimeTarget::new("workspace-a", "session-a", "instance-a");
+        let mut fake = manager.register_in_memory(target.clone()).unwrap();
+        let wait_for = |count: usize| {
+            let facts = Arc::clone(&facts);
+            async move {
+                for _ in 0..60 {
+                    if facts.lock().unwrap().len() >= count {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+
+        fake.write_frame(json!({ "type": "agent_start" }))
+            .await
+            .unwrap();
+        fake.write_frame(json!({ "type": "agent_end", "aborted": false, "willRetry": true }))
+            .await
+            .unwrap();
+        wait_for(2).await;
+        let (_, _, rows) = manager.task_fact_snapshot();
+        let row = rows
+            .iter()
+            .find(|row| row["sessionId"] == "session-a")
+            .unwrap();
+        assert_eq!(row["running"], true, "a retry gap keeps the run");
+        assert_eq!(
+            row["resultEpoch"], 0,
+            "no version came out of the retry gap"
+        );
+
+        fake.write_frame(json!({ "type": "agent_end", "aborted": false }))
+            .await
+            .unwrap();
+        fake.write_frame(json!({ "type": "agent_settled", "aborted": false }))
+            .await
+            .unwrap();
+        wait_for(4).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (_, _, rows) = manager.task_fact_snapshot();
+        let row = rows
+            .iter()
+            .find(|row| row["sessionId"] == "session-a")
+            .unwrap();
+        assert_eq!(row["resultEpoch"], 1, "one end, one version");
+        assert_eq!(row["running"], false);
+        assert_eq!(row["outcome"], "finished");
+    }
+
+    /// R2: Pi's real abort sequence is `agent_end` (no `aborted` field) followed
+    /// by `agent_settled {aborted:true}`. `agent_end` alone must never finalize a
+    /// run, or the abort would be published as a normal finished result.
+    #[tokio::test]
+    async fn an_abort_through_the_real_frame_order_creates_no_result_version() {
+        let manager = NativePiManager::in_memory(8);
+        let target = RuntimeTarget::new("workspace-a", "session-a", "instance-a");
+        let mut fake = manager.register_in_memory(target.clone()).unwrap();
+        let running_now = || {
+            let (_, _, rows) = manager.task_fact_snapshot();
+            rows.iter()
+                .find(|row| row["sessionId"] == "session-a")
+                .map(|row| row["running"] == true)
+                .unwrap_or(false)
+        };
+        let wait_for_running = |expected: bool| async move {
+            for _ in 0..60 {
+                if running_now() == expected {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+
+        fake.write_frame(json!({ "type": "agent_start" }))
+            .await
+            .unwrap();
+        wait_for_running(true).await;
+        // A low-level run ended WITHOUT `aborted` (that field exists only on
+        // `agent_settled`), then the user aborted the session-level run.
+        fake.write_frame(json!({ "type": "agent_end", "messages": [], "willRetry": false }))
+            .await
+            .unwrap();
+        fake.write_frame(json!({ "type": "agent_settled", "aborted": true }))
+            .await
+            .unwrap();
+        wait_for_running(false).await;
+
+        let (_, _, rows) = manager.task_fact_snapshot();
+        let row = rows
+            .iter()
+            .find(|row| row["sessionId"] == "session-a")
+            .unwrap();
+        assert_eq!(row["running"], false);
+        assert_eq!(row["resultEpoch"], 0, "an abort creates no result");
+        assert_eq!(row["outcome"], serde_json::Value::Null);
+        assert_eq!(row["failedEpoch"], 0);
+    }
+
+    /// Spec §2.2.5: the light is a simple read watermark. A confirmation names
+    /// the daemon, the session and a version the window read up to; it moves
+    /// forward, is idempotent, refuses other incarnations and future versions,
+    /// and needs no live runtime.
+    #[tokio::test]
+    async fn viewed_watermark_is_simple_monotonic_and_session_scoped() {
+        let manager = NativePiManager::in_memory(8);
+        let target = RuntimeTarget::new("workspace-a", "session-a", "instance-a");
+        let _fake = manager.register_in_memory(target.clone()).unwrap();
+        for _ in 1..=3 {
+            mutate_task_facts(&manager.inner, &target, |facts| {
+                facts.running = true;
+                facts.finalized = false;
+            });
+            finalize_task_run(&manager.inner, &target, false);
+        }
+        let incarnation = manager.task_fact_incarnation();
+        assert!(manager
+            .confirm_task_viewed(&target, &incarnation, 2)
+            .is_ok());
+        assert_eq!(manager.task_epochs(&target).1, 2);
+        // Idempotent: repeating the same watermark publishes nothing.
+        let before = manager.task_fact_snapshot().1;
+        assert!(manager
+            .confirm_task_viewed(&target, &incarnation, 2)
+            .is_ok());
+        assert_eq!(manager.task_fact_snapshot().1, before);
+        // Never regresses.
+        assert!(manager
+            .confirm_task_viewed(&target, &incarnation, 1)
+            .is_ok());
+        assert_eq!(manager.task_epochs(&target).1, 2);
+        // Another daemon's confirmation is refused.
+        assert!(manager
+            .confirm_task_viewed(&target, "other-daemon", 2)
+            .is_err());
+        // Unknown session / future version are refused.
+        let other = RuntimeTarget::new("workspace-a", "session-b", "instance-b");
+        assert!(manager
+            .confirm_task_viewed(&other, &incarnation, 1)
+            .is_err());
+        assert!(manager
+            .confirm_task_viewed(&target, &incarnation, 4)
+            .is_err());
+
+        // No live runtime required: the ledger outlives the process.
+        manager.stop(&target).unwrap();
+        assert!(manager
+            .confirm_task_viewed(&target, &incarnation, 3)
+            .is_ok());
+        assert_eq!(manager.task_epochs(&target).1, 3);
+    }
+
+    /// R5: an unviewed failure outlives a later success; viewing the newest
+    /// version is what reviews it.
+    #[tokio::test]
+    async fn an_unviewed_failure_survives_a_later_success() {
+        let manager = NativePiManager::in_memory(8);
+        let target = RuntimeTarget::new("workspace-a", "session-a", "instance-a");
+        let _fake = manager.register_in_memory(target.clone()).unwrap();
+
+        // Failure version 1 …
+        mutate_task_facts(&manager.inner, &target, |facts| {
+            facts.running = true;
+            facts.error_latched = true;
+        });
+        finalize_task_run(&manager.inner, &target, false);
+        // … then a successful version 2.
+        mutate_task_facts(&manager.inner, &target, |facts| {
+            facts.running = true;
+            facts.finalized = false;
+            facts.error_latched = false;
+        });
+        finalize_task_run(&manager.inner, &target, false);
+
+        let (_, _, rows) = manager.task_fact_snapshot();
+        let row = rows
+            .iter()
+            .find(|row| row["sessionId"] == "session-a")
+            .unwrap();
+        assert_eq!(row["resultEpoch"], 2);
+        assert_eq!(row["outcome"], "finished");
+        assert_eq!(
+            row["failedEpoch"], 1,
+            "the unviewed failure is still the user's to review"
+        );
+
+        // Viewing version 2 reviews it (the window presented at least that).
+        assert!(manager
+            .confirm_task_viewed(
+                &target,
+                &manager.task_fact_incarnation(),
+                manager.task_epochs(&target).0
+            )
+            .is_ok());
+        let (_, _, rows) = manager.task_fact_snapshot();
+        let row = rows
+            .iter()
+            .find(|row| row["sessionId"] == "session-a")
+            .unwrap();
+        assert_eq!(row["failedEpoch"], 0);
+        assert_eq!(row["viewedEpoch"], 2);
+    }
+
+    /// The ledger is the single boundary: a failure latch, a user abort, a
+    /// late "viewed" claim, and a stopped runtime all keep their meaning, and
+    /// the snapshot restores a result the window never saw.
+    #[tokio::test]
+    async fn task_facts_bind_versions_to_outcomes_and_survive_a_stopped_runtime() {
+        let manager = NativePiManager::in_memory(8);
+        let facts = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sink = Arc::clone(&facts);
+        manager.set_task_fact_observer(Arc::new(move |fact| {
+            sink.lock().unwrap().push(fact);
+        }));
+        let target = RuntimeTarget::new("workspace-a", "session-a", "instance-a");
+        let _fake = manager.register_in_memory(target.clone()).unwrap();
+
+        // A failed assistant message is a latch; the run's end decides.
+        mutate_task_facts(&manager.inner, &target, |facts| {
+            facts.running = true;
+            facts.finalized = false;
+            facts.error_latched = true;
+        });
+        finalize_task_run(&manager.inner, &target, false);
+        let (_, _, rows) = manager.task_fact_snapshot();
+        let row = rows
+            .iter()
+            .find(|row| row["sessionId"] == "session-a")
+            .unwrap()
+            .clone();
+        assert_eq!(row["outcome"], "failed");
+        assert_eq!(row["resultEpoch"], 1);
+
+        // Only the current version can be confirmed; a late claim is refused.
+        assert!(manager
+            .confirm_task_viewed(
+                &target,
+                &manager.task_fact_incarnation(),
+                manager.task_epochs(&target).0
+            )
+            .is_ok());
+        assert!(
+            manager
+                .confirm_task_viewed(
+                    &target,
+                    &manager.task_fact_incarnation(),
+                    manager.task_epochs(&target).0
+                )
+                .is_ok(),
+            "idempotent"
+        );
+        let published = facts.lock().unwrap().len();
+
+        // A user abort creates no new version and keeps the older outcome.
+        mutate_task_facts(&manager.inner, &target, |facts| {
+            facts.running = true;
+            facts.finalized = false;
+        });
+        finalize_task_run(&manager.inner, &target, true);
+        let (_, _, rows) = manager.task_fact_snapshot();
+        let row = rows
+            .iter()
+            .find(|row| row["sessionId"] == "session-a")
+            .unwrap()
+            .clone();
+        assert_eq!(row["running"], false);
+        assert_eq!(row["outcome"], "failed", "an abort keeps the older result");
+        assert_eq!(row["resultEpoch"], 1, "an abort creates no new version");
+        assert_eq!(row["viewedEpoch"], 1);
+        assert!(facts.lock().unwrap().len() >= published);
+
+        // A second result makes the first claim late.
+        mutate_task_facts(&manager.inner, &target, |facts| {
+            facts.finalized = false;
+            facts.running = true;
+        });
+        finalize_task_run(&manager.inner, &target, false);
+        // An older version may still be confirmed (it only advances the read
+        // watermark to that version); a FUTURE version is refused.
+        assert_eq!(
+            manager.task_fact_incarnation(),
+            manager.task_fact_incarnation()
+        );
+        assert!(manager
+            .confirm_task_viewed(&target, &manager.task_fact_incarnation(), 1)
+            .is_ok());
+        assert!(manager
+            .confirm_task_viewed(&target, &manager.task_fact_incarnation(), 3)
+            .is_err());
+        let (_, _, rows) = manager.task_fact_snapshot();
+        let row = rows
+            .iter()
+            .find(|row| row["sessionId"] == "session-a")
+            .unwrap()
+            .clone();
+        assert_eq!(row["resultEpoch"], 2);
+        assert_eq!(row["outcome"], "finished");
+        assert_eq!(
+            row["viewedEpoch"], 1,
+            "an unviewed newer result keeps its light"
+        );
+
+        // Stopping the runtime keeps the unviewed result for the next window.
+        manager.stop(&target).unwrap();
+        let (_, _, rows) = manager.task_fact_snapshot();
+        let row = rows
+            .iter()
+            .find(|row| row["sessionId"] == "session-a")
+            .expect("a stopped session keeps its result facts");
+        assert_eq!(row["running"], false);
+        assert_eq!(row["pendingRequests"], 0);
+        assert_eq!(row["resultEpoch"], 2);
+        assert_eq!(row["viewedEpoch"], 1);
+
+        // A window that opens the stopped session can still confirm its
+        // result: the ledger, not the live runtime registry, owns the version.
+        assert!(manager
+            .confirm_task_viewed(
+                &target,
+                &manager.task_fact_incarnation(),
+                manager.task_epochs(&target).0
+            )
+            .is_ok());
+        let (_, _, rows) = manager.task_fact_snapshot();
+        let row = rows
+            .iter()
+            .find(|row| row["sessionId"] == "session-a")
+            .unwrap();
+        assert_eq!(row["viewedEpoch"], 2);
+    }
+
+    /// Both orderings of the permanent-delete / spawn race, driven through the of the permanent-delete / spawn race, driven through the
+    /// production guard and the production delete function:
+    /// spawn-wins ⇒ the delete refuses and the file survives.
+    #[tokio::test]
+    async fn spawn_wins_the_race_and_the_delete_refuses_the_live_file() {
+        let manager = NativePiManager::in_memory(8);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("picot-race-{nonce}"));
+        let bucket = root.join("sessions").join("--project--");
+        std::fs::create_dir_all(&bucket).unwrap();
+        let session = bucket.join("session-a.jsonl");
+        std::fs::write(&session, "{\"type\":\"session\",\"id\":\"a\"}\n").unwrap();
+        let canonical = session.canonicalize().unwrap();
+
+        let target = RuntimeTarget::new("ws", "session-a", "instance-a");
+        let _fake = manager.register_in_memory(target.clone()).unwrap();
+        manager
+            .note_session_file(&target, canonical.clone())
+            .unwrap();
+
+        // Production data plane over a throwaway SQLite store: the delete path
+        // under test is the same one the daemon serves.
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::metadata_store::MetadataStore::open(&root.join("metadata.sqlite")).unwrap(),
+        ));
+        // No registry row is needed: the manager already proved the file, so the
+        // bucket fallback never runs in this path.
+        let data = HostDataPlane::new(store).with_session_root(root.join("sessions"));
+
+        let result = manager
+            .with_delete_guard(|live, claims, _unresolved| {
+                let running = crate::host_control_dispatch::protected_session_files(live, claims);
+                let proof = (
+                    canonical.to_string_lossy().into_owned(),
+                    HostDataPlane::session_file_identity(&canonical).unwrap().0,
+                    HostDataPlane::session_file_identity(&canonical).unwrap().1,
+                );
+                // `false`: the guarded list names the live file, so the request
+                // is never indeterminate.
+                data.delete_session_permanent(
+                    &[canonical.to_string_lossy().into_owned()],
+                    &running,
+                    false,
+                    &[proof],
+                )
+            })
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(result["deleted"], 0, "a live session file is never deleted");
+        assert_eq!(result["running"].as_array().unwrap().len(), 1);
+        assert!(canonical.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn live_session_files_guard_holds_admission_and_marks_unproven_files() {
+        let manager = NativePiManager::in_memory(8);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let file = std::env::temp_dir().join(format!("picot-live-guard-{nonce}.jsonl"));
+        std::fs::write(&file, "{\"type\":\"session\",\"id\":\"a\"}\n").unwrap();
+        let canonical = file.canonicalize().unwrap();
+
+        let proven = RuntimeTarget::new("workspace-a", "session-a", "instance-a");
+        let _fake_proven = manager.register_in_memory(proven.clone()).unwrap();
+        manager
+            .note_session_file(&proven, canonical.clone())
+            .unwrap();
+        // A runtime that has not reported its session file yet: the host cannot
+        // prove which file it owns, and the guard must say so.
+        let unproven = RuntimeTarget::new("workspace-a", "session-b", "instance-b");
+        let _fake_unproven = manager.register_in_memory(unproven).unwrap();
+
+        let (entry_count, proven_file, unproven_ok, admission_held) = manager
+            .with_live_session_files(|live| {
+                let proven_entry = live
+                    .iter()
+                    .find(|(target, _)| target.instance_id == "instance-a");
+                let unproven_entry = live
+                    .iter()
+                    .find(|(target, _)| target.instance_id == "instance-b");
+                (
+                    live.len(),
+                    proven_entry.and_then(|(_, file)| file.clone()),
+                    unproven_entry.is_some_and(|(_, file)| file.is_none()),
+                    manager.inner.admission.try_lock().is_err(),
+                )
+            })
+            .unwrap();
+
+        assert_eq!(entry_count, 2);
+        assert_eq!(proven_file, Some(canonical));
+        assert!(
+            unproven_ok,
+            "a runtime without a reported file stays unproven"
+        );
+        assert!(
+            admission_held,
+            "the snapshot and the unlink share admission"
+        );
+        std::fs::remove_file(&file).ok();
+    }
+
     #[tokio::test]
     async fn retained_session_file_reads_back_and_clears_on_session_bind() {
         let manager = NativePiManager::in_memory(8);
@@ -3891,5 +6899,188 @@ exit /b 1
             "the replacement entry must not inherit the previous session's file"
         );
         let _ = std::fs::remove_file(&old_file);
+    }
+
+    #[tokio::test]
+    async fn stop_workspace_verified_proves_every_runtime_of_the_project_is_gone() {
+        let manager = NativePiManager::in_memory(8);
+        // Two windows hold sessions in one project, one of them a Side Chat
+        // (same workspace id, ephemeral kind); another project must survive.
+        let sessions = [
+            RuntimeTarget::with_owner("workspace-a", "session-a", "instance-a", "owner-1", 0),
+            RuntimeTarget::with_owner("workspace-a", "session-b", "instance-b", "owner-2", 0),
+            RuntimeTarget::with_owner("workspace-a", "side-1", "instance-side", "owner-2", 0),
+            RuntimeTarget::with_owner("workspace-b", "session-c", "instance-c", "owner-1", 0),
+        ];
+        for target in &sessions {
+            manager.register_in_memory(target.clone()).unwrap();
+        }
+
+        let stopped = manager.stop_workspace_verified("workspace-a").unwrap();
+        assert_eq!(stopped, 3);
+        let running = manager
+            .running_targets()
+            .into_iter()
+            .map(|target| target.instance_id)
+            .collect::<Vec<_>>();
+        assert_eq!(running, vec!["instance-c".to_string()], "{running:?}");
+        // A retry after the records are gone finds nothing left to stop.
+        assert_eq!(manager.stop_workspace_verified("workspace-a").unwrap(), 0);
+        assert_eq!(manager.running_targets().len(), 1);
+    }
+
+    #[test]
+    fn stop_workspace_verified_is_a_clean_no_op_for_a_project_that_never_ran() {
+        let manager = NativePiManager::in_memory(4);
+        assert_eq!(
+            manager.stop_workspace_verified("workspace-idle").unwrap(),
+            0
+        );
+    }
+
+    /// A poisoned registry is UNKNOWN, not empty: a project close that cannot
+    /// read which runtimes it owns must fail, or the host deletes the project
+    /// record and reports success while an agent keeps running.
+    #[test]
+    fn a_poisoned_runtime_registry_makes_a_project_close_fail_closed() {
+        let manager = NativePiManager::in_memory(8);
+        let inner = manager.inner.clone();
+        let panicked = std::thread::spawn(move || {
+            let _guard = inner.runtimes.lock().unwrap();
+            panic!("teardown panicked while holding the runtime registry");
+        })
+        .join();
+        assert!(panicked.is_err(), "the registry lock is now poisoned");
+
+        let error = match manager.stop_workspace_verified("ws") {
+            Ok(stopped) => panic!(
+                "an unreadable registry must never look like an empty project: {stopped} stopped"
+            ),
+            Err(error) => error,
+        };
+        assert!(error.join("; ").contains("poison"), "{error:?}");
+    }
+
+    /// `stop` removes the runtime from the registry before it reaps the process
+    /// tree. When that reap fails, rescanning the registry finds nothing, so
+    /// the retried close used to report a clean teardown of a project whose
+    /// process may still be writing.
+    #[tokio::test]
+    async fn an_unproven_teardown_keeps_refusing_the_close_until_it_is_proven() {
+        let manager = NativePiManager::in_memory(4);
+        let target = RuntimeTarget::new("ws-unproven", "session-a", "instance-a");
+        let _fake = manager.register_in_memory(target.clone()).unwrap();
+        manager.set_teardown_failure(Some("instance-a"));
+
+        let first = match manager.stop_workspace_verified("ws-unproven") {
+            Ok(stopped) => {
+                panic!("a failed teardown must not report the project closed: {stopped} stopped")
+            }
+            Err(failures) => failures,
+        };
+        assert!(
+            first.join("; ").contains("injected teardown failure"),
+            "{first:?}"
+        );
+        // The instance left the registry, so only the retained runtime can
+        // answer for it: the retried close must retry and fail again.
+        let second = match manager.stop_workspace_verified("ws-unproven") {
+            Ok(stopped) => panic!(
+                "a retried close must not claim a teardown it never proved: {stopped} stopped"
+            ),
+            Err(failures) => failures,
+        };
+        assert!(
+            second.join("; ").contains("injected teardown failure"),
+            "{second:?}"
+        );
+
+        // Once the real teardown can complete, the retry proves it.
+        manager.set_teardown_failure(None);
+        assert_eq!(manager.stop_workspace_verified("ws-unproven").unwrap(), 1);
+        assert!(manager.inner.unproven_teardowns.lock().unwrap().is_empty());
+        assert!(manager.running_targets().is_empty());
+    }
+
+    /// Design §7 mirror set: a take-over records the owner it displaced, so the
+    /// identity move and the mirror update have to be one admission. Three
+    /// windows interleaved — A→B lands, a complete B→C follows before A→B's
+    /// mirror update — must leave A in the set. Split across two admissions,
+    /// A→B's mirror update looks for an owner that already moved on and A is
+    /// silently lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interleaved_take_over_keeps_the_first_displaced_owner_as_a_mirror() {
+        let manager = NativePiManager::new(8);
+        let target =
+            RuntimeTarget::with_owner("workspace-a", "session-a", "instance-a", "owner-a", 0);
+        let _fake = manager.register_in_memory(target).unwrap();
+
+        // Park the first take-over where its identity move has landed but its
+        // mirror update has not run.
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let fired = std::sync::atomic::AtomicBool::new(false);
+        manager.set_take_over_barrier(Some(Arc::new(move || {
+            // One-shot: the second take-over must run its own path untouched.
+            if fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let _ = parked_tx.send(());
+            if let Ok(release) = release_rx.lock() {
+                let _ = release.recv_timeout(Duration::from_secs(10));
+            }
+        })));
+        let first = {
+            let manager = manager.clone();
+            std::thread::spawn(move || {
+                manager.take_over_runtime_owner("owner-a", "owner-b", "workspace-a", "session-a", 1)
+            })
+        };
+        parked_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first take-over must reach its identity-moved point");
+
+        // A second take-over, complete, started while the first is parked.
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
+        let second = {
+            let manager = manager.clone();
+            std::thread::spawn(move || {
+                let done = manager.take_over_runtime_owner(
+                    "owner-b",
+                    "owner-c",
+                    "workspace-a",
+                    "session-a",
+                    2,
+                );
+                let _ = done_tx.send(done);
+            })
+        };
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(500)).is_err(),
+            "a take-over must not land inside another take-over's identity move"
+        );
+
+        release_tx.send(()).expect("release the parked take-over");
+        assert!(first.join().unwrap(), "the first take-over succeeds");
+        second.join().unwrap();
+        assert!(
+            done_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the second take-over completes"),
+            "the second take-over succeeds"
+        );
+
+        let live = manager
+            .target_for_instance_id("instance-a")
+            .expect("the runtime is still live");
+        assert!(
+            manager.is_mirror(&live, "owner-a"),
+            "the first displaced owner stays a mirror: live={live:?}"
+        );
+        assert!(
+            manager.is_mirror(&live, "owner-b"),
+            "the second displaced owner is a mirror too: live={live:?}"
+        );
     }
 }

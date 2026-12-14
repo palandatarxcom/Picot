@@ -962,6 +962,37 @@ export class WebSocketClient extends EventTarget {
       return;
     }
 
+    // Host-published task facts for the tabbed interface (spec §2.2.3): the
+    // blocking-dialog COUNT, the running flag, the newest result version and
+    // whether anyone viewed it. No dialog body ever rides these frames, and a
+    // view confirmation arrives as one of them (there is no separate push).
+    // A take-over moved a project's control to another window (design §5): the
+    // host names both owners, so the deposed window flips to a read-only
+    // mirror on this fact alone. Broadcast to every window, requester included.
+    if (message.type === "project_control_changed") {
+      this.dispatchEvent(new CustomEvent("projectControlChanged", { detail: message }));
+      return;
+    }
+
+    // The holder window's tab set, as a fact (design §7): a mirror paints the
+    // tabs that are actually open instead of its own stale copy. Broadcast to
+    // every window; only a mirror of that project acts on it.
+    if (message.type === "project_tabs_changed") {
+      this.dispatchEvent(new CustomEvent("projectTabsChanged", { detail: message }));
+      return;
+    }
+
+    if (message.type === "session_task_fact") {
+      this.dispatchEvent(new CustomEvent("taskFact", { detail: message }));
+      return;
+    }
+    // The host dropped a fact for this client (owner/global stream overflow):
+    // the facts it holds are no longer provable and must be re-read.
+    if (message.type === "task_facts_stale") {
+      this.dispatchEvent(new CustomEvent("taskFactsStale", { detail: message }));
+      return;
+    }
+
     // A task-completion OS notification was clicked: route the UI to it.
     if (message.type === "notification_activated") {
       this.dispatchEvent(new CustomEvent("notificationActivated", { detail: message }));

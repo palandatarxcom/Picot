@@ -211,6 +211,37 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                     return workspace_controls::handle_workspace_close(&args, &metadata, &runtimes);
                 }
 
+                // Tabbed interface: close one project — stop every runtime it
+                // owns (Side Chat included), then clear its tab record,
+                // last-workspace pointer and registry row in one transaction.
+                // Its own op: `workspace.remove` stays list-removal-only and
+                // `workspace_close` stays runtime-stop-only.
+                if command == "project_close" {
+                    workspace_controls::require_native_owner(&ctx)?;
+                    let result = workspace_controls::handle_project_close(
+                        &args,
+                        &metadata,
+                        &runtimes,
+                        // Runs inside the close, right after the runtimes are
+                        // proven dead and BEFORE the record delete: a delete
+                        // that fails must still leave no zombie Side Chat
+                        // routing or quota behind.
+                        |workspace_id| ephemeral_hub.forget_workspace(workspace_id),
+                    )?;
+                    // Other windows must learn the project left the list; their
+                    // own registry reload is what sends them back to landing.
+                    // The close NAMES the project: a window may then drop that
+                    // one row instead of reloading every project's counts
+                    // (closing A used to zero B's tab count).
+                    let closed_id = result.get("workspaceId").cloned().unwrap_or(Value::Null);
+                    host_events.broadcast_native_event(serde_json::json!({
+                        "type": "registry_changed",
+                        "reason": "removed",
+                        "workspaceId": closed_id,
+                    }));
+                    return Ok(result);
+                }
+
                 // App-global registry and preferences: strictly Native desktop
                 // owners; every successful mutation broadcasts to ALL native
                 // clients so other windows stay in sync.
@@ -236,6 +267,33 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         {
                             project_trust::trust_registered_workspace(canonical);
                         }
+                        // A project added with existing Pi history must list
+                        // and open it without spawning a probe runtime (Dr.
+                        // Lin 2026-12-02). Detection only fills a bucket Pi
+                        // has not reported; nothing is guessed from the path
+                        // alone.
+                        if let Some(workspace_id) = result
+                            .pointer("/workspace/workspaceId")
+                            .and_then(Value::as_str)
+                        {
+                            record_detected_session_bucket(&metadata, &host_events, workspace_id);
+                        }
+                    }
+                    if command == "workspace.history_discover" {
+                        // Open-time, user-initiated, native-only: it writes the
+                        // verified directory set, which the remote/relay face
+                        // must not be able to change.
+                        let workspace_id = args
+                            .get("workspaceId")
+                            .and_then(Value::as_str)
+                            .ok_or("workspaceId is required")?;
+                        let result =
+                            dispatch_history_discover(metadata.clone(), workspace_id).await?;
+                        host_events.broadcast_native_event(serde_json::json!({
+                            "type": "registry_changed",
+                            "reason": "session_bucket_recorded",
+                        }));
+                        return Ok(result);
                     }
                     return Ok(result);
                 }
@@ -247,14 +305,21 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         // parity): the page viewing workspace B must see
                         // workspace A's live sessions for sidebar status dots.
                         // Command admission remains owner+generation scoped.
-                        let session_root =
-                            dirs::home_dir().map(|home| home.join(".pi/agent/sessions"));
+                        let session_root = crate::pi_launch::resolve_pi_sessions_root();
+                        // Task facts come from ONE ledger snapshot (rows and
+                        // sequence under the same lock), so a fact that lands
+                        // later is always comparable with this read.
+                        let (incarnation, task_sequence, task_facts) =
+                            runtimes.task_fact_snapshot();
                         Ok(serde_json::json!({
                             "instances": runtime_instance_summaries(
                                 &runtimes,
                                 &metadata,
                                 session_root.as_deref(),
-                            )
+                            ),
+                            "taskFacts": task_facts,
+                            "taskIncarnation": incarnation,
+                            "taskSequence": task_sequence,
                         }))
                     }
                     "host_health" => {
@@ -300,9 +365,9 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         // comes BEFORE the reuse decision — the mint reserves
                         // the daemon-allocated label (§6.1) and
                         // `plan_prepare_reuse` needs the requester's real
-                        // owner identity. A Blocked answer revokes the
-                        // just-minted owner, releasing its label (the same
-                        // rollback every error path below uses).
+                        // owner identity. Every refusal revokes the just-minted
+                        // owner, releasing its label (the same rollback every
+                        // error path below uses).
                         let (owner, capability, label) = mint_workspace_window_owner(
                             &owner_registry,
                             &workspace_id,
@@ -317,19 +382,30 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                 owner.as_str(),
                                 Some(session_id),
                                 arg_bool("forceNewSession").unwrap_or(false),
+                                session_path.as_deref().map(Path::new),
                             ) {
-                                PrepareReuse::Blocked(target) => {
-                                    // A live holder keeps its runtime: focus
-                                    // semantics instead of a second spawn
-                                    // (§6.2). §6.3: the focus is real — a
-                                    // failure only re-checks the holder
-                                    // (alive → retryable error; detached →
-                                    // rebind takeover); never a fallback
-                                    // spawn past a live holder (MW-2).
-                                    return blocked_focus_or_reattach(
+                                PrepareReuse::Unproven => {
+                                    owner_registry.revoke_owner(&owner);
+                                    return Err(
+                                        "runtime identity for this session is unverified; retry"
+                                            .to_string(),
+                                    );
+                                }
+                                // A live holder: the requesting window takes
+                                // control (design §5/§6 — the same contract the
+                                // session-prepare entry follows, so one
+                                // situation has one behavior). The runtime
+                                // changes hands and the deposed window flips to
+                                // a read-only mirror. The Open dialog opens an
+                                // *existing* session, so the requester attaches
+                                // to that process (Rebind) rather than spawning
+                                // a second writer.
+                                PrepareReuse::TakeOver(target) => {
+                                    return reuse_runtime_for_fresh_owner(
                                         &runtimes,
                                         &owner_registry,
                                         app_surface.as_ref(),
+                                        &host_events,
                                         &metadata,
                                         &canonical,
                                         &owner,
@@ -337,39 +413,42 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                         &label,
                                         &host_origin,
                                         arg_bool("openWindow").unwrap_or(true),
-                                        target,
+                                        &target,
+                                        true,
                                     )
                                     .await;
                                 }
+                                // The holder detached: reattach its runtime to a
+                                // fresh owner and open the window on the
+                                // existing process — no spawn (§6.2).
                                 PrepareReuse::Rebind(target) => {
-                                    // The holder detached: reattach its runtime
-                                    // to a fresh owner and open the window on
-                                    // the existing process — no spawn (§6.2).
-                                    reattach_runtime_to_fresh_owner(
+                                    return reuse_runtime_for_fresh_owner(
                                         &runtimes,
                                         &owner_registry,
                                         app_surface.as_ref(),
+                                        &host_events,
+                                        &metadata,
+                                        &canonical,
                                         &owner,
                                         &capability,
                                         &label,
                                         &host_origin,
                                         arg_bool("openWindow").unwrap_or(true),
                                         &target,
+                                        false,
                                     )
-                                    .await?;
-                                    touch_registered_workspace(
-                                        &metadata,
-                                        Some(canonical.to_string_lossy().to_string()),
-                                    );
-                                    log::info!(
-                                        "[picot-native] open_workspace: reattached session {} of workspace {}",
-                                        target.session_id,
-                                        target.workspace_id
-                                    );
-                                    return Ok(serde_json::json!({
-                                        "workspaceId": target.workspace_id,
-                                        "sessionId": target.session_id,
-                                    }));
+                                    .await;
+                                }
+                                // No owner to hand control from (a legacy or
+                                // anonymous runtime): nothing can be displaced,
+                                // so the refusal stands instead of opening a
+                                // second writer onto it.
+                                PrepareReuse::Blocked(target) => {
+                                    owner_registry.revoke_owner(&owner);
+                                    return Err(format!(
+                                        "session {} has no owning window to take over from",
+                                        target.session_id
+                                    ));
                                 }
                                 PrepareReuse::Spawn => {
                                     // Fall through: the spawn below carries the
@@ -398,39 +477,74 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                             // coordinator is unique per (workspace, session),
                             // so a failed spawn usually means a concurrent
                             // open won the race. Re-decide with the minted
-                            // owner still held: a now-live holder gets the
-                            // Blocked answer — the same §6.3 focus semantics
-                            // (real focus + failure re-check) as the
-                            // pre-decided Blocked arm; any other failure
-                            // stands.
+                            // owner still held: the winner's runtime is taken
+                            // over (or reattached, if its window already left)
+                            // exactly as the pre-decided arm would; any other
+                            // failure stands.
                             if let Some(session_id) = persisted_session_id.as_deref() {
-                                if let PrepareReuse::Blocked(blocked) = plan_prepare_reuse(
+                                match plan_prepare_reuse(
                                     &runtimes,
                                     &owner_registry,
                                     &workspace_id,
                                     owner.as_str(),
                                     Some(session_id),
                                     arg_bool("forceNewSession").unwrap_or(false),
+                                    session_path.as_deref().map(Path::new),
                                 ) {
-                                    log::info!(
-                                        "[picot-native] open_workspace: session {} of workspace {} was taken by a concurrent open; focusing existing",
-                                        blocked.session_id,
-                                        blocked.workspace_id
-                                    );
-                                    return blocked_focus_or_reattach(
-                                        &runtimes,
-                                        &owner_registry,
-                                        app_surface.as_ref(),
-                                        &metadata,
-                                        &canonical,
-                                        &owner,
-                                        &capability,
-                                        &label,
-                                        &host_origin,
-                                        arg_bool("openWindow").unwrap_or(true),
-                                        blocked,
-                                    )
-                                    .await;
+                                    PrepareReuse::TakeOver(reused) => {
+                                        log::info!(
+                                            "[picot-native] open_workspace: session {} of workspace {} was taken by a concurrent open; taking it over",
+                                            reused.session_id,
+                                            reused.workspace_id
+                                        );
+                                        return reuse_runtime_for_fresh_owner(
+                                            &runtimes,
+                                            &owner_registry,
+                                            app_surface.as_ref(),
+                                            &host_events,
+                                            &metadata,
+                                            &canonical,
+                                            &owner,
+                                            &capability,
+                                            &label,
+                                            &host_origin,
+                                            arg_bool("openWindow").unwrap_or(true),
+                                            &reused,
+                                            true,
+                                        )
+                                        .await;
+                                    }
+                                    PrepareReuse::Rebind(reused) => {
+                                        log::info!(
+                                            "[picot-native] open_workspace: session {} of workspace {} was taken by a concurrent open; reusing it",
+                                            reused.session_id,
+                                            reused.workspace_id
+                                        );
+                                        return reuse_runtime_for_fresh_owner(
+                                            &runtimes,
+                                            &owner_registry,
+                                            app_surface.as_ref(),
+                                            &host_events,
+                                            &metadata,
+                                            &canonical,
+                                            &owner,
+                                            &capability,
+                                            &label,
+                                            &host_origin,
+                                            arg_bool("openWindow").unwrap_or(true),
+                                            &reused,
+                                            false,
+                                        )
+                                        .await;
+                                    }
+                                    PrepareReuse::Blocked(blocked) => {
+                                        owner_registry.revoke_owner(&owner);
+                                        return Err(format!(
+                                            "session {} has no owning window to take over from",
+                                            blocked.session_id
+                                        ));
+                                    }
+                                    PrepareReuse::Unproven | PrepareReuse::Spawn => {}
                                 }
                             }
                             owner_registry.revoke_owner(&owner);
@@ -1007,6 +1121,12 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                     }
                     "session_rename" => {
                         require_native_owner(&ctx)?;
+                        // A migrating runtime may be about to own another file:
+                        // renaming now could write the wrong one.
+                        if runtimes.has_unknown_file_migration()? {
+                            return Err("a session identity change is in flight; retry the rename"
+                                .to_string());
+                        }
                         let owner = ctx
                             .owner_id
                             .as_ref()
@@ -1018,11 +1138,7 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         let canonical =
                             fs::canonicalize(&file_path).map_err(|_| "Session is unavailable")?;
                         let data = host_data::HostDataPlane::new(metadata.clone())
-                            .with_session_root(
-                                dirs::home_dir()
-                                    .ok_or("Session is unavailable")?
-                                    .join(".pi/agent/sessions"),
-                            );
+                            .with_session_root(session_root_for_host("Session is unavailable")?);
                         let session_root =
                             data.session_root_path().ok_or("Session is unavailable")?;
                         let root = session_root.canonicalize().unwrap_or(session_root);
@@ -1372,11 +1488,7 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         // path must itself resolve to a registered
                         // workspace's session file.
                         let data = host_data::HostDataPlane::new(metadata.clone())
-                            .with_session_root(
-                                dirs::home_dir()
-                                    .ok_or("Session unavailable")?
-                                    .join(".pi/agent/sessions"),
-                            );
+                            .with_session_root(session_root_for_host("Session unavailable")?);
                         let (allowed_paths, rejected_paths) =
                             filter_session_delete_paths(&file_paths, &metadata);
                         // Same admission contract as rename/archive, per
@@ -1447,6 +1559,264 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                             }
                         }
                         Ok(result)
+                    }
+                    // Tabbed interface only: the Open dialog's delete is
+                    // permanent, so it gets its own op instead of a flag on
+                    // the trash-first batch delete the classic sidebar uses.
+                    "session_delete_permanent" => {
+                        require_native_owner(&ctx)?;
+                        let owner = ctx
+                            .owner_id
+                            .as_ref()
+                            .ok_or("verified window owner required")?;
+                        registered_workspace(&owner_registry, owner)?;
+                        let file_paths = args
+                            .get("filePaths")
+                            .and_then(Value::as_array)
+                            .ok_or("filePaths is required")?
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>();
+                        let data = host_data::HostDataPlane::new(metadata.clone())
+                            .with_session_root(session_root_for_host("Session unavailable")?);
+                        let (allowed_paths, rejected_paths) =
+                            filter_session_delete_paths(&file_paths, &metadata);
+                        // Capture each authorized file's filesystem identity now:
+                        // the unlink re-checks it, so a replaced or re-created
+                        // path is refused instead of deleted.
+                        let identities = allowed_paths
+                            .iter()
+                            .filter_map(|path| {
+                                host_data::HostDataPlane::session_file_identity(
+                                    std::path::Path::new(path),
+                                )
+                                .map(|(dev, ino)| (path.clone(), dev, ino))
+                            })
+                            .collect::<Vec<_>>();
+                        // Whole-daemon live protection, taken under the runtime
+                        // admission so no stop/rebind/session-bind can land
+                        // between the snapshot and the unlink. Only files the
+                        // host can prove occupied are protected: an unverified
+                        // runtime or an unresolved identity migration no longer
+                        // refuses every path, because one runtime whose file is
+                        // unknown must not freeze deletion across the daemon.
+                        let mut result = runtimes
+                            .with_delete_guard(|live, claims, _unresolved_migration| {
+                                let running = protected_session_files(live, claims);
+                                // Liveness is never "indeterminate" here: the
+                                // list above names exactly what is occupied.
+                                data.delete_session_permanent(
+                                    &allowed_paths,
+                                    &running,
+                                    false,
+                                    &identities,
+                                )
+                            })
+                            .map_err(|error| format!("Session deletion failed: {error}"))?
+                            .map_err(|error| format!("Session deletion failed: {error:?}"))?;
+                        if !rejected_paths.is_empty() {
+                            if let Some(errors) = result["errors"].as_array_mut() {
+                                errors.extend(rejected_paths.into_iter().map(Value::String));
+                            }
+                        }
+                        Ok(result)
+                    }
+                    // Tabbed interface: the tab set is written by the daemon so
+                    // the revision check and the write are one atomic step
+                    // (two windows can no longer both read N and write N+1).
+                    "session_tabs_put" => {
+                        require_native_owner(&ctx)?;
+                        let owner = ctx
+                            .owner_id
+                            .as_ref()
+                            .ok_or("verified window owner required")?;
+                        registered_workspace(&owner_registry, owner)?;
+                        let workspace_id =
+                            arg_str("workspaceId").ok_or("workspaceId is required")?;
+                        validate_tab_workspace_id(&workspace_id)?;
+                        let expected = match args.get("expectedRevision") {
+                            Some(Value::Null) | None => 0,
+                            Some(value) => {
+                                value.as_u64().ok_or("expectedRevision must be a number")?
+                            }
+                        };
+                        let tabs = args
+                            .get("tabs")
+                            .and_then(Value::as_array)
+                            .ok_or("tabs is required")?;
+                        if tabs.len() > MAX_SESSION_TABS {
+                            return Err("too many tabs".to_string());
+                        }
+                        let mut normalized = Vec::with_capacity(tabs.len());
+                        let mut seen = std::collections::BTreeSet::new();
+                        for tab in tabs {
+                            let session_id = tab
+                                .get("sessionId")
+                                .and_then(Value::as_str)
+                                .ok_or("tab sessionId is required")?;
+                            validate_tab_session_id(session_id)?;
+                            if !seen.insert(session_id.to_string()) {
+                                return Err("duplicate tab session id".to_string());
+                            }
+                            let mut entry = serde_json::Map::new();
+                            entry.insert("sessionId".into(), Value::String(session_id.to_string()));
+                            copy_tab_title(tab, &mut entry)?;
+                            if let Some(file) = tab.get("sessionFile").and_then(Value::as_str) {
+                                entry.insert("sessionFile".into(), Value::String(file.to_string()));
+                            }
+                            normalized.push(Value::Object(entry));
+                        }
+                        let active = match args.get("activeSessionId") {
+                            Some(Value::Null) | None => None,
+                            Some(Value::String(id)) => {
+                                if !seen.contains(id) {
+                                    return Err("activeSessionId is not an open tab".to_string());
+                                }
+                                Some(id.clone())
+                            }
+                            Some(_) => return Err("activeSessionId must be a string".to_string()),
+                        };
+                        let key = format!("ui.sessionTabs.project.{workspace_id}");
+                        // Whether the write was APPLIED is decided inside the
+                        // atomic step; it must never be inferred from the
+                        // revision afterwards (a conflict returns the stored
+                        // revision, which used to look like success).
+                        let applied = std::cell::Cell::new(false);
+                        let mut store = metadata
+                            .lock()
+                            .map_err(|_| "Metadata lock poisoned".to_string())?;
+                        // A closed project must not be resurrected by a late
+                        // save from a window that was still open when it went
+                        // away. The row check and the write share one metadata
+                        // critical section, so no close can land in between.
+                        workspace_controls::ensure_tab_workspace_open(&mut store, &workspace_id)?;
+                        let stored = store
+                            .pref_update(&key, |current| {
+                                let current_revision = current
+                                    .as_ref()
+                                    .and_then(|value| value.get("revision"))
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                if current_revision != expected {
+                                    // Conflicting write: return the stored
+                                    // document untouched and let the caller
+                                    // re-read it instead of clobbering.
+                                    return Ok(current.unwrap_or_else(|| {
+                                        json!({
+                                            "revision": current_revision,
+                                            "tabs": [],
+                                            "activeSessionId": Value::Null,
+                                        })
+                                    }));
+                                }
+                                applied.set(true);
+                                Ok(json!({
+                                    "revision": current_revision + 1,
+                                    "tabs": normalized,
+                                    "activeSessionId": active,
+                                }))
+                            })
+                            .map_err(|error| format!("Tab set write failed: {error}"))?;
+                        // A window mirroring this project paints the tabs that
+                        // are actually open from this fact alone (design §7):
+                        // without it the mirror kept a stale set and only
+                        // caught up in one batch when focus took control back.
+                        // A conflicting write changed nothing, so it is not news.
+                        let changed = applied.get();
+                        drop(store);
+                        if changed {
+                            // Mirror tab pushes carry tab titles and session
+                            // paths for every project: desktop windows only,
+                            // never a paired device (架构狮 2026-12-10).
+                            host_events.broadcast_desktop_event(tabs_changed_event(
+                                &workspace_id,
+                                &stored,
+                            ));
+                        }
+                        Ok(tab_write_response(changed, &stored))
+                    }
+                    // Tabbed interface: the last host-observed run state for a
+                    // session. Desktop-only (a paired device has no approved
+                    // fact-read face); `degraded` tells the UI that an
+                    // observation write was lost, so recovery must show
+                    // "unknown" rather than trust the record.
+                    "session_run_observation_get" => {
+                        require_native_owner(&ctx)?;
+                        let workspace_id =
+                            arg_str("workspaceId").ok_or("workspaceId is required")?;
+                        let session_id = arg_str("sessionId").ok_or("sessionId is required")?;
+                        let observation = metadata
+                            .lock()
+                            .map_err(|_| "Metadata lock poisoned".to_string())?
+                            .session_run_observation(&workspace_id, &session_id)
+                            .map_err(|error| format!("Run observation read failed: {error}"))?;
+                        Ok(json!({
+                            "observation": observation,
+                            "degraded": runtimes.observation_write_failures() > 0,
+                        }))
+                    }
+                    // Tabbed interface: a window PRESENTED a session's newest
+                    // result, so every window (and its project rollup) clears
+                    // that red/blue light. Desktop-only, exact-epoch: an older
+                    // epoch is a late confirmation for a result that no longer
+                    // is the newest one, and accepting it would clear the
+                    // newer result. Broadcasts a fact, never content.
+                    "session_task_viewed" => {
+                        require_native_owner(&ctx)?;
+                        let workspace_id =
+                            arg_str("workspaceId").ok_or("workspaceId is required")?;
+                        let session_id = arg_str("sessionId").ok_or("sessionId is required")?;
+                        // The light contract needs a session identity, the
+                        // daemon it belongs to and the version the window read
+                        // up to (spec §2.2.5) — no content proof.
+                        let incarnation =
+                            arg_str("incarnation").ok_or("incarnation is required")?;
+                        let result_epoch = args
+                            .get("resultEpoch")
+                            .and_then(Value::as_u64)
+                            .ok_or("resultEpoch is required")?;
+                        // The result outlives its runtime (spec §2.2.4): a window
+                        // that opens a stopped session may still confirm it, so
+                        // a live target is preferred but not required. The
+                        // ledger, not the runtime registry, is the authority on
+                        // which version exists.
+                        let target = runtimes
+                            .running_targets()
+                            .into_iter()
+                            .find(|target| {
+                                target.workspace_id == workspace_id
+                                    && target.session_id == session_id
+                            })
+                            .unwrap_or_else(|| {
+                                RuntimeTarget::new(workspace_id.clone(), session_id.clone(), "")
+                            });
+                        let sequence =
+                            runtimes.confirm_task_viewed(&target, &incarnation, result_epoch)?;
+                        Ok(json!({ "sequence": sequence }))
+                    }
+                    // Tabbed interface: prove which recorded session files still
+                    // exist. Only `NotFound` answers `absent`; an unreadable or
+                    // otherwise unprovable path stays `unknown`.
+                    "session_files_status" => {
+                        require_native_owner(&ctx)?;
+                        let owner = ctx
+                            .owner_id
+                            .as_ref()
+                            .ok_or("verified window owner required")?;
+                        registered_workspace(&owner_registry, owner)?;
+                        let paths = args
+                            .get("filePaths")
+                            .and_then(Value::as_array)
+                            .ok_or("filePaths is required")?
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .take(MAX_SESSION_TAB_STATUS_PATHS)
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>();
+                        let data = host_data::HostDataPlane::new(metadata.clone())
+                            .with_session_root(session_root_for_host("Session unavailable")?);
+                        Ok(json!({ "statuses": data.session_file_states(&paths) }))
                     }
                     "session_ui_profile_load" => {
                         require_native_owner(&ctx)?;
@@ -1879,6 +2249,17 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                             })
                             .transpose()?;
                         let force_new_session = arg_bool("forceNewSession").unwrap_or(false);
+                        reject_contradictory_prepare(force_new_session, session_path.is_some())?;
+                        // Empty-project entry: bind the window to a registered
+                        // workspace WITHOUT selecting a runtime. Any argument that
+                        // asks for one is contradictory.
+                        let bind_only = arg_bool("bindOnly").unwrap_or(false);
+                        if bind_only && (session_path.is_some() || force_new_session) {
+                            return Err(
+                                "bindOnly cannot be combined with sessionPath or forceNewSession"
+                                    .to_string(),
+                            );
+                        }
                         let workspace_id = metadata
                             .lock()
                             .map_err(|_| "metadata store unavailable".to_string())?
@@ -1895,60 +2276,124 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                 if *wid == workspace_id
                         );
 
+                        if bind_only {
+                            // Registered-only binding: no runtime, no child, no
+                            // placeholder session. The commit below only moves the
+                            // owner binding; New/Open then target this project.
+                            //
+                            // The target origin must be the WORKSPACE route, not
+                            // the window's current origin: binding to `/` (the
+                            // landing route) while the document navigates to
+                            // `/workspaces/<id>` would authorize the wrong URL and
+                            // leave the owner pointing at the previous project.
+                            let port = owner_registry
+                                .current_workspace(&owner)
+                                .map(|(_, port)| port)
+                                .ok_or("workspace is not available")?;
+                            let origin = format!("{}/workspaces/{}", host_origin, workspace_id);
+                            // The commit only moves the window's workspace ROOT
+                            // when a transition for this generation exists; without
+                            // it the owner would end up bound to workspace B's id
+                            // while its cwd stayed on A.
+                            owner_registry.begin_workspace_transition(
+                                &owner,
+                                canonical_target.clone(),
+                                port,
+                            )?;
+                            let (generation, permit_id) = owner_registry
+                                .prepare_navigation_with_kind(
+                                    &owner,
+                                    port,
+                                    canonical_target.clone(),
+                                    origin.clone(),
+                                    std::time::Duration::from_secs(30),
+                                    window_owner::PendingKind::WorkspaceOnly,
+                                )?;
+                            return Ok(serde_json::json!({
+                                "classification": if same_cwd { "same" } else { "cross" },
+                                "bindOnly": true,
+                                "transitionGeneration": generation,
+                                "permitId": permit_id,
+                                "targetWorkspaceId": workspace_id,
+                                // The caller navigates HERE: an empty project has
+                                // no session route, only the workspace shell.
+                                "targetOrigin": origin,
+                            }));
+                        }
+
                         // A persisted session owns a stable header ID. Reuse
                         // its exact live runtime when present; spawning another
                         // target with that ID violates coordinator uniqueness.
                         // Explicit new-session requests always get a new runtime.
                         // A runtime whose owner the app relinquished (destroyed
                         // window, dead attachment) is reattached to this owner
-                        // below; a *live* owner's runtime is never stolen (plan
-                        // D11/T7) — the holder's window is focused instead
-                        // (multi-window §6.3). This entry has no mint: the
-                        // requester IS this window's owner, so a focused-away
-                        // answer leaves every registry record untouched, and a
-                        // holder that detached mid-focus falls through to the
-                        // rebind flow below (the same one a direct Rebind
-                        // answer takes).
-                        let existing = match plan_prepare_reuse(
+                        // below; a *live* owner's runtime is taken over (design
+                        // §5/§6: the last select wins) — the deposed window is
+                        // told through `project_control_changed` and keeps
+                        // read-only visibility. Either way exactly one writable
+                        // binding remains. This entry has no mint: the requester
+                        // IS this window's owner.
+                        if session_path.is_some() && runtimes.has_unknown_file_migration()? {
+                            return Err("a session identity change is in flight; retry the open"
+                                .to_string());
+                        }
+                        let session_file = session_path.as_deref().map(std::path::Path::new);
+                        if session_file.is_some() && !force_new_session {
+                            let data = host_data::HostDataPlane::new(metadata.clone())
+                                .with_session_root(session_root_for_host("Session unavailable")?);
+                            for target in runtimes.running_targets().into_iter().filter(|target| {
+                                target.workspace_id == workspace_id
+                                    && runtimes.session_file_for(target).is_none()
+                            }) {
+                                if let Err(error) = runtimes
+                                    .refresh_unproven_session_file(&target, |path| {
+                                        data.canonical_session_file(path)
+                                    })
+                                    .await
+                                {
+                                    log::warn!(
+                                        "[picot-native] session identity probe failed: {error}"
+                                    );
+                                }
+                            }
+                        }
+                        let (existing, takeover) = match plan_prepare_reuse(
                             &runtimes,
                             &owner_registry,
                             &workspace_id,
                             owner.as_str(),
                             persisted_session_id.as_deref(),
                             force_new_session,
+                            session_file,
                         ) {
-                            PrepareReuse::Spawn => None,
-                            PrepareReuse::Rebind(target) => Some(target),
-                            PrepareReuse::Blocked(blocked) => {
-                                match focus_blocked_holder(
-                                    &owner_registry,
-                                    app_surface.as_ref(),
-                                    &blocked,
+                            PrepareReuse::Spawn => (None, false),
+                            // Fail closed rather than risk a second writer for
+                            // a history whose current holder is unproven.
+                            PrepareReuse::Unproven => {
+                                return Err(
+                                    "runtime identity for this session is unverified; retry"
+                                        .to_string(),
                                 )
-                                .await
-                                {
-                                    FocusBlocked::Focused => {
-                                        log::info!(
-                                            "[picot-native] workspace_target_prepare: focused the existing window for session {} of workspace {}",
-                                            blocked.session_id,
-                                            blocked.workspace_id
-                                        );
-                                        return Ok(serde_json::json!({
-                                            "classification": if same_cwd { "same" } else { "cross" },
-                                            "focusedExisting": true,
-                                            "workspaceId": blocked.workspace_id,
-                                            "sessionId": blocked.session_id,
-                                        }));
-                                    }
-                                    FocusBlocked::Retryable(error) => return Err(error),
-                                    FocusBlocked::HolderDetached => Some(blocked),
-                                }
+                            }
+                            PrepareReuse::Rebind(target) => (Some(target), false),
+                            // A live holder: the requester takes control. The
+                            // transition/commit flow below is shared with the
+                            // reattach arm, so the take-over is the same atomic
+                            // owner+generation move, plus the broadcast that
+                            // flips the deposed window to a mirror.
+                            PrepareReuse::TakeOver(target) => (Some(target), true),
+                            PrepareReuse::Blocked(blocked) => {
+                                return Err(format!(
+                                    "session {} has no owning window to take over from",
+                                    blocked.session_id
+                                ))
                             }
                         };
 
-                        // Registry transition FIRST: the commit sweep stops
-                        // every runtime with `generation < transition`, so the
-                        // surviving runtime must carry the post-transition
+                        // Registry transition FIRST: every admission compares the
+                        // window binding's generation with the live runtime's
+                        // (`authorize_target`), so the runtime this transition
+                        // leaves behind must carry the post-transition
                         // generation — spawn with it, or re-stamp a reused one.
                         let transition_url = |session_id: &str| {
                             format!(
@@ -1990,24 +2435,59 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                     }
                                     gen
                                 };
-                                // Reattach (T7): the runtime the app reclaimed
-                                // changes hands — owner *and* generation move
-                                // together, or the reused runtime would be
-                                // rejected by the commit sweep below.
+                                // The runtime changes hands — owner *and*
+                                // generation move together, or the reused
+                                // runtime would be rejected as stale by every
+                                // later admission. A detached holder is
+                                // reattached (T7); a live one is taken over
+                                // (design §5).
                                 match previous_owner.as_deref() {
                                     Some(from) if from != owner.as_str() => {
-                                        if !runtimes.rebind_runtime_owner(
-                                            from,
-                                            owner.as_str(),
-                                            &existing.workspace_id,
-                                            &existing.session_id,
-                                            generation,
-                                        ) {
+                                        let rebound = if takeover {
+                                            runtimes.take_over_runtime_owner(
+                                                from,
+                                                owner.as_str(),
+                                                &existing.workspace_id,
+                                                &existing.session_id,
+                                                generation,
+                                            )
+                                        } else {
+                                            runtimes.rebind_runtime_owner(
+                                                from,
+                                                owner.as_str(),
+                                                &existing.workspace_id,
+                                                &existing.session_id,
+                                                generation,
+                                            )
+                                        };
+                                        if !rebound {
                                             let _ = owner_registry
                                                 .cancel_workspace_transition(&owner, generation);
-                                            return Err(
+                                            return Err(if takeover {
+                                                "the session runtime could not be taken over"
+                                                    .to_string()
+                                            } else {
                                                 "the reclaimed session runtime could not be reattached"
-                                                    .to_string(),
+                                                    .to_string()
+                                            });
+                                        }
+                                        if takeover {
+                                            // The deposed window flips to a
+                                            // mirror: it cannot act on the
+                                            // runtime, only watch it, until it
+                                            // selects the project again (design
+                                            // §6/§7 — last select wins).
+                                            host_events.broadcast_native_event(serde_json::json!({
+                                                "type": "project_control_changed",
+                                                "workspaceId": existing.workspace_id,
+                                                "sessionId": existing.session_id,
+                                                "fromOwner": from,
+                                                "toOwner": owner.as_str(),
+                                            }));
+                                            log::info!(
+                                                "[picot-native] workspace_target_prepare: took over session {} of workspace {} from {from}",
+                                                existing.session_id,
+                                                existing.workspace_id
                                             );
                                         }
                                     }
@@ -2132,6 +2612,50 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         let gen = arg("transitionGeneration")
                             .as_u64()
                             .ok_or("transitionGeneration is required")?;
+                        let permit = arg_str("permitId");
+                        if owner_registry.pending_kind(&owner)
+                            == Some(window_owner::PendingKind::WorkspaceOnly)
+                        {
+                            // Verify the external fact BEFORE consuming the
+                            // one-shot permit: consuming first and then failing
+                            // would leave the window with no usable transition.
+                            // Lock order is metadata → owner registry (the
+                            // prescribed order for this pair).
+                            // Both guards are released before the first await:
+                            // this handler must stay Send.
+                            let (committed, target_workspace) = {
+                                let snapshot = owner_registry
+                                    .pending_snapshot(&owner)
+                                    .ok_or("no pending workspace transition")?;
+                                let metadata_guard = metadata
+                                    .lock()
+                                    .map_err(|_| "metadata store unavailable".to_string())?;
+                                let target_workspace = metadata_guard
+                                    .workspace_id_for_canonical_root(&snapshot.1)
+                                    .map_err(|_| "workspace is no longer registered".to_string())?;
+                                // One-time, fully verified commit: permit,
+                                // generation, freshness and the prepared binding.
+                                let committed = owner_registry.commit_pending_navigation(
+                                    &owner,
+                                    gen,
+                                    permit.as_deref(),
+                                )?;
+                                (committed, target_workspace)
+                            };
+                            owner_registry.commit_workspace_transition_with_workspace(
+                                &owner,
+                                gen,
+                                committed.target_origin.clone(),
+                                Some(target_workspace.clone()),
+                                window_owner::TemporaryKind::DefaultStartup,
+                            )?;
+                            let _ = app_surface.menu_state_changed().await;
+                            return Ok(serde_json::json!({
+                                "bindOnly": true,
+                                "workspaceGeneration": gen,
+                                "workspaceId": target_workspace,
+                            }));
+                        }
                         owner_registry.validate_workspace_transition_generation(&owner, gen)?;
                         // A same-workspace session select moves this WebView to a
                         // fresh runtime without invalidating the prior one: it may
@@ -2194,6 +2718,15 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                             .as_u64()
                             .ok_or("transitionGeneration is required")?;
                         owner_registry.validate_workspace_transition_generation(&owner, gen)?;
+                        if owner_registry.pending_kind(&owner)
+                            == Some(window_owner::PendingKind::WorkspaceOnly)
+                            && arg_str("permitId").is_none()
+                        {
+                            return Err(
+                                "cancelling an empty-project transition requires its permit id"
+                                    .to_string(),
+                            );
+                        }
                         // Cancel only the runtime created by this prepared
                         // navigation. A reused prepare records no created
                         // instance, so cancelling navigation cannot interrupt
@@ -2274,6 +2807,76 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
     handler
 }
 
+/// The Pi session root every session-file op in this module reads: the same
+/// resolver Pi's spawn env uses, so `PI_CODING_AGENT_DIR` cannot point Pi at one
+/// directory while these ops validate paths in another.
+fn session_root_for_host(unavailable: &str) -> Result<std::path::PathBuf, String> {
+    crate::pi_launch::resolve_pi_sessions_root().ok_or_else(|| unavailable.to_string())
+}
+
+/// Add-time history registration: run one COMPLETE attribution scan of Pi's
+/// session root and record every directory this project owns, so Open lists
+/// existing history before any runtime exists. No probe runtime is started and
+/// nothing is guessed from a path — see
+/// [`host_data::HostDataPlane::discover_workspace_session_dirs`]. Failure only
+/// logs: registration itself must not fail on a session-root hiccup.
+fn record_detected_session_bucket(
+    metadata: &SharedMetadataStore,
+    host_events: &HostEventSink,
+    workspace_id: &str,
+) {
+    let Some(session_root) = crate::pi_launch::resolve_pi_sessions_root() else {
+        return;
+    };
+    let data = host_data::HostDataPlane::new(metadata.clone()).with_session_root(session_root);
+    match data.discover_workspace_session_dirs(workspace_id) {
+        Ok(discovery) => {
+            if discovery.complete {
+                host_events.broadcast_native_event(serde_json::json!({
+                    "type": "registry_changed",
+                    "reason": "session_bucket_recorded",
+                }));
+            } else {
+                log::warn!(
+                    "[picot-native] session history scan for workspace {workspace_id} was incomplete ({} dirs / {} files); nothing recorded",
+                    discovery.scanned_dirs,
+                    discovery.scanned_files
+                );
+            }
+        }
+        Err(error) => log::warn!(
+            "[picot-native] Pi session directory discovery failed for workspace {workspace_id}: {error}"
+        ),
+    }
+}
+
+/// Open-time discovery (native owner only): the Open dialog calls this when the
+/// user asks for history, and a scan failure never becomes "no history".
+async fn dispatch_history_discover(
+    metadata: SharedMetadataStore,
+    workspace_id: &str,
+) -> Result<serde_json::Value, String> {
+    let Some(session_root) = crate::pi_launch::resolve_pi_sessions_root() else {
+        return Err("Pi session root unavailable".to_string());
+    };
+    let workspace_id = workspace_id.to_string();
+    // A complete scan reads files: it must never block the control plane.
+    let discovery = tokio::task::spawn_blocking(move || {
+        host_data::HostDataPlane::new(metadata)
+            .with_session_root(session_root)
+            .discover_workspace_session_dirs(&workspace_id)
+    })
+    .await
+    .map_err(|_| "session history scan failed".to_string())??;
+    Ok(serde_json::json!({
+        "dirs": discovery.dir_names,
+        "scannedDirs": discovery.scanned_dirs,
+        "scannedFiles": discovery.scanned_files,
+        // The UI must warn (not show "no history") when this is false.
+        "complete": discovery.complete,
+    }))
+}
+
 /// Record the session bucket for a freshly spawned runtime, host-side.
 ///
 /// The registry's session_bucket column is otherwise only written from the
@@ -2319,9 +2922,7 @@ pub async fn record_session_bucket_after_spawn(
     else {
         return;
     };
-    let session_root = dirs::home_dir()
-        .unwrap_or_default()
-        .join(".pi/agent/sessions");
+    let session_root = crate::pi_launch::resolve_pi_sessions_root().unwrap_or_default();
     let data = host_data::HostDataPlane::new(metadata).with_session_root(session_root);
     // Retain the same host-validated file so runtime_instance_summaries reads
     // it without rescanning the workspace bucket.
@@ -2681,11 +3282,16 @@ fn open_external_core(url: &str) -> Result<(), String> {
 
 /// Mint the owner for a workspace window with the daemon-allocated label
 /// (multi-window §6.1, MW-2): the base `native-workspace-{wid}` first, then
-/// the first free `-2`/`-3`/`-4` suffix. The mint itself is the atomic
+/// the first free `-2`/`-3`/… suffix. The mint itself is the atomic
 /// reservation — label uniqueness is decided and inserted under the owner
 /// registry's lock — so a collision retries with the next suffix instead of
-/// pre-checking a set that could go stale. Bounded at three retries: more
-/// than four live windows on one workspace is not a v1 shape.
+/// pre-checking a set that could go stale.
+///
+/// The sequence has no cap (design §6, N-window semantics): the first four
+/// labels stay `-`/`-2`/`-3`/`-4`, which is what persisted window labels
+/// already carry, but a 5th and every later window of the same workspace must
+/// still get an owner of its own — a fixed cap would keep them out of the
+/// take-over system entirely.
 ///
 /// Returns the owner, its capability, and the reserved label; the label
 /// threads through A2 (`AppSurface::open_workspace_window`) to the app's
@@ -2697,8 +3303,13 @@ fn mint_workspace_window_owner(
     host_origin: &str,
 ) -> Result<(window_owner::OwnerId, String, String), String> {
     let base = format!("native-workspace-{workspace_id}");
-    for suffix in ["", "-2", "-3", "-4"] {
-        let label = format!("{base}{suffix}");
+    let mut index = 1u64;
+    loop {
+        let label = if index == 1 {
+            base.clone()
+        } else {
+            format!("{base}-{index}")
+        };
         match owner_registry.create_owner_with_workspace(
             label.clone(),
             canonical_cwd.to_path_buf(),
@@ -2708,101 +3319,34 @@ fn mint_workspace_window_owner(
             window_owner::TemporaryKind::DefaultStartup,
         ) {
             Ok((owner, capability)) => return Ok((owner, capability, label)),
-            Err(error) if error == "window label is already owned" => continue,
+            Err(error) if error == "window label is already owned" => {}
             Err(error) => return Err(error),
         }
+        index += 1;
     }
-    Err(format!(
-        "workspace {workspace_id} already holds four workspace windows"
-    ))
 }
 
 // ─── Window helpers ───────────────────────────────────────────────────────────
 
-/// The §6.3 outcome of trying to focus a Blocked holder's window.
-#[derive(Clone, Debug, PartialEq)]
-pub enum FocusBlocked {
-    /// The holder's window took the focus.
-    Focused,
-    /// The focus failed and the holder left while it was in flight: the
-    /// rebind takeover may proceed.
-    HolderDetached,
-    /// The focus failed with the holder still live: retryable — the caller
-    /// surfaces the error; a fallback open is forbidden (MW-2).
-    Retryable(String),
-}
-
-/// Focus the live holder's window for a Blocked session (multi-window §6.3).
+/// Point a freshly minted owner at a runtime that already exists, and open the
+/// window on that process — no spawn. Two decisions arrive here
+/// (`plan_prepare_reuse`): `Rebind`, whose holder detached (§6.2 — the app
+/// reclaimed the runtime), and `TakeOver`, whose holder is a live window
+/// (design §5/§6 — the last open wins). The identity move is the same atomic
+/// owner+generation step in both cases; a take-over additionally records the
+/// deposed window as a mirror of the runtime it lost and broadcasts
+/// `project_control_changed`, which is what flips that window to read-only
+/// until it opens the project again.
 ///
-/// The holder's label is resolved daemon-side — the owner registry is the
-/// label map (the same one the close flow mirrors), so no new channel. The
-/// only thing a focus failure may do is re-check the holder: still alive →
-/// the retryable `focus_window_failed` error (a stale mirror usually heals
-/// on retry); detached → [`FocusBlocked::HolderDetached`].
-pub async fn focus_blocked_holder(
-    owner_registry: &WindowOwnerRegistry,
-    app_surface: &dyn AppSurface,
-    blocked: &RuntimeTarget,
-) -> FocusBlocked {
-    let Some(holder) = blocked
-        .owner_id
-        .clone()
-        .map(window_owner::OwnerId::from_string)
-    else {
-        return FocusBlocked::Retryable(format!(
-            "focus_window_failed: session {} is held by a live owner with no owning window; retry",
-            blocked.session_id
-        ));
-    };
-    match owner_registry.label_for_owner(&holder) {
-        Some(label) => match app_surface.focus_window(&label).await {
-            Ok(()) => FocusBlocked::Focused,
-            Err(error) => recheck_holder_after_failed_focus(
-                owner_registry,
-                &holder,
-                blocked,
-                format!("focus failed: {error}"),
-            ),
-        },
-        None => recheck_holder_after_failed_focus(
-            owner_registry,
-            &holder,
-            blocked,
-            "no window label is bound to the holder".to_string(),
-        ),
-    }
-}
-
-/// After a failed focus, the holder's registry state decides §6.3's fork:
-/// detached (reattachable) → takeover; anything else → the retryable error.
-fn recheck_holder_after_failed_focus(
-    owner_registry: &WindowOwnerRegistry,
-    holder: &window_owner::OwnerId,
-    blocked: &RuntimeTarget,
-    why: String,
-) -> FocusBlocked {
-    if owner_registry.owner_is_reattachable(holder) {
-        return FocusBlocked::HolderDetached;
-    }
-    FocusBlocked::Retryable(format!(
-        "focus_window_failed: session {} is open in another window whose window could not be focused ({why}); retry",
-        blocked.session_id
-    ))
-}
-
-/// Resolve a `PrepareReuse::Blocked` answer (multi-window §6.3): focus the
-/// live holder's window for real — the `focusedExisting` reply only follows
-/// a successful focus. A focus failure only re-checks the holder: alive →
-/// the retryable error (never silent, never a fallback open past a live
-/// holder — MW-2); detached in the meantime → the rebind takeover, which
-/// opens the window on the existing runtime. The minted owner is revoked on
-/// every outcome except the takeover (which keeps it as the rebind
-/// destination).
+/// On failure the minted owner is revoked and the error stands: the runtime
+/// predates this call and survives, and a refused open must not leave a
+/// half-bound window owner behind.
 #[allow(clippy::too_many_arguments)]
-async fn blocked_focus_or_reattach(
+async fn reuse_runtime_for_fresh_owner(
     runtimes: &NativePiManager,
     owner_registry: &WindowOwnerRegistry,
     app_surface: &dyn AppSurface,
+    host_events: &HostEventSink,
     metadata: &SharedMetadataStore,
     canonical: &std::path::Path,
     owner: &window_owner::OwnerId,
@@ -2810,83 +3354,54 @@ async fn blocked_focus_or_reattach(
     label: &str,
     host_origin: &str,
     open_window: bool,
-    blocked: RuntimeTarget,
-) -> Result<Value, String> {
-    match focus_blocked_holder(owner_registry, app_surface, &blocked).await {
-        FocusBlocked::Focused => {
-            owner_registry.revoke_owner(owner);
-            log::info!(
-                "[picot-native] open_workspace: focused the existing window for session {} of workspace {}",
-                blocked.session_id,
-                blocked.workspace_id
-            );
-            Ok(json!({
-                "workspaceId": blocked.workspace_id,
-                "sessionId": blocked.session_id,
-                "focusedExisting": true,
-            }))
-        }
-        FocusBlocked::HolderDetached => {
-            reattach_runtime_to_fresh_owner(
-                runtimes,
-                owner_registry,
-                app_surface,
-                owner,
-                capability,
-                label,
-                host_origin,
-                open_window,
-                &blocked,
-            )
-            .await?;
-            touch_registered_workspace(metadata, Some(canonical.to_string_lossy().to_string()));
-            log::info!(
-                "[picot-native] open_workspace: holder detached during focus; reattached session {} of workspace {}",
-                blocked.session_id,
-                blocked.workspace_id
-            );
-            Ok(json!({
-                "workspaceId": blocked.workspace_id,
-                "sessionId": blocked.session_id,
-            }))
-        }
-        FocusBlocked::Retryable(error) => {
-            owner_registry.revoke_owner(owner);
-            Err(error)
-        }
-    }
-}
-
-/// Rebind a detached holder's runtime to the freshly minted owner and open
-/// the window on the existing process — no spawn (§6.2 Rebind; §6.3's
-/// focus-failure takeover is the same move). On failure the minted owner is
-/// revoked and the error stands; the runtime itself survives (detach
-/// semantics put it back to reattachable).
-#[allow(clippy::too_many_arguments)]
-async fn reattach_runtime_to_fresh_owner(
-    runtimes: &NativePiManager,
-    owner_registry: &WindowOwnerRegistry,
-    app_surface: &dyn AppSurface,
-    owner: &window_owner::OwnerId,
-    capability: &str,
-    label: &str,
-    host_origin: &str,
-    open_window: bool,
     target: &RuntimeTarget,
-) -> Result<(), String> {
+    takeover: bool,
+) -> Result<Value, String> {
     let from = target
         .owner_id
         .clone()
-        .ok_or("the detached runtime has no owner")?;
-    if !runtimes.rebind_runtime_owner(
-        &from,
-        owner.as_str(),
-        &target.workspace_id,
-        &target.session_id,
-        0,
-    ) {
+        .ok_or("the reused runtime has no owner")?;
+    let moved = if takeover {
+        runtimes.take_over_runtime_owner(
+            &from,
+            owner.as_str(),
+            &target.workspace_id,
+            &target.session_id,
+            0,
+        )
+    } else {
+        runtimes.rebind_runtime_owner(
+            &from,
+            owner.as_str(),
+            &target.workspace_id,
+            &target.session_id,
+            0,
+        )
+    };
+    if !moved {
         owner_registry.revoke_owner(owner);
-        return Err("the detached session runtime could not be reattached".to_string());
+        return Err(if takeover {
+            "the held session runtime could not be taken over".to_string()
+        } else {
+            "the detached session runtime could not be reattached".to_string()
+        });
+    }
+    if takeover {
+        // Broadcast before the window open: the displacement already happened,
+        // and the deposed window must not keep acting as the controller while
+        // the new window is being created.
+        host_events.broadcast_native_event(json!({
+            "type": "project_control_changed",
+            "workspaceId": target.workspace_id,
+            "sessionId": target.session_id,
+            "fromOwner": from,
+            "toOwner": owner.as_str(),
+        }));
+        log::info!(
+            "[picot-native] open_workspace: took over session {} of workspace {} from {from}",
+            target.session_id,
+            target.workspace_id
+        );
     }
     if open_window {
         if let Err(error) = app_surface
@@ -2894,13 +3409,22 @@ async fn reattach_runtime_to_fresh_owner(
             .await
         {
             // The runtime predates this call and survives the failed open;
-            // only the minted owner rolls back (back to reattachable,
-            // detach semantics).
+            // only the minted owner rolls back.
             owner_registry.revoke_owner(owner);
             return Err(error);
         }
     }
-    Ok(())
+    touch_registered_workspace(metadata, Some(canonical.to_string_lossy().to_string()));
+    log::info!(
+        "[picot-native] open_workspace: {} session {} of workspace {}",
+        if takeover { "took over" } else { "reattached" },
+        target.session_id,
+        target.workspace_id
+    );
+    Ok(json!({
+        "workspaceId": target.workspace_id,
+        "sessionId": target.session_id,
+    }))
 }
 
 pub fn should_stop_owner_runtimes_on_transition(
@@ -2930,9 +3454,18 @@ pub enum PrepareReuse {
     /// Reuse this runtime, rebinding it to the requesting owner first when the
     /// current owner is not the requester.
     Rebind(RuntimeTarget),
-    /// Another owner holds this session and is still live: a second writable
-    /// binding is refused (the app's existing-window path).
+    /// Another owner holds this session and is still live: the requester takes
+    /// it over (design §5/§6 — the last select wins, the deposed window keeps
+    /// read-only visibility). One writable binding is preserved by moving it,
+    /// never by adding a second one.
+    TakeOver(RuntimeTarget),
+    /// No owner to displace (a legacy/anonymous runtime): the refusal stands.
     Blocked(RuntimeTarget),
+    /// A live runtime in this workspace exists but the host cannot prove which
+    /// session file it writes, and the caller asked to open a specific file.
+    /// Spawning could create a second writer for that file, so the caller must
+    /// refuse (retryable) instead.
+    Unproven,
 }
 
 /// Decide what a session-prepare does with an already-running runtime
@@ -2941,7 +3474,7 @@ pub enum PrepareReuse {
 /// - same owner: reuse, exactly as before;
 /// - a *previously detached* owner (window destroyed) or a *dead attachment's*
 ///   owner: reuse and rebind — this is B1/D11, the runtime the app reclaimed;
-/// - a live attachment's runtime: refuse (never a second writable binding).
+/// - a live attachment's runtime: take it over (single writer moves owner).
 ///
 /// An explicit-new-session request never reuses anything. When no persisted
 /// session is named ("open workspace", no session selected) the match stays
@@ -2955,13 +3488,14 @@ pub fn plan_prepare_reuse(
     owner_id: &str,
     persisted_session_id: Option<&str>,
     force_new_session: bool,
+    session_file: Option<&std::path::Path>,
 ) -> PrepareReuse {
     if force_new_session {
         return PrepareReuse::Spawn;
     }
+    let live = runtimes.running_targets();
     let Some(session_id) = persisted_session_id else {
-        return runtimes
-            .running_targets()
+        return live
             .into_iter()
             .find(|target| {
                 target.workspace_id == workspace_id && target.owner_id.as_deref() == Some(owner_id)
@@ -2969,12 +3503,44 @@ pub fn plan_prepare_reuse(
             .map(PrepareReuse::Rebind)
             .unwrap_or(PrepareReuse::Spawn);
     };
-    let Some(target) = runtimes
-        .running_targets()
-        .into_iter()
+    // Identity is not necessarily the session id: a fresh spawn runs under a
+    // provisional `session-<uuid>` until Pi reports its JSONL, and the caller
+    // opens the same history by its persistent header id. The session FILE is
+    // the identity both sides share, so a verified file match must reuse that
+    // runtime instead of spawning a second writer for one history.
+    let canonical_file = session_file.and_then(|path| path.canonicalize().ok());
+    let by_id = live
+        .iter()
         .find(|target| target.workspace_id == workspace_id && target.session_id == session_id)
-    else {
-        return PrepareReuse::Spawn;
+        .cloned();
+    let target = match by_id {
+        Some(target) => target,
+        None => {
+            let by_file = canonical_file.as_ref().and_then(|canonical| {
+                live.iter()
+                    .find(|target| {
+                        target.workspace_id == workspace_id
+                            && runtimes.session_file_for(target).as_deref() == Some(canonical)
+                    })
+                    .cloned()
+            });
+            match by_file {
+                Some(target) => target,
+                None => {
+                    // Fail closed: an unproven live runtime in this workspace
+                    // may be writing exactly the file we were asked to open.
+                    let unproven = canonical_file.is_some()
+                        && live.iter().any(|target| {
+                            target.workspace_id == workspace_id
+                                && runtimes.session_file_for(target).is_none()
+                        });
+                    if unproven {
+                        return PrepareReuse::Unproven;
+                    }
+                    return PrepareReuse::Spawn;
+                }
+            }
+        }
     };
     match target.owner_id.as_deref() {
         Some(current) if current == owner_id => PrepareReuse::Rebind(target),
@@ -2985,7 +3551,11 @@ pub fn plan_prepare_reuse(
         {
             PrepareReuse::Rebind(target)
         }
-        _ => PrepareReuse::Blocked(target),
+        // A live window holds it: the requester becomes the controller
+        // (design §5/§6), so the decision is a hand-over, not a refusal.
+        Some(_) => PrepareReuse::TakeOver(target),
+        // Nothing to hand over from; the caller's existing refusal stands.
+        None => PrepareReuse::Blocked(target),
     }
 }
 
@@ -3073,6 +3643,9 @@ pub fn runtime_instance_summaries(
                 // Event-driven mid-turn flag: lets a late subscriber light the
                 // green dot for a turn whose agent_start it never saw.
                 "streaming": runtimes.is_working(&target),
+                // Task facts live in the ledger snapshot (`taskFacts`), which
+                // is read under one lock with its sequence: duplicating them
+                // here would let the two disagree.
             }))
         })
         .collect()
@@ -3105,6 +3678,112 @@ pub fn persisted_session_id_for_workspace(
 /// silently dropping it (the sidebar treats a path missing from `errors` as
 /// deleted, so a drop would fake success and resurrect the session after
 /// refresh).
+pub const MAX_SESSION_TABS: usize = 64;
+const MAX_SESSION_TAB_STATUS_PATHS: usize = 64;
+
+fn validate_tab_workspace_id(value: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.len() > 128
+        || value.contains('/')
+        || value.contains('\\')
+        || value.contains("..")
+        || value.contains('\0')
+    {
+        return Err("invalid workspaceId".to_string());
+    }
+    Ok(())
+}
+
+fn validate_tab_session_id(value: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.chars().count() > 200
+        || value.contains('/')
+        || value.contains('\\')
+        || value.contains('\0')
+    {
+        return Err("invalid tab sessionId".to_string());
+    }
+    Ok(())
+}
+
+fn copy_tab_title(tab: &Value, entry: &mut serde_json::Map<String, Value>) -> Result<(), String> {
+    if let Some(title) = tab.get("title") {
+        let title = title.as_str().ok_or("tab title must be a string")?;
+        entry.insert("title".into(), Value::String(title.to_string()));
+    }
+    Ok(())
+}
+
+/// Response for `session_tabs_put`. The applied flag is the authority: a
+/// conflict returns the stored document as `current`, never `ok:true`.
+fn tab_write_response(applied: bool, stored: &Value) -> Value {
+    if applied {
+        json!({
+            "ok": true,
+            "revision": stored.get("revision").and_then(Value::as_u64).unwrap_or(0),
+        })
+    } else {
+        json!({
+            "ok": false,
+            "reason": "revision_conflict",
+            "current": stored.clone(),
+        })
+    }
+}
+
+/// The tab set a holder window just stored, pushed to every window (design §7).
+/// It carries the document itself — never a hint to re-read — so a mirror needs
+/// no second round-trip to paint the tabs that are open elsewhere.
+fn tabs_changed_event(workspace_id: &str, stored: &Value) -> Value {
+    json!({
+        "type": "project_tabs_changed",
+        "workspaceId": workspace_id,
+        "tabs": stored.get("tabs").cloned().unwrap_or_else(|| Value::Array(Vec::new())),
+        "activeSessionId": stored.get("activeSessionId").cloned().unwrap_or(Value::Null),
+    })
+}
+
+/// Preparing a brand-new session and opening an existing history are
+/// contradictory requests. Accepting both silently discarded the file identity,
+/// which is how a second runtime could be started for a file already in use.
+fn reject_contradictory_prepare(
+    force_new_session: bool,
+    has_session_path: bool,
+) -> Result<(), String> {
+    if force_new_session && has_session_path {
+        return Err("forceNewSession and sessionPath are mutually exclusive".to_string());
+    }
+    Ok(())
+}
+
+/// The files a permanent delete must leave alone: each live runtime's
+/// HOST-VERIFIED file, plus every claim (a claim survives `stop` until the
+/// process tree is confirmed dead, so a closing runtime keeps its file
+/// protected too).
+///
+/// A runtime whose file the host cannot verify contributes nothing: resolving a
+/// path by session id only shows where a session *would* live, not that this
+/// runtime holds it, and an unresolved identity migration says nothing about
+/// any other file. Protecting on either basis froze unrelated deletions.
+pub(crate) fn protected_session_files(
+    live: &[(RuntimeTarget, Option<PathBuf>)],
+    claims: &[PathBuf],
+) -> Vec<String> {
+    let mut running = Vec::new();
+    for (_, verified) in live {
+        if let Some(path) = verified {
+            running.push(path.to_string_lossy().into_owned());
+        }
+    }
+    for claimed in claims {
+        let claimed = claimed.to_string_lossy().into_owned();
+        if !running.contains(&claimed) {
+            running.push(claimed);
+        }
+    }
+    running
+}
+
 pub fn filter_session_delete_paths(
     file_paths: &[String],
     metadata: &SharedMetadataStore,
@@ -3290,8 +3969,8 @@ fn extract_session_cwd(session_path: &PathBuf) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 /// D2 navigation for a paired device (contract 1, plan T5). Every op here acts
 /// on the device's own persisted view; the window-owner registry is never read
-/// or written, so a device switch cannot disturb a local window's binding,
-/// navigation permit, or `focusedExisting` answer (and vice versa).
+/// or written, so a device switch cannot disturb a local window's binding or
+/// navigation permit (and vice versa).
 ///
 /// The op set is the navigation face and nothing else — the same classifier the
 /// router and the host_request gate apply (`host_router::host_navigation_operation`).
@@ -3384,13 +4063,19 @@ async fn dispatch_device_navigation(
         "get_app_version" => Ok(Value::from(env!("CARGO_PKG_VERSION"))),
         "is_dev" => Ok(Value::from(cfg!(debug_assertions))),
         "runtime_instances" => {
-            let session_root = dirs::home_dir().map(|home| home.join(".pi/agent/sessions"));
+            let session_root = crate::pi_launch::resolve_pi_sessions_root();
+            // Same single-boundary snapshot as the desktop face: counts and
+            // versions only, never a dialog body.
+            let (incarnation, task_sequence, task_facts) = state.runtimes.task_fact_snapshot();
             Ok(serde_json::json!({
                 "instances": runtime_instance_summaries(
                     &state.runtimes,
                     &state.metadata,
                     session_root.as_deref(),
-                )
+                ),
+                "taskFacts": task_facts,
+                "taskIncarnation": incarnation,
+                "taskSequence": task_sequence,
             }))
         }
         "pi_path_status" => Ok(serde_json::json!({
@@ -3458,6 +4143,9 @@ async fn device_target_prepare(
         .get("forceNewSession")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    // Opening an existing history and starting a brand-new session are
+    // contradictory: accepting both silently dropped the file identity check.
+    reject_contradictory_prepare(force_new_session, session_path.is_some())?;
     let workspace_id = state
         .metadata
         .lock()
@@ -3479,34 +4167,50 @@ async fn device_target_prepare(
     // its view, but the runtime it names is the daemon's (D1). A live runtime
     // under another owner is never stolen (no rebind, no focus: those are the
     // desktop path's semantics).
-    let live = state
-        .runtimes
-        .target_for_session(&workspace_id, &session_id);
-    let (target, generation, created) = match live {
-        Some(live) if !force_new_session && live.owner_id.as_deref() == Some(owner.as_str()) => {
+    if session_path.is_some() && state.runtimes.has_unknown_file_migration()? {
+        // Same guard as the desktop entry: an unresolved identity change means
+        // the file set is unknown, so opening a history now could become a
+        // second writer.
+        return Err("a session identity change is in flight; retry the open".to_string());
+    }
+    let session_file = session_path.as_deref().map(std::path::Path::new);
+    let reusable = plan_prepare_reuse(
+        &state.runtimes,
+        &state.owner_registry,
+        &workspace_id,
+        owner.as_str(),
+        persisted_session_id.as_deref(),
+        force_new_session,
+        session_file,
+    );
+    let (target, generation, created) = match reusable {
+        PrepareReuse::Unproven => {
+            return Err("runtime identity for this session is unverified; retry".to_string())
+        }
+        PrepareReuse::Rebind(live) => {
             let generation = live.workspace_generation;
             (live, generation, None)
         }
-        Some(_) => {
+        PrepareReuse::Blocked(_) | PrepareReuse::TakeOver(_) => {
             return Err("that session is running for another owner".to_string());
         }
-        None => {
+        PrepareReuse::Spawn => {
             let generation = current.generation + 1;
             let launch = pi_launch::native_launch_spec(
                 &state.static_dir,
                 &canonical_target.to_string_lossy(),
                 session_path.as_deref(),
             )?;
-            let target = RuntimeTarget::with_owner(
+            let spawned_target = RuntimeTarget::with_owner(
                 workspace_id.clone(),
                 session_id.clone(),
                 format!("instance-{}", uuid::Uuid::new_v4().simple()),
                 owner.as_str(),
                 generation,
             );
-            state.runtimes.spawn(target.clone(), launch)?;
-            let instance = target.instance_id.clone();
-            (target, generation, Some(instance))
+            state.runtimes.spawn(spawned_target.clone(), launch)?;
+            let instance = spawned_target.instance_id.clone();
+            (spawned_target, generation, Some(instance))
         }
     };
     {
@@ -3538,6 +4242,10 @@ async fn device_target_prepare(
         ),
         "targetWorkspaceId": target.workspace_id,
         "targetSessionId": target.session_id,
+        // The complete triple: the device client adopts exactly this runtime, and
+        // partial replies forced a summarization lookup that a fresh spawn is
+        // invisible to (B4).
+        "targetInstanceId": target.instance_id,
         "settleRequired": !same_cwd,
     }))
 }
@@ -4141,4 +4849,243 @@ fn current_owner_session(
         return Err("session is outside the verified workspace".to_string());
     }
     Ok(expected.to_string())
+}
+
+#[cfg(test)]
+mod tab_response_tests {
+    use super::tab_write_response;
+    use serde_json::json;
+
+    #[test]
+    fn tab_title_survives_normalization() {
+        let mut entry = serde_json::Map::new();
+        super::copy_tab_title(&json!({"title": "Existing session"}), &mut entry).unwrap();
+        assert_eq!(entry.get("title"), Some(&json!("Existing session")));
+        let temp = tempfile::tempdir().unwrap();
+        let store =
+            crate::metadata_store::MetadataStore::open(&temp.path().join("metadata.sqlite3"))
+                .unwrap();
+        let doc = json!({"revision": 1, "tabs": [entry], "activeSessionId": "s1"});
+        store.pref_set("ui.sessionTabs.project.test", &doc).unwrap();
+        assert_eq!(
+            store
+                .pref_get("ui.sessionTabs.project.test")
+                .unwrap()
+                .unwrap()["tabs"][0]["title"],
+            "Existing session"
+        );
+    }
+
+    #[test]
+    fn a_conflicting_write_is_reported_as_not_applied() {
+        // Regression: the handler used to compare the returned revision against
+        // the expectation, so a conflict (which returns the STORED revision)
+        // looked like a successful write and the next save clobbered the other
+        // window's set.
+        let stored =
+            json!({ "revision": 1, "tabs": [{ "sessionId": "a" }], "activeSessionId": "a" });
+        let response = tab_write_response(false, &stored);
+        assert_eq!(response["ok"], false);
+        assert_eq!(response["reason"], "revision_conflict");
+        assert_eq!(response["current"], stored);
+    }
+
+    #[test]
+    fn an_applied_write_reports_the_new_revision() {
+        let stored = json!({ "revision": 4, "tabs": [], "activeSessionId": null });
+        let response = tab_write_response(true, &stored);
+        assert_eq!(response["ok"], true);
+        assert_eq!(response["revision"], 4);
+        assert!(response.get("current").is_none());
+    }
+
+    #[test]
+    fn a_stored_tab_set_is_pushed_as_document_content() {
+        // A mirror paints from this frame alone (design §7), so the tabs and the
+        // active id must ride it — a bare "something changed" would need a
+        // second round-trip and could show a set the holder already replaced.
+        let stored = json!({
+            "revision": 3,
+            "tabs": [{ "sessionId": "s3", "sessionFile": "/s/w1-s3.jsonl", "title": "Third" }],
+            "activeSessionId": "s3",
+        });
+        let event = super::tabs_changed_event("w1-uuid", &stored);
+        assert_eq!(event["type"], "project_tabs_changed");
+        assert_eq!(event["workspaceId"], "w1-uuid");
+        assert_eq!(event["tabs"], stored["tabs"]);
+        assert_eq!(event["activeSessionId"], "s3");
+    }
+}
+
+#[cfg(test)]
+mod prepare_reuse_tests {
+    use super::{plan_prepare_reuse, PrepareReuse};
+    use crate::native_pi_manager::NativePiManager;
+    use crate::runtime_coordinator::RuntimeTarget;
+    use crate::window_owner::WindowOwnerRegistry;
+
+    fn temp_session_file(name: &str) -> std::path::PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("picot-reuse-{name}-{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("session.jsonl");
+        std::fs::write(&file, "{\"type\":\"session\",\"id\":\"header\"}\n").unwrap();
+        file.canonicalize().unwrap()
+    }
+
+    /// R1: a fresh spawn runs under a provisional session id while the caller
+    /// opens the same history by its persistent header id. The verified session
+    /// FILE is the identity both share, so prepare must reuse that runtime
+    /// instead of spawning a second writer for one history.
+    #[tokio::test]
+    async fn a_verified_session_file_reuses_the_provisional_runtime() {
+        let manager = NativePiManager::in_memory(8);
+        let registry = WindowOwnerRegistry::default();
+        let file = temp_session_file("rebind");
+        let target =
+            RuntimeTarget::with_owner("ws-1", "session-provisional", "instance-1", "owner-a", 7);
+        let _fake = manager.register_in_memory(target.clone()).unwrap();
+        manager.note_session_file(&target, file.clone()).unwrap();
+
+        let decision = plan_prepare_reuse(
+            &manager,
+            &registry,
+            "ws-1",
+            "owner-a",
+            Some("header-id"),
+            false,
+            Some(&file),
+        );
+        assert_eq!(decision, PrepareReuse::Rebind(target));
+    }
+
+    /// "New session" must never be collapsed onto an existing runtime.
+    #[tokio::test]
+    async fn an_explicit_new_session_still_spawns() {
+        let manager = NativePiManager::in_memory(8);
+        let registry = WindowOwnerRegistry::default();
+        let file = temp_session_file("force-new");
+        let target =
+            RuntimeTarget::with_owner("ws-1", "session-provisional", "instance-1", "owner-a", 7);
+        let _fake = manager.register_in_memory(target).unwrap();
+        let decision = plan_prepare_reuse(
+            &manager,
+            &registry,
+            "ws-1",
+            "owner-a",
+            Some("header-id"),
+            true,
+            Some(&file),
+        );
+        assert_eq!(decision, PrepareReuse::Spawn);
+    }
+
+    /// Fail closed: an unproven live runtime in the workspace could be writing
+    /// exactly the requested file, so no spawn may be authorized.
+    #[tokio::test]
+    async fn an_unproven_live_runtime_refuses_the_open_instead_of_spawning() {
+        let manager = NativePiManager::in_memory(8);
+        let registry = WindowOwnerRegistry::default();
+        let file = temp_session_file("unproven");
+        let target = RuntimeTarget::with_owner("ws-1", "session-other", "instance-1", "owner-a", 7);
+        let _fake = manager.register_in_memory(target).unwrap();
+
+        let decision = plan_prepare_reuse(
+            &manager,
+            &registry,
+            "ws-1",
+            "owner-a",
+            Some("header-id"),
+            false,
+            Some(&file),
+        );
+        assert_eq!(decision, PrepareReuse::Unproven);
+    }
+
+    /// A runtime verified to own a DIFFERENT file is unrelated: spawn is fine.
+    #[tokio::test]
+    async fn a_runtime_proven_to_hold_another_file_does_not_block_the_open() {
+        let manager = NativePiManager::in_memory(8);
+        let registry = WindowOwnerRegistry::default();
+        let requested = temp_session_file("requested");
+        let other = temp_session_file("other");
+        let target = RuntimeTarget::with_owner("ws-1", "session-other", "instance-1", "owner-a", 7);
+        let _fake = manager.register_in_memory(target.clone()).unwrap();
+        manager.note_session_file(&target, other).unwrap();
+
+        let decision = plan_prepare_reuse(
+            &manager,
+            &registry,
+            "ws-1",
+            "owner-a",
+            Some("header-id"),
+            false,
+            Some(&requested),
+        );
+        assert_eq!(decision, PrepareReuse::Spawn);
+    }
+
+    /// A live holder that is not the requester hands the runtime over instead
+    /// of refusing: the last select wins (design §5/§6). The single writer is
+    /// preserved by moving it, never by adding a second binding.
+    #[tokio::test]
+    async fn a_live_foreign_holder_is_taken_over() {
+        let manager = NativePiManager::in_memory(8);
+        let registry = WindowOwnerRegistry::default();
+        let file = temp_session_file("blocked");
+        let target =
+            RuntimeTarget::with_owner("ws-1", "session-provisional", "instance-1", "owner-b", 7);
+        let _fake = manager.register_in_memory(target.clone()).unwrap();
+        manager.note_session_file(&target, file.clone()).unwrap();
+
+        let decision = plan_prepare_reuse(
+            &manager,
+            &registry,
+            "ws-1",
+            "owner-a",
+            Some("header-id"),
+            false,
+            Some(&file),
+        );
+        assert_eq!(decision, PrepareReuse::TakeOver(target));
+    }
+
+    /// No owner to take over from (a legacy/anonymous runtime): the refusal
+    /// stands, because a hand-over needs a holder to move it away from.
+    #[tokio::test]
+    async fn an_ownerless_runtime_still_blocks_the_open() {
+        let manager = NativePiManager::in_memory(8);
+        let registry = WindowOwnerRegistry::default();
+        let file = temp_session_file("ownerless");
+        let target = RuntimeTarget::new("ws-1", "session-provisional", "instance-1");
+        let _fake = manager.register_in_memory(target.clone()).unwrap();
+        manager.note_session_file(&target, file.clone()).unwrap();
+
+        let decision = plan_prepare_reuse(
+            &manager,
+            &registry,
+            "ws-1",
+            "owner-a",
+            Some("header-id"),
+            false,
+            Some(&file),
+        );
+        assert_eq!(decision, PrepareReuse::Blocked(target));
+    }
+}
+
+#[cfg(test)]
+mod contradictory_prepare_tests {
+    use super::reject_contradictory_prepare;
+
+    #[test]
+    fn a_new_session_cannot_also_open_an_existing_file() {
+        assert!(reject_contradictory_prepare(true, true).is_err());
+        assert!(reject_contradictory_prepare(true, false).is_ok());
+        assert!(reject_contradictory_prepare(false, true).is_ok());
+        assert!(reject_contradictory_prepare(false, false).is_ok());
+    }
 }

@@ -421,7 +421,8 @@
     "updateAll": "一键更新（{count}）",
     "updatingAll": "正在更新扩展 {done}/{total}…",
     "updatedAllMessage": "已更新 {count} 个扩展。",
-    "updatedAllWithFailures": "已更新 {count} 个扩展，{failed} 个失败。"
+    "updatedAllWithFailures": "已更新 {count} 个扩展，{failed} 个失败。",
+    "projectReadOnly": "由本项目安装，Pi 会加载；Picot 仅管理全局安装。"
   },
   "actions": {
     "retry": "重试",
@@ -611,6 +612,7 @@
   "landing": {
     "hint": "从侧栏选择一个会话开始，或点击工作区的 + 开始新会话。",
     "addHost": "添加远程主机",
+    "migrationFailed": "daemon 重启时无法迁移这个窗口，已在此重新打开。",
     "addHostPlaceholder": "粘贴主机的连接凭据",
     "addHostSubmit": "添加",
     "addHostPending": "新主机，密钥 {fingerprint}。是否信任？",
@@ -687,6 +689,7 @@
     "renameErrorServer": "无法重命名会话，请重试。",
     "renameRetry": "重试",
     "newChat": "在 {path} 中新建聊天",
+    "newSessionIn": "在 {path} 中新建会话",
     "openProject": "+ 添加项目",
     "justNow": "刚刚",
     "minutesAgo": "{minutes}分钟前",
@@ -704,6 +707,12 @@
     "deleteWorkspaceSessions": "删除所有会话",
     "deleteWorkspaceSessionsConfirm": "永久删除 {count} 个会话？此操作无法撤销。",
     "deleteWorkspaceMainSessions": "删除所有主会话",
+    "closeProject": "关闭项目",
+    "closeProjectConfirm": "关闭 {workspace}？该项目的所有已打开页签与正在运行的会话都会停止（含 Side Chat），项目从列表中移除。会话历史保留。",
+    "closeProjectWorking": "该项目仍有会话在执行；关闭会停止并丢弃未完成的回合。",
+    "closeProjectFailed": "关闭项目失败。未移除任何内容，请重试。",
+    "closeProjectPartial": "关闭项目未完成：{reason}。未能停止的页签与运行中的会话已保留。",
+    "closeProjectClosed": "已关闭 {workspace}。",
     "deleteWorkspaceMainSessionsConfirm": "永久删除 {count} 个主会话？隐藏的子代理会话将被保留。",
     "sessionCountPending": "打开此工作区后将计算会话数量。",
     "deleteWorkspaceNamePrompt": "请输入工作区名称以确认：",
@@ -741,7 +750,7 @@
     "deleteDisabledActive": "无法删除当前会话",
     "deleteDisabledStreaming": "无法删除正在流式输出的会话",
     "deleteDisabledRunning": "无法删除正在运行的会话",
-    "emptyRegistryHint": "添加一个项目后，这里会显示它的会话。",
+    "emptyRegistryHint": "添加一个项目后，在这里管理项目和会话",
     "workspaceMissingRemoved": "目录不存在，已从列表移除；会话文件已保留。",
     "addProject": "添加项目",
     "addProjectDesktopOnly": "仅桌面应用支持添加项目。",
@@ -1206,7 +1215,8 @@
         "needsAuthHint": "该服务器需要登录。请到“全局”页签操作；本项目条目只覆盖暴露方式。"
       },
       "noSession": "当前没有可用于 MCP 配置的会话。",
-      "targetChanged": "工作区已变更，MCP 请求未发送。"
+      "targetChanged": "工作区已变更，MCP 请求未发送。",
+      "projectReadOnly": "项目级 MCP 配置由 Pi 从当前工作区加载。Picot 只只读展示，修改请直接编辑项目文件。"
     },
     "usage": "使用量",
     "quota": "配额",
@@ -1494,7 +1504,8 @@
       "candidateCount": "{count} 个候选",
       "scopeSummary": "{skills}个技能 · {packages}个扩展包",
       "enableAll": "全部启用",
-      "bulkFailure": "共 {total} 项技能中 {failed} 项更新失败。"
+      "bulkFailure": "共 {total} 项技能中 {failed} 项更新失败。",
+      "projectReadOnly": "项目级软件包由 Pi 从当前工作区加载。Picot 仅管理全局安装，修改请直接编辑项目设置文件。"
     },
     "providers": {
       "addTitle": "添加提供商",
@@ -1585,7 +1596,15 @@
     "chat": {
       "title": "聊天",
       "fontSize": "字体大小",
-      "fontSizeDescription": "聊天消息的文字大小。"
+      "fontSizeDescription": "聊天消息的文字大小。",
+      "interfaceMode": "聊天界面",
+      "interfaceModeDescription": "选择下次启动使用的会话界面。",
+      "interfaceModeClassic": "经典（会话列表）",
+      "interfaceModeTabs": "多页签（按项目）",
+      "interfaceModeNextLaunch": "下次启动应用后生效。",
+      "interfaceModeSaveFailed": "无法保存界面选择：{reason}",
+      "interfaceModeUnknown": "未知",
+      "interfaceModeReadFailed": "无法读取已保存的界面选择。重新打开设置可重试。"
     },
     "fontLevel": {
       "small": "小",
@@ -2016,9 +2035,16 @@
     "back": "返回",
     "newTask": "新任务",
     "showMore": "显示更多",
-    "focusedExisting": "该会话已在另一窗口打开，已为你聚焦该窗口",
+    "controlTakenOver": "控制权已由另一窗口接管，本窗口只读。",
+    "focusToTakeBack": "聚焦本窗口即自动夺回。",
+    "takeBackControl": "夺回控制权",
     "sessionStopped": "会话已停止",
-    "sessionEnded": "会话已结束"
+    "sessionEnded": "会话已结束",
+    "restoredNotice": {
+      "interrupted": "上次任务执行期间进程已结束，任务可能中断；未自动继续。",
+      "unknown": "无法确认上次任务状态，可能已中断；未自动继续。",
+      "reconnected": "任务仍在运行，已重新连接。"
+    }
   },
   "migrated": {
     "native": {
@@ -2135,5 +2161,84 @@
     "aiFailed": "分析失败。",
     "aiNoTurns": "本次会话还没有可分析的内容。发送一条消息后再试。",
     "aiBusy": "当前任务结束后可用"
+  },
+  "tabs": {
+    "empty": "没有打开的会话",
+    "openAction": "打开会话",
+    "newAction": "新建会话",
+    "untitled": "未命名会话",
+    "closeAction": "关闭 {name}",
+    "status": {
+      "working": "执行中",
+      "idle": "空闲，当前页签",
+      "unread": "已完成，未读",
+      "failed": "失败，打开查看错误",
+      "waiting": "等待你答复或授权",
+      "none": "空闲",
+      "unknown": "任务状态未知"
+    },
+    "taskStatus": {
+      "waiting": "等待答复",
+      "failed": "失败",
+      "working": "执行中",
+      "unread": "完成",
+      "idle": "空闲",
+      "noProject": "未选择项目",
+      "incomplete": "任务状态待确认",
+      "projectLabel": "{name}：{status}"
+    },
+    "openTitle": "打开会话",
+    "openClose": "关闭",
+    "openSearchPlaceholder": "搜索会话标题",
+    "openLoading": "正在加载会话…",
+    "openRetry": "重试",
+    "openMore": "加载更多",
+    "openEmpty": {
+      "no-history": "该项目还没有会话历史。",
+      "all-open": "该项目的会话都已打开。",
+      "no-match": "没有标题匹配的会话。",
+      "bucket-unknown": "该项目的会话历史位置尚未登记。",
+      "incomplete": "会话历史未能完整读取，这不代表该项目没有历史——可重新打开以重新扫描。"
+    },
+    "renameTitle": "重命名会话",
+    "renameLabel": "会话名称",
+    "renameAction": "重命名",
+    "renameActionFor": "重命名 {name}",
+    "renameSave": "保存",
+    "renameInvalid": "名称需为 1-200 个字符。",
+    "deleteTitle": "永久删除这个会话？",
+    "deleteWarning": "此操作不可撤销。",
+    "deleteAction": "删除",
+    "deleteActionFor": "永久删除 {name}",
+    "deleteConfirm": "永久删除 {name} 的会话文件？此操作无法撤销，也不会删除项目文件。",
+    "deleteConfirmAction": "永久删除",
+    "deleteFailed": "会话文件未被删除。",
+    "dialogCancel": "取消",
+    "notice": {
+      "revisionConflict": "页签在另一个窗口已变化，已显示保存的版本。",
+      "saveFailed": "页签位置未保存。",
+      "activateFailed": "无法打开该会话：{reason}",
+      "stopFailed": "运行时未停止：{reason}",
+      "stateUnknown": "无法确认运行时状态，页签保持打开。",
+      "remoteRuntimeUntouched": "页签已关闭。远程连接无法停止运行时，该会话仍在后台运行。",
+      "busyNotClosable": "该会话仍在执行，不能关闭。",
+      "closeUnavailable": "此连接无法停止运行时，因此页签不提供关闭。",
+      "activateFailedReason": {
+        "notAdopted": "该会话未成为当前运行时（被取消、焦点在其他窗口，或启动失败）"
+      },
+      "stopInProgress": "该会话正在关闭，请等待完成。"
+    },
+    "busyTitle": "停止正在执行的任务？",
+    "busyMessage": "{name} 仍在执行。关闭页签会停止它，且无法撤销。",
+    "remoteManageUnavailable": "管理会话需要桌面应用。",
+    "deleteFailedReason": {
+      "running": "该会话正在使用中，未删除。",
+      "indeterminate": "无法确认运行中会话使用的文件，未删除任何内容。",
+      "failed": "会话文件未被删除。"
+    },
+    "newUnavailable": "此连接无法启动独立会话，因此未新建会话。",
+    "restoreUnavailable": "上次的页签会话无法恢复，请从列表中打开会话。",
+    "selectProjectFirst": "请先选择一个项目。",
+    "openIncomplete": "部分历史无法读取，此列表可能不完整。"
   }
 }

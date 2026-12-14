@@ -16,24 +16,39 @@ const BANNER_ID = "session-stopped-banner";
  */
 export function createSessionStoppedBanner({ chatEl } = {}) {
   const stopped = new Map(); // sessionFile | null -> "stopped" | "crashed"
+  const restored = new Map(); // sessionFile | null -> restore notice kind
+
+  const RESTORED_KINDS = new Set(["interrupted", "unknown", "reconnected"]);
 
   function label(kind) {
+    if (RESTORED_KINDS.has(kind)) return t(`workspace.restoredNotice.${kind}`);
     return kind === "crashed" ? t("workspace.sessionEnded") : t("workspace.sessionStopped");
   }
 
   return {
     mark(sessionFile, kind) {
+      // A restored-run notice is INFORMATION, not a runtime state: it must never
+      // join the stopped map, or the composer would be disabled for a session
+      // whose runtime is alive (a reconnected task could not be typed into).
       if (kind !== "stopped" && kind !== "crashed") return;
       stopped.set(sessionFile ?? null, kind);
     },
+    /** Post-relaunch notice: shown, but never a send gate. */
+    markRestored(sessionFile, kind) {
+      if (!RESTORED_KINDS.has(kind)) return;
+      restored.set(sessionFile ?? null, kind);
+    },
     clear(sessionFile) {
       stopped.delete(sessionFile ?? null);
+      restored.delete(sessionFile ?? null);
     },
     isStopped(sessionFile) {
       return stopped.has(sessionFile ?? null);
     },
     sync(activeSessionFile) {
-      const kind = stopped.get(activeSessionFile ?? null);
+      // A real stop wins over a restore notice: only it can disable sending.
+      const kind =
+        stopped.get(activeSessionFile ?? null) ?? restored.get(activeSessionFile ?? null);
       const existing = chatEl?.querySelector(`#${BANNER_ID}`);
       if (!kind) {
         existing?.remove();

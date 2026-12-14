@@ -421,7 +421,8 @@
     "updateAll": "Update all ({count})",
     "updatingAll": "Updating extensions {done}/{total}…",
     "updatedAllMessage": "Updated {count} extensions.",
-    "updatedAllWithFailures": "Updated {count} extensions, {failed} failed."
+    "updatedAllWithFailures": "Updated {count} extensions, {failed} failed.",
+    "projectReadOnly": "Installed by this project. Pi loads it; Picot manages global installs only."
   },
   "actions": {
     "retry": "Retry",
@@ -611,6 +612,7 @@
   "landing": {
     "hint": "Select a session from the sidebar to begin, or click a workspace's + to start a new session.",
     "addHost": "Add remote host",
+    "migrationFailed": "The daemon restart could not move this window, so it was re-opened here.",
     "addHostPlaceholder": "Paste the host's connection offer",
     "addHostSubmit": "Add",
     "addHostPending": "New host, key {fingerprint}. Trust it?",
@@ -687,6 +689,7 @@
     "renameErrorServer": "Could not rename session. Try again.",
     "renameRetry": "Retry",
     "newChat": "New chat in {path}",
+    "newSessionIn": "New session in {path}",
     "openProject": "+ Add project",
     "justNow": "Just now",
     "minutesAgo": "{minutes}m ago",
@@ -704,6 +707,12 @@
     "deleteWorkspaceSessions": "Delete all sessions",
     "deleteWorkspaceSessionsConfirm": "Delete {count} sessions permanently? This cannot be undone.",
     "deleteWorkspaceMainSessions": "Delete all main sessions",
+    "closeProject": "Close project",
+    "closeProjectConfirm": "Close {workspace}? Every open tab and running session in this project is stopped (including Side Chats), and the project leaves this list. Session history is kept.",
+    "closeProjectWorking": "A session is still running there; closing stops it and discards the unfinished turn.",
+    "closeProjectFailed": "Could not close the project. Nothing was removed; try again.",
+    "closeProjectPartial": "Project close did not finish: {reason}. Open tabs and running sessions that could not be stopped were kept.",
+    "closeProjectClosed": "Closed {workspace}.",
     "deleteWorkspaceMainSessionsConfirm": "Delete {count} main sessions permanently? Hidden subagent sessions will be kept.",
     "sessionCountPending": "Session count will be calculated after opening this workspace.",
     "deleteWorkspaceNamePrompt": "Type workspace name to confirm:",
@@ -1206,7 +1215,8 @@
         "needsAuthHint": "This server needs sign-in. Use the Global tab; this project entry only overrides exposure."
       },
       "noSession": "No active session for MCP configuration.",
-      "targetChanged": "The workspace changed before the MCP request was sent."
+      "targetChanged": "The workspace changed before the MCP request was sent.",
+      "projectReadOnly": "Project-level MCP config is loaded by Pi from this workspace. Picot shows it read-only; edit the project file directly to change it."
     },
     "usage": "Usage",
     "quota": "Quota",
@@ -1494,7 +1504,8 @@
       "candidateCount": "{count} candidates",
       "scopeSummary": "{skills} skills · {packages} extension packages",
       "enableAll": "Enable all",
-      "bulkFailure": "Failed to update {failed} of {total} skills."
+      "bulkFailure": "Failed to update {failed} of {total} skills.",
+      "projectReadOnly": "Project-level packages are loaded by Pi from this workspace. Picot manages global installs only; edit the project settings file to change them."
     },
     "providers": {
       "addTitle": "Add provider",
@@ -1585,7 +1596,15 @@
     "chat": {
       "title": "Chat",
       "fontSize": "Font size",
-      "fontSizeDescription": "Text size for chat messages."
+      "fontSizeDescription": "Text size for chat messages.",
+      "interfaceMode": "Chat interface",
+      "interfaceModeDescription": "Choose the next launch's session interface.",
+      "interfaceModeClassic": "Classic (session list)",
+      "interfaceModeTabs": "Tabs (per project)",
+      "interfaceModeNextLaunch": "Applies on the next app launch.",
+      "interfaceModeSaveFailed": "Could not save the interface choice: {reason}",
+      "interfaceModeUnknown": "Unknown",
+      "interfaceModeReadFailed": "Could not read the saved interface choice. Reopen Settings to retry."
     },
     "fontLevel": {
       "small": "Small",
@@ -2016,9 +2035,16 @@
     "back": "Back",
     "newTask": "New Task",
     "showMore": "Show more",
-    "focusedExisting": "That session is already open in another window — focused it for you.",
+    "controlTakenOver": "Control moved to another window — this project is read-only here.",
+    "focusToTakeBack": "Focus this window to take it back.",
+    "takeBackControl": "Take back control",
     "sessionStopped": "This session has been stopped",
-    "sessionEnded": "This session has ended"
+    "sessionEnded": "This session has ended",
+    "restoredNotice": {
+      "interrupted": "The previous run ended while a task was executing; it may be interrupted. Nothing was resumed automatically.",
+      "unknown": "The last run's outcome could not be confirmed; it may be interrupted. Nothing was resumed automatically.",
+      "reconnected": "The task is still running and has been reconnected."
+    }
   },
   "migrated": {
     "native": {
@@ -2135,5 +2161,84 @@
     "aiFailed": "Analysis failed.",
     "aiNoTurns": "Nothing to analyse in this session yet. Send a message and try again.",
     "aiBusy": "Available when the current task finishes"
+  },
+  "tabs": {
+    "empty": "No open session",
+    "openAction": "Open session",
+    "newAction": "New session",
+    "untitled": "Untitled session",
+    "closeAction": "Close {name}",
+    "status": {
+      "working": "Running",
+      "idle": "Idle — current tab",
+      "unread": "Finished, unread",
+      "failed": "Failed — open to see the error",
+      "waiting": "Waiting for your reply or approval",
+      "none": "Idle",
+      "unknown": "Task state unknown"
+    },
+    "taskStatus": {
+      "waiting": "Waiting for reply",
+      "failed": "Failed",
+      "working": "Running",
+      "unread": "Finished",
+      "idle": "Idle",
+      "noProject": "No project selected",
+      "incomplete": "task state unconfirmed",
+      "projectLabel": "{name}: {status}"
+    },
+    "openTitle": "Open session",
+    "openClose": "Close",
+    "openSearchPlaceholder": "Search session titles",
+    "openLoading": "Loading sessions…",
+    "openRetry": "Retry",
+    "openMore": "Load more",
+    "openEmpty": {
+      "no-history": "This project has no session history yet.",
+      "all-open": "Every session in this project is already open.",
+      "no-match": "No session title matches your search.",
+      "bucket-unknown": "This project's history location is not registered yet.",
+      "incomplete": "History could not be read completely. This does not mean the project has no history — reopen to rescan."
+    },
+    "renameTitle": "Rename session",
+    "renameLabel": "Session name",
+    "renameAction": "Rename",
+    "renameActionFor": "Rename {name}",
+    "renameSave": "Save",
+    "renameInvalid": "Name must be 1-200 characters.",
+    "deleteTitle": "Permanently delete this session?",
+    "deleteWarning": "This action cannot be undone.",
+    "deleteAction": "Delete",
+    "deleteActionFor": "Permanently delete {name}",
+    "deleteConfirm": "Permanently delete the session file for {name}? This cannot be undone and does not delete project files.",
+    "deleteConfirmAction": "Delete permanently",
+    "deleteFailed": "The session file was not deleted.",
+    "dialogCancel": "Cancel",
+    "notice": {
+      "revisionConflict": "The tab set changed in another window; showing the saved version.",
+      "saveFailed": "Tab position was not saved.",
+      "activateFailed": "This session could not be opened: {reason}",
+      "stopFailed": "The runtime was not stopped: {reason}",
+      "stateUnknown": "Runtime state could not be confirmed; the tab stays open.",
+      "remoteRuntimeUntouched": "Tab closed. A remote connection cannot stop the runtime, so this session keeps running in the background.",
+      "busyNotClosable": "This session is still running and cannot be closed.",
+      "closeUnavailable": "This connection cannot stop a runtime, so tabs have no close control.",
+      "activateFailedReason": {
+        "notAdopted": "the session did not become the active runtime (cancelled, focused elsewhere, or failed to start)"
+      },
+      "stopInProgress": "This session is already shutting down; wait for it to finish."
+    },
+    "busyTitle": "Stop a running task?",
+    "busyMessage": "{name} is still running. Closing the tab stops it; this cannot be undone.",
+    "remoteManageUnavailable": "Managing sessions requires the desktop app.",
+    "deleteFailedReason": {
+      "running": "This session is in use, so it was not deleted.",
+      "indeterminate": "A running session's file could not be verified, so nothing was deleted.",
+      "failed": "The session file was not deleted."
+    },
+    "newUnavailable": "This connection cannot start an independent session, so no new session was created.",
+    "restoreUnavailable": "The previous tabbed session could not be restored; open a session from the list.",
+    "selectProjectFirst": "Select a project first.",
+    "openIncomplete": "Some history could not be read; this list may be incomplete."
   }
 }

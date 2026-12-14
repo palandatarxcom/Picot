@@ -177,6 +177,64 @@ describe("createOauthGateway", () => {
     }
   });
 
+  it("reports operation activity so the runtime can hold it open", async () => {
+    const onOperationChange = vi.fn();
+    const runtime = { request: vi.fn(() => Promise.resolve({ acceptance: "accepted" })) };
+    const target = { workspaceId: "w", sessionId: "s", instanceId: "i" };
+    const gateway = createOauthGateway({ runtime, getTarget: () => target, onOperationChange });
+    const handler = vi.fn();
+    gateway.subscribe(handler);
+
+    const pending = gateway.command({ type: "start_oauth_login", provider: "openai-codex" });
+    gateway.consumeFrame(
+      responseEnvelope("oa-1", { ok: true, data: { operationId: "op-1", state: "starting" } }),
+    );
+    await expect(pending).resolves.toMatchObject({ success: true });
+    expect(onOperationChange).toHaveBeenLastCalledWith(true);
+
+    gateway.consumeFrame(
+      eventEnvelope("oa-1", { type: "oauth_login_complete", operationId: "op-1" }),
+    );
+    expect(onOperationChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it("abort settles pending requests and terminates the live operation", async () => {
+    const onOperationChange = vi.fn();
+    const runtime = { request: vi.fn(() => Promise.resolve({ acceptance: "accepted" })) };
+    const target = { workspaceId: "w", sessionId: "s", instanceId: "i" };
+    const gateway = createOauthGateway({ runtime, getTarget: () => target, onOperationChange });
+    const handler = vi.fn();
+    gateway.subscribe(handler);
+
+    const started = gateway.command({ type: "start_oauth_login", provider: "openai-codex" });
+    gateway.consumeFrame(
+      responseEnvelope("oa-1", { ok: true, data: { operationId: "op-1", state: "starting" } }),
+    );
+    await expect(started).resolves.toMatchObject({ success: true });
+
+    // A second command is still in flight when the runtime is retired.
+    const inFlight = gateway.command({ type: "get_oauth_login_status", operationId: "op-1" });
+    gateway.abort("runtime retired");
+    await expect(inFlight).rejects.toThrow("runtime retired");
+    expect(gateway.size()).toBe(0);
+
+    // The live dialog gets a terminal failure carrying its operation id, so it
+    // can leave "preparing" without waiting for events that will never come.
+    expect(handler).toHaveBeenCalledWith({
+      event: {
+        type: "oauth_login_failed",
+        message: "runtime retired",
+        operationId: "op-1",
+      },
+    });
+    expect(onOperationChange).toHaveBeenLastCalledWith(false);
+
+    // Abort is idempotent: a second call emits nothing more.
+    handler.mockClear();
+    gateway.abort("again");
+    expect(handler).not.toHaveBeenCalled();
+  });
+
   it("rejects immediately when there is no active session target", async () => {
     const runtime = { request: vi.fn() };
     const gateway = createOauthGateway({ runtime, getTarget: () => null });

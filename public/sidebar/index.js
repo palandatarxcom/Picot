@@ -124,7 +124,32 @@ export class SessionSidebar {
     this.pinnedCollapsed = false;
     this.projectsCollapsed = false;
     this.searchQuery = "";
+    // Tabbed interface: the sidebar keeps project/Git rows only. No session
+    // rows, no search box, no per-project history preload — session history
+    // belongs to the Open dialog and the tab set.
+    this.tabsMode = options.tabsMode === true;
+    // Tabbed sidebar facts: per-project unclosed tab counts, pushed by the
+    // shell — the only layer that knows the tab sets.
+    // `tasks` is the per-project task rollup of the same shell: {state,
+    // incomplete} (spec §2.2.2). Counts and task states answer different
+    // questions and are never merged.
+    this.tabsProjectMeta = { counts: new Map(), tasks: new Map() };
+    // Tabbed interface: a project header click enters that project, so its own
+    // tab set (and active tab) is restored without spawning a runtime.
+    this.onTabProjectEnter = options.onTabProjectEnter || null;
+    // Tabbed interface: the shell takes the window out of a project the host
+    // just closed (tab projection, chat surface, landing).
+    this.onProjectClosed = options.onProjectClosed || null;
+    // Tabbed interface: the project row's menu offers the tab bar's two
+    // entries for THAT row's project. The shell owns the switch and the
+    // dialog, so a row can never act on the project it is not.
+    this.onOpenProjectSession = options.onOpenProjectSession || null;
+    this.onNewProjectSession = options.onNewProjectSession || null;
     this.unread = new Set(readJsonArray("pi-studio-unread"));
+    // Pending-view states that outlive a run: "failed" (the run ended in an
+    // error) and "waiting" (a blocking request needs this session). Cleared by
+    // the same act as unread — viewing the session. Dr. Lin 2026-11-30 scheme.
+    this.attention = new Map();
     this.transport = options.transport || null;
     // Per-workspace lazy session cache keyed by canonical path; invalidated
     // by local session mutations and refreshed per workspace on demand.
@@ -188,8 +213,53 @@ export class SessionSidebar {
     localStorage.setItem("pi-studio-unread", JSON.stringify(Array.from(this.unread)));
   }
 
+  noteSessionName(filePath, name, target = null) {
+    if (
+      !filePath &&
+      this.provisionalSession &&
+      target &&
+      this.provisionalSession.workspaceId === target.workspaceId &&
+      this.provisionalSession?.sessionId === target?.sessionId
+    ) {
+      filePath = this.provisionalSession.filePath;
+    }
+    if (!filePath || typeof name !== "string" || !name.trim()) return;
+    const title = name.trim();
+    if (this.provisionalSession?.filePath === filePath) this.provisionalSession.name = title;
+    for (const project of this.projects) {
+      for (const session of project.sessions || []) {
+        if (session.filePath === filePath) session.name = title;
+      }
+    }
+    this.container.querySelectorAll(".session-item").forEach((row) => {
+      if (row.dataset.filePath !== filePath) return;
+      row.dataset.name = title.toLowerCase();
+      const label = row.querySelector(".session-title");
+      if (label) {
+        label.textContent = title;
+        label.title = title;
+      }
+    });
+  }
+
   isUnread(filePath) {
     return this.unread.has(filePath);
+  }
+
+  attentionFor(filePath) {
+    return this.attention.get(filePath) ?? null;
+  }
+
+  setAttention(filePath, kind) {
+    if (!filePath || filePath === this.activeSessionFile) return;
+    if (this.attention.get(filePath) === kind) return;
+    this.attention.set(filePath, kind);
+    this.applyStatusToItem(filePath);
+  }
+
+  clearAttention(filePath) {
+    if (!filePath || !this.attention.delete(filePath)) return;
+    this.applyStatusToItem(filePath);
   }
 
   isStreaming(filePath) {
@@ -207,9 +277,13 @@ export class SessionSidebar {
 
   markRead(filePath) {
     if (!filePath) return;
-    if (!this.unread.has(filePath)) return;
-    this.unread.delete(filePath);
-    this.saveUnread();
+    const hadUnread = this.unread.delete(filePath);
+    // Tabs mode: looking at a session reads its results; it does not answer a
+    // request that still waits for the user (spec §2.2.1).
+    const keepsWaiting = this.tabsMode && this.attention.get(filePath) === "waiting";
+    const hadAttention = keepsWaiting ? false : this.attention.delete(filePath);
+    if (!hadUnread && !hadAttention) return;
+    if (hadUnread) this.saveUnread();
     this.applyStatusToItem(filePath);
   }
 
@@ -253,6 +327,8 @@ export class SessionSidebar {
       el.classList.toggle("unread", this.unread.has(filePath));
       el.classList.toggle("streaming", this.streamingFiles.has(filePath));
       el.classList.toggle("mirror-live", this.streamingFiles.has(filePath));
+      el.classList.toggle("failed", this.attention.get(filePath) === "failed");
+      el.classList.toggle("waiting", this.attention.get(filePath) === "waiting");
     });
     // Streaming/live flips re-evaluate the action gate on the rendered row,
     // so a session that just started working loses its buttons in place.
@@ -541,7 +617,7 @@ export class SessionSidebar {
    * and busy-row contention are ignored.
    */
   scheduleRegistryWarmup() {
-    if (this._registryWarmupScheduled) return;
+    if (this._registryWarmupScheduled || this.tabsMode) return;
     this._registryWarmupScheduled = true;
     // One-shot per page: readdir-only counts so every row shows its real
     // badge immediately. Full session lists stay lazy — they load when the
@@ -569,6 +645,8 @@ export class SessionSidebar {
    * Cache key is the canonical path; invalidation clears exactly that path.
    */
   async ensureWorkspaceSessions(project, { force = false, countOnly = false } = {}) {
+    // Tabbed interface: history is loaded on demand by the Open dialog instead.
+    if (this.tabsMode) return;
     if (project?.source !== "registry") return;
     const loadGeneration = this._registrySessionLoadGeneration;
     const cacheKey = workspacePathKey(project.path);
@@ -874,12 +952,19 @@ export class SessionSidebar {
     void retries;
     void retryDelayMs;
     const seq = ++this.loadSeq;
-    try {
-      if (this.isRegistryAvailable()) {
+    if (this.isRegistryAvailable()) {
+      try {
         return await this.loadRegistryProjects(seq);
+      } catch (error) {
+        // A FAILED registry read is not a host without a registry. Downgrading
+        // here replaced every real row with a live-only one, which lost the
+        // project's id and its tab count (Dr. Lin field report 2026-11-30: the
+        // current project's count read 0 after a refresh). Keep
+        // the rows this page already has; the failure is logged and the next
+        // refresh retries.
+        console.error("[Sidebar] registry load failed:", error);
+        return this.projects;
       }
-    } catch (error) {
-      console.error("[Sidebar] registry load failed:", error);
     }
     // Browser/LAN surface: no broker-native access. Live windows stay visible;
     // history browsing requires the desktop registry by design.
@@ -1125,6 +1210,13 @@ export class SessionSidebar {
       this.unread.delete(filePath);
       this.saveUnread();
     }
+    // Opening a session is reading it: a failure or a waiting request it was
+    // flagged for is now in front of the user.
+    // In tabs mode only the results are read: a request that still waits for
+    // an answer keeps its light until it is answered or cancelled.
+    if (filePath && !(this.tabsMode && this.attention.get(filePath) === "waiting")) {
+      this.attention.delete(filePath);
+    }
     // Workspace header actions depend on which project owns the active
     // session. Render through the keyed row cache so the Focus button appears
     // immediately without a sidebar data refresh.
@@ -1155,6 +1247,23 @@ export class SessionSidebar {
     const registryRow = workspace?.source === "registry";
     const isPinned = Boolean(registryRow && workspace.pinned);
     const items = [
+      // Tabbed mode: the tab bar's own two entries, scoped to THIS row's
+      // project (Dr. Lin 2026-12-04). Registry rows only — a live-only row has
+      // no workspace id, and the shell cannot enter a project it cannot name.
+      ...(this.tabsMode && registryRow && this.onOpenProjectSession && this.onNewProjectSession
+        ? [
+            {
+              iconKind: "message-square",
+              label: t("tabs.openAction"),
+              action: () => this.onOpenProjectSession(workspace),
+            },
+            {
+              iconKind: "message-square-plus",
+              label: t("tabs.newAction"),
+              action: () => this.onNewProjectSession(workspace),
+            },
+          ]
+        : []),
       ...(registryRow && this.canManageRegistry()
         ? [
             {
@@ -1174,7 +1283,10 @@ export class SessionSidebar {
       // Multi-window §5 entry 2 (landing project list): registry-backed rows
       // only — open_workspace fails closed for unregistered roots, so a
       // live-only row would render a permanently dead item.
-      ...(registryRow && this.isRegistryAvailable() && this.onOpenWorkspaceNewWindow
+      ...(!this.tabsMode &&
+      registryRow &&
+      this.isRegistryAvailable() &&
+      this.onOpenWorkspaceNewWindow
         ? [
             {
               iconKind: "external-link",
@@ -1188,8 +1300,11 @@ export class SessionSidebar {
       // instead of stopping, so without this entry a background workspace's
       // runtime could not be stopped at all. Absent when nothing runs there
       // (nothing to stop) and on live-only rows (no registered id the host
-      // would act on), never a permanently dead item.
-      ...(this.canStopWorkspace(workspace)
+      // would act on), never a permanently dead item. Tabs mode hides it: the
+      // project entry there is "Close project", which already ends the
+      // project's runtimes and its tabs together, so a stop-only entry would
+      // leave the user with tabs whose runtime is gone (Dr. Lin 2026-12-01).
+      ...(this.canStopWorkspace(workspace) && !this.tabsMode
         ? [
             {
               iconKind: "square",
@@ -1202,7 +1317,10 @@ export class SessionSidebar {
       // its session files — unlike the destructive batch delete below. The
       // current workspace itself is never removable: its window cannot be
       // closed, so un-registering it would strand a live row permanently.
-      ...(registryRow && this.canManageRegistry()
+      // Tabs mode omits it entirely: un-registering there would leave the
+      // project's open tabs and runtime behind, so it closes the project
+      // instead (Dr. Lin field report 2026-11-30).
+      ...(registryRow && this.canManageRegistry() && !this.tabsMode
         ? [
             {
               iconKind: "x",
@@ -1214,11 +1332,27 @@ export class SessionSidebar {
             },
           ]
         : []),
-      {
-        iconKind: "trash-2",
-        label: t("sidebar.deleteWorkspaceMainSessions"),
-        action: () => this.deleteWorkspaceSessions(workspace),
-      },
+      // Tabbed mode: one entry that closes the project as a whole (every open
+      // tab and its runtime, Side Chats, then the list row) replaces the batch
+      // session delete, which would delete history behind the open tabs.
+      ...(registryRow && this.tabsMode
+        ? [
+            {
+              iconKind: "x",
+              label: t("sidebar.closeProject"),
+              action: () => void this.closeProject(workspace),
+            },
+          ]
+        : []),
+      ...(this.tabsMode
+        ? []
+        : [
+            {
+              iconKind: "trash-2",
+              label: t("sidebar.deleteWorkspaceMainSessions"),
+              action: () => this.deleteWorkspaceSessions(workspace),
+            },
+          ]),
     ];
 
     const menu = document.createElement("div");
@@ -1316,6 +1450,131 @@ export class SessionSidebar {
     );
   }
 
+  /**
+   * Confirm dialog for closing a project. Names the project and says what the
+   * close ends: every open tab and running session (Side Chats included), and
+   * the row itself. History is kept, so the message never claims deletion.
+   */
+  confirmProjectClose(workspaceName, live) {
+    return new Promise((resolve) => {
+      const overlay = document.createElement("div");
+      overlay.className = "sidebar-confirm-overlay";
+      const dialog = document.createElement("div");
+      dialog.className = "sidebar-confirm-dialog";
+      dialog.setAttribute("role", "dialog");
+      dialog.setAttribute("aria-modal", "true");
+      dialog.setAttribute("aria-label", t("sidebar.closeProject"));
+
+      const message = document.createElement("div");
+      message.className = "sidebar-confirm-message";
+      message.textContent = t("sidebar.closeProjectConfirm", { workspace: workspaceName });
+      dialog.appendChild(message);
+      if (live.some((instance) => instance?.streaming)) {
+        const busy = document.createElement("div");
+        busy.className = "sidebar-confirm-message";
+        busy.textContent = t("sidebar.closeProjectWorking");
+        dialog.appendChild(busy);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "sidebar-confirm-actions";
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.className = "sidebar-confirm-no";
+      cancel.textContent = t("actions.cancel");
+      const confirm = document.createElement("button");
+      confirm.type = "button";
+      confirm.className = "sidebar-confirm-yes";
+      confirm.textContent = t("sidebar.closeProject");
+      actions.append(cancel, confirm);
+      dialog.appendChild(actions);
+      overlay.appendChild(dialog);
+
+      let settled = false;
+      let releaseConfirm = () => {};
+      const cleanup = (result) => {
+        if (settled) return;
+        settled = true;
+        document.removeEventListener("keydown", onKeyDown);
+        overlay.remove();
+        releaseConfirm();
+        resolve(result);
+      };
+      const onKeyDown = (event) => {
+        if (event.key === "Escape") cleanup(false);
+      };
+      cancel.addEventListener("click", () => cleanup(false));
+      confirm.addEventListener("click", () => cleanup(true));
+      overlay.addEventListener("click", (event) => {
+        if (event.target === overlay) cleanup(false);
+      });
+      document.addEventListener("keydown", onKeyDown);
+      document.body.appendChild(overlay);
+      releaseConfirm = this.openConfirmDialog(() => cleanup(false));
+    });
+  }
+
+  /**
+   * Close one project (Dr. Lin 2026-11-30): the host stops every runtime it
+   * owns and clears its tab record and registry row in one step. Cancel writes
+   * nothing; a refusal keeps the row and reports why, and this window only
+   * leaves the project once the host confirmed the close.
+   */
+  async closeProject(workspace) {
+    if (workspace?.source !== "registry" || !this.canManageRegistry()) return;
+    if (typeof this.transport?.projectClose !== "function") return;
+    const live = this.workspaceRunningInstances(workspace);
+    const workspaceName = this.workspaceDisplayName(workspace);
+    if (!(await this.confirmProjectClose(workspaceName, live))) return;
+    try {
+      await this.transport.projectClose(workspace.registryId);
+    } catch (error) {
+      console.error("[Sidebar] close project failed:", error);
+      this.onSessionNotice?.(
+        t("sidebar.closeProjectPartial", { reason: String(error?.message || error) }),
+      );
+      return;
+    }
+    // The shell takes the window out of the closed project (the tab set and
+    // the chat surface cannot outlive the row).
+    await this.onProjectClosed?.(workspace);
+    // No list reload: re-reading every project's tab count published 0 for the
+    // projects this window is not in (Dr. Lin field report 2026-11-30). The
+    // closed row — and only that row — leaves this window's list.
+    this.removeProjectRow(workspace);
+  }
+
+  /**
+   * Drop one project's row without reloading the list. A close, from this
+   * window or broadcast by another one, removes exactly that row: its cached
+   * history, fold state and tab count. Every other row keeps its DOM node,
+   * scroll position and count.
+   */
+  removeProjectRow(workspace) {
+    const workspaceId = workspace?.workspaceId;
+    if (!workspaceId) return false;
+    // A refresh already on the wire answers with a list built before this
+    // row left; committing it put the closed project straight back. Drop those
+    // answers instead of reloading: every other row keeps its node.
+    this.invalidateSessionLoads();
+    this.invalidateWorkspaceSessions(workspace.path);
+    this.expandedWorkspaces.delete(this.getWorkspaceExpansionKey(workspace));
+    this._projectRowCache.delete(workspaceId);
+    this.tabsProjectMeta.counts.delete(workspaceId);
+    // Match by id: a list refresh landing while the close confirm is open
+    // replaces the project objects, so the closed row may no longer be the
+    // same reference.
+    const remaining = this.projects.filter((item) => item?.workspaceId !== workspaceId);
+    if (remaining.length === this.projects.length) return false;
+    this.projects = remaining;
+    // The pin outlived the row and rendered the closed project as an
+    // unavailable pinned group; the cookie snapshot painted it again on the
+    // next navigation.
+    this._registryPins = (this._registryPins ?? []).filter((pin) => pin?.id !== workspaceId);
+    this.render();
+    cacheSidebarProjects(this.projects);
+    return true;
+  }
   /**
    * Confirm dialog for the stop entry: names the workspace and what is running
    * there, because stopping ends whatever the runtime was doing. The confirm
@@ -1463,8 +1722,13 @@ export class SessionSidebar {
     try {
       const picked = await this.transport.pickFolder();
       pickedPath = typeof picked === "string" ? picked : (picked?.path ?? "");
-    } catch {
-      return; // user cancelled or picker unavailable
+    } catch (error) {
+      // Only a CANCEL resolves empty (the native picker answers `null`). A
+      // rejection means the picker never answered — the forwarded surface op
+      // failed — and treating that as a cancel made the first "add project"
+      // look like a button that does nothing (Dr. Lin 2026-12-04 field report).
+      this.onSessionNotice?.(`${t("sidebar.addFailed")}: ${String(error?.message || error)}`);
+      return;
     }
     if (!pickedPath) return;
     let result;
@@ -1478,6 +1742,21 @@ export class SessionSidebar {
     if (result?.workspace?.workspaceId) {
       const workspaceId = `ws:${result.workspace.workspaceId}`;
       this.expandedWorkspaces.add(workspaceId);
+    }
+    // Tabs mode: a registered project has no open tab, so it is entered as the
+    // empty project it is (P5) — never by starting its first session. A session
+    // spawned here runs with no session file, so the host cannot prove which
+    // JSONL it writes and its fail-closed prepare guard then refuses every open
+    // of that project's history ("runtime identity … is unverified; retry").
+    // Registry row first: the Open dialog resolves the project from these rows.
+    if (this.tabsMode && typeof this.onTabProjectEnter === "function") {
+      await this.refresh();
+      const entered = this.projects.find(
+        (candidate) =>
+          result?.workspace?.workspaceId && candidate.registryId === result.workspace.workspaceId,
+      ) ?? { ...result?.workspace, path: result?.workspace?.canonicalPath || pickedPath };
+      this.onTabProjectEnter(entered);
+      return;
     }
     if (typeof this.onRegisterWorkspace === "function") {
       const launched = await this.onRegisterWorkspace(
@@ -1635,8 +1914,7 @@ export class SessionSidebar {
     menu.setAttribute("role", "menu");
     if (typeof this.transport?.openWorkspace === "function") {
       // Multi-window §5 entry 3: any session can ask for its own window. The
-      // daemon's reuse/focus chain (§6) decides spawn vs. focus — a live
-      // holder elsewhere comes back as focusedExisting and is only toasted.
+      // daemon's reuse/take-over chain (§6) decides spawn vs. hand-over.
       const openInWindow = document.createElement("button");
       openInWindow.type = "button";
       openInWindow.className = "context-menu-item";
@@ -1650,13 +1928,10 @@ export class SessionSidebar {
         );
         const cwd = project?.path || session?.cwd || "";
         try {
-          const result = await this.transport.openWorkspace(cwd, {
+          await this.transport.openWorkspace(cwd, {
             sessionPath: session.filePath,
             openWindow: true,
           });
-          if (result?.focusedExisting) {
-            this.onSessionNotice?.(t("workspace.focusedExisting"));
-          }
         } catch {
           this.onSessionNotice?.(t("sidebar.openInNewWindowFailed"));
         }
@@ -1872,6 +2147,7 @@ export class SessionSidebar {
       isActive: session?.provisional === true || session.filePath === this.activeSessionFile,
       isUnread: this.unread.has(session.filePath),
       isStreaming: this.streamingFiles.has(session.filePath),
+      attention: this.attention.get(session.filePath) ?? null,
       showPinButton: false,
       showDeleteButton: isProvisional ? false : showDeleteButton,
       deletionBlockedReason: deletionBlockedReason ?? this.deletionBlockedReason(session.filePath),
@@ -1924,6 +2200,64 @@ export class SessionSidebar {
   isWorkspaceExpanded(workspace) {
     const key = this.getWorkspaceExpansionKey(workspace);
     return Boolean(key) && this.expandedWorkspaces.has(key);
+  }
+
+  /** Launch mode is sampled after transport attach, so it lands post-construct. */
+  setTabsMode(enabled) {
+    const next = enabled === true;
+    if (this.tabsMode === next) return;
+    this.tabsMode = next;
+    this.workspaceSessionsCache.clear();
+    // Row signatures do not include the mode, so cached project rows would keep
+    // their classic session children drawn. Drop the cache on a mode change.
+    this._projectRowCache.clear();
+    this._pinnedSectionCache = null;
+    this.render();
+  }
+
+  /**
+   * Per-project unclosed tab counts. Only a changed map redraws: the row cache
+   * is signature-gated (the count is part of it), so an unchanged publish
+   * leaves every row's DOM node, fold state and scroll alone.
+   */
+  setTabsProjectMeta({ counts = null } = {}) {
+    if (!counts) return false;
+    const next = counts instanceof Map ? counts : new Map(Object.entries(counts));
+    const previous = this.tabsProjectMeta.counts;
+    const unchanged =
+      previous.size === next.size &&
+      [...next].every(([workspaceId, count]) => previous.get(workspaceId) === count);
+    if (unchanged) return false;
+    this.tabsProjectMeta = { ...this.tabsProjectMeta, counts: next };
+    this.render();
+    return true;
+  }
+
+  /**
+   * Per-project task rollup, owned by the shell's single task-state
+   * projection. Same rule as the counts: unchanged input redraws nothing.
+   */
+  setTabsProjectTasks(tasks) {
+    const next = tasks instanceof Map ? tasks : new Map(Object.entries(tasks ?? {}));
+    const previous = this.tabsProjectMeta.tasks;
+    const same = (entry) => JSON.stringify(entry?.[1] ?? null);
+    const unchanged =
+      previous.size === next.size &&
+      [...next].every(
+        ([workspaceId, entry]) =>
+          same([workspaceId, previous.get(workspaceId)]) === same([workspaceId, entry]),
+      );
+    if (unchanged) return false;
+    this.tabsProjectMeta = { ...this.tabsProjectMeta, tasks: next };
+    this.render();
+    return true;
+  }
+
+  /** Tabs mode: treat opening a project row as entering that project. */
+  enterTabProject(workspace) {
+    if (!this.tabsMode || !workspace?.workspaceId) return;
+    this.setWorkspaceExpanded(workspace, true);
+    this.onTabProjectEnter?.(workspace);
   }
 
   setWorkspaceExpanded(workspace, expanded) {
@@ -2052,6 +2386,9 @@ export class SessionSidebar {
             workspace,
             pinnedActive || pinnedCurrent,
           );
+          const pinnedTabsCount = this.tabsMode
+            ? (this.tabsProjectMeta.counts.get(workspaceId) ?? 0)
+            : null;
           const { group } = buildSidebarWorkspaceGroup({
             workspaceId,
             folderName,
@@ -2059,12 +2396,22 @@ export class SessionSidebar {
             // Pinned and Projects sections render the same workspace object;
             // use host's authoritative count in both places. The array may be
             // a lazy cache and can lag one session behind the registry count.
-            sessionCount:
-              workspace?.sessionCount === null
+            // Tabs mode counts unclosed tabs instead (P2).
+            sessionCount: this.tabsMode
+              ? (pinnedTabsCount ?? 0)
+              : workspace?.sessionCount === null
                 ? null
                 : (workspace?.sessionCount ?? pinned.sessions.length),
             expanded: this.isWorkspaceExpanded(expansionWorkspace),
-            onToggle: (expanded) => this.setWorkspaceExpanded(expansionWorkspace, expanded),
+            entryOnly: this.tabsMode,
+            current: this.tabsMode && Boolean(pinnedCurrent),
+            metaPath: this.tabsMode ? workspacePath : "",
+            onToggle: (expanded) => {
+              this.setWorkspaceExpanded(expansionWorkspace, expanded);
+              // Pinned rows are project entries too; leaving them fold-only hid
+              // the project's tab set behind a dead click.
+              if (expanded) this.enterTabProject(expansionWorkspace);
+            },
             onNewChat: !pinned.unavailable && workspace ? () => this.onNewChat(workspace) : null,
             onContextMenu:
               !pinned.unavailable && workspace
@@ -2076,7 +2423,11 @@ export class SessionSidebar {
                 : null,
             focusEnabled,
             onFocus: focusEnabled ? () => this.onWorkspaceFocus?.(workspace) : null,
+            // Tabs mode creates a session (a tab), so the "+" says so in the
+            // tooltip and the accessible name; classic keeps "New chat".
+            newChatTitleKey: this.tabsMode ? "sidebar.newSessionIn" : "sidebar.newChat",
             renderSessions: (container) => {
+              if (this.tabsMode) return;
               if (pinned.unavailable) {
                 const unavailable = document.createElement("div");
                 unavailable.className = "pinned-unavailable";
@@ -2144,6 +2495,12 @@ export class SessionSidebar {
     // history item node replaced — which read as the list blanking and
     // repainting on "+" (field defect).
     const searchMode = this.searchQuery ? "searching" : "browse";
+    // Tabbed rows report the project's open tab set, not its history: a
+    // restored-but-never-started tab counts, a closed one does not.
+    const tabsCount = this.tabsMode
+      ? (this.tabsProjectMeta.counts.get(project.workspaceId) ?? 0)
+      : null;
+    const tabsCurrent = this.tabsMode && Boolean(this.isCurrentWorkspace?.(project));
     const rowSignature = JSON.stringify([
       project.workspaceId,
       project.folderName || "",
@@ -2151,6 +2508,9 @@ export class SessionSidebar {
       this.isWorkspaceExpanded(project),
       project.sessionCount ?? null,
       searchMode,
+      tabsCount,
+      tabsCurrent,
+      this.tabsMode ? (this.tabsProjectMeta.tasks.get(project.workspaceId) ?? null) : null,
       project.workspaceId === "" ? String(Math.random()) : "stable", // live rows always rebuild
     ]);
     const sessionsSignature = JSON.stringify([
@@ -2199,18 +2559,39 @@ export class SessionSidebar {
       // Collapsed rows that have not loaded details yet show the cheap
       // readdir count; expanded rows show the precise loaded-session count.
       // Running-instance rows always count so a live window never shows 0.
-      sessionCount:
-        project.sessionCount === null
+      // Tabs mode instead counts the project's unclosed tabs (P2).
+      sessionCount: this.tabsMode
+        ? (tabsCount ?? 0)
+        : project.sessionCount === null
           ? null
           : Math.max(project.sessionCount ?? 0, visibleSessions.length),
       expanded: this.isWorkspaceExpanded(project),
-      onToggle: (expanded) => this.setWorkspaceExpanded(project, expanded),
+      // Tabs mode: directory + Git under the name, an entry-only header, and
+      // a highlighted current project.
+      entryOnly: this.tabsMode,
+      current: tabsCurrent,
+      metaPath: this.tabsMode ? project.path || "" : "",
+      taskState: this.tabsMode
+        ? (this.tabsProjectMeta.tasks.get(project.workspaceId) ?? null)
+        : null,
+      onToggle: (expanded) => {
+        if (this.tabsMode) {
+          // Tabs mode: the project row IS the entry action. Collapsing it would
+          // make a second visit to the same project take two clicks (A→B→A).
+          this.setWorkspaceExpanded(project, true);
+          this.enterTabProject(project);
+          return;
+        }
+        this.setWorkspaceExpanded(project, expanded);
+      },
       onNewChat: this.onNewChat ? () => this.onNewChat(project) : null,
       onContextMenu: (event) => this.showWorkspaceContextMenu(event, project),
       onMoreActions: (event) => this.showWorkspaceContextMenu(event, project),
       focusEnabled,
       onFocus: focusEnabled ? () => this.onWorkspaceFocus?.(project) : null,
+      newChatTitleKey: this.tabsMode ? "sidebar.newSessionIn" : "sidebar.newChat",
       renderSessions: (sessionsDiv) => {
+        if (this.tabsMode) return;
         sessionsContainer = sessionsDiv;
         reconcileChildren(
           sessionsDiv,

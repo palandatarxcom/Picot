@@ -3,11 +3,11 @@
 
 //! Red tests for the `open_workspace` identity-resolution slice. The op today
 //! mints a random `session-<uuid>` and spawns unconditionally; these tests pin
-//! the spec §6.2 behavior: a named session that is already running is never
-//! given a second runtime — a live holder yields the focus semantics
-//! (`focusedExisting`), a detached holder's runtime is reattached, a foreign
-//! session file fails closed, and a request without `sessionPath` keeps the
-//! fresh-spawn behavior.
+//! the reuse contract: a named session that is already running is never given a
+//! second runtime — a live holder is taken over (design §5/§6: the requesting
+//! window becomes the controller and the deposed one keeps a read-only mirror),
+//! a detached holder's runtime is reattached, a foreign session file fails
+//! closed, and a request without `sessionPath` keeps the fresh-spawn behavior.
 //!
 //! Runtimes are real stub child processes (`sleep`), so "no second runtime" is
 //! a manager-bookkeeping fact mirroring the process table (the same fixture
@@ -30,18 +30,13 @@ use serde_json::{json, Value};
 
 /// Records every workspace-window open (target, owner and the
 /// daemon-allocated label — §6.1 threads the label through A2) and every
-/// window focus (label, in call order — §6.3). Anything else is unused by
+/// window focus (label, in call order). A take-over never focuses, so the
+/// focus log is only ever asserted to stay empty. Anything else is unused by
 /// these tests and must not look plausible.
 #[derive(Default)]
 struct RecordingSurface {
     opened: Mutex<Vec<(RuntimeTarget, String, String)>>,
     focused: Mutex<Vec<String>>,
-    /// When set, `focus_window` fails with this error (§6.3's failure fork).
-    focus_error: Mutex<Option<String>>,
-    /// Runs inside `focus_window` before it answers — the in-flight window
-    /// the holder can disappear from (the race the §6.3 re-check guards).
-    #[allow(clippy::type_complexity)]
-    on_focus: Mutex<Option<Box<dyn Fn(&str) + Send + Sync>>>,
 }
 
 impl RecordingSurface {
@@ -51,14 +46,6 @@ impl RecordingSurface {
 
     fn focused(&self) -> Vec<String> {
         self.focused.lock().expect("surface lock").clone()
-    }
-
-    fn fail_focus_with(&self, error: &str) {
-        *self.focus_error.lock().expect("surface lock") = Some(error.to_string());
-    }
-
-    fn on_focus(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
-        *self.on_focus.lock().expect("surface lock") = Some(Box::new(hook));
     }
 }
 
@@ -89,16 +76,7 @@ impl AppSurface for RecordingSurface {
             .lock()
             .expect("surface lock")
             .push(label.to_string());
-        {
-            let guard = self.on_focus.lock().expect("surface lock");
-            if let Some(hook) = guard.as_ref() {
-                hook(label);
-            }
-        }
-        match self.focus_error.lock().expect("surface lock").clone() {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     async fn close_window(&self, _label: &str, _request_id: &str) -> Result<(), String> {
@@ -334,32 +312,103 @@ impl Fixture {
             .expect("the stub runtime spawns");
         target
     }
+
+    /// A legacy/anonymous runtime: live, but with no owner to take over from
+    /// (the one reuse decision that still has to refuse).
+    fn spawn_ownerless_stub_runtime(&self, session_id: &str) -> RuntimeTarget {
+        let target = RuntimeTarget::new(
+            self.workspace_id.clone(),
+            session_id.to_string(),
+            format!("instance-{session_id}"),
+        );
+        let spec = self.stub_spec(&self.workspace_dir);
+        self.state
+            .runtimes
+            .spawn(target.clone(), spec)
+            .expect("the stub runtime spawns");
+        target
+    }
 }
 
-/// A live holder's session is never given a second runtime: the op returns the
-/// focus semantics and spawns nothing (spec §6.2 Blocked branch).
+/// The Open dialog entry takes a held project over (design §5/§6 — the same
+/// contract as the session-prepare entry, so one situation has one behavior):
+/// window B opens a session a live window A holds → the runtime rebinds to B, B's
+/// window opens on the existing process (Rebind, never a second writer), nothing
+/// is focused, no second runtime spawns, and `project_control_changed` tells A to
+/// flip to a read-only mirror.
 #[tokio::test(flavor = "multi_thread")]
-async fn open_workspace_reports_focus_semantics_for_a_live_holder_without_spawning() {
+async fn open_workspace_takes_a_live_holders_session_over() {
     let fixture = Fixture::boot().await;
-    let holder = fixture.live_owner("native-landing");
-    fixture.spawn_stub_runtime("saved", &holder);
+    let base = format!("native-workspace-{}", fixture.workspace_id);
+    let holder = fixture.live_owner(&base);
+    let existing = fixture.spawn_stub_runtime("saved", &holder);
+    let mut events = fixture.state.host_events.subscribe_for_tests();
 
     let mut args = fixture.open_args();
     args["sessionPath"] = json!(fixture.session_file.to_string_lossy());
     let result = fixture
         .dispatch("open_workspace", args)
         .await
-        .expect("the op succeeds without spawning");
+        .expect("the requesting window takes the held session over");
 
-    assert_eq!(result["focusedExisting"], json!(true));
+    assert!(
+        result.get("focusedExisting").is_none(),
+        "a take-over answers with the target, never a focus bounce: {result}"
+    );
     assert_eq!(result["sessionId"], json!("saved"));
+    assert!(
+        fixture.surface.focused().is_empty(),
+        "control moves instead of focusing the holder's window"
+    );
+    let opened = fixture.surface.opened();
+    assert_eq!(
+        opened.len(),
+        1,
+        "the requesting window opens on the taken-over runtime"
+    );
+    assert_eq!(opened[0].0.session_id, "saved");
+    assert_eq!(
+        opened[0].0.instance_id, existing.instance_id,
+        "the same instance is reused, never duplicated"
+    );
     let running = fixture.state.runtimes.running_targets();
     assert_eq!(running.len(), 1, "no second runtime for a live holder");
-    assert_eq!(running[0].session_id, "saved", "identity did not drift");
-    assert!(
-        fixture.surface.opened().is_empty(),
-        "Blocked opens no window"
+    assert_eq!(running[0].instance_id, existing.instance_id);
+    assert_eq!(
+        running[0].owner_id.as_deref(),
+        Some(opened[0].1.as_str()),
+        "the runtime is rebound to the requesting window's owner"
     );
+    assert_ne!(
+        running[0].owner_id.as_deref(),
+        Some(holder.as_str()),
+        "the deposed window no longer holds the runtime"
+    );
+    assert!(
+        fixture
+            .state
+            .runtimes
+            .is_mirror(&running[0], holder.as_str()),
+        "the deposed window keeps read-only visibility as a mirror"
+    );
+
+    let mut control_event = None;
+    for _ in 0..64 {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await {
+            Ok(Ok(event)) => {
+                if event.value["type"] == "project_control_changed" {
+                    control_event = Some(event.value);
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    let control_event = control_event.expect("the take-over is broadcast to the windows");
+    assert_eq!(control_event["workspaceId"], json!(fixture.workspace_id));
+    assert_eq!(control_event["sessionId"], json!("saved"));
+    assert_eq!(control_event["fromOwner"], json!(holder.as_str()));
+    assert_eq!(control_event["toOwner"], json!(opened[0].1));
 }
 
 /// A detached holder's runtime is reattached to a fresh owner and the window
@@ -437,55 +486,104 @@ async fn open_workspace_allocates_suffixed_labels_for_a_second_same_workspace_wi
     assert_ne!(opened[0].1, opened[1].1, "each window has its own owner");
 }
 
-/// Multi-window §6.2 Blocked with mint-first (MW-2): the pre-minted owner is
-/// revoked cleanly — the holder keeps its record and the base label, the
-/// registry keeps no leaked owner, and the daemon's next allocation sees the
-/// freed suffix as available.
+/// Mint-first rollback (§6.2 MW-2): a refused open revokes the just-minted owner
+/// and releases its label. The refusal that survives the take-over policy is a
+/// live runtime with no owner to hand control from — a live *holder* is taken
+/// over now, so only the legacy/anonymous shape can still refuse.
 #[tokio::test(flavor = "multi_thread")]
 async fn open_workspace_blocked_revokes_the_minted_owner_and_releases_its_label() {
     let fixture = Fixture::boot().await;
     let base = format!("native-workspace-{}", fixture.workspace_id);
-    let holder = fixture.live_owner(&base);
-    fixture.spawn_stub_runtime("saved", &holder);
+    fixture.spawn_ownerless_stub_runtime("saved");
 
     let mut args = fixture.open_args();
     args["sessionPath"] = json!(fixture.session_file.to_string_lossy());
-    let result = fixture
+    let error = fixture
         .dispatch("open_workspace", args)
         .await
-        .expect("the Blocked arm answers, it does not error");
-
-    assert_eq!(result["focusedExisting"], json!(true));
+        .expect_err("a runtime with no owner cannot be handed over");
+    assert_eq!(
+        error, "session saved has no owning window to take over from",
+        "the refusal names the reason"
+    );
     assert_eq!(
         fixture.state.runtimes.running_targets().len(),
         1,
-        "no second runtime for a live holder"
+        "the ownerless runtime is untouched, not duplicated"
     );
     assert!(
         fixture.surface.opened().is_empty(),
-        "Blocked opens no window"
+        "the refusal opens no window"
     );
-    let snapshot = fixture.state.owner_registry.mirror_snapshot();
-    assert_eq!(
-        snapshot.len(),
-        1,
-        "the minted owner is revoked, not leaked: {snapshot:?}"
+    assert!(
+        fixture.state.owner_registry.mirror_snapshot().is_empty(),
+        "the minted owner is revoked, not leaked: {:?}",
+        fixture.state.owner_registry.mirror_snapshot()
     );
-    assert_eq!(snapshot[0].label, base, "the holder keeps the base label");
-    assert_eq!(snapshot[0].owner, holder.as_str());
 
-    // Label authority survived the rollback: the base stays with the holder,
-    // the released suffix is what the next allocation takes.
+    // Label authority survived the rollback: nothing occupies the base, so the
+    // next allocation takes it again.
     fixture
         .dispatch("open_workspace", fixture.open_args())
         .await
         .expect("a later fresh open still allocates");
     let opened = fixture.surface.opened();
     assert_eq!(opened.len(), 1);
+    assert_eq!(opened[0].2, base, "the revoked owner's label is free again");
+}
+
+/// MW-2: the fail-closed identity refusal (`PrepareReuse::Unproven`) is also a
+/// refusal, so it revokes the just-minted owner and releases its label — no
+/// window, no second writer for a history whose holder the host cannot prove.
+#[tokio::test(flavor = "multi_thread")]
+async fn open_workspace_unproven_identity_revokes_the_minted_owner() {
+    let fixture = Fixture::boot().await;
+    let base = format!("native-workspace-{}", fixture.workspace_id);
+    // A live runtime of this workspace under a provisional session id: it has
+    // written no JSONL yet, so the host cannot prove which file it writes and
+    // the requested history may be exactly that one.
+    let holder = fixture.live_owner(&format!("{base}-holder"));
+    fixture.spawn_stub_runtime("session-provisional", &holder);
+
+    let mut args = fixture.open_args();
+    args["sessionPath"] = json!(fixture.session_file.to_string_lossy());
+    let error = fixture
+        .dispatch("open_workspace", args)
+        .await
+        .expect_err("an unprovable holder refuses the open (fail closed)");
     assert_eq!(
-        opened[0].2,
-        format!("{base}-2"),
-        "the revoked owner's suffix is free again"
+        error, "runtime identity for this session is unverified; retry",
+        "the refusal names the retryable reason"
+    );
+    assert_eq!(
+        fixture.state.runtimes.running_targets().len(),
+        1,
+        "nothing new spawned for a refused history"
+    );
+    assert!(
+        fixture.surface.opened().is_empty(),
+        "the refusal opens no window"
+    );
+    assert!(
+        fixture
+            .state
+            .owner_registry
+            .owner_for_label(&base)
+            .is_none(),
+        "the minted owner is revoked, not leaked: {:?}",
+        fixture.state.owner_registry.mirror_snapshot()
+    );
+
+    // Label authority survived the rollback: nothing occupies the base, so the
+    // next allocation takes it again.
+    fixture
+        .dispatch("open_workspace", fixture.open_args())
+        .await
+        .expect("a later fresh open still allocates");
+    assert_eq!(
+        fixture.surface.opened()[0].2,
+        base,
+        "the revoked owner's label is free again"
     );
 }
 
@@ -572,154 +670,23 @@ async fn open_workspace_without_a_session_still_spawns_fresh() {
     assert_eq!(fixture.surface.opened().len(), 1, "the window opened");
 }
 
-/// Multi-window §6.3 (slice 3): a live holder's Blocked reopen focuses the
-/// holder's window for real — the focus carries the holder's daemon-resolved
-/// label (call sequence recorded), A2 is not called, no runtime spawns.
+// ---------------------------------------------------------------------------
+// Slice 4: the in-window prepare entry takes a live holder's session over
+// (design §5/§6) instead of bouncing the requester to the holder's window.
+// ---------------------------------------------------------------------------
+
+/// A second window's prepare for a session a live holder owns takes control:
+/// the runtime changes hands — owner and generation together — the deposed
+/// window is told through `project_control_changed`, and nothing is focused,
+/// opened or duplicated.
 #[tokio::test(flavor = "multi_thread")]
-async fn open_workspace_focuses_the_live_holders_window_with_its_label() {
-    let fixture = Fixture::boot().await;
-    let base = format!("native-workspace-{}", fixture.workspace_id);
-    let holder = fixture.live_owner(&base);
-    fixture.spawn_stub_runtime("saved", &holder);
-
-    let mut args = fixture.open_args();
-    args["sessionPath"] = json!(fixture.session_file.to_string_lossy());
-    let result = fixture
-        .dispatch("open_workspace", args)
-        .await
-        .expect("the Blocked arm answers with the focus semantics");
-
-    assert_eq!(result["focusedExisting"], json!(true));
-    assert_eq!(result["sessionId"], json!("saved"));
-    assert_eq!(
-        fixture.surface.focused(),
-        vec![base.clone()],
-        "the holder's daemon-resolved label is what gets focused"
-    );
-    assert!(
-        fixture.surface.opened().is_empty(),
-        "Blocked never opens a window"
-    );
-    assert_eq!(
-        fixture.state.runtimes.running_targets().len(),
-        1,
-        "no second runtime for a live holder"
-    );
-}
-
-/// Multi-window §6.3: a focus failure with the holder still alive is a
-/// retryable error — a stable `focus_window_failed` prefix, the underlying
-/// failure carried, nothing spawned, no window opened, the minted owner
-/// revoked, the holder's record untouched.
-#[tokio::test(flavor = "multi_thread")]
-async fn open_workspace_focus_failure_with_a_live_holder_is_a_retryable_error() {
-    let fixture = Fixture::boot().await;
-    let base = format!("native-workspace-{}", fixture.workspace_id);
-    let holder = fixture.live_owner(&base);
-    fixture.spawn_stub_runtime("saved", &holder);
-    fixture
-        .surface
-        .fail_focus_with("the window refused the focus");
-
-    let mut args = fixture.open_args();
-    args["sessionPath"] = json!(fixture.session_file.to_string_lossy());
-    let error = fixture
-        .dispatch("open_workspace", args)
-        .await
-        .expect_err("a failed focus must not look like success");
-
-    assert!(
-        error.starts_with("focus_window_failed"),
-        "the retryable error is identifiable by a stable prefix: {error}"
-    );
-    assert!(
-        error.contains("the window refused the focus"),
-        "the underlying failure travels with it: {error}"
-    );
-    assert_eq!(fixture.surface.focused().len(), 1);
-    assert!(
-        fixture.surface.opened().is_empty(),
-        "no fallback window open past a live holder"
-    );
-    assert_eq!(
-        fixture.state.runtimes.running_targets().len(),
-        1,
-        "no fallback spawn"
-    );
-    let snapshot = fixture.state.owner_registry.mirror_snapshot();
-    assert_eq!(
-        snapshot.len(),
-        1,
-        "the minted owner is revoked and the holder survives: {snapshot:?}"
-    );
-    assert_eq!(snapshot[0].owner, holder.as_str());
-}
-
-/// Multi-window §6.3: a focus failure whose holder left while the focus was
-/// in flight takes over via the rebind path — same runtime, same instance,
-/// identity stable, the window opens on the existing process (never a
-/// fallback spawn and never a second runtime).
-#[tokio::test(flavor = "multi_thread")]
-async fn open_workspace_focus_failure_with_a_detached_holder_rebinds_the_runtime() {
+async fn prepare_takes_over_a_live_holders_session() {
     let fixture = Fixture::boot().await;
     let base = format!("native-workspace-{}", fixture.workspace_id);
     let holder = fixture.live_owner(&base);
     let existing = fixture.spawn_stub_runtime("saved", &holder);
-    // The holder's window is destroyed while the focus call is in flight —
-    // exactly the race the holder re-check exists for.
-    let registry = fixture.state.owner_registry.clone();
-    let leaving = holder.clone();
-    fixture.surface.on_focus(move |_| {
-        registry.detach_owner(&leaving);
-    });
-    fixture.surface.fail_focus_with("the window is gone");
-
-    let mut args = fixture.open_args();
-    args["sessionPath"] = json!(fixture.session_file.to_string_lossy());
-    let result = fixture
-        .dispatch("open_workspace", args)
-        .await
-        .expect("the takeover succeeds");
-
-    assert!(
-        result.get("focusedExisting").is_none(),
-        "a takeover is not a focus answer: {result}"
-    );
-    assert_eq!(result["sessionId"], json!("saved"));
-    let running = fixture.state.runtimes.running_targets();
-    assert_eq!(
-        running.len(),
-        1,
-        "the runtime is taken over, not duplicated"
-    );
-    assert_eq!(running[0].instance_id, existing.instance_id);
-    let opened = fixture.surface.opened();
-    assert_eq!(opened.len(), 1, "the window opens on the reused runtime");
-    assert_eq!(opened[0].0.instance_id, existing.instance_id);
-    assert_eq!(
-        fixture.surface.focused(),
-        vec![base],
-        "the focus was attempted on the holder's label before the takeover"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Slice 4: the in-window prepare entry routes Blocked to the holder's window
-// (spec §6.3) instead of the flat refusal string.
-// ---------------------------------------------------------------------------
-
-/// A second window's prepare for a session a live holder owns focuses the
-/// holder's window and answers with the machine-readable focus semantics —
-/// the old "this session is already open in another window" error is gone,
-/// nothing spawns, nothing is stolen, and no transition state leaks for a
-/// navigation that never happens (spec §6.3).
-#[tokio::test(flavor = "multi_thread")]
-async fn prepare_focuses_the_holders_window_for_a_blocked_session() {
-    let fixture = Fixture::boot().await;
-    let base = format!("native-workspace-{}", fixture.workspace_id);
-    let holder = fixture.live_owner(&base);
-    fixture.spawn_stub_runtime("saved", &holder);
     let requester = fixture.live_owner(&format!("{base}-2"));
+    let mut events = fixture.state.host_events.subscribe_for_tests();
 
     let result = fixture
         .dispatch_as(
@@ -731,131 +698,34 @@ async fn prepare_focuses_the_holders_window_for_a_blocked_session() {
             }),
         )
         .await
-        .expect("the Blocked arm answers with focus semantics, not an error");
+        .expect("the second window takes the session over");
 
-    assert_eq!(result["focusedExisting"], json!(true));
-    assert_eq!(result["sessionId"], json!("saved"));
-    assert_eq!(result["workspaceId"], json!(fixture.workspace_id));
     assert!(
-        result.get("transitionGeneration").is_none(),
-        "no transition was prepared: {result}"
+        result.get("focusedExisting").is_none(),
+        "a take-over answers with the prepared target, never a focus bounce: {result}"
     );
+    assert_eq!(result["targetSessionId"], json!("saved"));
+    let generation = result["transitionGeneration"]
+        .as_u64()
+        .expect("a take-over prepares a real transition");
     assert_eq!(
         fixture.surface.focused(),
-        vec![base],
-        "the holder's daemon-resolved label is what gets focused"
+        Vec::<String>::new(),
+        "no window is focused any more: control moves instead of bouncing"
     );
     assert!(
         fixture.surface.opened().is_empty(),
         "prepare never opens a window"
     );
     let running = fixture.state.runtimes.running_targets();
-    assert_eq!(running.len(), 1, "no second runtime for a live holder");
-    assert_eq!(running[0].session_id, "saved", "identity did not drift");
     assert_eq!(
-        running[0].owner_id.as_deref(),
-        Some(holder.as_str()),
-        "the live holder keeps its runtime"
+        running.len(),
+        1,
+        "the runtime is handed over, not duplicated"
     );
-    assert_eq!(
-        fixture.state.owner_registry.pending_target_cwd(&requester),
-        None,
-        "no pending transition leaks for a focused-away prepare"
-    );
-}
-
-/// A focus failure with the holder still live is the retryable
-/// `focus_window_failed` error — the runtime is not stolen, nothing spawns,
-/// and the requester's navigation state stays untouched (spec §6.3).
-#[tokio::test(flavor = "multi_thread")]
-async fn prepare_focus_failure_with_a_live_holder_is_a_retryable_error() {
-    let fixture = Fixture::boot().await;
-    let base = format!("native-workspace-{}", fixture.workspace_id);
-    let holder = fixture.live_owner(&base);
-    fixture.spawn_stub_runtime("saved", &holder);
-    let requester = fixture.live_owner(&format!("{base}-2"));
-    fixture
-        .surface
-        .fail_focus_with("the window refused the focus");
-
-    let error = fixture
-        .dispatch_as(
-            fixture.native_ctx(&requester),
-            "workspace_target_prepare",
-            json!({
-                "targetCwd": fixture.workspace_dir.to_string_lossy(),
-                "sessionPath": fixture.session_file.to_string_lossy(),
-            }),
-        )
-        .await
-        .expect_err("a failed focus must not look like success");
-
-    assert!(
-        error.starts_with("focus_window_failed"),
-        "the retryable error is identifiable by a stable prefix: {error}"
-    );
-    assert!(
-        error.contains("the window refused the focus"),
-        "the underlying failure travels with it: {error}"
-    );
-    assert_eq!(fixture.surface.focused().len(), 1);
-    let running = fixture.state.runtimes.running_targets();
-    assert_eq!(running.len(), 1, "no fallback spawn");
-    assert_eq!(
-        running[0].owner_id.as_deref(),
-        Some(holder.as_str()),
-        "a live holder's runtime is never taken over by a failed focus"
-    );
-    assert_eq!(
-        fixture.state.owner_registry.pending_target_cwd(&requester),
-        None,
-        "no pending transition leaks for a refused prepare"
-    );
-}
-
-/// A focus failure whose holder detached while the focus was in flight takes
-/// the prepare entry's own rebind flow: same runtime instance, re-owned by
-/// the requester at the prepared generation — the same contract the direct
-/// Rebind answer has always had (spec §6.3's detached fork).
-#[tokio::test(flavor = "multi_thread")]
-async fn prepare_focus_failure_with_a_detached_holder_rebinds_via_the_prepare_flow() {
-    let fixture = Fixture::boot().await;
-    let base = format!("native-workspace-{}", fixture.workspace_id);
-    let holder = fixture.live_owner(&base);
-    let existing = fixture.spawn_stub_runtime("saved", &holder);
-    let requester = fixture.live_owner(&format!("{base}-2"));
-    let registry = fixture.state.owner_registry.clone();
-    let leaving = holder.clone();
-    fixture.surface.on_focus(move |_| {
-        registry.detach_owner(&leaving);
-    });
-    fixture.surface.fail_focus_with("the window is gone");
-
-    let result = fixture
-        .dispatch_as(
-            fixture.native_ctx(&requester),
-            "workspace_target_prepare",
-            json!({
-                "targetCwd": fixture.workspace_dir.to_string_lossy(),
-                "sessionPath": fixture.session_file.to_string_lossy(),
-            }),
-        )
-        .await
-        .expect("the takeover succeeds through the prepare rebind flow");
-
-    let generation = result["transitionGeneration"]
-        .as_u64()
-        .expect("a takeover prepares a real transition");
-    assert!(
-        result.get("focusedExisting").is_none(),
-        "a takeover is not a focus answer: {result}"
-    );
-    assert_eq!(result["targetSessionId"], json!("saved"));
-    let running = fixture.state.runtimes.running_targets();
-    assert_eq!(running.len(), 1, "the runtime is reused, not duplicated");
     assert_eq!(
         running[0].instance_id, existing.instance_id,
-        "the same instance survives the takeover"
+        "the same instance survives the take-over"
     );
     assert_eq!(
         running[0].owner_id.as_deref(),
@@ -863,9 +733,156 @@ async fn prepare_focus_failure_with_a_detached_holder_rebinds_via_the_prepare_fl
         "the runtime is rebound to the requesting window's owner"
     );
     assert_eq!(running[0].workspace_generation, generation);
+
+    let mut control_event = None;
+    for _ in 0..64 {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await {
+            Ok(Ok(event)) => {
+                if event.value["type"] == "project_control_changed" {
+                    control_event = Some(event.value);
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    let control_event = control_event.expect("the take-over is broadcast to the windows");
+    assert_eq!(control_event["workspaceId"], json!(fixture.workspace_id));
+    assert_eq!(control_event["sessionId"], json!("saved"));
+    assert_eq!(control_event["fromOwner"], json!(holder.as_str()));
+    assert_eq!(control_event["toOwner"], json!(requester.as_str()));
+}
+
+/// A holder that detached before the prepare is reattached through the plain
+/// Rebind arm: same instance, re-owned at the prepared generation, no focus and
+/// no take-over broadcast (nothing was displaced).
+#[tokio::test(flavor = "multi_thread")]
+async fn prepare_reattaches_a_detached_holders_session() {
+    let fixture = Fixture::boot().await;
+    let base = format!("native-workspace-{}", fixture.workspace_id);
+    let holder = fixture.live_owner(&base);
+    let existing = fixture.spawn_stub_runtime("saved", &holder);
+    let requester = fixture.live_owner(&format!("{base}-2"));
+    fixture.state.owner_registry.detach_owner(&holder);
+    let mut events = fixture.state.host_events.subscribe_for_tests();
+
+    let result = fixture
+        .dispatch_as(
+            fixture.native_ctx(&requester),
+            "workspace_target_prepare",
+            json!({
+                "targetCwd": fixture.workspace_dir.to_string_lossy(),
+                "sessionPath": fixture.session_file.to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("the detached holder's runtime is reattached");
+
+    let generation = result["transitionGeneration"]
+        .as_u64()
+        .expect("a reattach prepares a real transition");
+    assert!(result.get("focusedExisting").is_none(), "{result}");
+    assert_eq!(result["targetSessionId"], json!("saved"));
+    let running = fixture.state.runtimes.running_targets();
+    assert_eq!(running.len(), 1, "the runtime is reused, not duplicated");
     assert_eq!(
-        fixture.surface.focused(),
-        vec![base],
-        "the focus was attempted on the holder's label before the takeover"
+        running[0].instance_id, existing.instance_id,
+        "the same instance survives the reattach"
     );
+    assert_eq!(running[0].owner_id.as_deref(), Some(requester.as_str()));
+    assert_eq!(running[0].workspace_generation, generation);
+    assert!(
+        fixture.surface.focused().is_empty(),
+        "a detached holder has no window to focus"
+    );
+    while let Ok(Ok(event)) =
+        tokio::time::timeout(std::time::Duration::from_millis(200), events.recv()).await
+    {
+        assert_ne!(
+            event.value["type"], "project_control_changed",
+            "a reattach displaces nobody, so nothing is broadcast: {}",
+            event.value
+        );
+    }
+}
+
+/// Design §6 (N-window semantics): the owner mint has no fixed cap. The first
+/// four windows of a workspace keep the `-`/`-2`/`-3`/`-4` labels persisted
+/// window labels already use; a 5th and 6th still get their own owner and
+/// label instead of being refused, so every window can enter the take-over
+/// system.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_workspace_mints_window_owners_past_the_fourth() {
+    let fixture = Fixture::boot().await;
+    let base = format!("native-workspace-{}", fixture.workspace_id);
+
+    for index in 1..=6 {
+        fixture
+            .dispatch("open_workspace", fixture.open_args())
+            .await
+            .unwrap_or_else(|error| panic!("window {index} mints its own owner: {error}"));
+    }
+
+    let opened = fixture.surface.opened();
+    assert_eq!(opened.len(), 6, "every window opened: {opened:?}");
+    let owners: std::collections::HashSet<&str> =
+        opened.iter().map(|(_, owner, _)| owner.as_str()).collect();
+    assert_eq!(owners.len(), 6, "six distinct owners: {opened:?}");
+    let labels: Vec<&str> = opened.iter().map(|(_, _, label)| label.as_str()).collect();
+    assert_eq!(
+        labels[..4],
+        [
+            base.as_str(),
+            &format!("{base}-2"),
+            &format!("{base}-3"),
+            &format!("{base}-4")
+        ],
+        "the first four suffixes are unchanged: {labels:?}"
+    );
+    assert!(
+        !labels[..4].contains(&labels[4]) && !labels[..5].contains(&labels[5]),
+        "past the fourth the labels keep advancing: {labels:?}"
+    );
+}
+
+/// Design §6: the 5th window of a project is a full member of the take-over
+/// system — it takes a session over from the 1st window like any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fifth_window_takes_a_session_over_from_the_first() {
+    let fixture = Fixture::boot().await;
+    for _ in 0..5 {
+        fixture
+            .dispatch("open_workspace", fixture.open_args())
+            .await
+            .expect("five windows of one workspace mint owners");
+    }
+    let opened = fixture.surface.opened();
+    let first_owner = OwnerId::from_string(opened[0].1.clone());
+    let fifth_owner = OwnerId::from_string(opened[4].1.clone());
+    assert_ne!(first_owner, fifth_owner);
+    let resident = fixture.spawn_stub_runtime("saved", &first_owner);
+
+    let prepared = fixture
+        .dispatch_as(
+            fixture.native_ctx(&fifth_owner),
+            "workspace_target_prepare",
+            json!({
+                "targetCwd": fixture.workspace_dir.to_string_lossy(),
+                "sessionPath": fixture.session_file.to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("the fifth window takes the first window's session over");
+    assert_eq!(prepared["targetSessionId"], "saved", "{prepared}");
+    assert!(
+        prepared.get("focusedExisting").is_none(),
+        "the take-over answers with the prepared target: {prepared}"
+    );
+    let taken = fixture
+        .state
+        .runtimes
+        .target_for_session_id("saved")
+        .expect("the taken session keeps its runtime");
+    assert_eq!(taken.instance_id, resident.instance_id);
+    assert_eq!(taken.owner_id.as_deref(), Some(fifth_owner.as_str()));
 }

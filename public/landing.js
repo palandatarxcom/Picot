@@ -7,6 +7,7 @@
 // terminal, model picker, and their owner-bootstrap handlers. No Git refresh
 // or model-catalog request may run at landing generation 0.
 
+import { createChatInterfaceMode } from "./app/chat-interface-mode.js";
 import {
   connectHost,
   HOST_PARAM,
@@ -41,7 +42,6 @@ import {
 } from "./i18n.js";
 import { createIcon, replaceButtonGlyph, setButtonIcon } from "./icons.js";
 import { setupLandingAddHost } from "./landing/add-host.js";
-import { setupLandingConfigRuntime } from "./landing/landing-config-runtime.js";
 import { setupNotificationWindowEvents } from "./notification-window-events.js";
 import { renderPackageInstallFailure } from "./packages/install-status.js";
 import {
@@ -55,6 +55,8 @@ import {
   renderPreviewThemeOptions,
 } from "./preview-themes.js";
 import { QuickChatDialog } from "./quick-chat-dialog.js";
+import { setupChatInterfaceModeSelect } from "./settings/chat-interface-mode-select.js";
+import { setupConfigRuntime } from "./settings/config-runtime.js";
 import { setupDaemonSection } from "./settings/daemon-section.js";
 import { setupEnvironmentPage } from "./settings/environment-page.js";
 import { setupExtensionsTabShell } from "./settings/extensions-tab-shell.js";
@@ -81,6 +83,10 @@ import { setupUsageTabs } from "./settings/usage-tabs.js";
 import { FOCUS_WORKSPACE_PARAM } from "./sidebar/focus-state.js";
 import { SessionSidebar } from "./sidebar/index.js";
 import { createMainSidebarResizer } from "./sidebar-resizer.js";
+import { createOpenSessionDialog } from "./tabs/open-session-dialog.js";
+import { createProjectTabCountsPublisher } from "./tabs/project-tab-counts.js";
+import { createSessionTabBar } from "./tabs/session-tab-bar.js";
+import { createSessionTabStore, preferenceTabBackend } from "./tabs/session-tab-store.js";
 import { applyTheme, getCurrentTheme, themes } from "./themes.js";
 import { showDomConfirm } from "./ui/dom-confirm.js";
 import { WindowCloseCoordinator } from "./window-close-coordinator.js";
@@ -89,7 +95,7 @@ import {
   readCachedSidebarProjects,
   snapshotNavState,
 } from "./workspace/nav-state-cache.js";
-import { registryPinsFromProjects } from "./workspace-projects.js";
+import { registryPinsFromProjects, workspaceIdsMatch } from "./workspace-projects.js";
 
 // Theme + locale must exist before any component renders its chrome.
 applyTheme(getCurrentTheme());
@@ -116,7 +122,7 @@ const transport = initTransport({ wsClient, env: window });
 const preferencesClient = createPreferencesClient({ transport });
 // Landing bridge-service config runtime (spec v2): lazy spawn on first
 // bridge-face use; the proxies below make it transparent to every page.
-const landingConfig = setupLandingConfigRuntime({ transport, wsClient });
+const landingConfig = setupConfigRuntime({ transport, wsClient });
 
 // Landing-local serializations: picking a folder and transitioning into the
 // selected workspace are separate async phases and must not share a lock.
@@ -197,6 +203,12 @@ function renderLandingNotice(message) {
   if (!notice) return;
   notice.textContent = message;
   notice.classList.remove("hidden");
+}
+
+// A window the restart migration could not move is re-opened here with this
+// flag (design §9): the landing page is the one place its failure is visible.
+if (new URLSearchParams(window.location.search).get("migration") === "landed") {
+  renderLandingNotice(t("landing.migrationFailed"));
 }
 
 // A landing window never navigates in-window, but it can be the carrier of
@@ -280,12 +292,6 @@ async function enterWorkspace(path, { sessionPath, forceNewSession } = {}) {
       forceNewSession: Boolean(forceNewSession),
       reuseExisting,
     });
-    if (prepared?.focusedExisting) {
-      // The daemon focused the window already showing this session
-      // (multi-window §6.3). Landing stays put: no commit, no navigation.
-      renderLandingNotice(t("workspace.focusedExisting"));
-      return true;
-    }
     if (typeof prepared?.transitionGeneration !== "number") {
       throw new Error("Workspace transition was not prepared");
     }
@@ -310,6 +316,249 @@ async function enterWorkspace(path, { sessionPath, forceNewSession } = {}) {
   } finally {
     transitionInProgress = false;
   }
+}
+
+// ── Tabbed-interface cold start ────────────────────────────────────────────
+// A native relaunch lands here, not in app.js. In tabs mode the recorded
+// project's ACTIVE session is restored through the same prepare → commit →
+// navigate path every other entry uses; the rest of the set stays lazy and an
+// empty set spawns nothing. A failed read or an unprovable record restores
+// nothing rather than guessing.
+let tabbedRestoreStarted = false;
+let landingTabBar = null;
+let landingSelectedProject = null;
+let landingOpenDialog = null;
+
+/**
+ * Cold start in tabs mode is the TABBED interface, whatever the registry holds:
+ * the mode comes from the chat-interface setting alone (default tabs), never
+ * from "there is a saved tab" or "there is a project". A missing set is the
+ * empty state, not a reason to fall back to the classic landing.
+ */
+async function hasAnySavedTabs() {
+  // Desktop: enumerate the recorded project sets. A shell without preference
+  // listing (mobile) falls back to the last-workspace record.
+  if (typeof preferencesClient.list === "function") {
+    try {
+      const stored = await preferencesClient.list("ui.sessionTabs.project.");
+      const projects = Object.values(stored || {});
+      // A listing that carries no project row proves nothing (a shell may not
+      // expose the keys): fall through to the last-workspace record instead of
+      // concluding "no tabs".
+      if (projects.length > 0) {
+        return projects.some((value) => Array.isArray(value?.tabs) && value.tabs.length > 0);
+      }
+    } catch (error) {
+      console.warn("[tabs] saved tab enumeration failed:", error);
+    }
+  }
+  const store = createSessionTabStore({
+    backend: preferenceTabBackend({ client: preferencesClient }),
+  });
+  const workspaceId = await store.loadLastWorkspaceId();
+  if (!workspaceId) return false;
+  const doc = await store.loadProject(workspaceId).catch(() => null);
+  return Array.isArray(doc?.tabs) && doc.tabs.length > 0;
+}
+
+async function startTabbedLanding() {
+  if (tabbedRestoreStarted) return false;
+  tabbedRestoreStarted = true;
+  const mode = createChatInterfaceMode({ client: preferencesClient });
+  if ((await mode.load()) !== "tabs") return false;
+
+  document.body.classList.add("chat-interface-tabs");
+  sidebar.setTabsMode?.(true);
+  // The rows are drawn from the stored sets, not from a live tab controller:
+  // publish their counts before anything else on this page renders.
+  await publishProjectTabCounts();
+
+  const rows = (await transport.listWorkspaces().catch(() => null))?.workspaces;
+  // P7a: only an EMPTY registry cold-starts on the landing page. Zero open tabs
+  // is not "no project": the recorded project is restored to its static page.
+  if (Array.isArray(rows) && rows.length === 0) return false;
+  // An unreadable registry proves nothing either way: keep the landing unless a
+  // saved tab already justifies the shell.
+  if (!Array.isArray(rows) && !(await hasAnySavedTabs())) return false;
+
+  const root = document.getElementById("session-tab-bar");
+  if (!root) {
+    await restoreTabbedLaunch(rows);
+    return true;
+  }
+  root.hidden = false;
+  landingTabBar = createSessionTabBar({
+    root,
+    t,
+    onActivate: () => {},
+    onClose: () => {},
+    onOpen: () => void openLandingHistory(),
+    onNew: () => void startLandingSession(),
+  });
+  landingOpenDialog = createOpenSessionDialog({
+    root: document.getElementById("tabs-open-dialog"),
+    t,
+    // A landing owner is not bound to a workspace yet, so the per-path
+    // rename/delete ops are not admitted here; the workspace document offers
+    // them once the project is entered.
+    canManage: false,
+    listSessions: (workspaceId) => transport.workspaceSessions(workspaceId),
+    renameSession: () => Promise.reject(new Error("unavailable at landing")),
+    deleteSession: () => Promise.reject(new Error("unavailable at landing")),
+    onOpen: (session) => {
+      landingOpenDialog.close();
+      const project = landingSelectedProject;
+      if (!project?.path) return;
+      void enterWorkspace(project.path, { sessionPath: session.filePath });
+    },
+  });
+  renderLandingTabs();
+
+  // Restore the recorded project/active tab when one exists; otherwise the
+  // shell simply shows its empty state.
+  await restoreTabbedLaunch(rows);
+  return true;
+}
+
+function renderLandingTabs() {
+  landingTabBar?.render({
+    tabs: [],
+    activeSessionId: null,
+    statusBySessionId: {},
+    canClose: false,
+  });
+}
+
+/** The project the landing Open/New actions operate on (explicit selection). */
+function selectLandingProject(workspace) {
+  if (!workspace?.workspaceId) return;
+  // Registry rows carry `canonicalPath`; the landing actions read `.path`.
+  landingSelectedProject = {
+    ...workspace,
+    path: workspace.path || workspace.canonicalPath || "",
+  };
+  renderLandingTabs();
+}
+
+/**
+ * Entering a project from the tabbed landing.
+ *
+ * A project with a recorded active tab restores it (prepare → commit →
+ * navigate, the existing seam). A project with no open tab is entered through
+ * the bind-only path: a Registered binding and the workspace-only route, with
+ * NO session created — history stays reachable through Open.
+ */
+async function enterLandingProject(workspace) {
+  const path = workspace?.path || "";
+  if (!path) return false;
+  selectLandingProject(workspace);
+  const canonical = (value) => String(value || "").replace(/^(ws|workspace|history|path):/, "");
+  const store = createSessionTabStore({
+    backend: preferenceTabBackend({ client: preferencesClient }),
+  });
+  const workspaceId = canonical(workspace.workspaceId);
+  const doc = await store.loadProject(workspaceId).catch(() => null);
+  const active = doc?.tabs?.find((tab) => tab.sessionId === doc.activeSessionId);
+  if (active?.sessionFile) {
+    return enterWorkspace(path, { sessionPath: active.sessionFile });
+  }
+  return bindLandingProject(workspace);
+}
+
+/**
+ * Enter a project with an empty tab set: a Registered binding and the
+ * workspace-only route, no session created (P5). The shell renders the
+ * project's static page.
+ */
+async function bindLandingProject(workspace) {
+  // Registry rows carry `canonicalPath`; the seams hand a row with `.path`.
+  const path = workspace?.path || workspace?.canonicalPath || "";
+  if (!path) return false;
+  try {
+    const prepared = await transport.prepareWorkspaceTarget(path, { bindOnly: true });
+    if (typeof prepared?.transitionGeneration !== "number") {
+      throw new Error("Workspace binding was not prepared");
+    }
+    await transport.commitWorkspaceTransition(prepared.transitionGeneration, {
+      permitId: prepared.permitId,
+    });
+    navigateInWindow(prepared.targetOrigin);
+    return true;
+  } catch (error) {
+    renderLandingNotice(t("errors.failedToSwitchSession", { error }));
+    return false;
+  }
+}
+
+async function openLandingHistory() {
+  if (!landingSelectedProject?.workspaceId) {
+    renderLandingNotice(t("tabs.selectProjectFirst"));
+    return;
+  }
+  await landingOpenDialog?.open({
+    workspaceId: String(landingSelectedProject.workspaceId).replace(
+      /^(ws|workspace|history|path):/,
+      "",
+    ),
+    openSessionIds: new Set(),
+    openSessionFiles: new Set(),
+  });
+}
+/**
+ * The project row's menu "Open session" at the tabbed landing: the clicked row
+ * IS the explicit selection, then this page's own history dialog opens for it.
+ * It reads history only — no binding, no session, exactly like the tab bar's
+ * Open at landing.
+ */
+function openLandingRowHistory(workspace) {
+  if (!workspace?.workspaceId) return;
+  selectLandingProject(workspace);
+  void openLandingHistory();
+}
+
+async function startLandingSession() {
+  if (!landingSelectedProject?.path) {
+    renderLandingNotice(t("tabs.selectProjectFirst"));
+    return;
+  }
+  await enterWorkspace(landingSelectedProject.path, { forceNewSession: true });
+}
+
+/**
+ * Restore the recorded project on a cold start (P7/P7a). The recorded project
+ * is entered with its saved set: active started, empty set shown as the static
+ * page. Only an EMPTY registry stays on the landing page; a recorded project
+ * that no longer exists degrades to a remaining one instead of landing, because
+ * "this project is gone" is not "no project".
+ */
+async function restoreTabbedLaunch(rows = null) {
+  const store = createSessionTabStore({
+    backend: preferenceTabBackend({ client: preferencesClient }),
+  });
+  const workspaceId = await store.loadLastWorkspaceId();
+  const registry = rows ?? (await transport.listWorkspaces().catch(() => null))?.workspaces;
+  if (!Array.isArray(registry) || registry.length === 0) return false;
+
+  const canonical = (value) => String(value || "").replace(/^(ws|workspace|history|path):/, "");
+  const recorded = registry.find(
+    (entry) =>
+      workspaceId &&
+      (canonical(entry?.workspaceId) === canonical(workspaceId) ||
+        canonical(entry?.id) === canonical(workspaceId)),
+  );
+  const workspace = recorded ?? registry[0];
+  const path = workspace?.canonicalPath || workspace?.path || "";
+  if (!path) return false;
+  if (!recorded && workspaceId) {
+    // Fact, not a guess: the project that was open at exit is gone.
+    renderLandingNotice(t("tabs.restoreUnavailable"));
+  }
+  selectLandingProject(workspace);
+  const doc = await store.loadProject(canonical(workspace.workspaceId)).catch(() => null);
+  const active = doc?.tabs?.find((tab) => tab.sessionId === doc.activeSessionId);
+  if (active?.sessionFile) return enterWorkspace(path, { sessionPath: active.sessionFile });
+  if (doc?.tabs?.length > 0) renderLandingNotice(t("tabs.restoreUnavailable"));
+  return bindLandingProject(workspace);
 }
 
 // ── Sidebar seams (all four route into enterWorkspace) ─────────────────────
@@ -356,8 +605,26 @@ const sidebar = new SessionSidebar(
     // session or current workspace) can never pass here, so no `>` button.
     isCurrentWorkspace: () => false,
     onSessionNotice: (message) => renderLandingNotice(message),
+    // Tabbed landing: a project row is the project entry (bind-only when the
+    // project has no recorded active tab).
+    onTabProjectEnter: (workspace) => void enterLandingProject(workspace),
+    // The row menu carries the same two entries the tab bar offers. New is the
+    // path-addressed spawn this page's row "+" already uses; Open selects the
+    // row's project for the landing history dialog and creates nothing.
+    onOpenProjectSession: (workspace) => openLandingRowHistory(workspace),
+    onNewProjectSession: (workspace) => void handleWorkspaceNewChat(workspace),
   },
 );
+
+// Tabbed rows count a project's unclosed tabs, which live in the stored sets —
+// this page draws those rows before any workspace shell exists, so it has to
+// publish the counts itself. Without it every row read 0 (Dr. Lin field report
+// 2026-11-30: closing the current project sent the window here and the other
+// projects' counts were gone).
+const publishProjectTabCounts = createProjectTabCountsPublisher({
+  list: (prefix) => preferencesClient.list(prefix),
+  sidebar,
+});
 
 // Same resize contract as the main app: the landing sidebar shares the
 // persisted width key, so a sidebar widened to read full session names stays
@@ -391,7 +658,7 @@ setupLandingAddHost({ document, t });
 // landing-scoped and dies with the page), so a switch saves nothing.
 setupHostSwitcher({ flush: () => {} });
 document.getElementById("refresh-sessions-btn")?.addEventListener("click", () => {
-  void sidebar.refresh();
+  void sidebar.refresh().then(() => publishProjectTabCounts());
 });
 document.getElementById("quick-chat-btn")?.addEventListener("click", () => {
   if (transport.capabilities.native) void quickChatDialog.open();
@@ -407,11 +674,24 @@ wsClient.addEventListener("hostCapabilities", () => {
   // that capabilities are real — same fix class as loadLandingPiVersion,
   // and the same shape app.js already uses for its own updater init.
   void updater.initUpdaterUI();
+  // Cold start in tabs mode: the tabbed shell, then any recorded restore.
+  void startTabbedLanding();
 });
 // App-global registry changed in another window — stay in sync. The
 // initiating window is already navigating when it launched the change.
-wsClient.addEventListener("registryChanged", () => {
+wsClient.addEventListener("registryChanged", (event) => {
   if (launchInProgress) return;
+  const detail = event.detail || {};
+  // A named close removes exactly that row: the reload that used to run here
+  // re-read every project's count and published 0 for the projects whose sets
+  // it could not see (Dr. Lin field report 2026-11-30).
+  const closedId =
+    sidebar.tabsMode && detail.reason === "removed" ? String(detail.workspaceId || "") : "";
+  if (closedId) {
+    const row = sidebar.projects.find((item) => workspaceIdsMatch(item, closedId));
+    if (row) sidebar.removeProjectRow(row);
+    return;
+  }
   void sidebar.refresh();
 });
 
@@ -497,9 +777,20 @@ function openLandingSettings(tabKey = "general") {
   buildLandingThemeGrid();
   buildLandingLanguageSelector();
   buildLandingAppearanceSelectors();
+  void chatInterfaceModeSelect.refresh();
   void loadLandingPiVersion();
   void piPathToggle.refresh();
 }
+// Launch-mode choice, same controller as the workspace shell: the select only
+// writes the preference, and this page keeps the mode it sampled at launch. The
+// read at setup time runs before the host handshake (no DB yet), so
+// openLandingSettings re-reads the saved value.
+const chatInterfaceModeSelect = setupChatInterfaceModeSelect({
+  select: document.getElementById("settings-chat-interface-mode"),
+  note: document.getElementById("settings-chat-interface-mode-note"),
+  client: preferencesClient,
+  t,
+});
 
 // Pi version rides a host control op (no runtime needed); the value is the
 // embedded binary's locked version.

@@ -10,6 +10,9 @@ const enMessages = JSON.parse(readFileSync(join(process.cwd(), "public/locales/e
 
 const wsInstances = [];
 let sequence = 0;
+// When true, workspace_transition_commit replies with an error — lets a test
+// hold the prepare-success/commit-failure shape of a switch.
+let commitFails = false;
 
 const S2 = "/pi/sessions/w2/s2.jsonl";
 
@@ -140,6 +143,15 @@ class FakeWebSocket extends EventTarget {
               targetOrigin: `${globalThis.location.origin}/workspaces/w2/sessions/s2`,
             };
       } else if (envelope.operation === "workspace_transition_commit") {
+        if (commitFails) {
+          this.reply({
+            type: "host_response",
+            requestId: envelope.requestId,
+            ok: false,
+            error: "commit exploded",
+          });
+          return;
+        }
         response = {
           targetOrigin: `${globalThis.location.origin}/workspaces/w2/sessions/s2`,
           workspaceGeneration: 9,
@@ -155,6 +167,8 @@ class FakeWebSocket extends EventTarget {
         };
       } else if (envelope.operation === "workspace.remove") {
         response = { removed: true };
+      } else if (envelope.operation === "workspace_transition_cancel") {
+        response = { cancelled: true };
       }
       if (response) {
         this.reply({ type: "host_response", requestId: envelope.requestId, ok: true, response });
@@ -222,6 +236,32 @@ afterEach(() => {
 });
 
 const settle = (ms = 120) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("a failed commit cancels the prepared workspace transition", async () => {
+  // Regression (Windows field report 2026-12-09): a commit failure left the
+  // prepared transition pending forever, so every later switch in this
+  // window died on "a workspace transition is already in progress". The
+  // catch must cancel the generation it prepared.
+  commitFails = true;
+  try {
+    await import("./app.js?cross-commit-cancel");
+    const ws = wsInstances.at(-1);
+    await settle();
+    globalThis.__picotSessionView.setFileBrowserWorkspacePath("/w1");
+    await globalThis.__picotSessionView.select({ filePath: S2, cwd: "/w2" }, { path: "/w2" });
+    await settle();
+    const cancel = ws.sent.find(
+      (frame) =>
+        frame.type === "host_request" &&
+        frame.operation === "workspace_transition_cancel" &&
+        frame.args?.transitionGeneration === 7,
+    );
+    expect(cancel).toBeTruthy();
+    expect(document.getElementById("messages")?.textContent).toContain("Failed to switch session");
+  } finally {
+    commitFails = false;
+  }
+});
 
 test("cross-workspace select adopts the target in place instead of navigating", async () => {
   await import("./app.js?cross-inplace");
@@ -529,4 +569,128 @@ test("a tile '+' on an expanded non-current workspace keeps its history", async 
     historyBefore,
   );
   expect(control("workspace.list").length).toBe(listCalls);
+});
+
+// ── Classic-mode take-over (design §8) ────────────────────────────────────
+// A classic window shows one session and has no tab controller, so the mirror
+// state is per session, keyed by the host broadcast's sessionId. The window is
+// read-only while another window owns it: banner, dead composer, take-back.
+
+/** The host's take-over broadcast for the session this window is showing. */
+const takenOver = (sessionId = "s1") => ({
+  type: "project_control_changed",
+  workspaceId: "w1",
+  sessionId,
+  fromOwner: "native-workspace-w1-uuid",
+  toOwner: "native-workspace-w1-uuid-2",
+});
+
+test("a classic window mirrors the session another window took over", async () => {
+  await import("./app.js?classic-mirror-flip");
+  const ws = wsInstances.at(-1);
+  await settle();
+  expect(document.querySelector(".classic-mirror-banner")).toBeNull();
+  expect(document.querySelector(".classic-take-back")).toBeNull();
+  expect(document.getElementById("chat-form").classList.contains("hidden")).toBe(false);
+
+  ws.reply(takenOver());
+
+  await vi.waitFor(() => expect(document.querySelector(".classic-mirror-banner")).not.toBeNull());
+  expect(document.querySelector(".classic-mirror-banner").textContent).toContain(
+    enMessages.workspace.controlTakenOver,
+  );
+  // §8: the composer row gives way to the take-back button — a classic window
+  // has no tab bar, so the input area is where control comes back.
+  const takeBack = document.querySelector(".classic-take-back");
+  expect(takeBack.textContent).toBe(enMessages.workspace.takeBackControl);
+  expect(document.getElementById("chat-form").classList.contains("hidden")).toBe(true);
+  expect(document.getElementById("message-input").disabled).toBe(true);
+  expect(document.getElementById("send-btn").disabled).toBe(true);
+});
+
+test("a mirrored classic session keeps rendering its live stream", async () => {
+  await import("./app.js?classic-mirror-stream");
+  const ws = wsInstances.at(-1);
+  await settle();
+  ws.reply(takenOver());
+  await vi.waitFor(() => expect(document.querySelector(".classic-mirror-banner")).not.toBeNull());
+
+  // The take-over rebound owner and generation but left the runtime triple
+  // intact, so this window's own subscription keeps delivering frames that look
+  // foreground. A mirror still paints them (design §7/§8) — content is read-only
+  // visibility, not a send right.
+  ws.reply({
+    type: "runtime_snapshot",
+    protocolVersion: 2,
+    sequence: 9101,
+    target: { workspaceId: "w1", sessionId: "s1", instanceId: "primary" },
+    state: {
+      lifecycle: "Working",
+      pi: {
+        sessionFile: S2,
+        isStreaming: true,
+        sessionId: "s1",
+        model: { provider: "anthropic", id: "claude-test" },
+      },
+      messages: [{ role: "assistant", content: [{ type: "text", text: "streamed into mirror" }] }],
+    },
+  });
+  await vi.waitFor(() => {
+    expect(document.getElementById("messages").textContent).toContain("streamed into mirror");
+  });
+  // Painting the stream must not be mistaken for gaining control back.
+  expect(document.querySelector(".classic-mirror-banner")).not.toBeNull();
+});
+
+test("the classic mirror's take-back re-selects the session and clears the banner", async () => {
+  await import("./app.js?classic-mirror-take-back");
+  const ws = wsInstances.at(-1);
+  await settle();
+  ws.reply(takenOver());
+  await vi.waitFor(() => expect(document.querySelector(".classic-mirror-banner")).not.toBeNull());
+
+  const preparesBefore = ws.sent.filter(
+    (frame) => frame.type === "host_request" && frame.operation === "workspace_target_prepare",
+  ).length;
+  // The workspace path the real boot resolves from workspace.list — jsdom
+  // cannot run that load, so the take-back's cwd is seeded.
+  globalThis.__picotSessionView.setForegroundWorkspacePath("/w1");
+  document.querySelector(".classic-take-back").click();
+
+  await vi.waitFor(() => expect(document.querySelector(".classic-mirror-banner")).toBeNull());
+  // The take-back is the ordinary select flow: the host rebinds to this window
+  // (design §6 — any select is a take-over) and the adoption clears the mirror.
+  const prepares = ws.sent.filter(
+    (frame) => frame.type === "host_request" && frame.operation === "workspace_target_prepare",
+  );
+  expect(prepares.length).toBeGreaterThan(preparesBefore);
+  expect(prepares.at(-1).args?.sessionPath).toBe(S2);
+  expect(document.getElementById("chat-form").classList.contains("hidden")).toBe(false);
+});
+
+test("a mirrored classic session cannot send", async () => {
+  await import("./app.js?classic-mirror-send-guard");
+  const ws = wsInstances.at(-1);
+  await settle();
+  ws.reply(takenOver());
+  await vi.waitFor(() => expect(document.querySelector(".classic-mirror-banner")).not.toBeNull());
+
+  const prompts = () =>
+    ws.sent.filter(
+      (frame) =>
+        frame.type === "runtime_request" &&
+        ["prompt", "steer", "follow_up"].includes(frame.command?.type),
+    ).length;
+  const before = prompts();
+  const input = document.getElementById("message-input");
+  input.value = "this must not reach another window's runtime";
+  input.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+  );
+  // Alt+Enter queues a follow-up on the same dead composer.
+  input.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "Enter", altKey: true, bubbles: true, cancelable: true }),
+  );
+  await settle(200);
+  expect(prompts()).toBe(before);
 });
