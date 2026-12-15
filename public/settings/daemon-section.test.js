@@ -518,6 +518,11 @@ describe("running agents list", () => {
     await flush();
     document.getElementById("btn-daemon-stop-confirm").click();
     await flush();
+    expect(calls.find((call) => call.command === "daemon_agent_stop").args).toEqual({
+      workspaceId: "w1",
+      sessionId: "s9",
+      instanceId: "i1",
+    });
     expect(calls.map((call) => call.command)).toEqual([
       "daemon_status",
       "daemon_agent_stop",

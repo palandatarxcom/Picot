@@ -2901,26 +2901,35 @@ impl WindowOps for AppWindowOps {
         // open. The label itself is already free of the migration's binding —
         // `release_binding` gave it up — because the registry refuses a second
         // owner for a label that one still holds.
-        let created = self
-            .link()?
-            .client()
+        let client = self.link()?.client();
+        let created = client
             .create_owner(&row.label, Some(&self.home), 0, &self.host_origin, None)
             .await
             .map_err(|error| format!("cannot mint a landing owner for {}: {error}", row.label))?;
-        // A failed step may have left the window (or its label) behind.
-        <Self as WindowOps>::destroy(self, &row.label).await?;
-        self.wait_destroyed(&row.label).await?;
-        let mirror = DaemonLink::mirror_for(&self.app)
-            .ok_or_else(|| "Picot's navigation mirror is not available".to_string())?;
-        open_native_window(
-            &self.app,
-            &row.label,
-            &migration_landing_url(&self.host_origin),
-            mirror,
-            window_owner::OwnerId::from_string(created.owner.clone()),
-            &created.capability,
-        )
-        .map_err(|error| format!("cannot re-open {} on the landing page: {error}", row.label))?;
+        let opened = async {
+            // A failed step may have left the window (or its label) behind.
+            self.destroy(&row.label).await?;
+            self.wait_destroyed(&row.label).await?;
+            let mirror = DaemonLink::mirror_for(&self.app)
+                .ok_or_else(|| "Picot's navigation mirror is not available".to_string())?;
+            open_native_window(
+                &self.app,
+                &row.label,
+                &migration_landing_url(&self.host_origin),
+                mirror,
+                window_owner::OwnerId::from_string(created.owner.clone()),
+                &created.capability,
+            )
+            .map_err(|error| format!("cannot re-open {} on the landing page: {error}", row.label))
+        }
+        .await;
+        window_migration::finish_landing(opened, &created.owner, async |owner| {
+            client
+                .request("owner.detach", serde_json::json!({ "owner": owner }))
+                .await
+                .map(|_| ())
+        })
+        .await?;
         if let Some(ledger) = self.app.try_state::<WindowLedger>() {
             ledger.record(LedgerRow::landing(&row.label, &created.owner, &self.home));
         }

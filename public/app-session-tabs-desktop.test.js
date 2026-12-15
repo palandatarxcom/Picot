@@ -755,7 +755,9 @@ beforeEach(async () => {
         ipc.calls.push({ command, args });
         if (command === "daemon_agent_occupancy") return { occupancy: harness.occupancy };
         if (command === "daemon_agent_stop") {
-          if (harness.stopOutcome === "error") throw new Error("agent.stop refused");
+          if (harness.stopOutcome === "working-at-stop" && args.requireIdle === true) {
+            throw new Error("agent.stop refused: runtime is working");
+          }
           return { stopped: true };
         }
         return {};
@@ -824,6 +826,7 @@ test("closing an idle tab stops its exact runtime and drops the tab", async () =
     workspaceId: W1_ID,
     sessionId: "s2",
     instanceId: "inst-two",
+    requireIdle: true,
   });
   await vi.waitFor(() => {
     expect(document.querySelector('.chat-tab-item[data-session-id="s2"]')).toBeNull();
@@ -852,8 +855,8 @@ test("closing a tab whose runtime is already gone stops nothing", async () => {
   expect(ipc.calls.filter((call) => call.command === "daemon_agent_stop")).toHaveLength(0);
 });
 
-test("a refused stop keeps the tab and reports it", async () => {
-  harness.stopOutcome = "error";
+test("a runtime that starts working after the idle probe is not stopped or closed", async () => {
+  harness.stopOutcome = "working-at-stop";
   await import("./app.js?tabs-desktop-close-refused");
   await afterBoot();
   await expectTabsMounted();
@@ -861,7 +864,9 @@ test("a refused stop keeps the tab and reports it", async () => {
   document.querySelector('.chat-tab-item[data-session-id="s2"] .chat-tab-close').click();
 
   await vi.waitFor(() => {
-    expect(ipc.calls.filter((call) => call.command === "daemon_agent_stop")).toHaveLength(1);
+    const stops = ipc.calls.filter((call) => call.command === "daemon_agent_stop");
+    expect(stops).toHaveLength(1);
+    expect(stops[0].args.requireIdle).toBe(true);
   });
   // A stop that did not happen must never look like a closed tab.
   expect(document.querySelector('.chat-tab-item[data-session-id="s2"]')).not.toBeNull();
@@ -4251,6 +4256,49 @@ test("focusing a mirrored window takes the project back", async () => {
   });
   // Control adopted again: the composer is this window's.
   expect(document.getElementById("message-input").disabled).toBe(false);
+});
+
+test("Cmd+T waits for project control when focus take-back is still pending", async () => {
+  await import("./app.js?tabs-desktop-mirror-new-shortcut");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  socket.reply(mirrorTakeOver());
+  const mirrorBanner = () => document.querySelector(".tabs-mirror-banner");
+  await vi.waitFor(() => expect(mirrorBanner()).not.toBeNull());
+
+  const offset = socket.frames("workspace_target_prepare").length;
+  const prepares = () => socket.frames("workspace_target_prepare").slice(offset);
+  const reply = socket.reply.bind(socket);
+  let replyToFocus;
+  vi.spyOn(socket, "reply").mockImplementation((frame) => {
+    if (frame.type === "host_response" && frame.requestId === prepares()[0]?.requestId) {
+      replyToFocus = () => reply(frame);
+    } else {
+      reply(frame);
+    }
+  });
+  window.dispatchEvent(new Event("focus"));
+  await vi.waitFor(() => expect(replyToFocus).toBeTypeOf("function"));
+  expect(prepares()[0].args.sessionPath).toBe(S1);
+
+  const shortcut = new KeyboardEvent("keydown", {
+    key: "t",
+    metaKey: true,
+    bubbles: true,
+    cancelable: true,
+  });
+  document.dispatchEvent(shortcut);
+  expect(shortcut.defaultPrevented).toBe(true);
+  expect(mirrorBanner()).not.toBeNull();
+  await idle(0);
+  expect(prepares().filter((frame) => frame.args.forceNewSession)).toEqual([]);
+
+  replyToFocus();
+  await vi.waitFor(() => expect(mirrorBanner()).toBeNull());
+  await vi.waitFor(() =>
+    expect(prepares().filter((frame) => frame.args.forceNewSession)).toHaveLength(1),
+  );
+  await vi.waitFor(() => expect(document.querySelectorAll(".chat-tab-item")).toHaveLength(3));
 });
 
 // Dr. Lin 2026-12-10: a mirror's tab bar is the holder's tab set, live. Before

@@ -6400,13 +6400,14 @@ document.addEventListener("keydown", (e) => {
   }
 
   // Cmd+T (macOS) / Ctrl+T (Windows/Linux) — Start a new chat session in
-  // the current workspace. Mirrors the header "+ New Session" button.
+  // the current workspace. Use the tab bar's + when it is mounted so the
+  // shortcut cannot spawn before this window takes back a mirrored project.
   // We intentionally do NOT gate on isInInput() so the shortcut works
   // even while the user is typing in the composer. Cmd+N is New Window and
   // belongs to the native menu (Rust side); it never reaches the webview.
   if ((e.key === "t" || e.key === "T") && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
     e.preventDefault();
-    newSession().catch((_err) => {
+    (sessionTabsUi?.newTab ?? newSession)().catch((_err) => {
       messageRenderer.renderError(t("errors.newSessionFailed"));
     });
   }
@@ -10056,7 +10057,7 @@ async function initSessionTabs() {
       return instance.streaming ? "working" : "idle";
     },
     runtimeTargetFor: (sessionId) => tabsRuntimeInstance(sessionId, tabSessionFile(sessionId)),
-    stopRuntime: (args) => tauriDaemonTransport().stopAgent(args),
+    stopRuntime: (args) => tauriDaemonTransport().stopAgent({ ...args, requireIdle: true }),
     // A shell without the exact-stop capability gets no close path at all
     // (Dr. Lin 2026-11-29): the controller refuses, the bar renders no ×, so a
     // remote tab can never look closed while its runtime keeps running.
@@ -10477,6 +10478,7 @@ async function initSessionTabs() {
   sessionTabs = controller;
   sessionTabsUi = {
     workspaceId: () => controller.currentWorkspaceId(),
+    newTab,
     // The row path opens the dialog on the project it just proved, so it must
     // not wait for a newer entry: `openDialog` would re-read "whatever is
     // current now" after that wait and could answer for another project.

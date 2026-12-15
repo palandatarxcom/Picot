@@ -233,6 +233,27 @@ describe("settings page split", () => {
     expect(document.querySelector("super-agent-runtime")).toBeNull();
   });
 
+  test("hides navigation dividers in the narrow horizontal nav, keeps wide hairlines", () => {
+    const css = readFileSync(join(process.cwd(), "public/style.css"), "utf8");
+
+    // At <=920px the nav becomes a horizontal scroll row; the divider hr is
+    // width:100%, so left visible it would stretch the row by a full nav
+    // width. Hiding it there keeps the overflow-x scrolling for the tabs.
+    const narrowBlocks = [...css.matchAll(/@media \(max-width: 920px\) \{([\s\S]*?)\n\}/g)].map(
+      (match) => match[1],
+    );
+    const navBlock = narrowBlocks.find((block) => block.includes(".settings-nav"));
+    expect(navBlock).toBeTruthy();
+    expect(navBlock).toMatch(/\.settings-nav-divider\s*\{[^}]*display:\s*none/s);
+    expect(navBlock).toMatch(/\.settings-nav\s*\{[^}]*overflow-x:\s*auto/s);
+    expect(navBlock).toMatch(/\.settings-nav\s*\{[^}]*flex-direction:\s*row/s);
+
+    // Wide layout keeps the hairline separator between nav groups.
+    const baseDivider = css.match(/\.settings-nav-divider\s*\{[^}]*\}/s)?.[0] ?? "";
+    expect(baseDivider).toMatch(/border-top:\s*1px solid/s);
+    expect(baseDivider).not.toMatch(/display:\s*none/);
+  });
+
   test("renames Configuration to Advanced Configuration in every locale", () => {
     const dom = new JSDOM(html, { url: "http://localhost" });
     const { document } = dom.window;

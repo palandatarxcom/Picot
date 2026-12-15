@@ -139,6 +139,23 @@ async fn land(ops: &dyn WindowOps, row: &ViewMigration) -> Result<(), String> {
     ops.reopen_landing(row).await
 }
 
+/// A failed fallback must free its own binding before windowless redemption retries.
+pub async fn finish_landing(
+    result: Result<(), String>,
+    owner: &str,
+    detach: impl AsyncFnOnce(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    if let Err(error) = result {
+        if let Err(detach_error) = detach(owner).await {
+            return Err(format!(
+                "{error}; cannot release the fallback owner: {detach_error}"
+            ));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,6 +326,33 @@ mod tests {
             workspace_id: Some("w1".to_string()),
             degraded: false,
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_landing_open_releases_only_its_owner_so_redemption_can_retry() {
+        let ops = RegistryWindow::default();
+        let other = ops.mint_migration_owner("native-landing-2");
+        let label = "native-workspace-w1";
+        let failed = ops.mint_migration_owner(label);
+        let result = finish_landing(
+            Err("injected window creation failure".to_string()),
+            failed.as_str(),
+            async |owner| {
+                ops.registry
+                    .detach_owner(&OwnerId::from_string(owner.to_string()));
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(result, Err("injected window creation failure".to_string()));
+
+        ops.mint_landing_owner(label)
+            .expect("the windowless retry can mint the same label");
+        assert_ne!(ops.registry.owner_for_label(label), Some(failed));
+        assert_eq!(
+            ops.registry.owner_for_label("native-landing-2"),
+            Some(other)
+        );
     }
 
     #[tokio::test]
