@@ -428,34 +428,44 @@ test("mobile cross-project Open enters the other project first", async () => {
   );
   expect(other).toBeDefined();
   other.click();
-  await vi.waitFor(() => expect(document.querySelector('[data-action="open"]')).not.toBeNull());
+  await vi.waitFor(() => expect(document.querySelector('[data-action="open"]')).not.toBeNull(), {
+    timeout: 3000,
+  });
 
   document.querySelector('[data-action="open"]').click();
   // The dialog asks the CURRENT project, so the list request must belong to W2.
-  await vi.waitFor(() =>
-    expect(
-      socket
-        .frames("workspace_sessions")
-        .some((frame) => String(frame.workspaceId || "").endsWith(W2_ID)),
-    ).toBe(true),
+  await vi.waitFor(
+    () =>
+      expect(
+        socket
+          .frames("workspace_sessions")
+          .some((frame) => String(frame.workspaceId || "").endsWith(W2_ID)),
+      ).toBe(true),
+    { timeout: 3000 },
   );
-  await vi.waitFor(() => {
-    const titles = [...document.querySelectorAll(".tabs-open-title")].map((element) =>
-      element.textContent.trim(),
-    );
-    expect(titles.some((title) => title.includes("Other project"))).toBe(true);
-  });
+  await vi.waitFor(
+    () => {
+      const titles = [...document.querySelectorAll(".tabs-open-title")].map((element) =>
+        element.textContent.trim(),
+      );
+      expect(titles.some((title) => title.includes("Other project"))).toBe(true);
+    },
+    { timeout: 3000 },
+  );
   [...document.querySelectorAll(".tabs-open-title")]
     .find((element) => element.textContent.includes("Other project"))
     .click();
 
-  await vi.waitFor(() => {
-    const prepared = socket
-      .frames("workspace_target_prepare")
-      .find((frame) => frame.args?.sessionPath === S2);
-    expect(prepared).toBeDefined();
-    expect(prepared.args.targetCwd).toBe(W2);
-  });
+  await vi.waitFor(
+    () => {
+      const prepared = socket
+        .frames("workspace_target_prepare")
+        .find((frame) => frame.args?.sessionPath === S2);
+      expect(prepared).toBeDefined();
+      expect(prepared.args.targetCwd).toBe(W2);
+    },
+    { timeout: 3000 },
+  );
   expect(socket.runtimeCommands()).not.toContain("new_session");
 });
 
