@@ -150,7 +150,10 @@
     .date-range { grid-column: 1 / -1; display: grid; grid-template-columns: auto minmax(130px,1fr) auto minmax(130px,1fr); align-items: center; gap: 8px; padding: 9px 11px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
     .date-range label, .date-range span { color: var(--secondary); font-size: 11px; }
     .date-range input { min-width: 0; min-height: 32px; padding: 0 8px; border: 1px solid var(--border-hover); border-radius: var(--radius-xs); background: #2b2b2b; color: var(--text); }
+    .filter-actions { min-height: 36px; display: flex; align-items: center; gap: 4px; }
+    .filter-actions .button { min-height: 36px; }
     .control-reset { min-height: 36px; padding: 0 10px; border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; color: var(--secondary); cursor: pointer; }
+
     .control-reset:hover:not(:disabled) { background: var(--surface-hover); color: var(--text); }
     .control-reset:disabled { opacity: .35; cursor: not-allowed; }
     .selection-bar { min-height: 43px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 5px 9px; margin: 0 0 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
@@ -180,16 +183,21 @@
     .button-danger { border-color: color-mix(in srgb, var(--danger) 36%, transparent); background: color-mix(in srgb, var(--danger) 9%, transparent); color: #ffaaa2; }
     .button-quiet { border-color: transparent; background: transparent; color: var(--secondary); }
     .button-small { min-height: 28px; padding: 0 8px; font-size: 11px; }
+    .button-icon { width: 14px; height: 14px; flex: 0 0 auto; }
     .feedback { min-height: 0; margin: 0 0 10px; }
     .feedback:not(:empty) { padding: 9px 11px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--secondary); font-size: 12px; }
     .feedback.is-error { border-color: color-mix(in srgb, var(--danger) 30%, transparent); color: #ffaaa2; }
-    .feedback.is-success { border-color: color-mix(in srgb, var(--success) 30%, transparent); color: #8de4b8; }
+    .feedback.is-success { border-color: color-mix(in srgb, var(--success) 42%, transparent); background: color-mix(in srgb, var(--success) 12%, var(--surface)); color: #8de4b8; font-weight: 600; }
     .list-head { display: grid; grid-template-columns: 24px minmax(0,1fr) 105px 112px minmax(100px,1fr) 108px; align-items: center; gap: 10px; min-height: 32px; padding: 0 9px; border-bottom: 1px solid var(--border); color: var(--dim); font-size: 10px; }
     .list-head label { display: flex; align-items: center; }
     .list-head span:last-child { grid-column: 5 / span 2; }
     input[type="checkbox"] { width: 15px; height: 15px; margin: 0; accent-color: #b7b7b7; }
     .group-list { margin: 0; padding: 0; list-style: none; }
     .project-group { border-bottom: 1px solid var(--border); }
+    .project-toggle { min-width: 0; flex: 1; display: flex; align-items: center; gap: 7px; padding: 0; border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }
+    .project-toggle:hover .project-name { color: var(--text); }
+    .project-caret { width: 0; height: 0; flex: 0 0 auto; border-left: 4px solid currentColor; border-top: 4px solid transparent; border-bottom: 4px solid transparent; transition: transform 140ms var(--ease); }
+    .project-caret.is-open { transform: rotate(90deg); }
     .project-heading {
       min-height: 46px;
       display: flex;
@@ -228,6 +236,8 @@
     .title-line { min-width: 0; display: flex; align-items: center; gap: 7px; }
     .session-title { min-width: 0; overflow: hidden; color: var(--text); font-size: 12px; font-weight: 540; text-overflow: ellipsis; white-space: nowrap; }
     .session-type { flex: 0 0 auto; padding: 1px 5px; border: 1px solid var(--border); border-radius: var(--radius-xs); color: var(--secondary); font-size: 9px; line-height: 1.4; }
+    .child-toggle { min-height: 26px; display: inline-flex; flex: 0 0 auto; align-items: center; gap: 4px; padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-xs); background: transparent; color: var(--secondary); font-size: 10px; cursor: pointer; }
+    .child-toggle:hover { border-color: var(--border-bright); background: var(--surface-hover); color: var(--text); }
     .session-subline { overflow: hidden; color: var(--dim); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
     .kind-cell { color: var(--secondary); font-size: 10px; }
     .activity-cell { color: var(--secondary); font-size: 10px; font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -243,6 +253,12 @@
     .session-row.is-disabled .session-title, .session-row.is-disabled .kind-cell, .session-row.is-disabled .activity-cell { color: var(--dim); }
     .rename-editor { display: flex; align-items: center; gap: 5px; min-width: 0; }
     .rename-editor input { width: min(100%,340px); min-height: 30px; padding: 0 7px; border: 1px solid var(--border-hover); border-radius: var(--radius-xs); background: #2b2b2b; color: var(--text); }
+    .rename-note { display: block; margin-top: 3px; color: var(--dim); font-size: 9px; line-height: 1.45; }
+    .tree-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 9px; border-bottom: 1px solid var(--border); }
+    .tree-toolbar-copy { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 10px; min-width: 0; }
+    .tree-toolbar-copy strong { color: var(--secondary); font-size: 11px; font-weight: 600; }
+    .tree-toolbar-copy small { color: var(--dim); font-size: 10px; }
+    .tree-toolbar-actions { display: flex; flex: 0 0 auto; gap: 5px; }
     .rename-error { grid-column: 2 / -1; color: #ffaaa2; font-size: 10px; }
     .orphan-heading { display: flex; align-items: center; gap: 7px; padding: 9px 9px 5px; color: var(--secondary); font-size: 10px; font-weight: 600; letter-spacing: .02em; }
     .orphan-heading small { color: var(--dim); font-size: 10px; font-weight: 400; letter-spacing: 0; }
@@ -437,7 +453,10 @@
           <div class="control"><label for="kind-filter">会话类型</label><select class="select" id="kind-filter"><option value="all">全部类型</option><option value="main">主会话</option><option value="child">子会话</option><option value="orphan">孤立会话</option></select></div>
           <div class="control"><label for="activity-filter">最后活动</label><select class="select" id="activity-filter"><option value="all">全部时间</option><option value="90">超过 90 天</option><option value="custom">自定义范围</option></select></div>
           <div class="control"><label for="directory-filter">项目目录</label><select class="select" id="directory-filter"><option value="all">全部项目</option><option value="unavailable">目录不可用</option></select></div>
-          <button class="control-reset" id="reset-filters" type="button" disabled>清除筛选</button>
+          <div class="filter-actions">
+            <button class="button button-small" id="apply-filters" type="button" aria-label="按当前条件重新筛选"><svg class="button-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="6.8" cy="6.8" r="4.5" fill="none" stroke="currentColor" stroke-width="1.3"></circle><path d="m10.2 10.2 3 3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"></path></svg>搜索</button>
+            <button class="control-reset" id="reset-filters" type="button" disabled>清除筛选</button>
+          </div>
           <div class="date-range" id="custom-range" hidden>
             <label for="date-from">从</label><input id="date-from" type="date" value="2026-09-06" max="2026-12-05">
             <span>至</span><input id="date-to" type="date" value="2026-12-05" max="2026-12-05" aria-label="结束日期">
@@ -453,6 +472,10 @@
         </div>
 
         <div class="feedback" id="feedback" role="status" aria-live="polite"></div>
+        <div class="tree-toolbar" aria-label="项目会话列表控制">
+          <div class="tree-toolbar-copy"><strong>项目会话列表</strong><small>仅控制项目列表，各主会话的子会话展开状态独立保留</small></div>
+          <div class="tree-toolbar-actions"><button class="button button-small" id="expand-all" type="button" aria-label="展开全部项目会话列表，不改变各主会话子会话的展开状态">全部展开</button><button class="button button-small" id="collapse-all" type="button" aria-label="折叠全部项目会话列表，不改变各主会话子会话的展开状态">全部折叠</button></div>
+        </div>
         <div class="list-head">
           <label><input id="select-visible" type="checkbox" aria-label="选择当前可归档项目"></label><span>项目 / 会话</span><span>类型</span><span>最后活动</span><span>状态 / 操作</span>
         </div>
@@ -523,6 +546,9 @@
     ];
 
     const selected = new Set(['c-main']);
+    const collapsedProjects = new Set();
+    const expandedSessions = new Set();
+    let feedbackTimer = null;
     let editingId = null;
     let renameError = '';
     let pendingPreview = null;
@@ -574,7 +600,7 @@
       else tags.push('<span class="state-tag">可归档</span>');
       return tags.join('');
     }
-    function sessionRow(workspace, session, { nested=false, parentName='' } = {}) {
+    function sessionRow(workspace, session, { nested=false, parentName='', childToggle='' } = {}) {
       const protectedItem = isProtected(workspace, session);
       const archiveBlocked = isArchiveBlocked(workspace,session);
       const disabled = protectedItem || session.archived;
@@ -586,8 +612,8 @@
           ? `主会话：${parentName}${session.externalUnknown ? ' · Picot 无法判断外部 Pi 是否仍打开' : ''}`
           : session.summary;
       const nameContent = isEditing
-        ? `<div class="rename-editor"><input type="text" maxlength="100" value="${escapeHtml(session.title)}" id="rename-input-${escapeHtml(session.id)}" aria-label="${escapeHtml(`将“${session.title}”改名`)}"><button class="button button-small" type="button" data-action="save-rename" data-id="${escapeHtml(session.id)}">保存</button><button class="button button-quiet button-small" type="button" data-action="cancel-rename" data-id="${escapeHtml(session.id)}">取消</button></div>${renameError ? `<div class="rename-error" role="alert">${escapeHtml(renameError)}</div>` : ''}`
-        : `<div class="title-line"><span class="session-title">${escapeHtml(session.title)}</span><span class="session-type">${labelForKind(session.kind)}</span></div><span class="session-subline">${escapeHtml(subline)}</span>`;
+        ? `<div class="rename-editor"><input type="text" maxlength="100" value="${escapeHtml(session.title)}" id="rename-input-${escapeHtml(session.id)}" aria-label="将“${escapeHtml(session.title)}”改名"><button class="button button-small" type="button" data-action="save-rename" data-id="${escapeHtml(session.id)}">保存</button><button class="button button-quiet button-small" type="button" data-action="cancel-rename" data-id="${escapeHtml(session.id)}">取消</button></div><small class="rename-note">原型使用原生文本输入，方向键按浏览器默认方式编辑。真实 WebView 的方向键异常/非法字符问题仍待定位；此原型不表示产品已修复。</small>${renameError ? `<div class="rename-error" role="alert">${escapeHtml(renameError)}</div>` : ''}`
+        : `<div class="title-line"><span class="session-title">${escapeHtml(session.title)}</span><span class="session-type">${labelForKind(session.kind)}</span>${childToggle}</div><span class="session-subline">${escapeHtml(subline)}</span>`;
       const actionMarkup = isEditing
         ? ''
         : `<div class="row-actions"><button class="button button-small" type="button" data-action="view" data-id="${escapeHtml(session.id)}">查看</button><button class="button button-quiet button-small button-rename" type="button" data-action="rename" data-id="${escapeHtml(session.id)}" ${disabled ? 'disabled title="该项目或会话受保护，暂不可改名"' : ''}>改名</button></div>`;
@@ -606,8 +632,10 @@
       const visibleMains = workspace.sessions.filter((session) => session.kind === 'main' && visibleIds.has(session.id));
       const mainMarkup = visibleMains.map((main) => {
         const children = workspace.sessions.filter((session) => session.kind === 'child' && session.parentId === main.id && visibleIds.has(session.id));
-        const childList = children.length ? `<ul class="session-list nested" aria-label="${escapeHtml(`${main.title} 的子会话`)}">${children.map((child) => `<li class="session-node">${sessionRow(workspace, child, { nested:true, parentName:main.title })}</li>`).join('')}</ul>` : '';
-        return `<li class="session-node">${sessionRow(workspace, main)}${childList}</li>`;
+        const childrenExpanded = expandedSessions.has(main.id);
+        const childToggle = children.length ? `<button class="child-toggle" type="button" data-session-toggle="${escapeHtml(main.id)}" aria-expanded="${childrenExpanded}" aria-label="${childrenExpanded ? '折叠' : '展开'} ${escapeHtml(main.title)} 的子会话">${childrenExpanded ? '−' : '+'}<span>${children.length}</span></button>` : '';
+        const childList = children.length && childrenExpanded ? `<ul class="session-list nested" aria-label="${escapeHtml(`${main.title} 的子会话`)}">${children.map((child) => `<li class="session-node">${sessionRow(workspace, child, { nested:true, parentName:main.title })}</li>`).join('')}</ul>` : '';
+        return `<li class="session-node">${sessionRow(workspace, main, { childToggle })}${childList}</li>`;
       }).join('');
       const looseVisible = eligible.filter((session) => session.kind === 'child' && !visibleMains.some((main) => main.id === session.parentId));
       const orphanVisible = workspace.sessions.filter((session) => session.kind === 'orphan' && visibleIds.has(session.id));
@@ -622,10 +650,10 @@
       const status = workspace.available
         ? '<span class="directory-status"><span aria-hidden="true">●</span>目录可用</span>'
         : '<span class="directory-status is-unavailable"><span aria-hidden="true">!</span>目录不可用</span>';
-      return `<section class="project-group" aria-labelledby="project-${escapeHtml(workspace.id)}">
-        <header class="project-heading"><label class="project-select"><input type="checkbox" data-select-project="${escapeHtml(workspace.id)}" aria-label="选择 ${escapeHtml(workspace.name)} 当前筛选范围内可归档的会话"></label><svg class="project-glyph" viewBox="0 0 18 18" aria-hidden="true"><path d="M2 5.2h5l1.3 1.5H16v7.5H2z" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/><path d="M2 6.7h14" stroke="currentColor" stroke-width="1"/></svg>
-          <div class="project-copy"><span class="project-name" id="project-${escapeHtml(workspace.id)}">${escapeHtml(workspace.name)}</span><code class="project-path">${escapeHtml(workspace.path)}</code></div>${status}<span class="project-count">${eligible.length} 项</span></header>
-        <ul class="session-list" aria-label="${escapeHtml(`${workspace.name} 的会话`)}">${mainMarkup}${looseMarkup}${orphanMarkup}</ul>
+      const collapsed = collapsedProjects.has(workspace.id);
+      return `<section class="project-group${collapsed ? ' is-collapsed' : ''}" aria-labelledby="project-${escapeHtml(workspace.id)}">
+        <header class="project-heading"><label class="project-select"><input type="checkbox" data-select-project="${escapeHtml(workspace.id)}" aria-label="选择 ${escapeHtml(workspace.name)} 当前筛选范围内可归档的会话"></label><button class="project-toggle" type="button" data-project-toggle="${escapeHtml(workspace.id)}" aria-expanded="${!collapsed}" aria-label="${collapsed ? '展开' : '折叠'} ${escapeHtml(workspace.name)} 项目会话列表"><span class="project-caret${collapsed ? '' : ' is-open'}" aria-hidden="true"></span><svg class="project-glyph" viewBox="0 0 18 18" aria-hidden="true"><path d="M2 5.2h5l1.3 1.5H16v7.5H2z" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/><path d="M2 6.7h14" stroke="currentColor" stroke-width="1"/></svg><span class="project-copy"><span class="project-name" id="project-${escapeHtml(workspace.id)}">${escapeHtml(workspace.name)}</span><code class="project-path">${escapeHtml(workspace.path)}</code></span></button>${status}<span class="project-count">${eligible.length} 项</span></header>
+        ${collapsed ? '' : `<ul class="session-list" aria-label="${escapeHtml(`${workspace.name} 的会话`)}">${mainMarkup}${looseMarkup}${orphanMarkup}</ul>`}
       </section>`;
     }
     function updateSummary() {
@@ -679,13 +707,22 @@
           if (event.key === 'Enter') { event.preventDefault(); saveRename(input.id.replace('rename-input-', '')); }
           if (event.key === 'Escape') { editingId = null; renameError = ''; render(); }
         });
-        if (editingId && input.id === `rename-input-${editingId}`) input.focus();
+        if (editingId && input.id === `rename-input-${editingId}`) { input.focus(); input.select(); }
       });
     }
-    function say(message, kind='') {
+    function say(message, kind='', { clearAfter=0 } = {}) {
+      if (feedbackTimer !== null) clearTimeout(feedbackTimer);
+      feedbackTimer = null;
       const feedback = $('feedback');
       feedback.textContent = message;
       feedback.className = `feedback${kind ? ` is-${kind}` : ''}`;
+      if (clearAfter > 0) {
+        feedbackTimer = setTimeout(() => {
+          feedback.textContent = '';
+          feedback.className = 'feedback';
+          feedbackTimer = null;
+        }, clearAfter);
+      }
     }
     function runRowAction(action, id) {
       const found = findSession(id);
@@ -708,7 +745,7 @@
       found.session.title = value;
       editingId = null;
       renameError = '';
-      say('已更新虚构样例名称。没有写入任何文件。', 'success');
+      say('已更新虚构样例名称。没有写入任何文件。', 'success', { clearAfter:3000 });
       render();
     }
     function openDialog(dialog) {
@@ -978,6 +1015,33 @@
     $('fail-new-session-send').addEventListener('click', () => simulateNewSessionCreation(true));
     document.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', () => closeDialog($(button.dataset.close))));
     $('archive-selected').addEventListener('click', openArchivePreview);
+    $('apply-filters').addEventListener('click', () => {
+      render();
+      say('已按当前条件重新筛选。仅处理原型中的虚构数据，不刷新后台。');
+    });
+    $('expand-all').addEventListener('click', () => {
+      collapsedProjects.clear();
+      render();
+    });
+    $('collapse-all').addEventListener('click', () => {
+      for (const workspace of workspaces) collapsedProjects.add(workspace.id);
+      render();
+    });
+    $('session-tree').addEventListener('click', (event) => {
+      const projectToggle = event.target.closest('[data-project-toggle]');
+      if (projectToggle) {
+        const id = projectToggle.dataset.projectToggle;
+        if (collapsedProjects.has(id)) collapsedProjects.delete(id); else collapsedProjects.add(id);
+        render();
+        return;
+      }
+      const sessionToggle = event.target.closest('[data-session-toggle]');
+      if (sessionToggle) {
+        const id = sessionToggle.dataset.sessionToggle;
+        if (expandedSessions.has(id)) expandedSessions.delete(id); else expandedSessions.add(id);
+        render();
+      }
+    });
     $('confirm-archive').addEventListener('click', () => completeArchive());
     $('simulate-partial').addEventListener('click', () => completeArchive({partial:true}));
     $('clear-selection').addEventListener('click', () => { selected.clear(); say('已清空选择。'); render(); });

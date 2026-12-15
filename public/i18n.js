@@ -195,6 +195,15 @@ function notifyLocaleChange() {
     }
   }
 
+  // The macOS/Windows native menu bar is Rust-owned: push the resolved
+  // locale so it follows the Settings language. Fires on startup init and
+  // on every setLocale (both Settings shells land here). Fire-and-forget:
+  // outside Tauri (browser shell) there is no invoke and this is a no-op.
+  const invoke = globalThis.__TAURI__?.core?.invoke;
+  if (typeof invoke === "function") {
+    Promise.resolve(invoke("set_menu_locale", { locale: currentLocale })).catch(() => {});
+  }
+
   window.dispatchEvent(
     new CustomEvent("picot:locale-change", {
       detail: { locale: currentLocale, preference: currentPreference },

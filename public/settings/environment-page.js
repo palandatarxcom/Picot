@@ -11,8 +11,8 @@ const TOOLS = [
   { id: "python3", tier: "basic" },
   { id: "npm", tier: "basic" },
   { id: "uv", tier: "basic" },
-  { id: "r", tier: "basic" },
-  { id: "officecli", tier: "optional" },
+  { id: "r", tier: "optional" },
+  { id: "officecli", tier: "basic" },
   { id: "dws", tier: "optional" },
 ];
 

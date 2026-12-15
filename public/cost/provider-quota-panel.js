@@ -123,11 +123,11 @@ function isBalanceLabel(label) {
   return /[$¥€]|CNY|USD|EUR|RMB/i.test(String(label ?? ""));
 }
 
-/** Mirror of the 2026-09-27 usage bands (≥75% used warning, >90% critical):
- * ≤25% left is warning, under 10% is critical. */
+/** Quota colors follow the displayed remaining percentage. */
 function toneForRemaining(remaining) {
   if (remaining < 10) return "is-critical";
   if (remaining <= 25) return "is-warning";
+  if (remaining <= 50) return "is-caution";
   return "is-ok";
 }
 

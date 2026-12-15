@@ -870,6 +870,9 @@
       "rangeFrom": "From",
       "rangeTo": "To",
       "resetFilters": "Clear filters",
+      "searchButton": "Search",
+      "expandAllProjects": "Expand all",
+      "collapseAllProjects": "Collapse all",
       "selectedCount": "{count} selected",
       "clearSelection": "Clear selection",
       "archivePreview": "Preview archive",
@@ -1059,7 +1062,7 @@
     "remote": {
       "title": "Remote access"
     },
-    "extensions": "Extension packages",
+    "extensions": "Packages",
     "extensionAdvisor": {
       "title": "Advisor",
       "modelLabel": "Reviewer model",
@@ -1221,7 +1224,7 @@
     "usage": "Usage",
     "quota": "Quota",
     "usageSections": "Usage sections",
-    "configuration": "Advanced Configuration",
+    "configuration": "Advanced configuration",
     "backToChat": "Back",
     "appearance": "Appearance",
     "agent": "Agent",
@@ -1772,7 +1775,7 @@
     "taskCompleteMessage": "Your task has finished.",
     "taskFailedTitle": "Task failed",
     "environment": {
-      "title": "Environment configuration",
+      "title": "Environment",
       "check": "Check environment",
       "recheck": "Check again",
       "checking": "Checking…",

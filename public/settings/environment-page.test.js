@@ -104,7 +104,7 @@ const PROBES = [
   }),
   probe({
     toolId: "officecli",
-    tier: "optional",
+    tier: "basic",
     status: "missing",
     officialUrl: "https://github.com/iOfficeAI/OfficeCLI#readme",
   }),
@@ -195,7 +195,7 @@ describe("Environment page", () => {
   });
 
   it("renders the seven-tool skeleton without touching the host", () => {
-    const { root, transport } = setup();
+    const { root, transport, row } = setup();
 
     expect(transport.checkEnvironment).not.toHaveBeenCalled();
     expect(transport.getEnvironmentInstall).not.toHaveBeenCalled();
@@ -207,6 +207,11 @@ describe("Environment page", () => {
     expect(root.querySelectorAll(".env-tool.env-tool-optional")).toHaveLength(2);
     expect(root.querySelectorAll(".env-tier.is-basic")).toHaveLength(5);
     expect(root.querySelectorAll(".env-tier.is-optional")).toHaveLength(2);
+    // R is optional and OfficeCLI is basic in the page's canonical mirror.
+    expect(row("r").classList.contains("env-tool-optional")).toBe(true);
+    expect(row("r").querySelector(".env-tier").textContent).toBe("Optional");
+    expect(row("officecli").classList.contains("env-tool-basic")).toBe(true);
+    expect(row("officecli").querySelector(".env-tier").textContent).toBe("Basic");
     // Nothing is actionable before a check, and no URL is invented by the page.
     expect(root.querySelectorAll(".env-action")).toHaveLength(0);
     expect(root.querySelectorAll(".env-link")).toHaveLength(0);
@@ -298,11 +303,13 @@ describe("Environment page", () => {
     // A missing value renders as a dash, never as an empty fact.
     expect(row("python3").querySelector(".env-path .env-fact-value").textContent).toBe("—");
 
-    // Host tier wins and drives the level styling.
-    expect(row("officecli").classList.contains("env-tool-optional")).toBe(true);
-    expect(row("officecli").querySelector(".env-tier").classList.contains("is-optional")).toBe(
-      true,
-    );
+    // Host tier wins and drives the level styling: OfficeCLI is basic.
+    expect(row("officecli").classList.contains("env-tool-basic")).toBe(true);
+    expect(row("officecli").querySelector(".env-tier").classList.contains("is-basic")).toBe(true);
+    expect(row("officecli").querySelector(".env-tier").textContent).toBe("Basic");
+    // R has no probe in this fixture, so its row keeps the optional mirror tier.
+    expect(row("r").classList.contains("env-tool-optional")).toBe(true);
+    expect(row("r").querySelector(".env-tier").textContent).toBe("Optional");
     expect(row("git").querySelector(".env-tier").textContent).toBe("Basic");
 
     const link = row("git").querySelector(".env-link");

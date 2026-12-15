@@ -538,7 +538,7 @@ test("a load started while another is in flight joins it instead of racing", asy
   expect(container.querySelector(".quota-card-name")?.textContent).toBe("Z.ai");
 });
 
-test("bar tone bands switch at 75% and 90%", async () => {
+test("badge and bar tones reflect the remaining quota bands", async () => {
   const seams = makeSeams({
     reports: [
       {
@@ -546,6 +546,9 @@ test("bar tone bands switch at 75% and 90%", async () => {
         source: "ollama-cloud:usage",
         quota: {
           customWindows: [
+            { label: "w0", percent: 0 },
+            { label: "w49", percent: 49 },
+            { label: "w50", percent: 50 },
             { label: "w74", percent: 74 },
             { label: "w75", percent: 75 },
             { label: "w90", percent: 90 },
@@ -567,14 +570,20 @@ test("bar tone bands switch at 75% and 90%", async () => {
     badgeByLabel[label] = badge ? `${badge.textContent}/${badge.className.split(" ").pop()}` : null;
   }
   expect(toneByLabel).toEqual({
-    w74: "is-ok",
+    w0: "is-ok",
+    w49: "is-ok",
+    w50: "is-caution",
+    w74: "is-caution",
     w75: "is-warning",
     w90: "is-warning",
     w91: "is-critical",
   });
   // The badge rides the bar's tone family and shows the remaining percent.
   expect(badgeByLabel).toEqual({
-    w74: "剩余 26%/is-ok",
+    w0: "剩余 100%/is-ok",
+    w49: "剩余 51%/is-ok",
+    w50: "剩余 50%/is-caution",
+    w74: "剩余 26%/is-caution",
     w75: "剩余 25%/is-warning",
     w90: "剩余 10%/is-warning",
     w91: "剩余 9%/is-critical",

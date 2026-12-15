@@ -355,3 +355,43 @@ describe("bootstrap resolver parity", () => {
     expect(getLanguagePreference()).toBe("zh");
   });
 });
+
+// ── Native menu locale push ───────────────────────────────────────────
+// The macOS/Windows native menu bar is Rust-owned, so the webview pushes
+// the resolved locale to the app process on every locale change (startup
+// init and every Settings switch, in both shells). Outside Tauri (browser
+// shell, tests) the push is a no-op and must never throw.
+
+describe("native menu locale push", () => {
+  function stubTauriInvoke() {
+    const invoke = vi.fn(async () => undefined);
+    vi.stubGlobal("__TAURI__", { core: { invoke } });
+    return invoke;
+  }
+
+  it("pushes the resolved locale at startup init", async () => {
+    vi.stubGlobal("fetch", makeFetchMock());
+    document.cookie = "picot-language=zh; Path=/";
+    const invoke = stubTauriInvoke();
+    const { initI18n } = await importFreshI18n();
+    await initI18n();
+    expect(invoke).toHaveBeenCalledWith("set_menu_locale", { locale: "zh" });
+  });
+
+  it("pushes the resolved locale on setLocale (Settings switch)", async () => {
+    vi.stubGlobal("fetch", makeFetchMock());
+    const invoke = stubTauriInvoke();
+    const { initI18n, setLocale } = await importFreshI18n();
+    await initI18n();
+    invoke.mockClear();
+    await setLocale("zh");
+    expect(invoke).toHaveBeenCalledWith("set_menu_locale", { locale: "zh" });
+  });
+
+  it("is a no-op without Tauri and never throws", async () => {
+    vi.stubGlobal("fetch", makeFetchMock());
+    const { initI18n, setLocale } = await importFreshI18n();
+    await expect(initI18n()).resolves.not.toThrow();
+    await expect(setLocale("zh")).resolves.not.toThrow();
+  });
+});

@@ -92,6 +92,11 @@ identifier = "allow-relay-revoke-device"
 description = "Revoke one paired device and drop its live sessions (Settings → General → Daemon → Paired devices)"
 commands.allow = ["relay_revoke_device"]
 
+[[permission]]
+identifier = "allow-set-menu-locale"
+description = "Push the resolved Settings language into the native menu bar (macOS/Windows)"
+commands.allow = ["set_menu_locale"]
+
 # Permission set that bundles all custom command permissions.
 # Referenced from capabilities/default.json as "pi-desktop:default".
 [default]
@@ -113,4 +118,6 @@ permissions = [
   "allow-host-grant",
   "allow-relay-device-list",
   "allow-relay-revoke-device",
+  "allow-relay-revoke-device",
+  "allow-set-menu-locale",
 ]

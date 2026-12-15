@@ -18,7 +18,7 @@ mod host_client;
 use daemon_client::admin_client::{AdminClient, SurfaceExecutor};
 use daemon_client::commands::{
     daemon_agent_occupancy, daemon_agent_stop, daemon_restart, daemon_set_keep_running,
-    daemon_status, relay_offer, relay_set_enabled, relay_status,
+    daemon_status, relay_offer, relay_set_enabled, relay_status, set_menu_locale,
 };
 use daemon_client::exit_waiter::{ExitWaiter, ProcessIdentity};
 use daemon_client::manager::{DaemonManager, EnsureOutcome, ManagerConfig};
@@ -693,8 +693,8 @@ mod tests {
 
     use super::{
         clamp_window_geometry, close_request_needs_native_fallback, image_mime_from_path,
-        new_session_menu_enabled, next_landing_label, resolve_static_dir, session_export_fetch_url,
-        side_chat_startup_rpc_commands,
+        menu_locale_labels, new_session_menu_enabled, next_landing_label, resolve_static_dir,
+        session_export_fetch_url, side_chat_startup_rpc_commands,
     };
     // The host-side helpers moved into `picot-host` with the dispatcher
     // (Task 2 Step 2); their tests stayed here.
@@ -1460,6 +1460,133 @@ mod tests {
         // geometry, ledger rows, and mirror rows all key on it, so existing
         // single-window installations see no change (multi-window §6.1).
         assert_eq!(next_landing_label(|_| false), "native-landing");
+    }
+
+    #[test]
+    fn menu_locale_labels_cover_the_four_settings_languages() {
+        // The native menu follows the Settings language: every locale the
+        // settings dropdown can resolve (en/zh/ja/es) must carry labels for
+        // submenu titles, the app-owned File items AND every predefined item
+        // (passed as the custom text of the same predefined constructor, so
+        // the native selector/accelerator is untouched). `&` is the Windows
+        // mnemonic marker; muda strips it on macOS.
+        let en = menu_locale_labels("en");
+        assert_eq!(en.file, "&File");
+        assert_eq!(en.edit, "&Edit");
+        assert_eq!(en.view, "&View");
+        assert_eq!(en.window, "&Window");
+        assert_eq!(en.help, "&Help");
+        assert_eq!(en.new_window, "New &Window");
+        assert_eq!(en.new_session, "New &Session");
+        assert_eq!(en.add_project, "&Add a Project");
+        assert_eq!(en.close_window, "&Close Window");
+        assert_eq!(en.undo, "&Undo");
+        assert_eq!(en.redo, "&Redo");
+        assert_eq!(en.cut, "Cu&t");
+        assert_eq!(en.copy, "&Copy");
+        assert_eq!(en.paste, "&Paste");
+        assert_eq!(en.select_all, "Select &All");
+        assert_eq!(en.minimize, "&Minimize");
+        assert_eq!(en.maximize, "Ma&ximize");
+        assert_eq!(en.zoom, "&Zoom");
+        assert_eq!(en.about, "&About {app}");
+        assert_eq!(en.services, "Services");
+        assert_eq!(en.hide, "Hide {app}");
+        assert_eq!(en.hide_others, "Hide Others");
+        assert_eq!(en.quit, "Quit {app}");
+        assert_eq!(en.fullscreen, "Toggle Full Screen");
+
+        let zh = menu_locale_labels("zh");
+        assert_eq!(zh.file, "&文件");
+        assert_eq!(zh.edit, "&编辑");
+        assert_eq!(zh.view, "&显示");
+        assert_eq!(zh.window, "&窗口");
+        assert_eq!(zh.help, "&帮助");
+        assert_eq!(zh.new_window, "&新建窗口");
+        assert_eq!(zh.new_session, "新建&会话");
+        assert_eq!(zh.add_project, "&添加项目");
+        assert_eq!(zh.close_window, "&关闭窗口");
+        assert_eq!(zh.undo, "&撤销");
+        assert_eq!(zh.redo, "&重做");
+        assert_eq!(zh.cut, "&剪切");
+        assert_eq!(zh.copy, "&复制");
+        assert_eq!(zh.paste, "&粘贴");
+        assert_eq!(zh.select_all, "&全选");
+        assert_eq!(zh.minimize, "&最小化");
+        assert_eq!(zh.maximize, "&最大化");
+        assert_eq!(zh.zoom, "&缩放");
+        assert_eq!(zh.about, "&关于{app}");
+        assert_eq!(zh.services, "服务");
+        assert_eq!(zh.hide, "隐藏 {app}");
+        assert_eq!(zh.hide_others, "隐藏其他");
+        assert_eq!(zh.quit, "退出 {app}");
+        assert_eq!(zh.fullscreen, "切换全屏");
+
+        let ja = menu_locale_labels("ja");
+        assert_eq!(ja.file, "&ファイル");
+        assert_eq!(ja.edit, "&編集");
+        assert_eq!(ja.view, "&表示");
+        assert_eq!(ja.window, "&ウインドウ");
+        assert_eq!(ja.help, "&ヘルプ");
+        assert_eq!(ja.new_window, "&新規ウインドウ");
+        assert_eq!(ja.new_session, "新規&セッション");
+        assert_eq!(ja.add_project, "&プロジェクトを追加");
+        assert_eq!(ja.close_window, "&ウインドウを閉じる");
+        assert_eq!(ja.undo, "&元に戻す");
+        assert_eq!(ja.redo, "&やり直す");
+        assert_eq!(ja.cut, "&切り取り");
+        assert_eq!(ja.copy, "&コピー");
+        assert_eq!(ja.paste, "&貼り付け");
+        assert_eq!(ja.select_all, "&すべて選択");
+        assert_eq!(ja.minimize, "&最小化");
+        assert_eq!(ja.maximize, "&最大化");
+        assert_eq!(ja.zoom, "&ズーム");
+        assert_eq!(ja.about, "{app} について");
+        assert_eq!(ja.services, "サービス");
+        assert_eq!(ja.hide, "{app} を隠す");
+        assert_eq!(ja.hide_others, "ほかを隠す");
+        assert_eq!(ja.quit, "{app} を終了");
+        assert_eq!(ja.fullscreen, "フルスクリーンを切り替え");
+
+        let es = menu_locale_labels("es");
+        assert_eq!(es.file, "&Archivo");
+        assert_eq!(es.edit, "&Editar");
+        assert_eq!(es.view, "&Ver");
+        assert_eq!(es.window, "&Ventana");
+        assert_eq!(es.help, "&Ayuda");
+        assert_eq!(es.new_window, "&Ventana nueva");
+        assert_eq!(es.new_session, "&Sesión nueva");
+        assert_eq!(es.add_project, "&Agregar un proyecto");
+        assert_eq!(es.close_window, "&Cerrar ventana");
+        assert_eq!(es.undo, "&Deshacer");
+        assert_eq!(es.redo, "&Rehacer");
+        assert_eq!(es.cut, "&Cortar");
+        assert_eq!(es.copy, "C&opiar");
+        assert_eq!(es.paste, "&Pegar");
+        assert_eq!(es.select_all, "&Seleccionar todo");
+        assert_eq!(es.minimize, "&Minimizar");
+        assert_eq!(es.maximize, "&Maximizar");
+        assert_eq!(es.zoom, "&Ampliar");
+        assert_eq!(es.about, "&Acerca de {app}");
+        assert_eq!(es.services, "Servicios");
+        assert_eq!(es.hide, "Ocultar {app}");
+        assert_eq!(es.hide_others, "Ocultar otros");
+        assert_eq!(es.quit, "Salir de {app}");
+        assert_eq!(es.fullscreen, "Alternar pantalla completa");
+    }
+
+    #[test]
+    fn menu_locale_labels_fall_back_to_english_for_unknown_locales() {
+        // The webview sends an already-resolved locale, but anything else
+        // (raw "system", junk, empty) must degrade to English rather than
+        // blank or panic.
+        for locale in ["system", "fr", "", "zh-CN"] {
+            let labels = menu_locale_labels(locale);
+            assert_eq!(labels.file, "&File", "locale {locale:?}");
+            assert_eq!(labels.new_window, "New &Window", "locale {locale:?}");
+            assert_eq!(labels.copy, "&Copy", "locale {locale:?}");
+            assert_eq!(labels.quit, "Quit {app}", "locale {locale:?}");
+        }
     }
 
     #[test]
@@ -3062,6 +3189,193 @@ const MENU_NEW_SESSION_ID: &str = "picot-new-session";
 const MENU_NEW_WINDOW_ID: &str = "picot-new-window";
 const MENU_ADD_PROJECT_ID: &str = "picot-add-project";
 
+/// Localized titles for the native menu entries: the submenu titles
+/// (File/Edit/View/Window/Help), the three File items Picot adds itself,
+/// and every predefined entry (Close/Undo/Redo/Cut/Copy/Paste/Select
+/// All/Minimize/Maximize-or-Zoom/About/Services/Hide/Quit/Fullscreen) are
+/// localized the same way: each is still built by its predefined
+/// constructor — which keeps the native selector/accelerator — with the
+/// label passed as its custom text. `&` marks the Windows mnemonic (muda
+/// strips it on macOS). `about`/`hide`/`quit` carry an `{app}` placeholder
+/// for the app name, matching the platforms' "Hide Picot" convention.
+/// Some fields back macOS-only entries (Services/Fullscreen/View), hence
+/// the allow: on Windows they are simply never read.
+#[allow(dead_code)]
+struct MenuLocaleLabels {
+    file: &'static str,
+    edit: &'static str,
+    view: &'static str,
+    window: &'static str,
+    help: &'static str,
+    new_window: &'static str,
+    new_session: &'static str,
+    add_project: &'static str,
+    close_window: &'static str,
+    undo: &'static str,
+    redo: &'static str,
+    cut: &'static str,
+    copy: &'static str,
+    paste: &'static str,
+    select_all: &'static str,
+    minimize: &'static str,
+    maximize: &'static str,
+    zoom: &'static str,
+    about: &'static str,
+    services: &'static str,
+    hide: &'static str,
+    hide_others: &'static str,
+    quit: &'static str,
+    fullscreen: &'static str,
+}
+
+/// The labels for one resolved Settings locale (`en`/`zh`/`ja`/`es`, the
+/// only values the webview resolves to). Anything else — a raw `system`
+/// preference that slipped through, junk — falls back to English.
+fn menu_locale_labels(locale: &str) -> MenuLocaleLabels {
+    match locale {
+        "zh" => MenuLocaleLabels {
+            file: "&文件",
+            edit: "&编辑",
+            view: "&显示",
+            window: "&窗口",
+            help: "&帮助",
+            new_window: "&新建窗口",
+            new_session: "新建&会话",
+            add_project: "&添加项目",
+            close_window: "&关闭窗口",
+            undo: "&撤销",
+            redo: "&重做",
+            cut: "&剪切",
+            copy: "&复制",
+            paste: "&粘贴",
+            select_all: "&全选",
+            minimize: "&最小化",
+            maximize: "&最大化",
+            zoom: "&缩放",
+            about: "&关于{app}",
+            services: "服务",
+            hide: "隐藏 {app}",
+            hide_others: "隐藏其他",
+            quit: "退出 {app}",
+            fullscreen: "切换全屏",
+        },
+        "ja" => MenuLocaleLabels {
+            file: "&ファイル",
+            edit: "&編集",
+            view: "&表示",
+            window: "&ウインドウ",
+            help: "&ヘルプ",
+            new_window: "&新規ウインドウ",
+            new_session: "新規&セッション",
+            add_project: "&プロジェクトを追加",
+            close_window: "&ウインドウを閉じる",
+            undo: "&元に戻す",
+            redo: "&やり直す",
+            cut: "&切り取り",
+            copy: "&コピー",
+            paste: "&貼り付け",
+            select_all: "&すべて選択",
+            minimize: "&最小化",
+            maximize: "&最大化",
+            zoom: "&ズーム",
+            about: "{app} について",
+            services: "サービス",
+            hide: "{app} を隠す",
+            hide_others: "ほかを隠す",
+            quit: "{app} を終了",
+            fullscreen: "フルスクリーンを切り替え",
+        },
+        "es" => MenuLocaleLabels {
+            file: "&Archivo",
+            edit: "&Editar",
+            view: "&Ver",
+            window: "&Ventana",
+            help: "&Ayuda",
+            new_window: "&Ventana nueva",
+            new_session: "&Sesión nueva",
+            add_project: "&Agregar un proyecto",
+            close_window: "&Cerrar ventana",
+            undo: "&Deshacer",
+            redo: "&Rehacer",
+            cut: "&Cortar",
+            copy: "C&opiar",
+            paste: "&Pegar",
+            select_all: "&Seleccionar todo",
+            minimize: "&Minimizar",
+            maximize: "&Maximizar",
+            zoom: "&Ampliar",
+            about: "&Acerca de {app}",
+            services: "Servicios",
+            hide: "Ocultar {app}",
+            hide_others: "Ocultar otros",
+            quit: "Salir de {app}",
+            fullscreen: "Alternar pantalla completa",
+        },
+        _ => MenuLocaleLabels {
+            file: "&File",
+            edit: "&Edit",
+            view: "&View",
+            window: "&Window",
+            help: "&Help",
+            new_window: "New &Window",
+            new_session: "New &Session",
+            add_project: "&Add a Project",
+            close_window: "&Close Window",
+            undo: "&Undo",
+            redo: "&Redo",
+            cut: "Cu&t",
+            copy: "&Copy",
+            paste: "&Paste",
+            select_all: "Select &All",
+            minimize: "&Minimize",
+            maximize: "Ma&ximize",
+            zoom: "&Zoom",
+            about: "&About {app}",
+            services: "Services",
+            hide: "Hide {app}",
+            hide_others: "Hide Others",
+            quit: "Quit {app}",
+            fullscreen: "Toggle Full Screen",
+        },
+    }
+}
+
+/// Normalize a locale a webview pushed into one of the four resolved
+/// Settings locales; unknown input degrades to English.
+fn resolve_menu_locale(locale: &str) -> &'static str {
+    match locale {
+        "zh" => "zh",
+        "ja" => "ja",
+        "es" => "es",
+        _ => "en",
+    }
+}
+
+/// The locale the native menu is currently built with. Startup default is
+/// English; the first webview's locale push (startup init or the preference
+/// reconcile) rebuilds the menu in the Settings language.
+static MENU_LOCALE: Mutex<&'static str> = Mutex::new("en");
+
+fn current_menu_locale() -> &'static str {
+    *MENU_LOCALE.lock().expect("menu locale slot")
+}
+
+/// Apply a Settings language change to the native menu: store the resolved
+/// locale and rebuild the menu bar. The rebuild resets New Session to its
+/// disabled startup default, so the enable state is recomputed from the
+/// focused owner's binding right after — accelerators and predefined items
+/// are rebuilt identically by `build_app_menu`.
+pub(crate) fn apply_menu_locale(app: &AppHandle, locale: &str) {
+    *MENU_LOCALE.lock().expect("menu locale slot") = resolve_menu_locale(locale);
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        if let Ok(menu) = build_app_menu(app) {
+            let _ = app.set_menu(menu);
+        }
+        update_new_session_menu_state(app);
+    }
+}
+
 /// The landing window family's base label (multi-window §6.1): the app is the
 /// only creator of landing windows, so it is also the label allocator.
 const LANDING_WINDOW_LABEL: &str = "native-landing";
@@ -3171,10 +3485,26 @@ fn update_new_session_menu_state(app: &AppHandle) {
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn build_app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let labels = menu_locale_labels(current_menu_locale());
+    // Predefined items keep their native selector/accelerator; only the
+    // title is ours. About/Hide/Quit embed the app name like the platforms'
+    // own strings do. Maximize is "Zoom" on macOS (performZoom:), the
+    // maximize label elsewhere — muda's own defaults split the same way.
+    let app_name = app.package_info().name.clone();
+    let about = labels.about.replace("{app}", &app_name);
+    #[cfg(target_os = "macos")]
+    let hide = labels.hide.replace("{app}", &app_name);
+    #[cfg(target_os = "macos")]
+    let quit = labels.quit.replace("{app}", &app_name);
+    let maximize = if cfg!(target_os = "macos") {
+        labels.zoom
+    } else {
+        labels.maximize
+    };
     let new_window = MenuItem::with_id(
         app,
         MENU_NEW_WINDOW_ID,
-        "New Window",
+        labels.new_window,
         // Always enabled: ⌘N is Rust-side (multi-window §5) and needs no
         // focused owner-bound window.
         true,
@@ -3184,7 +3514,7 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let new_session = MenuItem::with_id(
         app,
         MENU_NEW_SESSION_ID,
-        "New Session",
+        labels.new_session,
         // Startup default: disabled — the first window is the landing.
         new_session_menu_enabled(None),
         Some("CmdOrCtrl+T"),
@@ -3193,7 +3523,7 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let new_session = MenuItem::with_id(
         app,
         MENU_NEW_SESSION_ID,
-        "New Session",
+        labels.new_session,
         // Startup default: disabled — the first window is the landing.
         new_session_menu_enabled(None),
         // No accelerator: the webview handles Ctrl+T itself (native menu
@@ -3204,57 +3534,57 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let add_project = MenuItem::with_id(
         app,
         MENU_ADD_PROJECT_ID,
-        "Add a Project",
+        labels.add_project,
         true,
         // Deliberately no accelerator.
         None::<&str>,
     )?;
     let file = Submenu::with_items(
         app,
-        "File",
+        labels.file,
         true,
         &[
             &new_window,
             &new_session,
             &add_project,
             &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::close_window(app, None)?,
+            &PredefinedMenuItem::close_window(app, Some(labels.close_window))?,
         ],
     )?;
     let edit = Submenu::with_items(
         app,
-        "Edit",
+        labels.edit,
         true,
         &[
-            &PredefinedMenuItem::undo(app, None)?,
-            &PredefinedMenuItem::redo(app, None)?,
+            &PredefinedMenuItem::undo(app, Some(labels.undo))?,
+            &PredefinedMenuItem::redo(app, Some(labels.redo))?,
             &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::cut(app, None)?,
-            &PredefinedMenuItem::copy(app, None)?,
-            &PredefinedMenuItem::paste(app, None)?,
-            &PredefinedMenuItem::select_all(app, None)?,
+            &PredefinedMenuItem::cut(app, Some(labels.cut))?,
+            &PredefinedMenuItem::copy(app, Some(labels.copy))?,
+            &PredefinedMenuItem::paste(app, Some(labels.paste))?,
+            &PredefinedMenuItem::select_all(app, Some(labels.select_all))?,
         ],
     )?;
     let window = Submenu::with_items(
         app,
-        "Window",
+        labels.window,
         true,
         &[
-            &PredefinedMenuItem::minimize(app, None)?,
-            &PredefinedMenuItem::maximize(app, None)?,
+            &PredefinedMenuItem::minimize(app, Some(labels.minimize))?,
+            &PredefinedMenuItem::maximize(app, Some(maximize))?,
             &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::close_window(app, None)?,
+            &PredefinedMenuItem::close_window(app, Some(labels.close_window))?,
         ],
     )?;
     #[cfg(target_os = "macos")]
-    let help = Submenu::with_items(app, "Help", true, &[])?;
+    let help = Submenu::with_items(app, labels.help, true, &[])?;
     #[cfg(not(target_os = "macos"))]
     let help = Submenu::with_items(
         app,
-        "Help",
+        labels.help,
         true,
         // About works on every desktop platform.
-        &[&PredefinedMenuItem::about(app, None, None)?],
+        &[&PredefinedMenuItem::about(app, Some(&about), None)?],
     )?;
     #[cfg(target_os = "macos")]
     let app_menu = Submenu::with_items(
@@ -3262,22 +3592,25 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         app.package_info().name.clone(),
         true,
         &[
-            &PredefinedMenuItem::about(app, None, None)?,
+            &PredefinedMenuItem::about(app, Some(&about), None)?,
             &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::services(app, None)?,
+            &PredefinedMenuItem::services(app, Some(labels.services))?,
             &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::hide(app, None)?,
-            &PredefinedMenuItem::hide_others(app, None)?,
+            &PredefinedMenuItem::hide(app, Some(&hide))?,
+            &PredefinedMenuItem::hide_others(app, Some(labels.hide_others))?,
             &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::quit(app, None)?,
+            &PredefinedMenuItem::quit(app, Some(&quit))?,
         ],
     )?;
     #[cfg(target_os = "macos")]
     let view = Submenu::with_items(
         app,
-        "View",
+        labels.view,
         true,
-        &[&PredefinedMenuItem::fullscreen(app, None)?],
+        &[&PredefinedMenuItem::fullscreen(
+            app,
+            Some(labels.fullscreen),
+        )?],
     )?;
     #[cfg(target_os = "macos")]
     return Menu::with_items(app, &[&app_menu, &file, &edit, &view, &window, &help]);
@@ -3512,7 +3845,8 @@ fn main() {
             host_status,
             host_grant,
             relay_device_list,
-            relay_revoke_device
+            relay_revoke_device,
+            set_menu_locale
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -4077,6 +4411,49 @@ mod multi_window_menu_tests {
             wiring.contains("open_new_landing_window"),
             "the New Window arm stays Rust-side on every menu platform:\n{wiring}"
         );
+    }
+
+    #[test]
+    fn predefined_menu_items_carry_localized_labels_not_none() {
+        // Every predefined entry keeps its native constructor (selector /
+        // accelerator intact) but receives the Settings-language label as
+        // custom text — never the platform default via None.
+        let body = section_between(
+            include_str!("main.rs"),
+            "fn build_app_menu",
+            "fn disable_press_and_hold_accents",
+        );
+        // Collapse whitespace so rustfmt's line wrapping cannot hide a call.
+        let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        for constructor in [
+            "close_window",
+            "undo",
+            "redo",
+            "cut",
+            "copy",
+            "paste",
+            "select_all",
+            "minimize",
+            "maximize",
+            "about",
+            "services",
+            "hide",
+            "hide_others",
+            "quit",
+            "fullscreen",
+        ] {
+            let call = format!("PredefinedMenuItem::{constructor}(");
+            let at = body.find(&call).expect("predefined call site");
+            let near = &body[at..(at + 160).min(body.len())];
+            assert!(
+                near.contains("Some("),
+                "{constructor} must be built with its localized label:\n{body}"
+            );
+            assert!(
+                !near.contains("(app, None"),
+                "{constructor} must not fall back to the platform default:\n{body}"
+            );
+        }
     }
 
     #[test]

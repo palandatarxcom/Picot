@@ -249,6 +249,20 @@ describe("settings page split", () => {
     }
   });
 
+  test("uses the requested English labels for the Settings nav entries", () => {
+    const messages = JSON.parse(
+      readFileSync(join(process.cwd(), "public/locales/en.json"), "utf8"),
+    );
+    // Left nav and its page title share these keys, so both surfaces move
+    // together: sentence-case "configuration", short "Packages"/"Environment".
+    expect(messages.settings.configuration).toBe("Advanced configuration");
+    expect(messages.settings.extensions).toBe("Packages");
+    expect(messages.settings.environment.title).toBe("Environment");
+    // Same-valued keys elsewhere (Skills package lists) keep their copy.
+    expect(messages.settings.skills.packages).toBe("Extension packages");
+    expect(messages.settings.packageSkills.title).toBe("Extension packages");
+  });
+
   test("removes the Mobile Access settings surface (loopback-only)", () => {
     const dom = new JSDOM(html, { url: "http://localhost" });
     const { document } = dom.window;

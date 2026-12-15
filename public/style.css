@@ -3137,6 +3137,11 @@ html.macos-overlay .settings-drag-region {
   color: var(--success);
 }
 
+.quota-pct-badge.is-caution {
+  background: color-mix(in srgb, #facc15 16%, transparent);
+  color: #facc15;
+}
+
 .quota-pct-badge.is-warning {
   background: color-mix(in srgb, var(--warning) 16%, transparent);
   color: var(--warning);
@@ -3225,6 +3230,10 @@ html.macos-overlay .settings-drag-region {
 
 .quota-bar-fill.is-ok {
   background: var(--success, var(--accent));
+}
+
+.quota-bar-fill.is-caution {
+  background: #facc15;
 }
 
 .quota-bar-fill.is-warning {

@@ -2,6 +2,7 @@
 // ABOUTME: Protection and cascade truth come from the host; this page only renders them.
 
 import { t } from "../i18n.js";
+import { guardComposerArrowInsertion } from "../ui/composer-caret-guard.js";
 
 const DAY_MS = 86_400_000;
 
@@ -51,6 +52,7 @@ export function setupSessionManagementPage({ container, transport }) {
     archiveRequest: 0,
     archiveRunning: false,
     archiveButtonsBefore: null,
+    feedbackTimer: null,
   };
 
   container.innerHTML = `
@@ -92,6 +94,7 @@ export function setupSessionManagementPage({ container, transport }) {
           <label><span>${escapeHtml(t("settings.sessions.rangeTo"))}</span><input class="ui-input" type="date" data-role="to"></label>
         </div>
         <p class="sm-warning" data-role="range-hint" role="alert" hidden></p>
+        <button class="ui-button ui-button--secondary ui-button--sm" type="button" data-role="search-run">${escapeHtml(t("settings.sessions.searchButton"))}</button>
         <button class="ui-button ui-button--secondary ui-button--sm sm-filter-reset" type="button" data-role="reset" disabled>${escapeHtml(t("settings.sessions.resetFilters"))}</button>
       </section>
       <div class="sm-selection">
@@ -102,6 +105,8 @@ export function setupSessionManagementPage({ container, transport }) {
         <span data-role="selection-status" aria-live="polite">${escapeHtml(t("settings.sessions.selectedCount", { count: 0 }))}</span>
         <button class="ui-button ui-button--secondary ui-button--sm" type="button" data-role="clear" disabled>${escapeHtml(t("settings.sessions.clearSelection"))}</button>
         <button class="ui-button ui-button--secondary ui-button--sm" type="button" data-role="archive" disabled>${escapeHtml(t("settings.sessions.archivePreview"))}</button>
+        <button class="ui-button ui-button--secondary ui-button--sm" type="button" data-role="expand-all-projects">${escapeHtml(t("settings.sessions.expandAllProjects"))}</button>
+        <button class="ui-button ui-button--secondary ui-button--sm" type="button" data-role="collapse-all-projects">${escapeHtml(t("settings.sessions.collapseAllProjects"))}</button>
       </div>
       <div class="sm-feedback" data-role="feedback" role="status" aria-live="polite"></div>
       <div class="sm-tree" data-role="tree"></div>
@@ -157,6 +162,9 @@ export function setupSessionManagementPage({ container, transport }) {
 
   const $ = (role) => container.querySelector(`[data-role="${role}"]`);
   const search = $("search");
+  // Same WKWebView arrow-key guard as the dialog search inputs: an arrow at
+  // either text end must not insert its legacy C0 control character.
+  guardComposerArrowInsertion(search);
   const kind = $("kind");
   const activity = $("activity");
   const directory = $("directory");
@@ -396,7 +404,7 @@ export function setupSessionManagementPage({ container, transport }) {
   async function load() {
     if (state.busy) return;
     state.busy = true;
-    feedback.textContent = t("settings.sessions.loading");
+    showFeedback(t("settings.sessions.loading"));
     try {
       const result = await transport.sessionManagementCatalog();
       state.projects = Array.isArray(result?.projects) ? result.projects : [];
@@ -409,20 +417,41 @@ export function setupSessionManagementPage({ container, transport }) {
         const found = findSession(path);
         if (!found || !isArchivable(found.session)) state.selection.delete(path);
       }
-      feedback.textContent = "";
+      showFeedback("");
     } catch (error) {
       state.projects = [];
-      feedback.textContent = t("settings.sessions.loadFailed", {
-        reason: error?.message ?? String(error),
-      });
+      showFeedback(
+        t("settings.sessions.loadFailed", {
+          reason: error?.message ?? String(error),
+        }),
+        "error",
+      );
     } finally {
       state.busy = false;
       render();
     }
   }
 
-  function showFeedback(message) {
+  // Feedback kinds: a rename success is tinted and dismisses itself after a
+  // short delay; a failure stays put so it remains readable. Every new
+  // message cancels the pending dismissal first, so a stale timer can never
+  // clear a newer message.
+  function showFeedback(message, kind = "") {
+    if (state.feedbackTimer !== null) {
+      clearTimeout(state.feedbackTimer);
+      state.feedbackTimer = null;
+    }
+    feedback.className = `sm-feedback${kind ? ` is-${kind}` : ""}`;
     feedback.textContent = message;
+    if (kind === "success" && message) {
+      const timer = setTimeout(() => {
+        if (state.feedbackTimer !== timer) return;
+        state.feedbackTimer = null;
+        feedback.className = "sm-feedback";
+        feedback.textContent = "";
+      }, 3000);
+      state.feedbackTimer = timer;
+    }
   }
 
   async function renderDetail(path) {
@@ -673,16 +702,21 @@ export function setupSessionManagementPage({ container, transport }) {
     const input = copy.querySelector('[data-role="rename-input"]');
     input.focus();
     input.select();
+    // The rename editor is rebuilt per beginRename and dropped by render(),
+    // so the guard listeners die with this node (same pattern as the dialog
+    // search inputs guardComposerArrowInsertion was added to).
+    guardComposerArrowInsertion(input);
     const save = async () => {
       const name = input.value.trim();
       if (!name) return;
       try {
         await transport.sessionManagementRename(path, name);
         found.session.name = name;
-        showFeedback(t("settings.sessions.renamed", { name }));
+        showFeedback(t("settings.sessions.renamed", { name }), "success");
       } catch (error) {
         showFeedback(
           t("settings.sessions.renameFailed", { reason: error?.message ?? String(error) }),
+          "error",
         );
       }
       render();
@@ -694,6 +728,25 @@ export function setupSessionManagementPage({ container, transport }) {
       if (event.key === "Escape") render();
     });
   }
+  // Search button and project-level expand/collapse. The search button only
+  // re-runs the current filter values (typing already auto-filters via the
+  // input listener below); expand/collapse-all touch project state only, so
+  // each main session's own child expand state is preserved.
+  container.addEventListener("click", (event) => {
+    if (event.target.closest('[data-role="search-run"]')) {
+      render();
+      return;
+    }
+    if (event.target.closest('[data-role="expand-all-projects"]')) {
+      state.collapsedProjects.clear();
+      render();
+      return;
+    }
+    if (event.target.closest('[data-role="collapse-all-projects"]')) {
+      for (const project of state.projects) state.collapsedProjects.add(project.path ?? "");
+      render();
+    }
+  });
 
   container.addEventListener("change", (event) => {
     const project = event.target.closest("[data-select-project]");

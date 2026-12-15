@@ -916,3 +916,149 @@ describe("session management page", () => {
     expect(rows(container)).toHaveLength(0);
   });
 });
+
+describe("session management page improvements", () => {
+  const flushMicrotasks = async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  };
+
+  it("guards the rename input against WKWebView arrow-key control chars", async () => {
+    const { container } = await mount();
+    rowFor(container, "old").querySelector("[data-rename]").click();
+    const input = container.querySelector('[data-role="rename-input"]');
+    expect(input).toBeTruthy();
+    // AppKit delivers an unconsumed arrow keyDown back as insertText with
+    // the legacy C0 encoding (U+001D = right arrow).
+    const before = new Event("beforeinput", { cancelable: true, bubbles: true });
+    before.inputType = "insertText";
+    before.data = "\u001d";
+    input.dispatchEvent(before);
+    expect(before.defaultPrevented).toBe(true);
+    // And one that slipped through beforeinput is stripped on input, with
+    // the caret restored to the same reading position.
+    input.value = "ab\u001dcd";
+    input.setSelectionRange(3, 3);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(input.value).toBe("abcd");
+    expect(input.selectionStart).toBe(2);
+  });
+
+  it("hides the date range via a [hidden] rule that beats display: flex", () => {
+    const css = readFileSync("public/settings/session-management.css", "utf8");
+    const body =
+      css.match(/\.sm-range\[hidden\]\s*\{([^}]*)\}/)?.[1] ??
+      css.match(/\.session-management \[hidden\]\s*\{([^}]*)\}/)?.[1] ??
+      "";
+    expect(body).toContain("display: none");
+  });
+
+  it("shows the date range only while last-activity is the custom range", async () => {
+    const { container } = await mount();
+    const range = container.querySelector('[data-role="range"]');
+    const activity = container.querySelector('[data-role="activity"]');
+    expect(range.hidden).toBe(true);
+    activity.value = "custom";
+    activity.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(range.hidden).toBe(false);
+    activity.value = "90";
+    activity.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(range.hidden).toBe(true);
+  });
+
+  it("auto-filters on input and re-runs the same search from the search button", async () => {
+    const { container } = await mount();
+    const searchButton = container.querySelector('[data-role="search-run"]');
+    const reset = container.querySelector('[data-role="reset"]');
+    expect(searchButton).toBeTruthy();
+    // The search button sits before the clear-filters action.
+    expect(
+      searchButton.compareDocumentPosition(reset) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    // Auto-filter: typing filters without any button click.
+    const search = container.querySelector('[data-role="search"]');
+    search.value = "old";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(rowFor(container, "old")).toBeDefined();
+    expect(rowFor(container, "main")).toBeUndefined();
+    // Manual re-run: a value changed without an input event (e.g. by another
+    // surface) is applied when the button is clicked.
+    search.value = "";
+    searchButton.click();
+    expect(rowFor(container, "main")).toBeDefined();
+  });
+
+  it("expands and collapses every project without touching child expand state", async () => {
+    const { container } = await mount();
+    const projectToggleFor = (path) =>
+      [...container.querySelectorAll("[data-project]")].find((t) => t.dataset.project === path);
+    // Expand the child list of "main" first: project-level actions must keep it.
+    expandMain(container, "main");
+    expect(rowFor(container, "child")).toBeDefined();
+    container.querySelector('[data-role="collapse-all-projects"]').click();
+    expect(projectToggleFor("/Users/demo/project").getAttribute("aria-expanded")).toBe("false");
+    expect(projectToggleFor("/Volumes/gone").getAttribute("aria-expanded")).toBe("false");
+    expect(rowFor(container, "child")).toBeUndefined();
+    container.querySelector('[data-role="expand-all-projects"]').click();
+    expect(projectToggleFor("/Users/demo/project").getAttribute("aria-expanded")).toBe("true");
+    // The child's own expand state survived both project-level actions.
+    expect(rowFor(container, "child")).toBeDefined();
+    expect(
+      rowFor(container, "main").querySelector("[data-children]").getAttribute("aria-expanded"),
+    ).toBe("true");
+  });
+
+  it("shows rename success distinctly, auto-dismisses it, and keeps failures readable", async () => {
+    vi.useFakeTimers();
+    try {
+      const { container } = await mount();
+      const feedback = container.querySelector('[data-role="feedback"]');
+      rowFor(container, "old").querySelector("[data-rename]").click();
+      const input = container.querySelector('[data-role="rename-input"]');
+      input.value = "Renamed";
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      await flushMicrotasks();
+      expect(feedback.textContent).toContain("Renamed");
+      expect(feedback.className).toContain("is-success");
+      // A second success replaces the first: the first timer must not clear it.
+      rowFor(container, "Renamed").querySelector("[data-rename]").click();
+      const input2 = container.querySelector('[data-role="rename-input"]');
+      input2.value = "Renamed again";
+      input2.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      await flushMicrotasks();
+      expect(feedback.textContent).toContain("Renamed again");
+      vi.advanceTimersByTime(2999);
+      expect(feedback.textContent).toContain("Renamed again");
+      vi.advanceTimersByTime(2);
+      expect(feedback.textContent).toBe("");
+      expect(feedback.className).not.toContain("is-success");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a failed rename readable instead of auto-dismissing it", async () => {
+    vi.useFakeTimers();
+    try {
+      const transport = makeTransport({
+        sessionManagementRename: vi.fn(async () => {
+          throw new Error("protected");
+        }),
+      });
+      const { container } = await mount(transport);
+      const feedback = container.querySelector('[data-role="feedback"]');
+      rowFor(container, "old").querySelector("[data-rename]").click();
+      const input = container.querySelector('[data-role="rename-input"]');
+      input.value = "Nope";
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      await flushMicrotasks();
+      expect(feedback.textContent).toContain("protected");
+      expect(feedback.className).toContain("is-error");
+      vi.advanceTimersByTime(60_000);
+      expect(feedback.textContent).toContain("protected");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

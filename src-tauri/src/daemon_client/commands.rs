@@ -138,6 +138,30 @@ pub async fn daemon_set_keep_running(
     quit_policy::set_keep_running_after_quit(&link.config_dir, value)
 }
 
+/// Push the Settings language into the Rust-owned native menu bar (macOS
+/// system menu bar / Windows in-window menu bar). The webview sends the
+/// already-resolved locale (`en`/`zh`/`ja`/`es`) on startup init and on
+/// every Settings switch; the app rebuilds the menu from it.
+///
+/// App-local cosmetic state, so the ledger check (this app created the
+/// calling window) is the whole gate — no daemon mirror binding, which
+/// keeps the startup push from racing the attach handshake.
+#[tauri::command]
+pub async fn set_menu_locale(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    locale: String,
+) -> Result<(), String> {
+    let ledger = app
+        .try_state::<WindowLedger>()
+        .ok_or_else(|| "Picot's window ledger is not available".to_string())?;
+    if ledger.row_for_label(window.label()).is_none() {
+        return Err(format!("window {} is not a Picot window", window.label()));
+    }
+    crate::apply_menu_locale(&app, &locale);
+    Ok(())
+}
+
 /// Restart the Picot daemon through the app-managed replacement transaction
 /// (plan Task 9 / D10): the caller gets the new status, or the failure stage.
 #[tauri::command]

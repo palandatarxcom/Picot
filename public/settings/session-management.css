@@ -22,6 +22,14 @@
   display: none;
 }
 
+/* Same trap as .sm-alert: any page element that sets display (the date
+   range row, the handoff labels, …) silently un-hides itself because the
+   class rule beats the UA [hidden] rule. One scoped rule restores the
+   attribute's meaning everywhere on this page. */
+.session-management [hidden] {
+  display: none;
+}
+
 .sm-alert p,
 .sm-summary,
 .sm-footnote,
@@ -190,6 +198,27 @@
   border-top: 1px solid var(--border);
   color: var(--text-dim);
   font-size: var(--font-size-sm);
+}
+
+/* Non-empty feedback reads as a notice box; the rename outcome kinds are
+   tinted so success and failure cannot be confused at a glance. */
+.sm-feedback:not(:empty) {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-glass);
+}
+
+.sm-feedback.is-success {
+  border-color: color-mix(in srgb, var(--success) 42%, transparent);
+  background: color-mix(in srgb, var(--success) 12%, var(--bg-glass));
+  color: var(--success);
+  font-weight: 600;
+}
+
+.sm-feedback.is-error {
+  border-color: color-mix(in srgb, var(--error) 35%, transparent);
+  color: var(--error);
 }
 
 .sm-empty,

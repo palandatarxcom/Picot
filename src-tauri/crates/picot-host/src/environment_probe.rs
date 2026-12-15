@@ -142,7 +142,7 @@ const SPECS: [ToolSpec; 7] = [
     },
     ToolSpec {
         id: ToolId::R,
-        tier: ToolTier::Basic,
+        tier: ToolTier::Optional,
         official_url: "https://cran.r-project.org/",
         candidates: R_TOOL,
         prefix: Some("R version"),
@@ -150,7 +150,7 @@ const SPECS: [ToolSpec; 7] = [
     },
     ToolSpec {
         id: ToolId::Officecli,
-        tier: ToolTier::Optional,
+        tier: ToolTier::Basic,
         official_url: "https://github.com/iOfficeAI/OfficeCLI#readme",
         candidates: OFFICECLI,
         prefix: None,
@@ -505,9 +505,10 @@ mod probe_tests {
         }
         assert_eq!(spec(ToolId::Git).tier, ToolTier::Basic);
         assert_eq!(spec(ToolId::Dws).tier, ToolTier::Optional);
-        // R slots with the other basic tools, before the optional ones.
+        // R is optional; OfficeCLI slots with the other basic tools.
         assert_eq!(ORDER[4], ToolId::R);
-        assert_eq!(spec(ToolId::R).tier, ToolTier::Basic);
+        assert_eq!(spec(ToolId::R).tier, ToolTier::Optional);
+        assert_eq!(spec(ToolId::Officecli).tier, ToolTier::Basic);
         assert_eq!(ToolId::R.as_str(), "r");
         assert!(ToolId::from_str("r").is_some());
         assert!(ToolId::from_str("uv").is_some());
