@@ -67,8 +67,8 @@ pub fn serialized_size(value: &Value) -> usize {
     value.to_string().len()
 }
 
-pub fn validate(value: &Value, kind: PayloadKind) -> Result<(), &'static str> {
-    let limit = match kind {
+pub fn payload_limit(kind: PayloadKind) -> usize {
+    match kind {
         PayloadKind::Command => RUNTIME_COMMAND_BYTES,
         PayloadKind::DataRequest => DATA_REQUEST_BYTES,
         PayloadKind::HostRequest => HOST_REQUEST_BYTES,
@@ -79,8 +79,11 @@ pub fn validate(value: &Value, kind: PayloadKind) -> Result<(), &'static str> {
         PayloadKind::RawFile => RAW_FILE_BYTES,
         PayloadKind::Export => EXPORT_BYTES,
         PayloadKind::SessionFile => SESSION_FILE_BYTES,
-    };
-    if serialized_size(value) > limit {
+    }
+}
+
+pub fn validate(value: &Value, kind: PayloadKind) -> Result<(), &'static str> {
+    if serialized_size(value) > payload_limit(kind) {
         Err(match kind {
             PayloadKind::Command => "command_too_large",
             PayloadKind::DataRequest => "data_request_too_large",

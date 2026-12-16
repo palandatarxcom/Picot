@@ -3657,18 +3657,17 @@ pub fn persisted_session_id_for_workspace(
 ) -> Result<String, String> {
     let canonical_session = fs::canonicalize(session_path)
         .map_err(|_| "Selected session is unavailable".to_string())?;
-    let header = host_data::parse_session_header(&canonical_session)
+    // First-line identity only: prepare must not pay a whole-file scan
+    // (and a later line must never override the header id/cwd).
+    let (session_id, session_cwd) = host_data::parse_session_root_header(&canonical_session)
         .ok_or_else(|| "Selected session has no valid header".to_string())?;
-    let session_cwd = header
-        .cwd
-        .as_deref()
-        .ok_or_else(|| "Selected session has no workspace".to_string())?;
+    let session_cwd = session_cwd.ok_or_else(|| "Selected session has no workspace".to_string())?;
     let canonical_session_cwd = fs::canonicalize(session_cwd)
         .map_err(|_| "Selected session workspace is unavailable".to_string())?;
     if canonical_session_cwd != workspace_cwd {
         return Err("Selected session is outside the target workspace".to_string());
     }
-    Ok(header.id)
+    Ok(session_id)
 }
 
 /// Per-path session-delete authorization. A path is allowed only when the

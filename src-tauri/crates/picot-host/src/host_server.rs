@@ -12,9 +12,7 @@ use crate::metadata_store::SharedMetadataStore;
 use crate::native_pi_manager::NativePiManager;
 use crate::remote_auth::RemoteAuth;
 use crate::runtime_coordinator::RuntimeTarget;
-use crate::transport_limits::{
-    validate, PayloadKind, HTTP_DEFAULT_BODY_BYTES, WS_PHYSICAL_FRAME_BYTES,
-};
+use crate::transport_limits::{PayloadKind, HTTP_DEFAULT_BODY_BYTES, WS_PHYSICAL_FRAME_BYTES};
 use crate::window_owner::WindowOwnerRegistry;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocketUpgrade};
@@ -1636,7 +1634,11 @@ pub(crate) fn owner_lag_resync_frame() -> Value {
 }
 
 fn outbound_message(value: Value, kind: PayloadKind) -> Message {
-    if validate(&value, kind).is_err() {
+    // Serialize once: the encoded text is both the size proof and the
+    // frame. (Validating the Value first paid a second full serialization
+    // of payloads that can be MiB-scale.)
+    let text = value.to_string();
+    if text.len() > crate::transport_limits::payload_limit(kind) {
         // Keep the requestId from the replaced frame: without it the pending
         // frontend control cannot correlate the rejection and times out
         // instead of surfacing the failure.
@@ -1648,7 +1650,7 @@ fn outbound_message(value: Value, kind: PayloadKind) -> Message {
         );
         return Message::Text(error.to_string().into());
     }
-    Message::Text(value.to_string().into())
+    Message::Text(text.into())
 }
 
 async fn send_checked<S, E>(socket: &mut S, value: Value, kind: PayloadKind) -> bool
@@ -3703,7 +3705,7 @@ async fn dispatch(
                         }
                     }
                 }
-                let messages_response = state
+                let messages_response = match state
                     .runtimes
                     .request(
                         &target,
@@ -3712,7 +3714,53 @@ async fn dispatch(
                         Duration::from_secs(10),
                     )
                     .await
-                    .map_err(|message| ("snapshot_failed", message))?;
+                {
+                    Ok(response) => response,
+                    Err(message) if message.contains("frame exceeded") => {
+                        // Pi's full reply crossed the bridge frame cap (and
+                        // the bridge failed it immediately rather than at
+                        // timeout). Degrade to the bounded disk transcript
+                        // — newest turns within budget, oversized turns as
+                        // previews — instead of failing the whole snapshot:
+                        // the session file is the same history Pi serves.
+                        // Any other failure stays an explicit error.
+                        let persistent_id = state_response
+                            .pointer("/data/sessionId")
+                            .and_then(Value::as_str)
+                            .filter(|session_id| !session_id.is_empty())
+                            .map(str::to_owned);
+                        let session_file = state_response
+                            .pointer("/data/sessionFile")
+                            .and_then(Value::as_str)
+                            .filter(|session_file| !session_file.is_empty())
+                            .map(str::to_owned);
+                        let Some(persistent_id) = persistent_id else {
+                            return Err(("snapshot_failed", message));
+                        };
+                        let data_plane = state.data.clone();
+                        let workspace_id = target.workspace_id.clone();
+                        let disk = tokio::task::spawn_blocking(move || {
+                            data_plane.read_session_messages_bounded(
+                                &workspace_id,
+                                &persistent_id,
+                                session_file.as_deref(),
+                            )
+                        })
+                        .await;
+                        match disk {
+                            Ok(Ok((messages, _truncated))) => {
+                                json!({ "data": { "messages": messages } })
+                            }
+                            _ => {
+                                return Err((
+                                    "snapshot_failed",
+                                    format!("{message}; disk transcript fallback also failed"),
+                                ));
+                            }
+                        }
+                    }
+                    Err(message) => return Err(("snapshot_failed", message)),
+                };
                 let host_snapshot = state
                     .runtimes
                     .snapshot(&target)
@@ -4579,11 +4627,27 @@ async fn dispatch(
                     // canonicalizes it inside the workspace's session bucket
                     // and matches its header id before use, else falls back to
                     // the id lookup — authorization is unchanged.
-                    let session_file = frame.get("sessionFile").and_then(Value::as_str);
-                    let (messages, truncated) = state
-                        .data
-                        .read_session_messages_bounded(workspace_id, session_id, session_file)
-                        .map_err(host_data_error)?;
+                    let session_file = frame
+                        .get("sessionFile")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    // File read + JSONL parse + budgeting is unbounded
+                    // blocking work: keep it off the async workers so a
+                    // huge session cannot starve health probes and other
+                    // sockets sharing this runtime.
+                    let data_plane = state.data.clone();
+                    let workspace = workspace_id.to_string();
+                    let session_id = session_id.to_string();
+                    let (messages, truncated) = tokio::task::spawn_blocking(move || {
+                        data_plane.read_session_messages_bounded(
+                            &workspace,
+                            &session_id,
+                            session_file.as_deref(),
+                        )
+                    })
+                    .await
+                    .map_err(|_| ("session_read_failed", "Session read failed".to_string()))?
+                    .map_err(host_data_error)?;
                     Ok(json!({
                         "type": "data_response",
                         "requestId": request_id,
@@ -4607,24 +4671,47 @@ async fn dispatch(
                     // must match the persistent sessionId); a mismatch is
                     // an explicit error, never a silent rescan or a null
                     // tree masquerading as an empty history.
+                    // Same blocking isolation as the transcript read: the
+                    // tree read parses the whole file and budgets every
+                    // entry's serialized size.
+                    let data_plane = state.data.clone();
+                    let workspace = workspace_id.to_string();
+                    let session_id = session_id.to_string();
                     let tree: serde_json::Value =
                         if frame.get("view").and_then(Value::as_str) == Some("info") {
-                            let session_file = frame.get("sessionFile").and_then(Value::as_str);
-                            serde_json::to_value(
-                                state
-                                    .data
-                                    .read_session_tree_info(workspace_id, session_id, session_file)
-                                    .map_err(host_data_error)?,
-                            )
-                            .unwrap_or(Value::Null)
+                            let session_file = frame
+                                .get("sessionFile")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            let snapshot = tokio::task::spawn_blocking(move || {
+                                data_plane.read_session_tree_info(
+                                    &workspace,
+                                    &session_id,
+                                    session_file.as_deref(),
+                                )
+                            })
+                            .await
+                            .map_err(|_| {
+                                (
+                                    "session_read_failed",
+                                    "Session tree read failed".to_string(),
+                                )
+                            })?
+                            .map_err(host_data_error)?;
+                            serde_json::to_value(snapshot).unwrap_or(Value::Null)
                         } else {
-                            serde_json::to_value(
-                                state
-                                    .data
-                                    .read_session_tree(workspace_id, session_id)
-                                    .map_err(host_data_error)?,
-                            )
-                            .unwrap_or(Value::Null)
+                            let snapshot = tokio::task::spawn_blocking(move || {
+                                data_plane.read_session_tree(&workspace, &session_id)
+                            })
+                            .await
+                            .map_err(|_| {
+                                (
+                                    "session_read_failed",
+                                    "Session tree read failed".to_string(),
+                                )
+                            })?
+                            .map_err(host_data_error)?;
+                            serde_json::to_value(snapshot).unwrap_or(Value::Null)
                         };
                     Ok(json!({
                         "type": "data_response",

@@ -837,28 +837,23 @@ impl HostDataPlane {
         let Some((chain, _)) = active_chain(&lines) else {
             return Ok((vec![], false));
         };
-        let messages: Vec<serde_json::Value> = chain
+        // Chain message indices in file order. Sizes are counted without
+        // cloning or allocating a serialized copy of each message: a
+        // discarded oversized turn must cost a traversal, not a copy.
+        let message_indices: Vec<usize> = chain
             .iter()
-            .filter(|&&i| lines[i].is_message)
-            .filter_map(|&i| {
-                lines[i]
-                    .entry
-                    .get("message")
-                    .cloned()
-                    .map(|m| message_with_entry_id(m, &lines[i].id))
-            })
+            .copied()
+            .filter(|&i| lines[i].is_message && lines[i].entry.get("message").is_some())
             .collect();
         let mut size = 0usize;
-        let mut kept_from = messages.len();
+        let mut kept_from = message_indices.len();
         // Walk from the newest message backwards until the budget is spent.
         // The newest message is always kept — a single oversized turn must
         // not empty the transcript — and the cut is reported so the caller
         // can prefer the runtime snapshot.
-        for (index, message) in messages.iter().enumerate().rev() {
-            let length = serde_json::to_string(message)
-                .map(|text| text.len())
-                .unwrap_or(0);
-            let already_kept = kept_from < messages.len();
+        for (index, &line_index) in message_indices.iter().enumerate().rev() {
+            let length = message_serialized_len(&lines[line_index]);
+            let already_kept = kept_from < message_indices.len();
             if already_kept && size + length > SESSION_MESSAGES_BYTES_BUDGET {
                 break;
             }
@@ -866,7 +861,24 @@ impl HostDataPlane {
             kept_from = index;
         }
         let truncated = kept_from > 0;
-        Ok((messages[kept_from..].to_vec(), truncated))
+        // Materialize only the kept tail. A kept message that alone busts
+        // the budget (only the newest can, by the walk above) shrinks to an
+        // explicit preview instead of crossing the transport frame ceiling.
+        let mut shrunk = false;
+        let mut messages = Vec::with_capacity(message_indices.len() - kept_from);
+        for &line_index in &message_indices[kept_from..] {
+            let Some(raw) = lines[line_index].entry.get("message").cloned() else {
+                continue;
+            };
+            let message = message_with_entry_id(raw, &lines[line_index].id);
+            if serialized_len(&message) > SESSION_MESSAGES_BYTES_BUDGET {
+                shrunk = true;
+                messages.push(shrink_message_to_budget(message));
+            } else {
+                messages.push(message);
+            }
+        }
+        Ok((messages, truncated || shrunk))
     }
 
     /// Flat session-tree snapshot for the Info panel (upstream data-plane
@@ -960,9 +972,16 @@ impl HostDataPlane {
         {
             return None;
         }
-        let header = parse_session_header(&resolved)?;
-        (header.id == session_id && session_header_matches_workspace(&header, &workspace))
-            .then_some(resolved)
+        // Identity from the first line only: a full scan (the old
+        // `parse_session_header`) taxed every open with a whole-file parse
+        // and let later lines override the header id.
+        let HeaderProbe::Found { id, cwd } = probe_session_header(&resolved) else {
+            return None;
+        };
+        let cwd_matches = cwd
+            .canonicalize()
+            .is_ok_and(|canonical_cwd| canonical_cwd == workspace);
+        (id == session_id && cwd_matches).then_some(resolved)
     }
 
     /// Resolve a session file, preferring a validated caller-supplied hint
@@ -2902,9 +2921,179 @@ fn derived_leaf_id(lines: &[SessionLine]) -> Option<String> {
 }
 
 fn entry_serialized_len(entry: &serde_json::Value) -> usize {
-    serde_json::to_string(entry)
-        .map(|text| text.len())
-        .unwrap_or(0)
+    serialized_len(entry)
+}
+
+/// Serialized length computed structurally — no serialized copy is ever
+/// built, so budgeting a 176 MiB image costs counting, not a second
+/// 176 MiB string. Small strings are counted exactly (char by char);
+/// large strings (base64 payloads, long text) count their escape
+/// characters with memchr-backed matching, which stays fast on
+/// payload-scale inputs where a full serde traversal would not. Exotic
+/// control characters (outside serde_json's short escapes) anywhere in
+/// the sampled head/tail of a large string fall back to an exact
+/// counting-writer pass for that string; an exotic control buried
+/// mid-string could undercount by at most 5 bytes per char, which the
+/// budgets absorb (8 MiB budget under a 16 MiB frame) and the transport's
+/// exact outbound check still catches before anything oversized is sent.
+fn serialized_len(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(true) => 4,
+        serde_json::Value::Bool(false) => 5,
+        serde_json::Value::Number(number) => number.to_string().len(),
+        serde_json::Value::String(text) => 2 + escaped_len(text),
+        serde_json::Value::Array(items) => {
+            2 + items.iter().map(serialized_len).sum::<usize>() + items.len().saturating_sub(1)
+        }
+        serde_json::Value::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(key, item)| 2 + escaped_len(key) + 1 + serialized_len(item))
+                .sum::<usize>()
+                + map.len().saturating_sub(1)
+        }
+    }
+}
+
+fn escaped_len(text: &str) -> usize {
+    if text.len() <= 4096 {
+        return text
+            .chars()
+            .map(|ch| match ch {
+                '"' | '\\' | '\n' | '\r' | '\t' | '\u{08}' | '\u{0c}' => 2,
+                ch if ch < ' ' => 6,
+                ch => ch.len_utf8(),
+            })
+            .sum();
+    }
+    let sampled_exotic = text
+        .chars()
+        .take(4096)
+        .chain(text.chars().rev().take(4096))
+        .any(|ch| ch < ' ' && !matches!(ch, '\n' | '\r' | '\t' | '\u{08}' | '\u{0c}'));
+    if sampled_exotic {
+        // Exact pass without allocating the serialized string.
+        struct CountingWriter(usize);
+        impl std::io::Write for CountingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0 += buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = CountingWriter(0);
+        if serde_json::to_writer(&mut writer, text).is_ok() {
+            return writer.0 - 2;
+        }
+    }
+    // Each short escape adds exactly one byte over the raw byte: quotes
+    // and backslashes become two bytes, short control escapes likewise.
+    text.len()
+        + text.matches('"').count()
+        + text.matches('\\').count()
+        + text.matches('\n').count()
+        + text.matches('\r').count()
+        + text.matches('\t').count()
+        + text.matches('\u{08}').count()
+        + text.matches('\u{0c}').count()
+}
+
+/// Serialized size of one chain message as it will be sent, including the
+/// `entryId` anchor `message_with_entry_id` adds for user/assistant turns
+/// (`,`, quoted key, colon, quoted id ≈ 13 + id length).
+fn message_serialized_len(line: &SessionLine) -> usize {
+    let Some(message) = line.entry.get("message") else {
+        return 0;
+    };
+    let mut length = serialized_len(message);
+    let role = message.get("role").and_then(serde_json::Value::as_str);
+    if role == Some("user") || role == Some("assistant") {
+        length += 13 + line.id.len();
+    }
+    length
+}
+
+/// Shrink one oversized message to an explicit preview that fits the
+/// budget: image data is dropped to a text placeholder, long strings are
+/// truncated with a visible marker. Roles, entryId, and small fields
+/// survive so the row still anchors and renders honestly.
+fn shrink_message_to_budget(message: serde_json::Value) -> serde_json::Value {
+    if serialized_len(&message) <= SESSION_MESSAGES_BYTES_BUDGET {
+        return message;
+    }
+    for cap in [64 * 1024usize, 8192, 1024, 256] {
+        let candidate = preview_value(&message, cap);
+        if serialized_len(&candidate) <= SESSION_MESSAGES_BYTES_BUDGET {
+            return candidate;
+        }
+    }
+    minimal_preview_message(&message)
+}
+
+fn preview_value(value: &serde_json::Value, cap: usize) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(text) if text.len() > cap => serde_json::Value::String(format!(
+            "{}...[preview truncated]",
+            text.chars().take(cap).collect::<String>()
+        )),
+        serde_json::Value::String(text) => serde_json::Value::String(text.clone()),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(|item| preview_value(item, cap)).collect())
+        }
+        serde_json::Value::Object(map) => {
+            let is_image = map.get("type").and_then(serde_json::Value::as_str) == Some("image");
+            let data_too_large = map
+                .get("data")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|data| data.len() > cap);
+            if is_image && data_too_large {
+                return serde_json::json!({
+                    "type": "text",
+                    "text": "[image omitted in preview: original data too large to send]"
+                });
+            }
+            let mut out = serde_json::Map::new();
+            for (key, item) in map {
+                if key == "data" && item.as_str().is_some_and(|data| data.len() > cap) {
+                    out.insert(key.clone(), serde_json::Value::String(String::new()));
+                    out.insert(
+                        "previewTruncated".to_string(),
+                        serde_json::Value::Bool(true),
+                    );
+                    continue;
+                }
+                out.insert(key.clone(), preview_value(item, cap));
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn minimal_preview_message(message: &serde_json::Value) -> serde_json::Value {
+    let Some(object) = message.as_object() else {
+        return serde_json::Value::String(
+            "[preview: message too large to send in full]".to_string(),
+        );
+    };
+    let mut out = serde_json::Map::new();
+    for (key, value) in object {
+        if key != "content" && serialized_len(value) <= 1024 {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(content) = object.get("content") {
+        let placeholder = if content.is_array() {
+            serde_json::json!([{"type": "text", "text": "[preview: message too large to send in full]"}])
+        } else {
+            serde_json::Value::String("[preview: message too large to send in full]".to_string())
+        };
+        out.insert("content".to_string(), placeholder);
+    }
+    serde_json::Value::Object(out)
 }
 
 /// Length of the serialized JSON array holding entries of the given sizes:
@@ -2950,7 +3139,9 @@ fn build_info_session_tree_snapshot(
         .filter(|(_, is_locked)| **is_locked)
         .map(|(size, _)| *size)
         .collect();
-    let (locked_entries, shrunk) = if serialized_entries_len(&locked_sizes) <= budget {
+    let (locked_entries, shrunk, locked_total_sizes) = if serialized_entries_len(&locked_sizes)
+        <= budget
+    {
         (
             lines
                 .iter()
@@ -2959,6 +3150,7 @@ fn build_info_session_tree_snapshot(
                 .map(|(line, _)| line.entry.clone())
                 .collect::<Vec<_>>(),
             false,
+            locked_sizes,
         )
     } else {
         let minimized: Vec<serde_json::Value> = lines
@@ -2974,15 +3166,10 @@ fn build_info_session_tree_snapshot(
                     .to_string(),
             ));
         }
-        (minimized, true)
+        (minimized, true, minimized_sizes)
     };
     let mut kept = vec![false; lines.len()];
-    let mut current_len = serialized_entries_len(
-        &locked_entries
-            .iter()
-            .map(entry_serialized_len)
-            .collect::<Vec<_>>(),
-    );
+    let mut current_len = serialized_entries_len(&locked_total_sizes);
     let mut current_count = locked_entries.len();
     // F5: a non-active candidate is billed together with every ancestor
     // not yet kept that connects it back to the locked chain (hidden
@@ -4040,8 +4227,313 @@ mod tests {
             messages.len()
         );
         // The kept slice is the TAIL of the chain (the newest messages).
+        // The newest turn alone busts the budget, so it returns as an
+        // explicit preview instead of the full filler payload.
         let last = messages.last().expect("at least one message");
-        assert_eq!(last["content"], filler.as_str());
+        let content = last["content"].as_str().expect("preview text content");
+        assert!(
+            content.starts_with("xxx"),
+            "preview keeps the head: {content:.80}"
+        );
+        assert!(
+            content.contains("preview") && content.len() < filler.len(),
+            "oversized turn must be a marked preview, not the full payload"
+        );
+        let total: usize = messages
+            .iter()
+            .map(|m| serde_json::to_string(m).unwrap().len())
+            .sum();
+        assert!(total <= SESSION_MESSAGES_BYTES_BUDGET, "payload {total}");
+    }
+
+    #[test]
+    fn hint_identity_uses_first_line_not_a_full_scan() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("picot-host-hint-first-{nonce}"));
+        let workspace = temp.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let (data, workspace_id) = test_data(&workspace);
+        let data = data.with_session_root(temp.join("sessions"));
+        let bucket_dir = data
+            .session_bucket_for_workspace(&workspace_id)
+            .expect("persisted session bucket");
+        fs::create_dir_all(&bucket_dir).unwrap();
+        let cwd = serde_json::to_string(&workspace.to_string_lossy()).unwrap();
+        // A fat second line plus a bogus later "session" header: identity
+        // must come from the first line only, in first-line time.
+        let filler = "x".repeat(32 * 1024 * 1024);
+        let file = bucket_dir.join("2026-01-01T00-00-00-000Z_session-hint.jsonl");
+        fs::write(
+            &file,
+            [
+                format!("{{\"type\":\"session\",\"id\":\"session-hint\",\"timestamp\":\"2026-01-01\",\"cwd\":{cwd}}}"),
+                format!("{{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"message\":{{\"role\":\"user\",\"content\":\"{filler}\"}}}}"),
+                "{\"type\":\"session\",\"id\":\"impostor\",\"cwd\":\"/nowhere\"}".to_string(),
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let resolved =
+            data.session_file_path_by_path(&workspace_id, "session-hint", file.to_str().unwrap());
+        assert_eq!(
+            resolved.as_deref(),
+            Some(file.canonicalize().unwrap().as_path())
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(400),
+            "hint identity must not scan the file: {:?}",
+            started.elapsed()
+        );
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn oversized_newest_message_returns_preview_within_budget() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("picot-host-msgs-preview-{nonce}"));
+        let workspace = temp.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let (data, workspace_id) = test_data(&workspace);
+        let data = data.with_session_root(temp.join("sessions"));
+        let bucket_dir = data
+            .session_bucket_for_workspace(&workspace_id)
+            .expect("persisted session bucket");
+        fs::create_dir_all(&bucket_dir).unwrap();
+        let cwd = serde_json::to_string(&workspace.to_string_lossy()).unwrap();
+        let image = "A".repeat(20 * 1024 * 1024);
+        let lines = [
+            format!("{{\"type\":\"session\",\"id\":\"session-preview\",\"timestamp\":\"2026-01-01\",\"cwd\":{cwd}}}"),
+            "{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"look\"}}".to_string(),
+            format!("{{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"u1\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"image\",\"data\":\"{image}\",\"mimeType\":\"image/png\"}},{{\"type\":\"text\",\"text\":\"seen\"}}]}}}}"),
+        ];
+        fs::write(
+            bucket_dir.join("2026-01-01T00-00-00-000Z_session-preview.jsonl"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (messages, truncated) = data
+            .read_session_messages_bounded(&workspace_id, "session-preview", None)
+            .expect("bounded read answers");
+        assert!(truncated, "shrinking the newest turn must be reported");
+        let total: usize = messages
+            .iter()
+            .map(|m| serde_json::to_string(m).unwrap().len())
+            .sum();
+        assert!(
+            total <= SESSION_MESSAGES_BYTES_BUDGET,
+            "reply payload {total} exceeds budget"
+        );
+        let newest = messages.last().expect("newest turn survives");
+        assert_eq!(newest["entryId"], "a1");
+        let serialized = serde_json::to_string(newest).unwrap();
+        assert!(
+            serialized.contains("preview"),
+            "oversized image must be an explicit preview: {}",
+            &serialized[..serialized.len().min(300)]
+        );
+        // The oversized newest turn alone spends the budget, so it is the
+        // only turn returned (as a preview).
+        assert_eq!(messages.len(), 1);
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn serialized_len_matches_actual_serialization() {
+        for value in [
+            serde_json::json!(null),
+            serde_json::json!(true),
+            serde_json::json!(-12.5e3),
+            serde_json::json!("plain \"quoted\" \\ tab\t newline\n bell\u{7} snowman ☃"),
+            serde_json::json!({"a": [1, "x\ny", {"b": null}], "": ""}),
+            serde_json::json!([[[[["deep"]]]]]),
+        ] {
+            assert_eq!(
+                super::serialized_len(&value),
+                serde_json::to_string(&value).unwrap().len(),
+                "value: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn side_branch_oversized_image_never_enters_transcript() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("picot-host-msgs-branch-{nonce}"));
+        let workspace = temp.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let (data, workspace_id) = test_data(&workspace);
+        let data = data.with_session_root(temp.join("sessions"));
+        let bucket_dir = data
+            .session_bucket_for_workspace(&workspace_id)
+            .expect("persisted session bucket");
+        fs::create_dir_all(&bucket_dir).unwrap();
+        let cwd = serde_json::to_string(&workspace.to_string_lossy()).unwrap();
+        let image = "B".repeat(20 * 1024 * 1024);
+        let lines = [
+            format!("{{\"type\":\"session\",\"id\":\"session-branch\",\"timestamp\":\"2026-01-01\",\"cwd\":{cwd}}}"),
+            "{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"q\"}}".to_string(),
+            "{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"u1\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ans\"}]}}".to_string(),
+            format!("{{\"type\":\"message\",\"id\":\"side1\",\"parentId\":\"a1\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"image\",\"data\":\"{image}\"}}]}}}}"),
+            "{\"type\":\"message\",\"id\":\"u2\",\"parentId\":\"a1\",\"message\":{\"role\":\"user\",\"content\":\"next\"}}".to_string(),
+        ];
+        fs::write(
+            bucket_dir.join("2026-01-01T00-00-00-000Z_session-branch.jsonl"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let (messages, truncated) = data
+            .read_session_messages_bounded(&workspace_id, "session-branch", None)
+            .expect("bounded read answers");
+        assert!(!truncated);
+        let serialized = serde_json::to_string(&messages).unwrap();
+        assert!(
+            serialized.len() < 1024 * 1024,
+            "branch image leaked: {}",
+            serialized.len()
+        );
+        assert!(!serialized.contains("side1"));
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn info_tree_oversized_active_image_shrinks_to_preview() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("picot-host-tree-preview-{nonce}"));
+        let workspace = temp.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let (data, workspace_id) = test_data(&workspace);
+        let data = data.with_session_root(temp.join("sessions"));
+        let bucket_dir = data
+            .session_bucket_for_workspace(&workspace_id)
+            .expect("persisted session bucket");
+        fs::create_dir_all(&bucket_dir).unwrap();
+        let cwd = serde_json::to_string(&workspace.to_string_lossy()).unwrap();
+        let image = "C".repeat(20 * 1024 * 1024);
+        let lines = [
+            format!("{{\"type\":\"session\",\"id\":\"session-info-big\",\"timestamp\":\"2026-01-01\",\"cwd\":{cwd}}}"),
+            "{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"look\"}}".to_string(),
+            format!("{{\"type\":\"message\",\"id\":\"tr1\",\"parentId\":\"u1\",\"message\":{{\"role\":\"toolResult\",\"content\":[{{\"type\":\"image\",\"data\":\"{image}\",\"mimeType\":\"image/png\"}}]}}}}"),
+            "{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"tr1\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"seen\"}]}}".to_string(),
+        ];
+        fs::write(
+            bucket_dir.join("2026-01-01T00-00-00-000Z_session-info-big.jsonl"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        let tree = data
+            .read_session_tree_info(&workspace_id, "session-info-big", None)
+            .expect("info read answers");
+        assert!(tree.truncated);
+        assert_eq!(tree.leaf_id.as_deref(), Some("a1"));
+        let total = entries_array_len(&tree.entries);
+        assert!(
+            total <= SESSION_TREE_INFO_BYTES_BUDGET,
+            "info payload {total} exceeds budget"
+        );
+        // Ancestor chain intact: every kept entry's parent is kept or absent-as-root of the locked chain start.
+        let ids: Vec<&str> = entry_ids(&tree.entries);
+        assert!(
+            ids.contains(&"tr1") && ids.contains(&"a1"),
+            "locked chain kept: {ids:?}"
+        );
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    /// Diagnostic probe (ignored): synthetic ~176 MiB session, times the
+    /// hint check and both bounded reads. Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "176 MiB synthetic perf probe; run explicitly with --ignored"]
+    fn oversized_session_perf_probe() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("picot-host-perf-{nonce}"));
+        let workspace = temp.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let (data, workspace_id) = test_data(&workspace);
+        let data = data.with_session_root(temp.join("sessions"));
+        let bucket_dir = data
+            .session_bucket_for_workspace(&workspace_id)
+            .expect("persisted session bucket");
+        fs::create_dir_all(&bucket_dir).unwrap();
+        let cwd = serde_json::to_string(&workspace.to_string_lossy()).unwrap();
+        let image = "D".repeat(176 * 1024 * 1024);
+        let lines = [
+            format!("{{\"type\":\"session\",\"id\":\"session-perf\",\"timestamp\":\"2026-01-01\",\"cwd\":{cwd}}}"),
+            "{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"look\"}}".to_string(),
+            format!("{{\"type\":\"message\",\"id\":\"tr1\",\"parentId\":\"u1\",\"message\":{{\"role\":\"toolResult\",\"content\":[{{\"type\":\"image\",\"data\":\"{image}\"}}]}}}}"),
+            "{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"tr1\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"seen\"}]}}".to_string(),
+        ];
+        let file = bucket_dir.join("2026-01-01T00-00-00-000Z_session-perf.jsonl");
+        fs::write(&file, lines.join("\n") + "\n").unwrap();
+        let t = std::time::Instant::now();
+        let hint =
+            data.session_file_path_by_path(&workspace_id, "session-perf", file.to_str().unwrap());
+        println!(
+            "[perf] hint_first_line: {:?} resolved={}",
+            t.elapsed(),
+            hint.is_some()
+        );
+        let t = std::time::Instant::now();
+        let probe_lines = super::parse_session_lines(std::fs::File::open(&file).unwrap());
+        println!(
+            "[perf] parse_session_lines: {:?} lines={}",
+            t.elapsed(),
+            probe_lines.len()
+        );
+        let t = std::time::Instant::now();
+        let big = probe_lines
+            .iter()
+            .map(|l| super::entry_serialized_len(&l.entry))
+            .sum::<usize>();
+        println!(
+            "[perf] entry_serialized_len(all): {:?} total={big}",
+            t.elapsed()
+        );
+        let t = std::time::Instant::now();
+        let (messages, truncated) = data
+            .read_session_messages_bounded(
+                &workspace_id,
+                "session-perf",
+                Some(file.to_str().unwrap()),
+            )
+            .unwrap();
+        println!(
+            "[perf] bounded_messages: {:?} msgs={} truncated={} bytes={}",
+            t.elapsed(),
+            messages.len(),
+            truncated,
+            serde_json::to_string(&messages)
+                .map(|s| s.len())
+                .unwrap_or(0)
+        );
+        let t = std::time::Instant::now();
+        let tree = data
+            .read_session_tree_info(&workspace_id, "session-perf", Some(file.to_str().unwrap()))
+            .unwrap();
+        println!(
+            "[perf] info_tree: {:?} entries={} truncated={} bytes={}",
+            t.elapsed(),
+            tree.entries.len(),
+            tree.truncated,
+            entries_array_len(&tree.entries)
+        );
+        fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]

@@ -300,6 +300,10 @@ fn read_jsonl_stdout(
 ) {
     let mut chunk = [0_u8; 8192];
     let mut frame = Vec::new();
+    // First bytes of an oversized frame, kept so the reader task can
+    // attribute the failure to the pending request that asked for it
+    // instead of leaving that caller to time out.
+    let mut oversized_head: Vec<u8> = Vec::new();
     let mut oversized = false;
     loop {
         let read = match stdout.read(&mut chunk) {
@@ -309,10 +313,13 @@ fn read_jsonl_stdout(
         for byte in &chunk[..read] {
             if *byte == b'\n' {
                 if oversized {
-                    if incoming
-                        .blocking_send(vec![0; max_frame_bytes + 1])
-                        .is_err()
-                    {
+                    // Sentinel: a leading 0x00 byte (never valid at the
+                    // start of a Pi JSON text frame) marks "oversized",
+                    // followed by the frame head for id attribution.
+                    let mut sentinel = vec![0_u8];
+                    sentinel.extend_from_slice(&oversized_head);
+                    oversized_head.clear();
+                    if incoming.blocking_send(sentinel).is_err() {
                         return;
                     }
                 } else {
@@ -328,12 +335,36 @@ fn read_jsonl_stdout(
             } else if !oversized {
                 frame.push(*byte);
                 if frame.len() > max_frame_bytes {
+                    let keep = frame.len().min(8192);
+                    oversized_head.extend_from_slice(&frame[..keep]);
                     frame.clear();
                     oversized = true;
                 }
+            } else if oversized_head.len() < 8192 {
+                oversized_head.push(*byte);
             }
         }
     }
+}
+
+/// Best-effort request id from the head of an oversized frame: Pi echoes
+/// `"id":"picot-N"` at the start of a response, well inside the head.
+fn oversized_frame_id(raw: &[u8]) -> Option<String> {
+    let head = &raw[..raw.len().min(8192)];
+    let needle: &[u8] = b"\"id\":\"";
+    let start = head
+        .windows(needle.len())
+        .position(|window| window == needle)?
+        + needle.len();
+    let rest = &head[start..];
+    let end = rest.iter().position(|&byte| byte == b'"')?;
+    let id = std::str::from_utf8(&rest[..end]).ok()?;
+    let attributed = !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+    attributed.then(|| id.to_string())
 }
 
 async fn read_frames(
@@ -343,12 +374,32 @@ async fn read_frames(
     max_frame_bytes: usize,
 ) {
     while let Some(raw) = incoming.recv().await {
-        if raw.len() > max_frame_bytes {
-            let _ = frames
-                .send(BridgeFrame::ProtocolError(format!(
-                    "Pi RPC frame exceeded {max_frame_bytes} bytes"
-                )))
-                .await;
+        if raw.first() == Some(&0) || raw.len() > max_frame_bytes {
+            let detail = format!("Pi RPC frame exceeded {max_frame_bytes} bytes");
+            // Fail the owning request now with the real reason instead of
+            // leaving it to its timeout: a caller that asked for a >cap
+            // reply (get_messages/get_entries on a huge session) must
+            // degrade immediately, and its caller-side fallbacks key off
+            // this message. The frame's id comes from its head; when it
+            // cannot be attributed, every pending request fails — a
+            // bounded bridge normally has the one oversized reply
+            // outstanding, and hanging all of them to timeout is worse.
+            // The byte reader resyncs at the newline, so later requests
+            // on this bridge keep working.
+            {
+                let mut pending = inner.pending.lock().await;
+                match oversized_frame_id(&raw).and_then(|id| pending.remove(&id)) {
+                    Some(sender) => {
+                        let _ = sender.send(Err(BridgeError::Transport(detail.clone())));
+                    }
+                    None => {
+                        for (_, sender) in pending.drain() {
+                            let _ = sender.send(Err(BridgeError::Transport(detail.clone())));
+                        }
+                    }
+                }
+            }
+            let _ = frames.send(BridgeFrame::ProtocolError(detail)).await;
             // A status frame with raw newlines (pi 0.84.2 multi-line
             // statusText) or an oversized frame loses that one frame; the
             // reader must keep serving later frames. Killing the reader here
@@ -564,8 +615,73 @@ mod tests {
             bridge.next_frame().await,
             Some(BridgeFrame::ProtocolError(_))
         ));
+        // The pending request must fail immediately with the frame error,
+        // not hang until its timeout or process exit.
+        let err = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .expect("request must settle promptly on oversized frame")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            format!("{err:?}").contains("frame exceeded"),
+            "expected frame-exceeded error, got {err:?}"
+        );
         process.close().await;
-        assert!(request.await.unwrap().unwrap_err().is_process_closed());
+    }
+
+    #[tokio::test]
+    async fn oversized_reply_fails_its_request_and_later_requests_recover() {
+        let (bridge, mut process) = PiRpcBridge::in_memory(1024);
+        let request = tokio::spawn({
+            let bridge = bridge.clone();
+            async move {
+                bridge
+                    .request(json!({ "type": "get_messages" }), Duration::from_secs(10))
+                    .await
+            }
+        });
+        let outbound = process.read_request().await.expect("request frame");
+        let id = outbound["id"].as_str().expect("request id").to_owned();
+        process
+            .write_raw(format!(
+                "{{\"id\":\"{id}\",\"type\":\"response\",\"data\":\"{}\"}}\n",
+                "x".repeat(4096)
+            ))
+            .await
+            .expect("oversized frame");
+        let err = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .expect("oversized reply must fail its request immediately")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            format!("{err:?}").contains("frame exceeded"),
+            "expected frame-exceeded error, got {err:?}"
+        );
+        // The oversized event surfaces as a protocol error, then the
+        // reader (resynced at the newline) serves the next request.
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), bridge.next_frame()).await,
+            Ok(Some(BridgeFrame::ProtocolError(_)))
+        ));
+        let recovery = tokio::spawn({
+            let bridge = bridge.clone();
+            async move {
+                bridge
+                    .request(json!({ "type": "get_state" }), Duration::from_secs(2))
+                    .await
+            }
+        });
+        let outbound = process.read_request().await.expect("recovery request");
+        let id = outbound["id"].as_str().expect("request id").to_owned();
+        process
+            .write_frame(
+                json!({ "id": id, "type": "response", "command": "get_state", "success": true }),
+            )
+            .await
+            .expect("normal frame");
+        let response = recovery.await.unwrap().expect("get_state recovers");
+        assert_eq!(response["command"], "get_state");
     }
 
     #[tokio::test]
