@@ -720,7 +720,7 @@ let settingsQuotaPanel = null;
   settingsQuotaPanel = createProviderQuotaPanel(
     {
       container: () => globalThis.document?.getElementById("settings-provider-quota") ?? null,
-      gateway: configGateway,
+      gateway: settingsConfigGateway,
       dataTransport: transport,
     },
     { locale: quotaLocaleBundle() },
@@ -8974,7 +8974,7 @@ let packageManager = null;
 const subagentsPage = setupSubagentsTab({
   container: document.getElementById("settings-subagents"),
   transport,
-  configGateway,
+  configGateway: settingsConfigGateway,
   confirmDiscard: (message) => showDomConfirm(message, { danger: true }),
   getWorkspaceIdentity: () => {
     const workspaceId = wsClient.getRuntimeTarget()?.workspaceId;

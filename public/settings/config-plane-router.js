@@ -26,6 +26,13 @@ const GLOBAL_CONFIG_OPS = new Set([
   "set_default_auto_compaction",
   "get_default_codemode",
   "set_default_codemode",
+  // Settings → Usage quota and reset credits (ephemeral probe runtime)
+  "provider_quota_report",
+  "codex_reset_credits_inspect",
+  "codex_reset_credits_consume",
+  // Settings → Subagents global context inheritance
+  "subagents.config.get",
+  "subagents.config.set",
   // Settings → MCP (global layer)
   "mcp_list_servers",
   "mcp_save_server",

@@ -75,6 +75,22 @@ test("a health check rides the on-demand runtime (models page calls it)", async 
   expect(sessionGateway.call).not.toHaveBeenCalled();
 });
 
+test("quota and subagents configuration works without an active session", async () => {
+  const { router, sessionGateway, onDemand } = harness({ hasSession: false });
+  const ops = [
+    "provider_quota_report",
+    "codex_reset_credits_inspect",
+    "codex_reset_credits_consume",
+    "subagents.config.get",
+    "subagents.config.set",
+  ];
+  for (const op of ops) {
+    await expect(router.call(op, {}, {})).resolves.toBe("on-demand");
+  }
+  expect(onDemand.call).toHaveBeenCalledTimes(ops.length);
+  expect(sessionGateway.call).not.toHaveBeenCalled();
+});
+
 test("migration is routed by target: global ids on on-demand, project ids never", async () => {
   const { router, sessionGateway, onDemand } = harness({ hasSession: false });
   for (const target of ["adapterGlobal", "sharedGlobal"]) {

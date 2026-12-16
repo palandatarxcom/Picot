@@ -31,6 +31,14 @@ describe("settings page split", () => {
     expect(landingJs).toContain("setupUsageTabs(");
   });
 
+  test("routes Usage quota and Subagents through the Settings config plane", () => {
+    // Both pages must keep working with no active session runtime.
+    expect(appJs).toMatch(
+      /createProviderQuotaPanel\(\s*\{[\s\S]*?gateway:\s*settingsConfigGateway/,
+    );
+    expect(appJs).toMatch(/setupSubagentsTab\(\{[\s\S]*?configGateway:\s*settingsConfigGateway/);
+  });
+
   test("keeps Usage cost and provider quota as two tabs of one page", () => {
     const dom = new JSDOM(html, { url: "http://localhost" });
     const { document } = dom.window;
