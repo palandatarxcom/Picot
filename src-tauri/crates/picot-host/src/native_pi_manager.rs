@@ -1967,7 +1967,8 @@ impl NativePiManager {
         }
         // A prompt that is about to be sent is a running task for stop-admission
         // purposes, even before pi emits `agent_start`.
-        if command_type == "prompt" {
+        let is_prompt = command_type == "prompt";
+        if is_prompt {
             if let Ok(mut pending) = self.inner.pending_turns.lock() {
                 pending.insert(target.instance_id.clone());
             }
@@ -1999,6 +2000,24 @@ impl NativePiManager {
                     let _ = registry.mark_indeterminate(&operation_id, error.clone());
                 }
             })?;
+        // Pi's prompt response reports whether a turn actually started. An
+        // extension command (`/picot-config`, etc.) is handled immediately and
+        // emits no agent_start/end; a rejected prompt also starts no turn.
+        // Keeping the pending-turn reservation in those cases makes every
+        // later tab close answer "accepted but has not started".
+        if is_prompt {
+            let handled_or_rejected = response.get("success").and_then(Value::as_bool)
+                == Some(false)
+                || response
+                    .pointer("/data/disposition")
+                    .and_then(Value::as_str)
+                    == Some("handled");
+            if handled_or_rejected {
+                if let Ok(mut pending) = self.inner.pending_turns.lock() {
+                    pending.remove(&target.instance_id);
+                }
+            }
+        }
         self.inner
             .operations
             .lock()
@@ -5978,6 +5997,80 @@ exit /b 1
             .expect("a settled turn leaves the tab closable");
         assert!(manager.running_targets().is_empty());
         request.abort();
+    }
+
+    #[tokio::test]
+    async fn a_handled_extension_prompt_releases_the_pending_turn_for_close() {
+        let manager = std::sync::Arc::new(NativePiManager::in_memory(8));
+        let target = RuntimeTarget::new("ws", "session-a", "instance-a");
+        let scope = crate::operation_registry::OperationScope::new("owner-a", "ws", "session-a", 7);
+        let mut fake = manager.register_in_memory(target.clone()).unwrap();
+        let pending_manager = std::sync::Arc::clone(&manager);
+        let pending_target = target.clone();
+        let request = tokio::spawn(async move {
+            pending_manager
+                .request_scoped_receipt(
+                    &pending_target,
+                    scope,
+                    json!({ "type": "prompt", "message": "/picot-config {}" }),
+                    "prompt-ext",
+                    Duration::from_secs(5),
+                )
+                .await
+        });
+        let outbound = fake.read_request().await.unwrap();
+        let id = outbound["id"].as_str().unwrap();
+        fake.write_frame(json!({
+            "id": id,
+            "type": "response",
+            "command": "prompt",
+            "success": true,
+            "data": { "disposition": "handled" }
+        }))
+        .await
+        .unwrap();
+        let (_, _, response) = request.await.unwrap().unwrap();
+        assert_eq!(response.unwrap()["data"]["disposition"], "handled");
+        manager
+            .stop_if_idle(&target)
+            .expect("an extension command starts no turn and leaves the tab closable");
+    }
+
+    #[tokio::test]
+    async fn a_rejected_prompt_releases_the_pending_turn_for_close() {
+        let manager = std::sync::Arc::new(NativePiManager::in_memory(8));
+        let target = RuntimeTarget::new("ws", "session-a", "instance-a");
+        let scope = crate::operation_registry::OperationScope::new("owner-a", "ws", "session-a", 7);
+        let mut fake = manager.register_in_memory(target.clone()).unwrap();
+        let pending_manager = std::sync::Arc::clone(&manager);
+        let pending_target = target.clone();
+        let request = tokio::spawn(async move {
+            pending_manager
+                .request_scoped_receipt(
+                    &pending_target,
+                    scope,
+                    json!({ "type": "prompt", "message": "wrong model" }),
+                    "prompt-rejected",
+                    Duration::from_secs(5),
+                )
+                .await
+        });
+        let outbound = fake.read_request().await.unwrap();
+        let id = outbound["id"].as_str().unwrap();
+        fake.write_frame(json!({
+            "id": id,
+            "type": "response",
+            "command": "prompt",
+            "success": false,
+            "error": "no model selected"
+        }))
+        .await
+        .unwrap();
+        let (_, _, response) = request.await.unwrap().unwrap();
+        assert_eq!(response.unwrap()["success"], false);
+        manager
+            .stop_if_idle(&target)
+            .expect("a rejected prompt starts no turn and leaves the tab closable");
     }
 
     /// B1: an explicitly idle runtime with no accepted task IS closable, so the
