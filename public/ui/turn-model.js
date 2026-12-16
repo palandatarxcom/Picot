@@ -3,7 +3,7 @@
 import { summarizeProcessGroup } from "./process-group.js";
 
 /** P2 history-fold constants live here: the mount gate and reveal batch size. */
-export const HISTORY_FULL_MOUNT_TURNS = 2;
+export const HISTORY_FULL_MOUNT_TURNS = 5;
 export const HISTORY_REVEAL_BATCH_TURNS = 2;
 
 /**

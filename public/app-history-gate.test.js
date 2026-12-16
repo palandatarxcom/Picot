@@ -146,8 +146,8 @@ function makeTurnEntries(n) {
   return entries;
 }
 
-test("gate mounts the newest 2 turns plus one batch control; reveal mounts the next 2", async () => {
-  const entries = makeTurnEntries(6);
+test("gate mounts the newest 5 turns plus one batch control; reveal mounts the next 2", async () => {
+  const entries = makeTurnEntries(9);
   await import("./app.js?history-gate");
 
   const ws = wsInstances.at(-1);
@@ -171,8 +171,8 @@ test("gate mounts the newest 2 turns plus one batch control; reveal mounts the n
   const userMessages = [...messages.querySelectorAll(".message.user")];
   const gate = messages.querySelector(".history-gate");
 
-  // Newest 2 turns mounted; the gate control exists with the remaining count.
-  expect(userMessages).toHaveLength(2);
+  // Newest 5 turns mounted; the gate control exists with the remaining count.
+  expect(userMessages).toHaveLength(5);
   expect(userMessages[0].textContent).toContain("prompt 4");
   expect(userMessages[1].textContent).toContain("prompt 5");
   expect(gate).not.toBeNull();
@@ -183,7 +183,7 @@ test("gate mounts the newest 2 turns plus one batch control; reveal mounts the n
   // minus the status header (logs carry no run duration). The section is the
   // rail registry's mounted anchor.
   const sections = [...messages.querySelectorAll("section.turn")];
-  expect(sections).toHaveLength(2);
+  expect(sections).toHaveLength(5);
   for (const section of sections) {
     expect(section.dataset.turnId).toBeTruthy();
     expect(section.querySelector(".turn-status")).toBeNull();
@@ -195,7 +195,7 @@ test("gate mounts the newest 2 turns plus one batch control; reveal mounts the n
   // of the session, not the mounted subset — folded turns carry previews with
   // a null anchor until revealed.
   const ticks = document.querySelectorAll("#conv-nav-track .conv-nav-dot");
-  expect(ticks.length).toBeGreaterThan(2); // windowed, but sourced from all 6
+  expect(ticks.length).toBeGreaterThan(2); // windowed, but sourced from all 9
   const railLabels = [...ticks].map((tick) => tick.getAttribute("aria-label"));
   expect(railLabels.some((label) => label.includes("prompt 0"))).toBe(true);
 
@@ -204,7 +204,7 @@ test("gate mounts the newest 2 turns plus one batch control; reveal mounts the n
   gate.querySelector(".history-gate-btn").click();
   await new Promise((resolve) => setTimeout(resolve, 10));
   const usersAfter = [...messages.querySelectorAll(".message.user")];
-  expect(usersAfter).toHaveLength(4);
+  expect(usersAfter).toHaveLength(7);
   expect(usersAfter[0].textContent).toContain("prompt 2");
   expect(messages.scrollTop).toBeGreaterThanOrEqual(scrollTopBefore);
   // Control remains with the updated count.
@@ -213,12 +213,12 @@ test("gate mounts the newest 2 turns plus one batch control; reveal mounts the n
   // "Load all history" mounts every remaining turn.
   messages.querySelector(".history-gate-all").click();
   await new Promise((resolve) => setTimeout(resolve, 50));
-  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(6);
+  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(9);
   expect(messages.querySelector(".history-gate")).toBeNull();
 });
 
 test("a search render mounts all turns before highlighting; the gate re-applies next plain render", async () => {
-  const entries = makeTurnEntries(5);
+  const entries = makeTurnEntries(8);
   await import("./app.js?history-gate-search");
   const ws = wsInstances.at(-1);
 
@@ -239,7 +239,7 @@ test("a search render mounts all turns before highlighting; the gate re-applies 
   );
   await new Promise((resolve) => setTimeout(resolve, 300));
   const messages = document.getElementById("messages");
-  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(2);
+  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(5);
   expect(messages.querySelector(".history-gate")).not.toBeNull();
 
   // The real search path: the sidebar search input drives sidebar.searchQuery
@@ -257,11 +257,11 @@ test("a search render mounts all turns before highlighting; the gate re-applies 
   // (a) The search render mounts every folded turn before highlighting, so
   // old matches are findable; highlights are applied to the mounted DOM.
   const users = [...messages.querySelectorAll(".message.user")];
-  expect(users).toHaveLength(5);
+  expect(users).toHaveLength(8);
   expect(users.some((el) => el.textContent.includes("prompt 1"))).toBe(true);
   expect(messages.querySelectorAll("mark[data-search-highlight='true']").length).toBeGreaterThan(0);
 
-  // (b) Clearing the query and re-rendering restores the gate: newest 2
+  // (b) Clearing the query and re-rendering restores the gate: newest 5
   // mounted plus one batch control (forceReset from the search render).
   searchInput.value = "";
   searchInput.dispatchEvent(new Event("input", { bubbles: true }));
@@ -270,11 +270,11 @@ test("a search render mounts all turns before highlighting; the gate re-applies 
     3,
   );
   await new Promise((resolve) => setTimeout(resolve, 300));
-  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(2);
+  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(5);
   expect(messages.querySelector(".history-gate")).not.toBeNull();
 
   // A session switch resets the reveal state.
-  const otherEntries = makeTurnEntries(4);
+  const otherEntries = makeTurnEntries(7);
   window.history.pushState(null, "", "/workspaces/w1/sessions/s9");
   ws.onmessage({
     data: JSON.stringify({
@@ -289,7 +289,7 @@ test("a search render mounts all turns before highlighting; the gate re-applies 
     }),
   });
   await new Promise((resolve) => setTimeout(resolve, 300));
-  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(2);
+  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(5);
 });
 
 test("history turns render the user row above the rail and the answer", async () => {
@@ -363,7 +363,7 @@ test("turns revealed by the batch controls keep the user row above the answer", 
   // user-slot claim that requires an attached node silently does nothing there —
   // the first paint looked right while every batch-revealed turn read
   // assistant-first, user-last.
-  const entries = makeTurnEntries(6);
+  const entries = makeTurnEntries(9);
   await import("./app.js?history-gate-reveal-order");
   const ws = wsInstances.at(-1);
   ws.onmessage({
@@ -407,7 +407,7 @@ test("turns revealed by the batch controls keep the user row above the answer", 
 });
 
 test("auto-reveal mounts one batch per intersection and fills until the gate is exhausted", async () => {
-  const entries = makeTurnEntries(6);
+  const entries = makeTurnEntries(9);
   let rafQueue = [];
   globalThis.requestAnimationFrame = (callback) => {
     rafQueue.push(callback);
@@ -431,12 +431,12 @@ test("auto-reveal mounts one batch per intersection and fills until the gate is 
   const messages = document.getElementById("messages");
   const gate = messages.querySelector(".history-gate");
   expect(gate).not.toBeNull();
-  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(2);
+  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(5);
 
   // One scroll arrival within the threshold reveals exactly one batch …
   messages.scrollTop = 40;
   messages.dispatchEvent(new Event("scroll"));
-  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(4);
+  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(7);
   expect(messages.querySelector(".history-gate").textContent).toContain("2");
 
   // … and while the scroller still cannot overflow (jsdom reports no
@@ -445,16 +445,16 @@ test("auto-reveal mounts one batch per intersection and fills until the gate is 
   const frame = rafQueue.splice(0);
   rafQueue = [];
   for (const callback of frame) callback();
-  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(6);
+  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(9);
   expect(messages.querySelector(".history-gate")).toBeNull();
 
   // The exhausted gate drops its listener: further scrolls reveal nothing.
   messages.dispatchEvent(new Event("scroll"));
-  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(6);
+  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(9);
 });
 
 test("a search render disconnects the auto-reveal observer without re-observing", async () => {
-  const entries = makeTurnEntries(5);
+  const entries = makeTurnEntries(7);
   await import("./app.js?history-gate-search-no-observe");
   const ws = wsInstances.at(-1);
   const snapshot = (messages, seq) =>
@@ -536,7 +536,7 @@ test("a plain re-render with more turns (snapshot then disk) never re-gates", as
   // snapshot render must not shrink the reveal count below the mount default,
   // or the disk render that follows mounts a gate for turns it just proved.
   const compacted = makeTurnEntries(1);
-  const disk = makeTurnEntries(2);
+  const disk = makeTurnEntries(5);
   await import("./app.js?history-gate-regrow");
   const ws = wsInstances.at(-1);
   const snapshot = (entries, seq) =>
@@ -561,7 +561,7 @@ test("a plain re-render with more turns (snapshot then disk) never re-gates", as
   await new Promise((resolve) => setTimeout(resolve, 300));
   const messages = document.getElementById("messages");
   expect(messages.querySelector(".history-gate")).toBeNull();
-  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(2);
+  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(5);
 });
 
 test("a leading session system row is not a foldable turn", async () => {
@@ -574,7 +574,7 @@ test("a leading session system row is not a foldable turn", async () => {
       type: "message",
       message: { role: "system", content: "session header" },
     },
-    ...makeTurnEntries(2),
+    ...makeTurnEntries(5),
   ];
   await import("./app.js?history-gate-system-row");
   const ws = wsInstances.at(-1);
@@ -593,8 +593,8 @@ test("a leading session system row is not a foldable turn", async () => {
   await new Promise((resolve) => setTimeout(resolve, 300));
   const messages = document.getElementById("messages");
   expect(messages.querySelector(".history-gate")).toBeNull();
-  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(2);
-  expect(messages.querySelectorAll("section.turn")).toHaveLength(2);
+  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(5);
+  expect(messages.querySelectorAll("section.turn")).toHaveLength(5);
 });
 
 test("revealed turns mount below the control so it stays the transcript's first element", async () => {
@@ -602,7 +602,7 @@ test("revealed turns mount below the control so it stays the transcript's first 
   // directly below it, so a reader who scrolled up to the newly mounted
   // history finds the control (and its count) right above, not buried under
   // the turns it just revealed.
-  const entries = makeTurnEntries(6);
+  const entries = makeTurnEntries(9);
   await import("./app.js?history-gate-anchor-below");
   const ws = wsInstances.at(-1);
   ws.onmessage({
@@ -628,7 +628,7 @@ test("revealed turns mount below the control so it stays the transcript's first 
   const gate = messages.querySelector(".history-gate");
   expect(messages.firstElementChild).toBe(gate);
   // The batch lands immediately below the control, ahead of the turns that
-  // were already mounted (turns 4-5), so the transcript still reads
+  // were already mounted (turns 4-8), so the transcript still reads
   // oldest → newest and the control keeps its place at the very top.
   expect(gate.nextElementSibling.classList.contains("turn")).toBe(true);
   expect([...messages.querySelectorAll(".message.user")].map((el) => el.textContent)).toEqual([
@@ -636,6 +636,9 @@ test("revealed turns mount below the control so it stays the transcript's first 
     "prompt 3",
     "prompt 4",
     "prompt 5",
+    "prompt 6",
+    "prompt 7",
+    "prompt 8",
   ]);
 });
 
@@ -644,7 +647,7 @@ test("the reveal chain stops once the transcript fills the viewport", async () =
   // after a batch: intersection can no longer signal "the viewport is still
   // empty". The chain must stop on geometry instead, or one arrival at the
   // top would drain the whole gate.
-  const entries = makeTurnEntries(6);
+  const entries = makeTurnEntries(9);
   let rafQueue = [];
   globalThis.requestAnimationFrame = (callback) => {
     rafQueue.push(callback);
@@ -673,7 +676,7 @@ test("the reveal chain stops once the transcript fills the viewport", async () =
 
   messages.scrollTop = 40;
   messages.dispatchEvent(new Event("scroll"));
-  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(4);
+  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(7);
 
   const frame = rafQueue.splice(0);
   rafQueue = [];
@@ -681,7 +684,7 @@ test("the reveal chain stops once the transcript fills the viewport", async () =
 
   // The viewport is full: the chain stops and the gate keeps its remaining
   // count for the next scroll-up.
-  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(4);
+  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(7);
   expect(messages.querySelector(".history-gate").textContent).toContain("2");
 });
 
@@ -756,7 +759,7 @@ test("with native scroll anchoring, a revealed batch is not compensated twice", 
   // the auto-reveal observer reaches the same mountOlder, and a synthetic
   // scroll dispatch would also run unrelated scroll listeners that mask the
   // double compensation this test isolates.
-  const entries = makeTurnEntries(6);
+  const entries = makeTurnEntries(9);
   await import("./app.js?history-gate-native-anchor");
   const ws = wsInstances.at(-1);
   ws.onmessage({
@@ -774,12 +777,12 @@ test("with native scroll anchoring, a revealed batch is not compensated twice", 
   await new Promise((resolve) => setTimeout(resolve, 300));
 
   const messages = document.getElementById("messages");
-  expect(messages.querySelectorAll("section.turn")).toHaveLength(2);
+  expect(messages.querySelectorAll("section.turn")).toHaveLength(5);
   messages.scrollTop = 40;
   const { anchor, stubTurns } = stubRevealAnchorGeometry(messages, { nativeAnchoring: true });
 
   messages.querySelector(".history-gate-btn")?.click();
-  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(4);
+  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(7);
 
   // Chromium's native anchoring already moved scrollTop by the inserted
   // 1000px when layout was forced; the reveal must add nothing on top, so
@@ -793,7 +796,7 @@ test("with native scroll anchoring, a revealed batch is not compensated twice", 
   messages.scrollTop = 30;
   stubTurns();
   messages.querySelector(".history-gate-btn")?.click();
-  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(6);
+  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(9);
   expect(messages.querySelector(".history-gate")).toBeNull();
   // Net inserted height is 953px (1000px of turns minus the 47px gate), all
   // of it already native-compensated; the reader's own scroll to 30 (anchor
@@ -803,7 +806,7 @@ test("with native scroll anchoring, a revealed batch is not compensated twice", 
 });
 
 test("without native anchoring, revealing the last batch compensates the gate removal too", async () => {
-  const entries = makeTurnEntries(6);
+  const entries = makeTurnEntries(9);
   await import("./app.js?history-gate-gate-removal");
   const ws = wsInstances.at(-1);
   ws.onmessage({
@@ -827,7 +830,7 @@ test("without native anchoring, revealing the last batch compensates the gate re
   // Ordinary batch (gate remains): the full inserted height still has to be
   // compensated manually when the browser does not anchor.
   messages.querySelector(".history-gate-btn")?.click();
-  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(4);
+  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(7);
   expect(messages.querySelector(".history-gate")).not.toBeNull();
   expect(messages.scrollTop).toBe(40 + 1000);
   expect(anchor.getBoundingClientRect().top).toBe(24);
@@ -836,7 +839,7 @@ test("without native anchoring, revealing the last batch compensates the gate re
   // content up on top of the insert; only the remaining displacement counts.
   stubTurns();
   messages.querySelector(".history-gate-btn")?.click();
-  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(6);
+  expect([...messages.querySelectorAll(".message.user")]).toHaveLength(9);
   expect(messages.querySelector(".history-gate")).toBeNull();
   expect(messages.scrollTop).toBe(40 + 1000 + 953);
   expect(anchor.getBoundingClientRect().top).toBe(24);
@@ -1107,7 +1110,7 @@ test("F7: a stale gate button from the previous session cannot reveal into the n
     1,
   );
   await new Promise((resolve) => setTimeout(resolve, 300));
-  expect(messages.querySelectorAll(".message.user")).toHaveLength(2);
+  expect(messages.querySelectorAll(".message.user")).toHaveLength(5);
   const staleOlderBtn = messages.querySelector(".history-gate-btn");
   expect(staleOlderBtn).toBeTruthy();
 
@@ -1118,17 +1121,17 @@ test("F7: a stale gate button from the previous session cannot reveal into the n
     2,
   );
   await new Promise((resolve) => setTimeout(resolve, 300));
-  expect(messages.querySelectorAll(".message.user")).toHaveLength(2);
+  expect(messages.querySelectorAll(".message.user")).toHaveLength(5);
   expect(staleOlderBtn.isConnected).toBe(false);
 
   // Clicking the stale button must not mount anything into B's chat.
   staleOlderBtn.click();
   await new Promise((resolve) => setTimeout(resolve, 30));
-  expect(messages.querySelectorAll(".message.user")).toHaveLength(2);
+  expect(messages.querySelectorAll(".message.user")).toHaveLength(5);
 
   // B's own button still works.
   messages.querySelector(".history-gate-btn").click();
-  expect(messages.querySelectorAll(".message.user")).toHaveLength(4);
+  expect(messages.querySelectorAll(".message.user")).toHaveLength(7);
 });
 
 test("F8: the compensation echo scroll does not reveal a second batch", async () => {
@@ -1156,22 +1159,22 @@ test("F8: the compensation echo scroll does not reveal a second batch", async ()
   const messages = document.getElementById("messages");
   Object.defineProperty(messages, "scrollHeight", { configurable: true, value: 3000 });
   Object.defineProperty(messages, "clientHeight", { configurable: true, value: 800 });
-  expect(messages.querySelectorAll(".message.user")).toHaveLength(2);
+  expect(messages.querySelectorAll(".message.user")).toHaveLength(5);
 
   // Real user scroll to the top: exactly one batch.
   messages.dispatchEvent(new Event("wheel"));
   messages.scrollTop = 40;
   messages.dispatchEvent(new Event("scroll"));
-  expect(messages.querySelectorAll(".message.user")).toHaveLength(4);
+  expect(messages.querySelectorAll(".message.user")).toHaveLength(7);
 
   // The programmatic compensation echo (same landing, no new user intent)
   // must not reveal another batch.
   messages.dispatchEvent(new Event("scroll"));
-  expect(messages.querySelectorAll(".message.user")).toHaveLength(4);
+  expect(messages.querySelectorAll(".message.user")).toHaveLength(7);
 
   // The next real user scroll-up reveals again.
   messages.dispatchEvent(new Event("wheel"));
   messages.scrollTop = 20;
   messages.dispatchEvent(new Event("scroll"));
-  expect(messages.querySelectorAll(".message.user")).toHaveLength(6);
+  expect(messages.querySelectorAll(".message.user")).toHaveLength(8);
 });

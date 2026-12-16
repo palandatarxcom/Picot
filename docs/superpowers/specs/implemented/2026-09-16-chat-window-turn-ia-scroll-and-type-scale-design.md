@@ -203,7 +203,7 @@ fallback for non-turn paths (auto-retry, abort/reconnect recovery, and ephemeral
 
 ### Contract
 
-- `renderSessionHistory()` gains a mount gate: the newest **2** settled turns render in full;
+- `renderSessionHistory()` gains a mount gate: the newest **5** settled turns render in full;
   all older turns are represented by **one** centred batch control with the remaining count.
   `Load older history` reveals the next **2** turns immediately **after** that control. `Load all
   history` remains available but mounts in cancellable rAF/idle batches at the control's position
@@ -214,6 +214,8 @@ fallback for non-turn paths (auto-retry, abort/reconnect recovery, and ephemeral
   more. Each insert compensates `scrollTop` by the inserted height: the batch lands between the
   control and the content the reader is looking at, so without it the view jumps down by the
   batch. A reveal loads history — it never scrolls the view.
+  *Revision (Dr. Lin):* initial mount raised from the newest 2 to the newest **5** settled
+  turns; the reveal batch stays 2.
 - Folding **only affects mounting** — the session log, the Info tree, fork/edit entry ids, and
   the file-chips rows are untouched.
 - Revealing keeps the viewport anchored by construction: the control does not move when a batch
@@ -472,7 +474,7 @@ label; keys in en/zh/ja/es.
 | --- | --- | --- | --- |
 | D1 | Live segments: demote-on-tool-start (text can move from the answer slot into the rail once) vs never move (accept inverted order vs history) | A: demote · B: never move | **A.** It is one element move per segment, it reproduces history exactly, and the alternative leaves live and history permanently divergent — the defect this spec exists to remove. |
 | D2 | Live status header: elapsed from `agent_start` (client clock) vs no duration while live | A: elapsed timer · B: settled-only | **A**, with the timer alive only during a live turn. A client clock can drift from the daemon's `runStartedAt`; flag it and keep the settled value computed from the same client clock so the two never disagree. |
-| D3 | Fold gate: which turns stay mounted | A: newest 2 · B: newest 1 · C: by total activity count | **A** (matches the borrowed design and is easy to describe). C is better if a 2-turn session is still heavy; needs measurement first. |
+| D3 | Fold gate: which turns stay mounted | A: newest 5 · B: newest 1 · C: by total activity count | **A** (matches the borrowed design and is easy to describe). C is better if a 2-turn session is still heavy; needs measurement first. |
 | D4 | New themes / warm palette | **DECIDED 2026-09-16 (Dr. Lin): do not add themes.** No warm pair, no palette change, no pairing mechanism. No longer an open decision. | P4 is type roles only and must not touch a colour token. Rationale recorded under "P4 — No new themes". |
 | D5 | Scope of "code font size" | A: derived from chat level (no new setting) · B: its own Appearance knob | **A.** YAGNI until someone asks; the role token makes B a one-line change later. |
 

@@ -204,7 +204,7 @@ describe("resolveTurnDurationMs / formatTurnDuration", () => {
 
 describe("shared constants and labels", () => {
   test("history fold constants (P2 contract lives here)", () => {
-    expect(HISTORY_FULL_MOUNT_TURNS).toBe(2);
+    expect(HISTORY_FULL_MOUNT_TURNS).toBe(5);
     expect(HISTORY_REVEAL_BATCH_TURNS).toBe(2);
   });
 

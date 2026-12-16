@@ -31,7 +31,7 @@ Picot 与 Paseo 的一个关键差别让这件事更简单：Picot 的全量 ent
 
 | 事实 | 证据 |
 | --- | --- |
-| gate 结构：初始挂载 `HISTORY_FULL_MOUNT_TURNS = 2` turn，其余折叠 | `public/ui/turn-model.js:6`、`app.js:5864` 注释 |
+| gate 结构：初始挂载 `HISTORY_FULL_MOUNT_TURNS = 5` turn，其余折叠 | `public/ui/turn-model.js:6`、`app.js:5864` 注释 |
 | 按钮揭示单批 `HISTORY_REVEAL_BATCH_TURNS = 2`；「全部」走 rAF 分批 `HISTORY_GATE_BATCH_TURNS = 10`，`loadToken` 可取消 | `public/ui/turn-model.js:7`、`app.js:6224-6243` |
 | 揭示插入已有滚动锚定（`insertTurnFragmentBeforeControl`：记录 scrollHeight/scrollTop，插入后补偿）——**2026-09-24 修订**：插入点改为 control 之后（`insertTurnFragmentBelowControl`），control 不再移动，补偿随之删除 | `app.js:5895-5901`（旧）、`app.js:6161`（新） |
 | 搜索渲染挂载全部 turn，gate 在下一次普通渲染重建（`forceReset`） | `app.js:6185, 6247-6250` |
