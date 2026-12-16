@@ -45,6 +45,8 @@ staged=$(git diff --cached --name-only --diff-filter=ACM)
 code=$(printf '%s\n' "$staged" | grep -E '\.(ts|tsx|js|jsx)$' || :)
 rs=$(printf '%s\n' "$staged" | grep -E '\.rs$' || :)
 
+run_step "version-consistency" bun scripts/check-version-consistency.js --staged
+
 if [ -z "$code" ] && [ -z "$rs" ]; then
 	echo "No lintable staged files — skipping pre-commit checks."
 	exit 0

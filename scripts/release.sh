@@ -113,6 +113,8 @@ else
   echo "  (cargo not found; skipping Cargo.lock refresh)"
 fi
 
+bun scripts/check-version-consistency.js "$VERSION"
+
 echo "Committing release version bump..."
 git add src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/crates/picot-daemon/Cargo.toml src-tauri/crates/picot-host/Cargo.toml src-tauri/Cargo.lock package.json bun.lock
 git commit -m "chore(release): $TAG"
