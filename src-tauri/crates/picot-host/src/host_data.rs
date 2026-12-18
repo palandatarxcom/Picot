@@ -1,5 +1,6 @@
 // ABOUTME: Host data-plane reads for registry-authorized workspaces.
 // ABOUTME: Resolves workspace roots through shared MetadataStore authority.
+use crate::session_search;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
@@ -71,6 +72,7 @@ pub enum FileKind {
 pub struct SessionSearchMatch {
     pub role: String,
     pub snippet: String,
+    pub entry_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -81,6 +83,7 @@ pub struct SessionSearchResult {
     pub session_timestamp: String,
     pub first_message: Option<String>,
     pub file_name: String,
+    pub entry_id: Option<String>,
     pub matches: Vec<SessionSearchMatch>,
 }
 
@@ -676,9 +679,7 @@ impl HostDataPlane {
             .map_err(|_| SessionLookupError::UnknownWorkspace)?;
         let mut matches = Vec::new();
         for directory in self.session_dirs_for_workspace(workspace_id) {
-            if let Some(path) = session_file_in_dir(&directory, &workspace, session_id) {
-                matches.push(path);
-            }
+            matches.extend(session_files_in_dir(&directory, &workspace, session_id));
         }
         match matches.len() {
             0 => Err(SessionLookupError::NotFound),
@@ -999,6 +1000,97 @@ impl HostDataPlane {
         session_path
             .and_then(|hint| self.session_file_path_by_path(workspace_id, session_id, hint))
             .or_else(|| self.session_file_path(workspace_id, session_id))
+    }
+
+    /// Open an already-resolved session path for paged reading: re-verify
+    /// regular-file shape, bucket containment, and the bounded first-line
+    /// header (persisted id + workspace cwd) on the opened handle itself.
+    /// Resolution (hint vs bucket lookup) stays with the caller; this is
+    /// the confirmation step that pins one handle for later cursor reads.
+    pub fn open_session_file_validated(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        canonical_path: &Path,
+    ) -> Result<std::fs::File, HostDataError> {
+        let workspace = self.workspace_root(workspace_id)?;
+        let resolved = canonical_path
+            .canonicalize()
+            .map_err(|e| HostDataError::Io(format!("session file unavailable: {e}")))?;
+        let metadata = std::fs::metadata(&resolved)
+            .map_err(|e| HostDataError::Io(format!("session file unavailable: {e}")))?;
+        if !metadata.is_file()
+            || resolved
+                .extension()
+                .and_then(|extension| extension.to_str())
+                != Some("jsonl")
+        {
+            return Err(HostDataError::Io(
+                "session file is not a regular jsonl file".into(),
+            ));
+        }
+        let directories = self.session_dirs_for_workspace(workspace_id);
+        if !directories
+            .iter()
+            .any(|directory| resolved.strip_prefix(directory).is_ok())
+        {
+            return Err(HostDataError::Io(
+                "session file is outside the workspace bucket".into(),
+            ));
+        }
+        let mut file = std::fs::File::open(&resolved)
+            .map_err(|e| HostDataError::Io(format!("session file open failed: {e}")))?;
+        let opened = file
+            .metadata()
+            .map_err(|e| HostDataError::Io(format!("session file metadata failed: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if !opened.is_file() || opened.dev() != metadata.dev() || opened.ino() != metadata.ino()
+            {
+                return Err(HostDataError::Io(
+                    "session file is not a regular jsonl file".into(),
+                ));
+            }
+        }
+        #[cfg(not(unix))]
+        if !opened.is_file() {
+            return Err(HostDataError::Io(
+                "session file is not a regular jsonl file".into(),
+            ));
+        }
+        let entry = read_bounded_session_header(&mut file).map_err(|error| {
+            HostDataError::Io(
+                match error {
+                    HeaderReadError::Io => "session file header read failed",
+                    HeaderReadError::TooLarge => "session header exceeds size limit",
+                    HeaderReadError::InvalidJson => "session header is not valid json",
+                }
+                .into(),
+            )
+        })?;
+        if entry.get("type").and_then(serde_json::Value::as_str) != Some("session") {
+            return Err(HostDataError::Io(
+                "session file header is not a session header".into(),
+            ));
+        }
+        let header_id = entry.get("id").and_then(serde_json::Value::as_str);
+        if header_id != Some(session_id) {
+            return Err(HostDataError::Io(
+                "session file header id does not match".into(),
+            ));
+        }
+        let cwd_matches = entry
+            .get("cwd")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|cwd| Path::new(cwd).canonicalize().ok())
+            .is_some_and(|canonical_cwd| canonical_cwd == workspace);
+        if !cwd_matches {
+            return Err(HostDataError::Io(
+                "session file header cwd does not match workspace".into(),
+            ));
+        }
+        Ok(file)
     }
 
     /// Canonicalize a Pi-reported `sessionFile` path for retention on a running
@@ -1580,27 +1672,22 @@ impl HostDataPlane {
             if results.len() >= MAX_RESULTS {
                 return Ok(results);
             }
-            let Some(classification) = self.classify_sidebar_file(&path, &workspace) else {
+            let Some(before) = sidebar_file_metadata(&path) else {
                 continue;
             };
-            if !should_project_sidebar_file(&classification) {
+            let Some(result) = search_session_file(&path, &workspace, &query)? else {
+                continue;
+            };
+            let Some(after) = sidebar_file_metadata(&path) else {
+                continue;
+            };
+            if !sidebar_file_metadata_matches(before, after) {
                 continue;
             }
-            if let Some(result) = search_session_file(&path, &workspace, &query)? {
-                results.push(result);
-            }
+            results.push(result);
         }
         Ok(results)
     }
-}
-
-fn find_chars(haystack: &[char], needle: &[char]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
 }
 
 fn search_session_file(
@@ -1609,97 +1696,48 @@ fn search_session_file(
     query: &str,
 ) -> Result<Option<SessionSearchResult>, HostDataError> {
     const MAX_MATCHES_PER_SESSION: usize = 3;
-    let file = std::fs::File::open(path).map_err(|error| HostDataError::Io(error.to_string()))?;
-    let mut session_id = None;
-    let mut session_timestamp = String::new();
-    let mut session_name = None;
-    let mut first_message = None;
-    let mut cwd = None;
-    let mut matches = Vec::new();
-    for line in BufReader::new(file).lines() {
-        let Ok(line) = line else { continue };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(entry) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
-        };
-        match entry.get("type").and_then(serde_json::Value::as_str) {
-            Some("session") => {
-                session_id = entry
-                    .get("id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned);
-                session_timestamp = entry
-                    .get("timestamp")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                cwd = entry
-                    .get("cwd")
-                    .and_then(serde_json::Value::as_str)
-                    .map(PathBuf::from);
-            }
-            Some("session_info") => {
-                session_name = entry
-                    .get("name")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned);
-            }
-            Some("message") => {
-                let role = entry
-                    .pointer("/message/role")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_owned();
-                let Some(text) = message_text(entry.pointer("/message/content")) else {
-                    continue;
-                };
-                if role == "user" && first_message.is_none() {
-                    first_message = Some(text.chars().take(120).collect::<String>());
-                }
-                if matches.len() >= MAX_MATCHES_PER_SESSION {
-                    continue;
-                }
-                let lower: Vec<char> = text.to_lowercase().chars().collect();
-                let needle: Vec<char> = query.chars().collect();
-                if let Some(index) = find_chars(&lower, &needle) {
-                    let original: Vec<char> = text.chars().collect();
-                    let start = index.saturating_sub(60);
-                    let end = (index + needle.len() + 60).min(original.len());
-                    let snippet: String = original[start..end].iter().collect();
-                    let snippet = format!(
-                        "{}{}{}",
-                        if start > 0 { "…" } else { "" },
-                        snippet.replace('\n', " "),
-                        if end < original.len() { "…" } else { "" }
-                    );
-                    matches.push(SessionSearchMatch { role, snippet });
-                }
-            }
-            _ => {}
-        }
-    }
-    let Some(session_id) = session_id else {
+    let mut file =
+        std::fs::File::open(path).map_err(|error| HostDataError::Io(error.to_string()))?;
+    let scan = session_search::scan_session_for_search(&mut file, query, MAX_MATCHES_PER_SESSION);
+    let Some(session_id) = scan.session_id else {
         return Ok(None);
     };
-    let Some(cwd) = cwd.and_then(|cwd| cwd.canonicalize().ok()) else {
-        return Ok(None);
-    };
-    if cwd != workspace || matches.is_empty() {
+    if session_id.is_empty() {
         return Ok(None);
     }
+    if scan.user_messages == 0 && scan.line_count <= 4 {
+        return Ok(None);
+    }
+    let Some(cwd) = scan.cwd else {
+        return Ok(None);
+    };
+    let Ok(cwd) = PathBuf::from(cwd).canonicalize() else {
+        return Ok(None);
+    };
+    if cwd != workspace || scan.matches.is_empty() {
+        return Ok(None);
+    }
+    let entry_id = scan.matches.first().and_then(|item| item.entry_id.clone());
     Ok(Some(SessionSearchResult {
         session_id,
-        session_name,
-        session_timestamp,
-        first_message,
+        session_name: scan.session_name,
+        session_timestamp: scan.session_timestamp,
+        first_message: scan.first_message,
         file_name: path
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned(),
-        matches,
+        entry_id,
+        matches: scan
+            .matches
+            .into_iter()
+            .map(|item| SessionSearchMatch {
+                role: item.role,
+                snippet: item.snippet,
+                entry_id: item.entry_id,
+            })
+            .collect(),
     }))
 }
 
@@ -1913,33 +1951,36 @@ pub fn encode_session_dir_name(cwd: &Path) -> String {
 /// workspace's cwd. The cwd check is what keeps a colliding directory
 /// (`/a/b-c` and `/a/b/c` fold to one name) from handing out another project's
 /// transcript.
-fn session_file_in_dir(directory: &Path, workspace: &Path, session_id: &str) -> Option<PathBuf> {
+fn session_files_in_dir(directory: &Path, workspace: &Path, session_id: &str) -> Vec<PathBuf> {
     if session_id.is_empty()
         || session_id.contains('/')
         || session_id.contains('\\')
         || session_id.contains("..")
         || session_id.contains('\0')
     {
-        return None;
+        return Vec::new();
     }
     // Pi may prefix the JSONL filename with a timestamp, so the header is the
     // stable identity, not the filename stem.
-    std::fs::read_dir(directory)
-        .ok()?
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .find_map(|path| {
-            (path.extension().and_then(|extension| extension.to_str()) == Some("jsonl"))
-                .then(|| path.canonicalize().ok())
-                .flatten()
-                .filter(|resolved| resolved.strip_prefix(directory).is_ok() && resolved.is_file())
-                .filter(|resolved| {
-                    parse_session_header(resolved).is_some_and(|header| {
-                        header.id == session_id
-                            && session_header_matches_workspace(&header, workspace)
-                    })
-                })
+        .filter(|path| path.extension().and_then(|extension| extension.to_str()) == Some("jsonl"))
+        .filter_map(|path| path.canonicalize().ok())
+        .filter(|resolved| resolved.strip_prefix(directory).is_ok() && resolved.is_file())
+        .filter(|resolved| match probe_session_header(resolved) {
+            HeaderProbe::Found { id, cwd } => {
+                id == session_id
+                    && cwd
+                        .canonicalize()
+                        .is_ok_and(|canonical_cwd| canonical_cwd == workspace)
+            }
+            _ => false,
         })
+        .collect()
 }
 
 /// Safety caps for the discovery scan. They exist so a pathological session
@@ -2086,18 +2127,17 @@ fn entry_error_is_race(error: &std::io::Error) -> bool {
 }
 
 fn probe_session_header(path: &Path) -> HeaderProbe {
-    use std::io::BufRead;
-    let file = match std::fs::File::open(path) {
+    let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(error) if entry_error_is_race(&error) => return HeaderProbe::Vanished,
         Err(_) => return HeaderProbe::Unreadable,
     };
-    let mut line = String::new();
-    if std::io::BufReader::new(file).read_line(&mut line).is_err() {
-        return HeaderProbe::Unreadable;
-    }
-    let Ok(entry) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
-        return HeaderProbe::Invalid;
+    let entry = match read_bounded_session_header(&mut file) {
+        Ok(entry) => entry,
+        Err(HeaderReadError::Io) => return HeaderProbe::Unreadable,
+        Err(HeaderReadError::TooLarge | HeaderReadError::InvalidJson) => {
+            return HeaderProbe::Invalid
+        }
     };
     if entry.get("type").and_then(serde_json::Value::as_str) != Some("session") {
         return HeaderProbe::Invalid;
@@ -2115,6 +2155,35 @@ fn probe_session_header(path: &Path) -> HeaderProbe {
         id: id.to_string(),
         cwd: PathBuf::from(cwd),
     }
+}
+
+enum HeaderReadError {
+    Io,
+    TooLarge,
+    InvalidJson,
+}
+
+/// The bounded first JSONL line of a session file (Pi's header). The caller
+/// decides whether an oversized/malformed header is an error or simply an
+/// invalid identity.
+fn read_bounded_session_header(
+    file: &mut std::fs::File,
+) -> Result<serde_json::Value, HeaderReadError> {
+    use std::io::Read as _;
+    const HEADER_BYTES_LIMIT: u64 = 256 * 1024;
+    let mut header = Vec::new();
+    file.by_ref()
+        .take(HEADER_BYTES_LIMIT + 1)
+        .read_to_end(&mut header)
+        .map_err(|_| HeaderReadError::Io)?;
+    let line_end = header
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .unwrap_or(header.len());
+    if line_end as u64 > HEADER_BYTES_LIMIT {
+        return Err(HeaderReadError::TooLarge);
+    }
+    serde_json::from_slice(&header[..line_end]).map_err(|_| HeaderReadError::InvalidJson)
 }
 
 fn session_header_matches_workspace(header: &SessionHeader, workspace: &Path) -> bool {
@@ -5639,6 +5708,152 @@ mod tests {
         );
     }
 
+    /// By-id lookup reads every candidate's header only: unrelated giant
+    /// session bodies and a bogus later "session" header never cost a full
+    /// file read nor override the first-line identity.
+    #[test]
+    fn session_file_lookup_reads_only_bounded_headers() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let sessions = temp.path().join("sessions");
+        fs::create_dir_all(&workspace).unwrap();
+        let (data, workspace_id) = test_data(&workspace);
+        let root = workspace.canonicalize().unwrap();
+        let bucket = sessions.join("--test-bucket--");
+        fs::create_dir_all(&bucket).unwrap();
+        let cwd = serde_json::to_string(&root.to_string_lossy()).unwrap();
+        let target = bucket.join("2026-09-03T12-00-00-000Z_wanted.jsonl");
+        fs::write(
+            &target,
+            format!(
+                "{{\"type\":\"session\",\"id\":\"wanted\",\"cwd\":{cwd}}}\n{{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"message\":{{\"role\":\"user\",\"content\":\"hello\"}}}}\n"
+            ),
+        )
+        .unwrap();
+        // Unrelated candidates with huge bodies: a full parse would read all
+        // of them to EOF before finding the target.
+        let filler = "x".repeat(8 * 1024 * 1024);
+        for index in 0..3 {
+            let unrelated = bucket.join(format!("2026-09-02T12-00-00-000Z_other{index}.jsonl"));
+            fs::write(
+                &unrelated,
+                format!(
+                    "{{\"type\":\"session\",\"id\":\"other{index}\",\"cwd\":{cwd}}}\n{{\"type\":\"message\",\"id\":\"m{index}\",\"parentId\":null,\"message\":{{\"role\":\"user\",\"content\":\"{filler}\"}}}}\n"
+                ),
+            )
+            .unwrap();
+        }
+        // A later line claiming the target id must not override the header.
+        let decoy = bucket.join("2026-09-01T12-00-00-000Z_decoy.jsonl");
+        fs::write(
+            &decoy,
+            format!(
+                "{{\"type\":\"session\",\"id\":\"decoy\",\"cwd\":{cwd}}}\n{{\"type\":\"session\",\"id\":\"wanted\",\"cwd\":{cwd}}}\n"
+            ),
+        )
+        .unwrap();
+        let data = data.with_session_root(sessions);
+        let started = std::time::Instant::now();
+        let found = data.session_file_lookup(&workspace_id, "wanted").unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(found, target.canonicalize().unwrap());
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "lookup scanned candidate bodies: {elapsed:?}"
+        );
+        assert_eq!(
+            data.session_file_lookup(&workspace_id, "decoy").unwrap(),
+            decoy.canonicalize().unwrap()
+        );
+        // Duplicate ids stay an explicit conflict even when bodies are huge.
+        let duplicate = bucket.join("2026-09-03T12-00-00-000Z_wanted-copy.jsonl");
+        fs::copy(&target, &duplicate).unwrap();
+        assert_eq!(
+            data.session_file_lookup(&workspace_id, "wanted"),
+            Err(super::SessionLookupError::Duplicate)
+        );
+        assert_eq!(data.session_file_path(&workspace_id, "wanted"), None);
+    }
+
+    /// Lookup validates the bounded first header line: wrong cwd, oversized
+    /// headers and header rewrites are rejected rather than guessed.
+    #[test]
+    fn session_file_lookup_validates_bounded_header_fields() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let sessions = temp.path().join("sessions");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(temp.path().join("elsewhere")).unwrap();
+        let (data, workspace_id) = test_data(&workspace);
+        let root = workspace.canonicalize().unwrap();
+        let elsewhere = temp.path().join("elsewhere").canonicalize().unwrap();
+        let bucket = sessions.join("--test-bucket--");
+        fs::create_dir_all(&bucket).unwrap();
+        let root_json = serde_json::to_string(&root.to_string_lossy()).unwrap();
+        let elsewhere_json = serde_json::to_string(&elsewhere.to_string_lossy()).unwrap();
+
+        let wrong_cwd = bucket.join("2026-09-03T12-00-00-000Z_wrong.jsonl");
+        fs::write(
+            &wrong_cwd,
+            format!("{{\"type\":\"session\",\"id\":\"wrong\",\"cwd\":{elsewhere_json}}}\n"),
+        )
+        .unwrap();
+        let oversized = bucket.join("2026-09-03T12-00-00-000Z_oversized.jsonl");
+        let pad = "x".repeat(300 * 1024);
+        fs::write(
+            &oversized,
+            format!("{{\"type\":\"session\",\"id\":\"oversized\",\"cwd\":{root_json},\"pad\":\"{pad}\"}}\n"),
+        )
+        .unwrap();
+        let rewritable = bucket.join("2026-09-03T12-00-00-000Z_rewrite.jsonl");
+        fs::write(
+            &rewritable,
+            format!("{{\"type\":\"session\",\"id\":\"before\",\"cwd\":{root_json}}}\n"),
+        )
+        .unwrap();
+        let data = data.with_session_root(sessions);
+
+        assert_eq!(
+            data.session_file_lookup(&workspace_id, "wrong"),
+            Err(super::SessionLookupError::NotFound)
+        );
+        assert_eq!(
+            data.session_file_lookup(&workspace_id, "oversized"),
+            Err(super::SessionLookupError::NotFound)
+        );
+        assert_eq!(
+            data.session_file_path_by_path(
+                &workspace_id,
+                "oversized",
+                &oversized.to_string_lossy(),
+            ),
+            None
+        );
+        assert_eq!(
+            data.session_file_lookup(&workspace_id, "before").unwrap(),
+            rewritable.canonicalize().unwrap()
+        );
+        // Header rewrite: the old id stops resolving, the new one resolves
+        // and a stale path hint is rejected, never silently rescanned.
+        fs::write(
+            &rewritable,
+            format!("{{\"type\":\"session\",\"id\":\"after\",\"cwd\":{root_json}}}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            data.session_file_lookup(&workspace_id, "before"),
+            Err(super::SessionLookupError::NotFound)
+        );
+        assert_eq!(
+            data.session_file_lookup(&workspace_id, "after").unwrap(),
+            rewritable.canonicalize().unwrap()
+        );
+        assert_eq!(
+            data.session_file_path_by_path(&workspace_id, "before", &rewritable.to_string_lossy(),),
+            None
+        );
+    }
+
     #[test]
     fn session_file_path_rejects_traversal_and_outside_bucket() {
         let temp = tempfile::tempdir().unwrap();
@@ -5987,6 +6202,39 @@ mod tests {
 
     /// Two files claiming one session id are a conflict: no silent pick, and
     /// the transcript read says so instead of serving an arbitrary one.
+    #[test]
+    fn a_duplicate_session_id_in_one_bucket_is_a_conflict_not_a_guess() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = detection_fixture(temp.path());
+        let bucket = fixture.sessions.join("--first--");
+        fs::create_dir_all(&bucket).unwrap();
+        let first = bucket.join("2026-01-01T00-00-00-000Z_sess-dup.jsonl");
+        write_history_session(&bucket, "sess-dup", &fixture.workspace);
+        fs::copy(
+            &first,
+            bucket.join("2026-01-02T00-00-00-000Z_sess-dup.jsonl"),
+        )
+        .unwrap();
+        fixture
+            ._db
+            .lock()
+            .unwrap()
+            .set_workspace_session_bucket_from_pi(&fixture.workspace_id, "--first--")
+            .unwrap();
+        assert_eq!(
+            fixture
+                .data
+                .session_file_lookup(&fixture.workspace_id, "sess-dup"),
+            Err(super::SessionLookupError::Duplicate)
+        );
+        assert_eq!(
+            fixture
+                .data
+                .session_file_path(&fixture.workspace_id, "sess-dup"),
+            None
+        );
+    }
+
     #[test]
     fn a_duplicate_session_id_is_a_conflict_not_a_guess() {
         let temp = tempfile::tempdir().unwrap();
@@ -7005,5 +7253,128 @@ mod tests {
         );
         assert!(data.search_sessions("missing", "widget").is_err());
         fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn search_sessions_returns_real_entry_ids_and_skips_giant_image_payloads() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("picot-host-search-ids-{nonce}"));
+        let workspace = temp.join("workspace");
+        let sessions = temp.join("sessions/--test-bucket--");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&sessions).unwrap();
+        // Matching text appears after a huge image base64 payload whose bytes
+        // also contain the query: only the real text block may match.
+        let giant = "needle".repeat(80_000);
+        let cwd =
+            serde_json::to_string(&workspace.canonicalize().unwrap().to_string_lossy()).unwrap();
+        fs::write(
+            sessions.join("with-id.jsonl"),
+            format!(
+                "{{\"type\":\"session\",\"id\":\"session-id\",\"timestamp\":\"2026-01-01\",\"cwd\":{cwd}}}\n\
+                 {{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"message\":{{\"role\":\"user\",\"content\":[{{\"data\":\"{giant}\",\"type\":\"image\"}},{{\"type\":\"text\",\"text\":\"real needle answer\"}}]}}}}\n\
+                 {{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"u1\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"assistant needle answer\"}}]}}}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            sessions.join("no-id.jsonl"),
+            format!(
+                "{{\"type\":\"session\",\"id\":\"legacy-id\",\"cwd\":{cwd}}}\n\
+                 {{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"legacy needle\"}}}}\n"
+            ),
+        )
+        .unwrap();
+        let (data, workspace_id) = test_data(&workspace);
+        let data = data.with_session_root(temp.join("sessions"));
+
+        let results = data.search_sessions(&workspace_id, "needle").unwrap();
+        assert_eq!(results.len(), 2);
+        let with_id = results
+            .iter()
+            .find(|result| result.session_id == "session-id")
+            .unwrap();
+        assert_eq!(with_id.entry_id.as_deref(), Some("u1"));
+        assert_eq!(with_id.matches.len(), 2);
+        assert_eq!(with_id.matches[0].entry_id.as_deref(), Some("u1"));
+        assert_eq!(with_id.matches[0].snippet, "real needle answer");
+        assert_eq!(with_id.matches[1].entry_id.as_deref(), Some("a1"));
+        let wire = serde_json::to_value(with_id).unwrap();
+        assert_eq!(wire["entryId"], "u1");
+        assert_eq!(wire["matches"][0]["entryId"], "u1");
+        assert_eq!(wire["sessionId"], "session-id");
+
+        let legacy = results
+            .iter()
+            .find(|result| result.session_id == "legacy-id")
+            .unwrap();
+        assert_eq!(legacy.entry_id, None);
+        assert_eq!(legacy.matches[0].entry_id, None);
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    #[ignore = "176 MiB synthetic perf probe; run explicitly with --ignored --nocapture"]
+    fn search_sessions_perf_probe_176mib_base64() {
+        use std::io::Write;
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("picot-host-search-perf-{nonce}"));
+        let workspace = temp.join("workspace");
+        let sessions = temp.join("sessions/--test-bucket--");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&sessions).unwrap();
+        let cwd =
+            serde_json::to_string(&workspace.canonicalize().unwrap().to_string_lossy()).unwrap();
+        {
+            let mut file = fs::File::create(sessions.join("huge.jsonl")).unwrap();
+            writeln!(
+                file,
+                "{{\"type\":\"session\",\"id\":\"huge-session\",\"cwd\":{cwd}}}"
+            )
+            .unwrap();
+            writeln!(
+                file,
+                "{{\"type\":\"message\",\"id\":\"u1\",\"message\":{{\"role\":\"user\",\"content\":\"needle prompt\"}}}}"
+            )
+            .unwrap();
+            write!(
+                file,
+                "{{\"type\":\"message\",\"id\":\"tr1\",\"message\":{{\"role\":\"toolResult\",\"content\":[{{\"type\":\"image\",\"data\":\""
+            )
+            .unwrap();
+            let chunk = "A".repeat(1024 * 1024);
+            for _ in 0..176 {
+                file.write_all(chunk.as_bytes()).unwrap();
+            }
+            writeln!(file, "\",\"mimeType\":\"image/png\"}}]}}}}").unwrap();
+            writeln!(
+                file,
+                "{{\"type\":\"message\",\"id\":\"a1\",\"message\":{{\"role\":\"assistant\",\"content\":\"needle answer\"}}}}"
+            )
+            .unwrap();
+        }
+        let file_len = fs::metadata(sessions.join("huge.jsonl")).unwrap().len();
+        let (data, workspace_id) = test_data(&workspace);
+        let data = data.with_session_root(temp.join("sessions"));
+        let started = std::time::Instant::now();
+        let results = data.search_sessions(&workspace_id, "needle").unwrap();
+        let elapsed = started.elapsed();
+        println!(
+            "[perf] host search file_bytes={file_len} results={} elapsed={elapsed:?}",
+            results.len()
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].entry_id.as_deref(), Some("u1"));
+        assert_eq!(results[0].matches.len(), 2);
+        assert!(results[0].matches[0].snippet.contains("needle prompt"));
+        assert_eq!(results[0].matches[0].entry_id.as_deref(), Some("u1"));
+        assert_eq!(results[0].matches[1].entry_id.as_deref(), Some("a1"));
+        let _ = fs::remove_dir_all(&temp);
     }
 }

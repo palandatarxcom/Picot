@@ -1044,15 +1044,18 @@ export class SessionSidebar {
       this.renderSearchResults();
     } catch (err) {
       console.error("[Sidebar] Search failed:", err);
+      if (query !== this.searchQuery) return; // stale
+      this._searchResults = [];
+      this.renderSearchResults();
+      this.onSessionNotice?.(t("sidebar.searchFailed"));
     }
   }
 
   renderSearchResults() {
-    if (!this._searchResults || this._searchResults.length === 0) return;
-
     // Remove previous search results section
     const existing = this.container.querySelector(".search-results-group");
     if (existing) existing.remove();
+    if (!this._searchResults || this._searchResults.length === 0) return;
 
     const group = document.createElement("div");
     group.className = "search-results-group";
@@ -1075,11 +1078,16 @@ export class SessionSidebar {
     sessionsDiv.className = "project-sessions";
 
     for (const result of this._searchResults) {
+      const entryId =
+        (typeof result.entryId === "string" && result.entryId) ||
+        (typeof result.matches?.[0]?.entryId === "string" && result.matches[0].entryId) ||
+        null;
       const item = document.createElement("div");
       item.className = "session-item search-result-item";
       item.dataset.filePath = result.filePath;
       item.dataset.name = String(result.sessionName || "").toLowerCase();
       item.dataset.firstMessage = String(result.firstMessage || "").toLowerCase();
+      if (entryId) item.dataset.entryId = entryId;
 
       if (result.filePath === this.activeSessionFile) {
         item.classList.add("active");
@@ -1140,19 +1148,30 @@ export class SessionSidebar {
         });
       });
       item.addEventListener("click", () => {
+        const searchOptions = entryId ? { entryId } : undefined;
         for (const project of this.projects) {
-          const session = project.sessions.find((s) => s.filePath === result.filePath);
+          const session = project.sessions.find(
+            (s) =>
+              s.filePath === result.filePath ||
+              (result.sessionId &&
+                (s.id === result.sessionId || s.sessionId === result.sessionId)) ||
+              (typeof result.fileName === "string" &&
+                result.fileName &&
+                typeof s.filePath === "string" &&
+                (s.filePath === result.fileName || s.filePath.endsWith(`/${result.fileName}`))),
+          );
           if (session) {
             this.revealSessionInWorkspace(project, session);
-            this.onSessionSelect(session, project);
+            if (searchOptions) this.onSessionSelect(session, project, searchOptions);
+            else this.onSessionSelect(session, project);
             return;
           }
         }
         // Session not in loaded list (unlikely) — try switching by path
-        this.onSessionSelect(
-          { filePath: result.filePath, name: result.sessionName },
-          { path: result.project },
-        );
+        const session = { filePath: result.filePath, name: result.sessionName };
+        const project = { path: result.project };
+        if (searchOptions) this.onSessionSelect(session, project, searchOptions);
+        else this.onSessionSelect(session, project);
       });
 
       sessionsDiv.appendChild(item);

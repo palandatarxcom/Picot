@@ -148,6 +148,40 @@ describe("picot config default settings operations", () => {
     ).resolves.toEqual({ ok: false, error: "targetId is required" });
   });
 
+  it("returns the post-navigation leaf with a successful navigate_tree reply", async () => {
+    const { handlePicotConfig } = await loadConfigWithTempHome();
+    const navigateTree = vi.fn().mockResolvedValue({ cancelled: false, editorText: "hello" });
+    const result = await handlePicotConfig(
+      "navigate_tree",
+      { targetId: "entry-2", summarize: false },
+      {
+        navigateTree,
+        sessionManager: { getLeafId: () => "parent-entry" },
+      } as never,
+    );
+    expect(result).toEqual({
+      ok: true,
+      data: { cancelled: false, editorText: "hello", leafId: "parent-entry", leafState: "known" },
+    });
+  });
+
+  it("returns an explicit null leaf for navigation to the session root", async () => {
+    const { handlePicotConfig } = await loadConfigWithTempHome();
+    const navigateTree = vi.fn().mockResolvedValue({ cancelled: false });
+    const result = await handlePicotConfig(
+      "navigate_tree",
+      { targetId: "entry-2", summarize: false },
+      {
+        navigateTree,
+        sessionManager: { getLeafId: () => null },
+      } as never,
+    );
+    expect(result).toEqual({
+      ok: true,
+      data: { cancelled: false, leafId: null, leafState: "null" },
+    });
+  });
+
   it("generates a title from the active persisted session", async () => {
     const { handlePicotConfig } = await loadConfigWithTempHome();
     await expect(

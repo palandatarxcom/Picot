@@ -460,8 +460,13 @@ export function createSessionTaskAnalysis({
   }
 
   head.addEventListener("click", () => {
-    if (collapsed) open();
-    else close();
+    if (collapsed) {
+      open();
+      // Paged hosts defer the saved-log rebuild until the dialog opens.
+      if (historyState === "idle" || historyState === "failed") void refresh();
+    } else {
+      close();
+    }
   });
   overlay.addEventListener("click", close);
   closeButton.addEventListener("click", close);

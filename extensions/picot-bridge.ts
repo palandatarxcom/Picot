@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { startOrphanWatchdog } from "./orphan-watchdog";
 import { handlePicotConfig } from "./picot-config";
+import { registerPicotLeaf } from "./picot-leaf";
 import { handleSubagentActivity } from "./picot-subagent-activity";
 import projectTrust from "./project-trust";
 import { registerAutomaticSessionTitle } from "./session-title-auto";
@@ -30,6 +31,7 @@ type NavigateArguments = {
 
 export default function picotBridge(pi: ExtensionAPI) {
   projectTrust(pi);
+  registerPicotLeaf(pi);
   registerAutomaticSessionTitle(pi);
   startOrphanWatchdog();
 

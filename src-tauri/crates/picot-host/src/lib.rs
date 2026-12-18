@@ -52,6 +52,9 @@ pub mod paste_offload;
 pub mod search_env_config;
 pub mod session_handoff;
 pub mod session_management;
+pub mod session_page_reader;
+pub mod session_page_service;
+pub mod session_search;
 // Public API staged for the broker (Task 5) and host lifecycle (Task 7a).
 #[allow(dead_code)]
 pub mod command_policy;

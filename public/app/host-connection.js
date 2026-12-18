@@ -96,6 +96,7 @@ export function readCapabilities(ack) {
   const revision = advertised?.terminalBindingVersion;
   capabilities.terminalBindingVersion =
     Number.isSafeInteger(revision) && revision > 0 ? revision : 0;
+  if (advertised?.historyPaging === true) capabilities.historyPaging = true;
   return capabilities;
 }
 

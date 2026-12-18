@@ -265,6 +265,183 @@ impl NativeLaunchSpec {
     }
 }
 
+/// Pi's authoritative leaf for one runtime, as reported by the bridge
+/// extension. Unknown means no trustworthy report has arrived yet; Null is
+/// an explicit empty branch; Known carries Pi's stable entry id.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum RuntimeLeafState {
+    #[default]
+    Unknown,
+    Null,
+    Known(String),
+}
+
+impl RuntimeLeafState {
+    pub fn state_str(&self) -> &'static str {
+        match self {
+            RuntimeLeafState::Unknown => "unknown",
+            RuntimeLeafState::Null => "null",
+            RuntimeLeafState::Known(_) => "known",
+        }
+    }
+
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            RuntimeLeafState::Known(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RuntimeLeafCheckpoint {
+    pub leaf_id: Option<String>,
+    pub entry_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RuntimeLeafAnchor {
+    pub leaf: RuntimeLeafState,
+    pub branch_generation: u64,
+    pub session_file: Option<PathBuf>,
+    pub session_id: Option<String>,
+    pub checkpoint: Option<RuntimeLeafCheckpoint>,
+}
+
+const PICOT_LEAF_MARKER: &str = "__picotLeaf";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MarkerLeaf {
+    Missing,
+    Null,
+    Known(String),
+}
+
+fn marker_leaf(value: Option<&Value>) -> MarkerLeaf {
+    match value {
+        Some(Value::Null) => MarkerLeaf::Null,
+        Some(Value::String(id)) if !id.is_empty() => MarkerLeaf::Known(id.clone()),
+        _ => MarkerLeaf::Missing,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PicotLeafMarker {
+    reason: String,
+    leaf: MarkerLeaf,
+    session_file: Option<String>,
+    session_id: Option<String>,
+    checkpoint_leaf: MarkerLeaf,
+    entry_ids: Vec<String>,
+}
+
+fn parse_picot_leaf_marker(event: &Value) -> Option<PicotLeafMarker> {
+    if event.get("type").and_then(Value::as_str) != Some("extension_ui_request")
+        || event.get("method").and_then(Value::as_str) != Some("notify")
+    {
+        return None;
+    }
+    let message = event.get("message").and_then(Value::as_str)?;
+    if !message.contains(PICOT_LEAF_MARKER) {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(message).ok()?;
+    let marker = parsed.get(PICOT_LEAF_MARKER)?;
+    let reason = marker.get("reason").and_then(Value::as_str)?.to_string();
+    let mut entry_ids = Vec::new();
+    if let Some(id) = marker
+        .get("messageEntryId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        entry_ids.push(id.to_string());
+    }
+    if let Some(ids) = marker.get("toolResultEntryIds").and_then(Value::as_array) {
+        for id in ids {
+            if let Some(id) = id.as_str().filter(|id| !id.is_empty()) {
+                if !entry_ids.iter().any(|existing| existing == id) {
+                    entry_ids.push(id.to_string());
+                }
+            }
+        }
+    }
+    Some(PicotLeafMarker {
+        reason,
+        leaf: marker_leaf(marker.get("leafId")),
+        session_file: marker
+            .get("sessionFile")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        session_id: marker
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        checkpoint_leaf: marker_leaf(marker.get("checkpointLeafId")),
+        entry_ids,
+    })
+}
+
+fn apply_picot_leaf_marker(
+    inner: &Arc<NativePiManagerInner>,
+    target: &RuntimeTarget,
+    marker: PicotLeafMarker,
+) -> Option<Value> {
+    let runtimes = inner.runtimes.lock().ok()?;
+    let runtime = runtimes.get(&target.instance_id)?;
+    {
+        let live = runtime.target.lock().ok()?;
+        if *live != *target {
+            return None;
+        }
+    }
+    let mut anchor = runtime.leaf_anchor.lock().ok()?;
+    let new_file = marker.session_file.map(PathBuf::from);
+    let new_session = marker.session_id;
+    let had_identity = anchor.session_file.is_some() || anchor.session_id.is_some();
+    let identity_changed = anchor.session_file != new_file || anchor.session_id != new_session;
+    if identity_changed && (had_identity || new_file.is_some()) {
+        anchor.branch_generation = 0;
+    }
+    if marker.reason == "session_tree" {
+        anchor.branch_generation = anchor.branch_generation.saturating_add(1);
+    }
+    anchor.session_file = new_file;
+    anchor.session_id = new_session;
+    anchor.leaf = match marker.leaf {
+        MarkerLeaf::Missing => RuntimeLeafState::Unknown,
+        MarkerLeaf::Null => RuntimeLeafState::Null,
+        MarkerLeaf::Known(id) => RuntimeLeafState::Known(id),
+    };
+    if marker.reason == "turn_end" {
+        anchor.checkpoint = Some(RuntimeLeafCheckpoint {
+            leaf_id: match marker.checkpoint_leaf {
+                MarkerLeaf::Known(id) => Some(id),
+                MarkerLeaf::Null | MarkerLeaf::Missing => None,
+            },
+            entry_ids: marker.entry_ids,
+        });
+    }
+    let checkpoint = anchor.checkpoint.as_ref().map(|checkpoint| {
+        serde_json::json!({
+            "leafId": checkpoint.leaf_id,
+            "entryIds": checkpoint.entry_ids,
+        })
+    });
+    Some(serde_json::json!({
+        "type": "session_leaf",
+        "reason": marker.reason,
+        "leafState": anchor.leaf.state_str(),
+        "leafId": anchor.leaf.id(),
+        "branchGeneration": anchor.branch_generation,
+        "sessionFile": anchor.session_file.as_ref().map(|file| file.to_string_lossy().into_owned()),
+        "sessionId": anchor.session_id,
+        "runtimeInstanceId": target.instance_id,
+        "checkpoint": checkpoint,
+    }))
+}
+
 struct ManagedRuntime {
     target: Arc<Mutex<RuntimeTarget>>,
     bridge: PiRpcBridge,
@@ -276,6 +453,8 @@ struct ManagedRuntime {
     /// the instance's session identity is rebound (nothing derived may outlive
     /// its identity).
     session_file: Arc<Mutex<Option<PathBuf>>>,
+    /// Task 3 leaf/persistence anchor reported by the Pi bridge extension.
+    leaf_anchor: Arc<Mutex<RuntimeLeafAnchor>>,
 }
 /// What an owner rebind does to the mirror set (design §7): a take-over
 /// displaces a live owner into it, a reattach does not.
@@ -1240,6 +1419,7 @@ impl NativePiManager {
                     process: Some(process),
                     cleanup: spec.cleanup,
                     session_file: Arc::new(Mutex::new(None)),
+                    leaf_anchor: Arc::new(Mutex::new(RuntimeLeafAnchor::default())),
                 },
             );
         if let Some(session_file) = verified_session_file {
@@ -1532,6 +1712,7 @@ impl NativePiManager {
                     process: None,
                     cleanup: NativeCleanupResources::default(),
                     session_file: Arc::new(Mutex::new(None)),
+                    leaf_anchor: Arc::new(Mutex::new(RuntimeLeafAnchor::default())),
                 },
             );
         self.binding_generation_for(&target.instance_id);
@@ -1581,7 +1762,7 @@ impl NativePiManager {
                 let Some(current_target) = current_target else {
                     return;
                 };
-                let event = match frame {
+                let mut event = match frame {
                     BridgeFrame::Event(event) | BridgeFrame::ExtensionUi(event) => event,
                     // A garbled line (e.g. pi 0.84.2 statusText with raw
                     // newlines) is a dropped frame, not a dead runtime: surface
@@ -1595,6 +1776,18 @@ impl NativePiManager {
                         return;
                     }
                 };
+                // Task 3: the bridge extension reports Pi's authoritative
+                // leaf and proven persistence checkpoint over an internal
+                // notify marker. Consume it host-side, update the runtime's
+                // anchor, and only then publish the sanitized leaf event so
+                // mirrors/subscribers never see the raw marker or command UI.
+                if let Some(marker) = parse_picot_leaf_marker(&event) {
+                    let Some(sanitized) = apply_picot_leaf_marker(&inner, &current_target, marker)
+                    else {
+                        continue;
+                    };
+                    event = sanitized;
+                }
                 // Owned copy: the frame itself moves into the coordinator below.
                 let lifecycle_state = event
                     .get("type")
@@ -1694,15 +1887,18 @@ impl NativePiManager {
                     let blocking = blocking_ui_method(
                         runtime_event.event.get("method").and_then(Value::as_str),
                     );
-                    if let Ok(mut pending) = inner.pending_ui.lock() {
-                        pending
-                            .entry(runtime_event.target.instance_id.clone())
-                            .or_default()
-                            .push(runtime_event.clone());
-                    }
-                    // A blocking dialog IS the "waiting for the user" fact every
-                    // window may show (spec §2.2.3); its body stays with the owner.
+                    // Only blocking dialogs replay on subscribe: a transient
+                    // notify/setWidget/setStatus belongs to the moment it was
+                    // emitted and must not resurface after a later tab switch.
                     if blocking {
+                        if let Ok(mut pending) = inner.pending_ui.lock() {
+                            pending
+                                .entry(runtime_event.target.instance_id.clone())
+                                .or_default()
+                                .push(runtime_event.clone());
+                        }
+                        // A blocking dialog IS the "waiting for the user" fact every
+                        // window may show (spec §2.2.3); its body stays with the owner.
                         update_task_facts(&inner, &runtime_event.target, |_facts| {});
                     }
                 }
@@ -3615,6 +3811,15 @@ impl NativePiManager {
     /// The retained Pi `sessionFile` for a running instance, when one is known
     /// and still present on disk. `None` means the caller must fall back to the
     /// ordinary bucket lookup.
+    /// Pi's reported leaf/persistence anchor for an exact runtime instance.
+    /// `None` means the instance is not live (or has no anchor slot);
+    /// `Unknown` inside the anchor means Pi has not reported yet.
+    pub fn runtime_leaf_anchor(&self, instance_id: &str) -> Option<RuntimeLeafAnchor> {
+        let runtimes = self.inner.runtimes.lock().ok()?;
+        let runtime = runtimes.get(instance_id)?;
+        runtime.leaf_anchor.lock().ok().map(|anchor| anchor.clone())
+    }
+
     pub fn session_file_for(&self, target: &RuntimeTarget) -> Option<PathBuf> {
         let runtimes = self.inner.runtimes.lock().ok()?;
         let managed = runtimes.get(&target.instance_id)?;
@@ -3872,7 +4077,7 @@ mod tests {
     use crate::operation_registry::{OperationScope, OperationState};
     use crate::runtime_coordinator::{RuntimeState, RuntimeTarget};
     use crate::temp_resources::{canonical_temp_root, cleanup_quick_chat_dir};
-    use serde_json::json;
+    use serde_json::{json, Value};
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::process::Command;
@@ -4954,6 +5159,36 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(abort.await.unwrap().unwrap()["success"], true);
+    }
+
+    #[tokio::test]
+    async fn pending_extension_ui_replays_blocking_dialogs_only() {
+        let manager = NativePiManager::in_memory(8);
+        let target = RuntimeTarget::new("workspace-a", "session-a", "instance-a");
+        let mut events = manager.subscribe();
+        let mut fake = manager.register_in_memory(target.clone()).unwrap();
+        fake.write_frame(json!({
+            "type": "extension_ui_request",
+            "id": "advisor-restore-1",
+            "method": "notify",
+            "notifyType": "info",
+            "message": "Advisor restored: anthropic/claude-opus-4-6, high"
+        }))
+        .await
+        .unwrap();
+        assert_eq!(events.recv().await.unwrap().event["method"], "notify");
+        fake.write_frame(json!({
+            "type": "extension_ui_request",
+            "id": "dialog-1",
+            "method": "confirm",
+            "title": "Allow this command?"
+        }))
+        .await
+        .unwrap();
+        assert_eq!(events.recv().await.unwrap().event["method"], "confirm");
+        let pending = manager.pending_extension_ui(&target).unwrap();
+        assert_eq!(pending.len(), 1, "non-blocking notify must not replay");
+        assert_eq!(pending[0].event["id"], "dialog-1");
     }
 
     #[tokio::test]
@@ -7174,6 +7409,168 @@ exit /b 1
         assert!(
             manager.is_mirror(&live, "owner-b"),
             "the second displaced owner is a mirror too: live={live:?}"
+        );
+    }
+    async fn send_leaf_marker(
+        fake: &mut crate::pi_rpc_bridge::InMemoryPiProcess,
+        marker: serde_json::Value,
+    ) {
+        fake.write_frame(json!({
+            "type": "extension_ui_request",
+            "id": "leaf-marker",
+            "method": "notify",
+            "message": serde_json::to_string(&json!({ "__picotLeaf": marker })).unwrap(),
+        }))
+        .await
+        .unwrap();
+    }
+
+    async fn next_leaf_event(
+        events: &mut tokio::sync::broadcast::Receiver<super::NativeRuntimeEvent>,
+    ) -> serde_json::Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let event = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("leaf event deadline")
+                .expect("leaf event");
+            if event.event.get("type").and_then(Value::as_str) == Some("session_leaf") {
+                return event.event;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn leaf_marker_updates_anchor_generation_checkpoint_and_sanitized_event() {
+        let manager = NativePiManager::new(8);
+        let target =
+            RuntimeTarget::with_owner("workspace-a", "session-a", "instance-leaf", "owner-a", 0);
+        let mut fake = manager.register_in_memory(target).unwrap();
+        let mut events = manager.subscribe();
+
+        send_leaf_marker(
+            &mut fake,
+            json!({
+                "reason": "session_start",
+                "leafId": "entry-a",
+                "sessionFile": "/tmp/s1.jsonl",
+                "sessionId": "s1"
+            }),
+        )
+        .await;
+        let event = next_leaf_event(&mut events).await;
+        assert_eq!(event["type"], "session_leaf");
+        assert_eq!(event["leafState"], "known");
+        assert_eq!(event["leafId"], "entry-a");
+        assert_eq!(event["branchGeneration"], 0);
+        assert_eq!(event["sessionFile"], "/tmp/s1.jsonl");
+        assert_eq!(event["sessionId"], "s1");
+        assert_eq!(event["runtimeInstanceId"], "instance-leaf");
+        assert!(
+            event.get("message").is_none(),
+            "raw marker must be consumed"
+        );
+        let anchor = manager.runtime_leaf_anchor("instance-leaf").unwrap();
+        assert_eq!(
+            anchor.leaf,
+            super::RuntimeLeafState::Known("entry-a".into())
+        );
+        assert_eq!(anchor.branch_generation, 0);
+
+        send_leaf_marker(
+            &mut fake,
+            json!({
+                "reason": "turn_end",
+                "leafId": "entry-a",
+                "sessionFile": "/tmp/s1.jsonl",
+                "sessionId": "s1",
+                "messageEntryId": "entry-a",
+                "toolResultEntryIds": ["tool-1"],
+                "checkpointLeafId": "entry-a"
+            }),
+        )
+        .await;
+        let checkpoint_event = next_leaf_event(&mut events).await;
+        assert_eq!(checkpoint_event["reason"], "turn_end");
+        assert_eq!(checkpoint_event["checkpoint"]["leafId"], "entry-a");
+        assert_eq!(
+            checkpoint_event["checkpoint"]["entryIds"],
+            json!(["entry-a", "tool-1"])
+        );
+        let anchor = manager.runtime_leaf_anchor("instance-leaf").unwrap();
+        assert_eq!(
+            anchor
+                .checkpoint
+                .as_ref()
+                .map(|checkpoint| checkpoint.entry_ids.clone()),
+            Some(vec!["entry-a".to_string(), "tool-1".to_string()])
+        );
+
+        send_leaf_marker(
+            &mut fake,
+            json!({
+                "reason": "session_tree",
+                "leafId": "entry-b",
+                "sessionFile": "/tmp/s1.jsonl",
+                "sessionId": "s1"
+            }),
+        )
+        .await;
+        let tree_event = next_leaf_event(&mut events).await;
+        assert_eq!(tree_event["branchGeneration"], 1);
+        assert_eq!(tree_event["leafId"], "entry-b");
+
+        // Same process Fork/New: a new session file resets the branch
+        // generation even though the runtime instance is unchanged.
+        send_leaf_marker(
+            &mut fake,
+            json!({
+                "reason": "session_start",
+                "leafId": "entry-c",
+                "sessionFile": "/tmp/s2.jsonl",
+                "sessionId": "s2"
+            }),
+        )
+        .await;
+        let fork_event = next_leaf_event(&mut events).await;
+        assert_eq!(fork_event["branchGeneration"], 0);
+        assert_eq!(fork_event["sessionFile"], "/tmp/s2.jsonl");
+        assert_eq!(fork_event["sessionId"], "s2");
+
+        // Unknown (no leafId field) and explicit null stay distinct.
+        send_leaf_marker(
+            &mut fake,
+            json!({
+                "reason": "session_start",
+                "sessionFile": "/tmp/s2.jsonl",
+                "sessionId": "s2"
+            }),
+        )
+        .await;
+        let unknown = next_leaf_event(&mut events).await;
+        assert_eq!(unknown["leafState"], "unknown");
+        assert!(unknown["leafId"].is_null());
+        assert_eq!(
+            manager.runtime_leaf_anchor("instance-leaf").unwrap().leaf,
+            super::RuntimeLeafState::Unknown
+        );
+
+        send_leaf_marker(
+            &mut fake,
+            json!({
+                "reason": "session_tree",
+                "leafId": null,
+                "sessionFile": "/tmp/s2.jsonl",
+                "sessionId": "s2"
+            }),
+        )
+        .await;
+        let null_event = next_leaf_event(&mut events).await;
+        assert_eq!(null_event["leafState"], "null");
+        assert_eq!(null_event["branchGeneration"], 1);
+        assert_eq!(
+            manager.runtime_leaf_anchor("instance-leaf").unwrap().leaf,
+            super::RuntimeLeafState::Null
         );
     }
 }

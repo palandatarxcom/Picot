@@ -12,6 +12,10 @@ use crate::metadata_store::SharedMetadataStore;
 use crate::native_pi_manager::NativePiManager;
 use crate::remote_auth::RemoteAuth;
 use crate::runtime_coordinator::RuntimeTarget;
+use crate::session_page_service::{
+    ColdOrUnknownResolver, LeafResolution, LeafResolveCtx, LeafResolver, LeafSnapshot, PageCall,
+    PageCallMode, PagePrincipal, PageServiceConfig, SessionPageService, TreeCall,
+};
 use crate::transport_limits::{PayloadKind, HTTP_DEFAULT_BODY_BYTES, WS_PHYSICAL_FRAME_BYTES};
 use crate::window_owner::WindowOwnerRegistry;
 use axum::body::{Body, Bytes};
@@ -34,8 +38,9 @@ use std::convert::Infallible;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{oneshot, watch, Semaphore};
 use tower::ServiceBuilder;
 use tower_http::services::ServeDir;
@@ -94,6 +99,12 @@ pub trait NotificationForwarder: Send + Sync {
 const MAX_PASTE_BODY_BYTES: usize = crate::paste_offload::MAX_PASTE_BYTES * 6 + 64 * 1024;
 const MAX_WS_MESSAGE_BYTES: usize = WS_PHYSICAL_FRAME_BYTES;
 const MAX_CONCURRENT_SESSION_SCANS: usize = 2;
+const MAX_CONCURRENT_SESSION_PAGE_READS: usize = 2;
+/// Wall-clock bound for one page request's reverse scan; a scan that runs
+/// longer returns an explicit in-progress continuation instead of stalling.
+const SESSION_PAGE_WAIT_BUDGET: Duration = Duration::from_secs(2);
+const SESSION_PAGE_OPERATION: &str = "read_session_messages_page";
+const SESSION_TREE_META_OPERATION: &str = "read_session_tree_meta";
 /// Token typing re-requests on a 20ms debounce and a client abort does not stop
 /// host work, so mention walks need their own small gate: sharing the session
 /// scan permits would let keystrokes stall the sidebar.
@@ -153,6 +164,52 @@ fn fingerprint_static_dir(static_dir: &std::path::Path) -> String {
     hex::encode(&hasher.finalize()[..8])
 }
 
+/// Per-connection cancellation: flipping it stops queued page permits and
+/// in-flight scans, and makes the spawned request task discard its reply.
+#[derive(Clone)]
+struct ConnectionCancel {
+    flag: Arc<AtomicBool>,
+    sender: Arc<watch::Sender<bool>>,
+}
+
+impl ConnectionCancel {
+    fn new() -> Self {
+        let (sender, _) = watch::channel(false);
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+            sender: Arc::new(sender),
+        }
+    }
+
+    fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.sender.send_replace(true);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.flag)
+    }
+
+    fn subscribe(&self) -> watch::Receiver<bool> {
+        self.sender.subscribe()
+    }
+}
+
+async fn wait_connection_cancelled(mut receiver: watch::Receiver<bool>) {
+    loop {
+        if *receiver.borrow() {
+            return;
+        }
+        if receiver.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 pub(crate) struct HostState {
     router: Mutex<HostRouter>,
     static_dir: PathBuf,
@@ -169,7 +226,10 @@ pub(crate) struct HostState {
     runtimes: NativePiManager,
     auth: Arc<Mutex<RemoteAuth>>,
     data: HostDataPlane,
+    page_service: Arc<SessionPageService>,
     session_scan_permits: Arc<Semaphore>,
+    /// Bounded blocking work slots for reverse history page reads.
+    session_page_permits: Arc<Semaphore>,
     /// Native Office preview permits: at most two candidate conversions may
     /// hold input bytes, read, detect, or parse at once (spec 2026-09-17).
     preview_permits: Arc<Semaphore>,
@@ -372,6 +432,10 @@ impl HostServer {
         let oauth = Arc::new(Mutex::new(crate::oauth_manager::OAuthManager::default()));
         let mcp_login =
             crate::mcp_login_runner::McpLoginRunner::new(oauth.clone(), host_events.clone());
+        let page_service = Arc::new(SessionPageService::new(
+            data.clone(),
+            PageServiceConfig::default(),
+        ));
         let state = Arc::new(HostState {
             router: Mutex::new(HostRouter::new()),
             static_dir: static_dir.clone(),
@@ -383,7 +447,9 @@ impl HostServer {
             runtimes,
             auth,
             data,
+            page_service,
             session_scan_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_SESSION_SCANS)),
+            session_page_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_SESSION_PAGE_READS)),
             preview_permits: Arc::new(Semaphore::new(2)),
             index_html: Mutex::new(String::new()),
             control_handler: Mutex::new(None),
@@ -2069,6 +2135,7 @@ pub(crate) async fn run_session<S, E>(
         }
     });
 
+    let connection_cancel = ConnectionCancel::new();
     loop {
         tokio::select! {
             // T10: device revocation flips the lease signal — exit through
@@ -2359,6 +2426,7 @@ pub(crate) async fn run_session<S, E>(
                         let state = Arc::clone(&state);
                         let context = client_context.clone();
                         let outgoing_tx = outgoing_tx.clone();
+                        let task_cancel = connection_cancel.clone();
                         // Snapshot-scale replies (get_tree) must share the
                         // Snapshot payload limit, so capture the command type
                         // before dispatch consumes the action.
@@ -2372,8 +2440,21 @@ pub(crate) async fn run_session<S, E>(
                         let trace_get_tree = command_type.as_deref() == Some("get_tree");
                         let t0 = std::time::Instant::now();
                         tokio::spawn(async move {
-                            let response = dispatch(action, &state, context.as_ref(), progress_sink).await;
+                            let response = dispatch(
+                                action,
+                                &state,
+                                context.as_ref(),
+                                progress_sink,
+                                Some(task_cancel.clone()),
+                            )
+                            .await;
+                            if task_cancel.is_cancelled() {
+                                return;
+                            }
                             for progress in progress_frames.lock().map(|frames| frames.clone()).unwrap_or_default() {
+                                if task_cancel.is_cancelled() {
+                                    return;
+                                }
                                 let _ = outgoing_tx.send(outbound_message(progress, PayloadKind::Progress));
                             }
                             let outgoing = match response {
@@ -2394,6 +2475,9 @@ pub(crate) async fn run_session<S, E>(
                                     outgoing.to_string().len(),
                                     kind
                                 );
+                            }
+                            if task_cancel.is_cancelled() {
+                                return;
                             }
                             let _ = outgoing_tx.send(outbound_message(outgoing, kind));
                         });
@@ -2416,6 +2500,7 @@ pub(crate) async fn run_session<S, E>(
                 }
                 for replay in after_response {
                     if outgoing_tx.send(outbound_message(replay, PayloadKind::Event)).is_err() {
+                        connection_cancel.cancel();
                         return;
                     }
                 }
@@ -2505,6 +2590,7 @@ pub(crate) async fn run_session<S, E>(
             }
         }
     }
+    connection_cancel.cancel();
     drop(outgoing_tx);
     let _ = writer.await;
     if let Ok(mut router) = state.router.lock() {
@@ -2736,6 +2822,7 @@ fn hello_capabilities(context: &HostClientContext) -> Value {
         "git": navigation,
         "terminal": navigation,
         "management": desktop,
+        "historyPaging": true,
     });
     if !desktop {
         // Approved revision (plan 2026-11-03 §1): Remote terminal commands are
@@ -3537,11 +3624,564 @@ async fn forward_browser_pane(
         .map_err(|error| ("browser_pane_failed", error))
 }
 
+/// Authority bound to one paged read. Every field is re-derived from the
+/// live registries by `still_authorized`; the wire never supplies any of it.
+#[derive(Clone)]
+struct PageAuthority {
+    principal: PagePrincipal,
+    kind: PageAuthorityKind,
+    owner: String,
+    session_id: String,
+    runtime_instance: Option<String>,
+    registry: Option<Arc<WindowOwnerRegistry>>,
+    auth: Arc<Mutex<RemoteAuth>>,
+    runtimes: NativePiManager,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageAuthorityKind {
+    Desktop,
+    Device,
+    Mirror,
+}
+
+fn live_page_runtime(
+    runtimes: &NativePiManager,
+    workspace_id: &str,
+    session_id: &str,
+) -> Option<RuntimeTarget> {
+    runtimes
+        .target_for_session_id(session_id)
+        .filter(|target| target.workspace_id == workspace_id)
+}
+
+impl PageAuthority {
+    /// Re-check against the CURRENT registries (never the hello-time
+    /// snapshot): desktop owner binding + generation; device view workspace +
+    /// generation; mirror read-only runtime membership; and runtime identity
+    /// stability so a take-over or new runtime mid-read is stale.
+    fn still_authorized(&self) -> bool {
+        match self.kind {
+            PageAuthorityKind::Desktop | PageAuthorityKind::Mirror => {
+                let Some(registry) = self.registry.as_ref() else {
+                    return false;
+                };
+                let owner = crate::window_owner::OwnerId::from_string(self.owner.clone());
+                let binding_ok = matches!(
+                    registry.owner_current_workspace(&owner),
+                    crate::window_owner::OwnerWorkspaceSnapshot::Registered {
+                        wid,
+                        generation,
+                        ..
+                    } if wid == self.principal.workspace_id
+                        && generation == self.principal.generation
+                );
+                if !binding_ok {
+                    return false;
+                }
+                let live = live_page_runtime(
+                    &self.runtimes,
+                    &self.principal.workspace_id,
+                    &self.session_id,
+                );
+                match live {
+                    None => {
+                        self.kind == PageAuthorityKind::Desktop && self.runtime_instance.is_none()
+                    }
+                    Some(live) => {
+                        if self.runtime_instance.as_deref() != Some(live.instance_id.as_str()) {
+                            return false;
+                        }
+                        match self.kind {
+                            PageAuthorityKind::Desktop => {
+                                live.owner_id.as_deref() == Some(self.owner.as_str())
+                            }
+                            PageAuthorityKind::Mirror => {
+                                live.owner_id.as_deref() != Some(self.owner.as_str())
+                                    && self.runtimes.is_mirror(&live, &self.owner)
+                            }
+                            PageAuthorityKind::Device => false,
+                        }
+                    }
+                }
+            }
+            PageAuthorityKind::Device => {
+                let Some(device_id) = self.principal.device_id.as_deref() else {
+                    return false;
+                };
+                let view = self
+                    .auth
+                    .lock()
+                    .ok()
+                    .and_then(|auth| auth.device_view(device_id).ok().flatten());
+                let Some(view) = view else {
+                    return false;
+                };
+                if view.workspace_id != self.principal.workspace_id
+                    || view.generation != self.principal.generation
+                {
+                    return false;
+                }
+                let live = live_page_runtime(
+                    &self.runtimes,
+                    &self.principal.workspace_id,
+                    &self.session_id,
+                );
+                match live {
+                    None => self.runtime_instance.is_none(),
+                    Some(live) => {
+                        self.runtime_instance.as_deref() == Some(live.instance_id.as_str())
+                            && live.owner_id.as_deref() == Some(self.owner.as_str())
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn derive_page_authority(
+    state: &HostState,
+    context: &HostClientContext,
+    workspace_id: &str,
+    session_id: &str,
+) -> Result<PageAuthority, (&'static str, String)> {
+    if !crate::host_router::admits(context, crate::host_router::RequestFace::DataRequest) {
+        return Err(("unauthorized_target", "Workspace is not authorized".into()));
+    }
+    let registry = state
+        .owner_registry
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    let auth = Arc::clone(&state.auth);
+    let runtimes = state.runtimes.clone();
+    match context.kind {
+        crate::host_router::ClientKind::Desktop => {
+            let owner_id = context.owner_id.clone().ok_or((
+                "unauthorized_target",
+                "Workspace is not authorized".to_string(),
+            ))?;
+            let owner = owner_id.as_str().to_string();
+            let registry = registry.ok_or((
+                "unauthorized_target",
+                "Owner registry unavailable".to_string(),
+            ))?;
+            let crate::window_owner::OwnerWorkspaceSnapshot::Registered {
+                wid, generation, ..
+            } = registry.owner_current_workspace(&owner_id)
+            else {
+                return Err(("unauthorized_target", "Workspace is not authorized".into()));
+            };
+            if wid != workspace_id {
+                return Err(("unauthorized_target", "Workspace is not authorized".into()));
+            }
+            let live = live_page_runtime(&state.runtimes, workspace_id, session_id);
+            let (principal, kind) = match live.as_ref() {
+                Some(live) if live.owner_id.as_deref() == Some(owner.as_str()) => (
+                    PagePrincipal::desktop(owner.clone(), workspace_id, generation),
+                    PageAuthorityKind::Desktop,
+                ),
+                Some(live) if state.runtimes.is_mirror(live, &owner) => (
+                    PagePrincipal::mirror(
+                        owner.clone(),
+                        live.instance_id.clone(),
+                        workspace_id,
+                        generation,
+                    ),
+                    PageAuthorityKind::Mirror,
+                ),
+                Some(_) => {
+                    return Err((
+                        "unauthorized_target",
+                        "Live runtime belongs to another owner and this window is not a read-only mirror"
+                            .into(),
+                    ));
+                }
+                None => (
+                    PagePrincipal::desktop(owner.clone(), workspace_id, generation),
+                    PageAuthorityKind::Desktop,
+                ),
+            };
+            let runtime_instance = live.map(|target| target.instance_id);
+            Ok(PageAuthority {
+                principal,
+                kind,
+                owner,
+                session_id: session_id.to_string(),
+                runtime_instance,
+                registry: Some(registry),
+                auth,
+                runtimes,
+            })
+        }
+        crate::host_router::ClientKind::Remote => {
+            let device = context.device.as_ref().ok_or((
+                "unauthorized_target",
+                "Workspace is not authorized".to_string(),
+            ))?;
+            let scope = remote_device_binding(state, context).ok_or((
+                "unauthorized_target",
+                "Device workspace view is unavailable".to_string(),
+            ))?;
+            if scope.workspace_id != workspace_id
+                || scope.device_id.as_deref() != Some(device.device_id.as_str())
+            {
+                return Err((
+                    "unauthorized_target",
+                    "Device workspace view does not include this workspace".into(),
+                ));
+            }
+            let live = live_page_runtime(&state.runtimes, workspace_id, session_id);
+            if let Some(live) = live.as_ref() {
+                if live.owner_id.as_deref() != Some(device.owner_id.as_str()) {
+                    return Err((
+                        "unauthorized_target",
+                        "Live runtime belongs to another owner".into(),
+                    ));
+                }
+            }
+            let principal = PagePrincipal::device(
+                device.owner_id.clone(),
+                device.device_id.clone(),
+                workspace_id,
+                scope.generation,
+            );
+            let runtime_instance = live.map(|target| target.instance_id);
+            Ok(PageAuthority {
+                principal,
+                kind: PageAuthorityKind::Device,
+                owner: device.owner_id.clone(),
+                session_id: session_id.to_string(),
+                runtime_instance,
+                registry,
+                auth,
+                runtimes,
+            })
+        }
+        crate::host_router::ClientKind::Unpaired => {
+            Err(("unauthorized_target", "Workspace is not authorized".into()))
+        }
+    }
+}
+
+/// Page service resolver bound to one exact live runtime instance. A live
+/// runtime without a matching Pi-reported leaf/file/session anchor resolves
+/// as Unknown (never guesses the disk tail); cold reads keep the disk leaf.
+struct RuntimeLeafResolver {
+    runtimes: NativePiManager,
+    instance_id: Option<String>,
+}
+
+impl LeafResolver for RuntimeLeafResolver {
+    fn resolve(&self, ctx: &mut LeafResolveCtx<'_>) -> LeafResolution {
+        let Some(instance_id) = self.instance_id.as_deref() else {
+            return ColdOrUnknownResolver {
+                live_bound: false,
+                live_branch_generation: 0,
+                live_runtime_instance: None,
+            }
+            .resolve(ctx);
+        };
+        let Some(anchor) = self.runtimes.runtime_leaf_anchor(instance_id) else {
+            return LeafResolution {
+                leaf: LeafSnapshot::Unknown,
+                branch_generation: 0,
+                runtime_instance: Some(instance_id.to_string()),
+            };
+        };
+        let file_matches = anchor.session_file.as_ref().is_some_and(|file| {
+            std::fs::canonicalize(file).ok().as_deref() == Some(ctx.canonical_path)
+        });
+        let session_matches = anchor.session_id.as_deref() == Some(ctx.session_id);
+        if !file_matches || !session_matches {
+            return LeafResolution {
+                leaf: LeafSnapshot::Unknown,
+                branch_generation: anchor.branch_generation,
+                runtime_instance: Some(instance_id.to_string()),
+            };
+        }
+        let leaf = match anchor.leaf {
+            crate::native_pi_manager::RuntimeLeafState::Unknown => LeafSnapshot::Unknown,
+            crate::native_pi_manager::RuntimeLeafState::Null => LeafSnapshot::Null,
+            crate::native_pi_manager::RuntimeLeafState::Known(id) => LeafSnapshot::Known(id),
+        };
+        LeafResolution {
+            leaf,
+            branch_generation: anchor.branch_generation,
+            runtime_instance: Some(instance_id.to_string()),
+        }
+    }
+}
+
+fn parse_page_limit(frame: &Value, field: &str) -> Result<Option<usize>, (&'static str, String)> {
+    match frame.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|limit| usize::try_from(limit).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                (
+                    "invalid_page_request",
+                    format!("{field} must be a non-negative integer"),
+                )
+            }),
+    }
+}
+
+fn optional_page_string(
+    frame: &Value,
+    field: &str,
+) -> Result<Option<String>, (&'static str, String)> {
+    match frame.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(("invalid_page_request", format!("{field} must be a string"))),
+    }
+}
+
+async fn handle_session_page(
+    state: &Arc<HostState>,
+    context: Option<&HostClientContext>,
+    request_id: &str,
+    frame: &Value,
+    connection_cancel: Option<ConnectionCancel>,
+) -> Result<Value, (&'static str, String)> {
+    let context = context.ok_or(("unauthenticated", "Authentication required".to_string()))?;
+    let workspace_id = frame
+        .get("workspaceId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or(("invalid_workspace", "workspaceId is required".to_string()))?
+        .to_string();
+    let session_id = frame
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or(("invalid_session", "sessionId is required".to_string()))?
+        .to_string();
+    let max_turns = parse_page_limit(frame, "maxTurns")?;
+    let max_bytes = parse_page_limit(frame, "maxBytes")?;
+    let before = optional_page_string(frame, "before")?;
+    let entry_id = optional_page_string(frame, "entryId")?;
+    let session_file = optional_page_string(frame, "sessionFile")?.filter(|hint| !hint.is_empty());
+    if before.is_some() && session_file.is_some() {
+        return Err((
+            "invalid_page_request",
+            "before and sessionFile are mutually exclusive".into(),
+        ));
+    }
+    if before.is_some() && entry_id.is_some() {
+        return Err((
+            "invalid_page_request",
+            "before and entryId are mutually exclusive".into(),
+        ));
+    }
+    let mode = match before {
+        Some(token) => PageCallMode::Before { token },
+        None => match entry_id {
+            Some(entry_id) if entry_id.is_empty() => {
+                return Err(("invalid_page_request", "entryId must not be empty".into()));
+            }
+            Some(entry_id) => PageCallMode::Locate {
+                entry_id,
+                session_file_hint: session_file,
+            },
+            None => PageCallMode::Initial {
+                session_file_hint: session_file,
+            },
+        },
+    };
+    // Re-check current authority before queueing for a blocking permit.
+    let authority = derive_page_authority(state, context, &workspace_id, &session_id)?;
+    let cancel = connection_cancel.unwrap_or_else(ConnectionCancel::new);
+    if cancel.is_cancelled() {
+        return Err(("cancelled", "Page read cancelled".into()));
+    }
+    let permit = {
+        tokio::select! {
+            _ = wait_connection_cancelled(cancel.subscribe()) => {
+                return Err(("cancelled", "Page read cancelled".into()));
+            }
+            permit = Arc::clone(&state.session_page_permits).acquire_owned() => {
+                permit.map_err(|_| ("host_operation_failed", "Page read permits closed".to_string()))?
+            }
+        }
+    };
+    if cancel.is_cancelled() {
+        return Err(("cancelled", "Page read cancelled".into()));
+    }
+    // Re-check after the permit lands: a workspace switch, device view
+    // change, revocation or mirror loss while queued invalidates the read.
+    if !authority.still_authorized() {
+        return Err((
+            "unauthorized_target",
+            "Authority changed while waiting for a page permit".into(),
+        ));
+    }
+    let service = Arc::clone(&state.page_service);
+    let call = PageCall {
+        principal: authority.principal.clone(),
+        session_id: session_id.clone(),
+        max_turns,
+        max_bytes,
+        request_id: request_id.to_string(),
+        deadline: Some(Instant::now() + SESSION_PAGE_WAIT_BUDGET),
+        cancel: Some(cancel.flag()),
+    };
+    let resolver = RuntimeLeafResolver {
+        runtimes: state.runtimes.clone(),
+        instance_id: authority.runtime_instance.clone(),
+    };
+    let task_authority = authority.clone();
+    let request_principal = authority.principal.clone();
+    let principal_check = move |principal: &PagePrincipal| {
+        principal == &request_principal && task_authority.still_authorized()
+    };
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        service.execute(&call, &mode, &resolver, &principal_check)
+    })
+    .await
+    .map_err(|_| ("host_operation_failed", "Page read task failed".to_string()))?
+    .map_err(|error| (error.code, error.message))?;
+    if cancel.is_cancelled() {
+        return Err(("cancelled", "Page read cancelled".into()));
+    }
+    // Re-check before the reply leaves the host.
+    if !authority.still_authorized() {
+        return Err((
+            "unauthorized_target",
+            "Authority changed during the page read".into(),
+        ));
+    }
+    let mut response = json!({
+        "type": "data_response",
+        "requestId": request_id,
+        "operation": SESSION_PAGE_OPERATION,
+        "workspaceId": workspace_id,
+        "sessionId": session_id,
+    });
+    if let (Some(response), Some(payload)) = (response.as_object_mut(), outcome.payload.as_object())
+    {
+        for (key, value) in payload {
+            response.insert(key.clone(), value.clone());
+        }
+    }
+    Ok(response)
+}
+
+/// Lightweight Info tree op: same data-plane authorization, pinned-file
+/// validation, leaf resolver, blocking permit and cancellation policy as
+/// paging, but one bounded response with no cursor. Never calls the full
+/// `read_session_tree`/`get_entries` paths.
+async fn handle_session_tree_meta(
+    state: &Arc<HostState>,
+    context: Option<&HostClientContext>,
+    request_id: &str,
+    frame: &Value,
+    connection_cancel: Option<ConnectionCancel>,
+) -> Result<Value, (&'static str, String)> {
+    let context = context.ok_or(("unauthenticated", "Authentication required".to_string()))?;
+    let workspace_id = frame
+        .get("workspaceId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or(("invalid_workspace", "workspaceId is required".to_string()))?
+        .to_string();
+    let session_id = frame
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or(("invalid_session", "sessionId is required".to_string()))?
+        .to_string();
+    let session_file = optional_page_string(frame, "sessionFile")?.filter(|hint| !hint.is_empty());
+    let max_bytes = parse_page_limit(frame, "maxBytes")?;
+    // Re-check current authority before queueing for a blocking permit.
+    let authority = derive_page_authority(state, context, &workspace_id, &session_id)?;
+    let cancel = connection_cancel.unwrap_or_else(ConnectionCancel::new);
+    if cancel.is_cancelled() {
+        return Err(("cancelled", "Session tree read cancelled".into()));
+    }
+    let permit = {
+        tokio::select! {
+            _ = wait_connection_cancelled(cancel.subscribe()) => {
+                return Err(("cancelled", "Session tree read cancelled".into()));
+            }
+            permit = Arc::clone(&state.session_page_permits).acquire_owned() => {
+                permit.map_err(|_| {
+                    (
+                        "host_operation_failed",
+                        "Session tree read permits closed".to_string(),
+                    )
+                })?
+            }
+        }
+    };
+    if cancel.is_cancelled() {
+        return Err(("cancelled", "Session tree read cancelled".into()));
+    }
+    if !authority.still_authorized() {
+        return Err((
+            "unauthorized_target",
+            "Authority changed while waiting for a session tree permit".into(),
+        ));
+    }
+    let service = Arc::clone(&state.page_service);
+    let call = TreeCall {
+        principal: authority.principal.clone(),
+        session_id: session_id.clone(),
+        session_file_hint: session_file,
+        max_bytes,
+        request_id: request_id.to_string(),
+        cancel: Some(cancel.flag()),
+    };
+    let resolver = RuntimeLeafResolver {
+        runtimes: state.runtimes.clone(),
+        instance_id: authority.runtime_instance.clone(),
+    };
+    let task_authority = authority.clone();
+    let request_principal = authority.principal.clone();
+    let principal_check = move |principal: &PagePrincipal| {
+        principal == &request_principal && task_authority.still_authorized()
+    };
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        service.execute_tree(&call, &resolver, &principal_check)
+    })
+    .await
+    .map_err(|_| {
+        (
+            "host_operation_failed",
+            "Session tree read task failed".to_string(),
+        )
+    })?
+    .map_err(|error| (error.code, error.message))?;
+    if cancel.is_cancelled() {
+        return Err(("cancelled", "Session tree read cancelled".into()));
+    }
+    if !authority.still_authorized() {
+        return Err((
+            "unauthorized_target",
+            "Authority changed during the session tree read".into(),
+        ));
+    }
+    Ok(json!({
+        "type": "data_response",
+        "requestId": request_id,
+        "operation": SESSION_TREE_META_OPERATION,
+        "workspaceId": workspace_id,
+        "sessionId": session_id,
+        "tree": outcome.payload,
+    }))
+}
+
 async fn dispatch(
     action: RoutedAction,
-    state: &HostState,
+    state: &Arc<HostState>,
     context: Option<&HostClientContext>,
     progress: ProgressSink,
+    connection_cancel: Option<ConnectionCancel>,
 ) -> Result<Value, (&'static str, String)> {
     match action {
         RoutedAction::OperationStatus {
@@ -3705,62 +4345,6 @@ async fn dispatch(
                         }
                     }
                 }
-                let messages_response = match state
-                    .runtimes
-                    .request(
-                        &target,
-                        json!({ "type": "get_messages" }),
-                        None,
-                        Duration::from_secs(10),
-                    )
-                    .await
-                {
-                    Ok(response) => response,
-                    Err(message) if message.contains("frame exceeded") => {
-                        // Pi's full reply crossed the bridge frame cap (and
-                        // the bridge failed it immediately rather than at
-                        // timeout). Degrade to the bounded disk transcript
-                        // — newest turns within budget, oversized turns as
-                        // previews — instead of failing the whole snapshot:
-                        // the session file is the same history Pi serves.
-                        // Any other failure stays an explicit error.
-                        let persistent_id = state_response
-                            .pointer("/data/sessionId")
-                            .and_then(Value::as_str)
-                            .filter(|session_id| !session_id.is_empty())
-                            .map(str::to_owned);
-                        let session_file = state_response
-                            .pointer("/data/sessionFile")
-                            .and_then(Value::as_str)
-                            .filter(|session_file| !session_file.is_empty())
-                            .map(str::to_owned);
-                        let Some(persistent_id) = persistent_id else {
-                            return Err(("snapshot_failed", message));
-                        };
-                        let data_plane = state.data.clone();
-                        let workspace_id = target.workspace_id.clone();
-                        let disk = tokio::task::spawn_blocking(move || {
-                            data_plane.read_session_messages_bounded(
-                                &workspace_id,
-                                &persistent_id,
-                                session_file.as_deref(),
-                            )
-                        })
-                        .await;
-                        match disk {
-                            Ok(Ok((messages, _truncated))) => {
-                                json!({ "data": { "messages": messages } })
-                            }
-                            _ => {
-                                return Err((
-                                    "snapshot_failed",
-                                    format!("{message}; disk transcript fallback also failed"),
-                                ));
-                            }
-                        }
-                    }
-                    Err(message) => return Err(("snapshot_failed", message)),
-                };
                 let host_snapshot = state
                     .runtimes
                     .snapshot(&target)
@@ -3772,8 +4356,7 @@ async fn dispatch(
                     "sequence": host_snapshot.sequence,
                     "state": {
                         "lifecycle": host_snapshot.state,
-                        "pi": state_response.get("data").cloned().unwrap_or(Value::Null),
-                        "messages": messages_response.pointer("/data/messages").cloned().unwrap_or_else(|| json!([])),
+                        "pi": state_response.get("data").cloned().unwrap_or(Value::Null)
                     }
                 }));
             }
@@ -4719,6 +5302,26 @@ async fn dispatch(
                         "operation": "read_session_tree",
                         "tree": tree,
                     }))
+                }
+                Some(SESSION_PAGE_OPERATION) => {
+                    return handle_session_page(
+                        state,
+                        context,
+                        &request_id,
+                        &frame,
+                        connection_cancel,
+                    )
+                    .await;
+                }
+                Some(SESSION_TREE_META_OPERATION) => {
+                    return handle_session_tree_meta(
+                        state,
+                        context,
+                        &request_id,
+                        &frame,
+                        connection_cancel,
+                    )
+                    .await;
                 }
                 Some("show_task_notification") => {
                     let title = frame
@@ -6422,6 +7025,1478 @@ mod tests {
         let _ = harness.socket.close(None).await;
         host.stop();
         let _ = fs::remove_dir_all(temp);
+    }
+
+    /// The Info panel's lightweight tree op serves projected metadata only
+    /// (preview/role/error/image, no giant content), keeps the old plain
+    /// `read_session_tree` contract intact, and rejects a mismatched hint.
+    #[tokio::test]
+    async fn read_session_tree_meta_op_serves_lightweight_metadata() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("picot-host-tree-meta-op-{nonce}"));
+        let session_root = temp.join("sessions");
+        let (host, mut harness, harness_temp) =
+            desktop_harness("tree-meta-op", Some(session_root)).await;
+        host.state
+            .data
+            .record_pi_session_bucket(
+                &harness.workspace_id,
+                "/pi/sessions/--tree-meta-op-bucket--/session.jsonl",
+            )
+            .unwrap();
+        let bucket_dir = host
+            .state
+            .data
+            .session_bucket_for_workspace(&harness.workspace_id)
+            .expect("persisted bucket");
+        fs::create_dir_all(&bucket_dir).unwrap();
+        let workspace = harness_temp.join("workspace");
+        let cwd = serde_json::to_string(&workspace.to_string_lossy()).unwrap();
+        let path = bucket_dir.join("2026-01-01T00-00-00-000Z_tree-meta-op.jsonl");
+        fs::write(
+            &path,
+            format!(
+                "{{\"type\":\"session\",\"id\":\"tree-meta-op\",\"cwd\":{cwd}}}\n\
+                 {{\"id\":\"u1\",\"parentId\":null,\"type\":\"message\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"first line\\nsecond\"}},{{\"type\":\"image\",\"data\":\"AAAA\"}}],\"role\":\"user\"}}}}\n\
+                 {{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"u1\",\"message\":{{\"role\":\"assistant\",\"stopReason\":\"error\",\"content\":\"\"}}}}\n"
+            ),
+        )
+        .unwrap();
+        let body = json!({
+            "operation": "read_session_tree_meta",
+            "workspaceId": harness.workspace_id,
+            "sessionId": "tree-meta-op",
+            "sessionFile": path.to_string_lossy(),
+        });
+        let response =
+            send_data_request_body(&mut harness, "meta-1", body.as_object().unwrap().clone()).await;
+        assert_eq!(response["type"], "data_response", "{response}");
+        assert_eq!(response["operation"], "read_session_tree_meta");
+        let tree = &response["tree"];
+        assert_eq!(tree["leafId"], "a1");
+        assert_eq!(tree["leafState"], "known");
+        assert_eq!(tree["truncated"], false);
+        let ids: Vec<&str> = tree["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["tree-meta-op", "u1", "a1"]);
+        assert_eq!(tree["entries"][1]["message"]["content"], "first line");
+        assert_eq!(tree["entries"][2]["message"]["stopReason"], "error");
+
+        // Old plain contract unchanged for Task Debugger.
+        let legacy = json!({
+            "operation": "read_session_tree",
+            "workspaceId": harness.workspace_id,
+            "sessionId": "tree-meta-op",
+        });
+        let response = send_data_request_body(
+            &mut harness,
+            "meta-legacy",
+            legacy.as_object().unwrap().clone(),
+        )
+        .await;
+        assert_eq!(response["operation"], "read_session_tree", "{response}");
+        assert!(response["tree"].get("truncated").is_none());
+        assert!(response["tree"]["entries"][1]["message"]["content"].is_array());
+
+        // A confirmed file hint naming another session is an explicit error.
+        let foreign = bucket_dir.join("2026-01-01T00-00-00-000Z_other.jsonl");
+        fs::write(
+            &foreign,
+            format!("{{\"type\":\"session\",\"id\":\"other\",\"cwd\":{cwd}}}\n"),
+        )
+        .unwrap();
+        let mismatch = json!({
+            "operation": "read_session_tree_meta",
+            "workspaceId": harness.workspace_id,
+            "sessionId": "tree-meta-op",
+            "sessionFile": foreign.to_string_lossy(),
+        });
+        let response = send_data_request_body(
+            &mut harness,
+            "meta-mismatch",
+            mismatch.as_object().unwrap().clone(),
+        )
+        .await;
+        assert_eq!(
+            response["error"]["code"], "session_file_mismatch",
+            "{response}"
+        );
+
+        let _ = harness.socket.close(None).await;
+        host.stop();
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[tokio::test]
+    async fn read_session_tree_meta_op_uses_live_leaf_anchor_and_rejects_mismatch() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let meta_root = std::env::temp_dir().join(format!("picot-tree-meta-anchor-{nonce}"));
+        let (host, mut harness, temp) =
+            desktop_harness("tree-meta-anchor", Some(meta_root.join("sessions"))).await;
+        let workspace = temp.join("workspace");
+        let path = staged_page_session(
+            &host,
+            &harness.workspace_id,
+            &workspace,
+            "sess-tree-anchor",
+            2,
+            "--tree-meta-anchor-bucket--",
+        );
+        let target = RuntimeTarget::with_owner(
+            harness.workspace_id.clone(),
+            "sess-tree-anchor",
+            "instance-tree-anchor",
+            harness.owner_id.clone(),
+            0,
+        );
+        let mut fake = host.state.runtimes.register_in_memory(target).unwrap();
+        let send_marker = |marker: Value| {
+            json!({
+                "type": "extension_ui_request",
+                "id": "leaf-marker",
+                "method": "notify",
+                "message": serde_json::to_string(&json!({ "__picotLeaf": marker })).unwrap(),
+            })
+        };
+        fake.write_frame(send_marker(json!({
+            "reason": "session_start",
+            "leafId": "u1",
+            "sessionFile": path.to_string_lossy(),
+            "sessionId": "sess-tree-anchor"
+        })))
+        .await
+        .unwrap();
+        let mut ready = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if host
+                .state
+                .runtimes
+                .runtime_leaf_anchor("instance-tree-anchor")
+                .is_some_and(|anchor| {
+                    anchor.leaf == crate::native_pi_manager::RuntimeLeafState::Known("u1".into())
+                })
+            {
+                ready = true;
+                break;
+            }
+        }
+        assert!(ready, "leaf anchor reported");
+        let body = json!({
+            "operation": "read_session_tree_meta",
+            "workspaceId": harness.workspace_id,
+            "sessionId": "sess-tree-anchor",
+            "sessionFile": path.to_string_lossy(),
+        });
+        let response = send_data_request_body(
+            &mut harness,
+            "meta-anchor-1",
+            body.as_object().unwrap().clone(),
+        )
+        .await;
+        assert_eq!(response["type"], "data_response", "{response}");
+        // Pi's live leaf (u1) wins over the file tail (a1).
+        assert_eq!(response["tree"]["leafId"], "u1");
+        assert_eq!(response["tree"]["leafState"], "known");
+
+        // An anchor naming another file is not trusted: explicit leaf_unknown,
+        // never a silent fallback to the disk tail.
+        fake.write_frame(send_marker(json!({
+            "reason": "session_start",
+            "leafId": "a1",
+            "sessionFile": "/tmp/picot-another-tree.jsonl",
+            "sessionId": "sess-tree-anchor"
+        })))
+        .await
+        .unwrap();
+        let mut reset = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if host
+                .state
+                .runtimes
+                .runtime_leaf_anchor("instance-tree-anchor")
+                .is_some_and(|anchor| {
+                    anchor.session_file.as_deref()
+                        == Some(std::path::Path::new("/tmp/picot-another-tree.jsonl"))
+                })
+            {
+                reset = true;
+                break;
+            }
+        }
+        assert!(reset, "anchor file updated");
+        let response = send_data_request_body(
+            &mut harness,
+            "meta-anchor-2",
+            body.as_object().unwrap().clone(),
+        )
+        .await;
+        assert_eq!(response["error"]["code"], "leaf_unknown", "{response}");
+
+        let _ = harness.socket.close(None).await;
+        host.stop();
+        let _ = fs::remove_dir_all(meta_root);
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    fn paged_session_lines(
+        workspace: &std::path::Path,
+        session_id: &str,
+        turns: usize,
+    ) -> Vec<String> {
+        let cwd = serde_json::to_string(&workspace.to_string_lossy()).unwrap();
+        let mut lines = vec![format!(
+            "{{\"type\":\"session\",\"id\":\"{session_id}\",\"cwd\":{cwd}}}"
+        )];
+        let mut parent: Option<String> = None;
+        for index in 0..turns {
+            let user = format!("u{index}");
+            let answer = format!("a{index}");
+            let parent_json = parent
+                .as_ref()
+                .map_or("null".to_string(), |p| format!("\"{p}\""));
+            lines.push(format!(
+                "{{\"type\":\"message\",\"id\":\"{user}\",\"parentId\":{parent_json},\"message\":{{\"role\":\"user\",\"content\":\"question {index}\"}}}}"
+            ));
+            lines.push(format!(
+                "{{\"type\":\"message\",\"id\":\"{answer}\",\"parentId\":\"{user}\",\"message\":{{\"role\":\"assistant\",\"content\":\"answer {index}\"}}}}"
+            ));
+            parent = Some(answer);
+        }
+        lines
+    }
+
+    fn staged_page_session(
+        host: &HostServer,
+        workspace_id: &str,
+        workspace: &std::path::Path,
+        session_id: &str,
+        turns: usize,
+        bucket_name: &str,
+    ) -> std::path::PathBuf {
+        if host
+            .state
+            .data
+            .session_bucket_for_workspace(workspace_id)
+            .is_none()
+        {
+            host.state
+                .data
+                .record_pi_session_bucket(
+                    workspace_id,
+                    &format!("/pi/sessions/{bucket_name}/session.jsonl"),
+                )
+                .unwrap();
+        }
+        let bucket = host
+            .state
+            .data
+            .session_bucket_for_workspace(workspace_id)
+            .expect("bucket recorded");
+        fs::create_dir_all(&bucket).unwrap();
+        let path = bucket.join(format!("2026-01-01T00-00-00-000Z_{session_id}.jsonl"));
+        fs::write(
+            &path,
+            paged_session_lines(workspace, session_id, turns).join("\n") + "\n",
+        )
+        .unwrap();
+        path
+    }
+
+    async fn send_page_request(
+        harness: &mut DesktopHarness,
+        request_id: &str,
+        mut body: Value,
+    ) -> Value {
+        let object = body.as_object_mut().expect("page body object");
+        object.insert("operation".into(), json!("read_session_messages_page"));
+        if !object.contains_key("workspaceId") {
+            object.insert("workspaceId".into(), json!(harness.workspace_id));
+        }
+        send_data_request_body(harness, request_id, body.as_object().cloned().unwrap()).await
+    }
+
+    fn session_page_ids(response: &Value) -> Vec<String> {
+        response["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn read_session_messages_page_op_pages_mutates_and_budgets() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let page_root = std::env::temp_dir().join(format!("picot-page-op-{nonce}"));
+        let session_root = page_root.join("sessions");
+        let (host, mut harness, temp) = desktop_harness("page-op", Some(session_root)).await;
+        let workspace = temp.join("workspace");
+        let path = staged_page_session(
+            &host,
+            &harness.workspace_id,
+            &workspace,
+            "sess-page",
+            9,
+            "--page-op-bucket--",
+        );
+
+        // Initial page clamps 99 -> 5 turns.
+        let response = send_page_request(
+            &mut harness,
+            "page-1a",
+            json!({ "sessionId": "sess-page", "maxTurns": 99 }),
+        )
+        .await;
+        assert_eq!(response["type"], "data_response", "{response}");
+        assert_eq!(response["operation"], "read_session_messages_page");
+        assert_eq!(response["status"], "complete");
+        assert_eq!(response["turns"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            session_page_ids(&response),
+            vec!["u4", "a4", "u5", "a5", "u6", "a6", "u7", "a7", "u8", "a8"]
+        );
+        assert_eq!(response["hasMore"], true);
+        assert_eq!(response["omitted"], false);
+        assert_eq!(response["branch"]["leafState"], "known");
+        assert_eq!(response["branch"]["leafId"], "a8");
+        let token = response["before"].as_str().expect("cursor").to_string();
+        assert_eq!(token.len(), 64);
+
+        // Exact host-envelope budget: the same page fits when maxBytes equals
+        // the serialized frame length (request id lengths kept equal).
+        let frame_len = serde_json::to_string(&response).unwrap().len();
+        let fitted = send_page_request(
+            &mut harness,
+            "page-1b",
+            json!({ "sessionId": "sess-page", "maxTurns": 99, "maxBytes": frame_len }),
+        )
+        .await;
+        assert_eq!(fitted["type"], "data_response", "{fitted}");
+        assert_eq!(fitted["turns"].as_array().unwrap().len(), 5);
+        assert!(serde_json::to_string(&fitted).unwrap().len() <= frame_len);
+        let tiny = send_page_request(
+            &mut harness,
+            "page-1c",
+            json!({ "sessionId": "sess-page", "maxTurns": 1, "maxBytes": 1 }),
+        )
+        .await;
+        assert_eq!(tiny["error"]["code"], "budget_too_small", "{tiny}");
+        let zero = send_page_request(
+            &mut harness,
+            "page-1d",
+            json!({ "sessionId": "sess-page", "maxTurns": 0 }),
+        )
+        .await;
+        assert_eq!(zero["error"]["code"], "invalid_page_request", "{zero}");
+
+        // Older page clamps to 2 turns.
+        let older = send_page_request(
+            &mut harness,
+            "page-2a",
+            json!({ "sessionId": "sess-page", "maxTurns": 99, "before": token }),
+        )
+        .await;
+        assert_eq!(older["type"], "data_response", "{older}");
+        assert_eq!(older["turns"].as_array().unwrap().len(), 2);
+        assert_eq!(session_page_ids(&older), vec!["u2", "a2", "u3", "a3"]);
+        assert_eq!(older["hasMore"], true);
+        let token2 = older["before"].as_str().expect("next cursor").to_string();
+
+        // Replay is rejected and never re-serves the page.
+        let replay = send_page_request(
+            &mut harness,
+            "page-2b",
+            json!({ "sessionId": "sess-page", "before": token }),
+        )
+        .await;
+        assert_eq!(replay["error"]["code"], "invalid_cursor", "{replay}");
+
+        // Append invalidates the outstanding cursor explicitly.
+        {
+            use std::io::Write as _;
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(
+                file,
+                "{{\"type\":\"message\",\"id\":\"late\",\"parentId\":\"a3\",\"message\":{{\"role\":\"assistant\",\"content\":\"late\"}}}}"
+            )
+            .unwrap();
+        }
+        let stale = send_page_request(
+            &mut harness,
+            "page-3a",
+            json!({ "sessionId": "sess-page", "before": token2 }),
+        )
+        .await;
+        assert_eq!(stale["error"]["code"], "cursor_file_changed", "{stale}");
+
+        // Wrong workspace is rejected at admission.
+        let wrong_ws = send_page_request(
+            &mut harness,
+            "page-3b",
+            json!({ "workspaceId": "not-this-workspace", "sessionId": "sess-page" }),
+        )
+        .await;
+        assert_eq!(
+            wrong_ws["error"]["code"], "unauthorized_target",
+            "{wrong_ws}"
+        );
+
+        let _ = harness.socket.close(None).await;
+        host.stop();
+        let _ = fs::remove_dir_all(page_root);
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[tokio::test]
+    async fn read_session_messages_page_op_validates_modes_hint_and_locate() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let page_root = std::env::temp_dir().join(format!("picot-page-mode-{nonce}"));
+        let session_root = page_root.join("sessions");
+        let (host, mut harness, temp) = desktop_harness("page-mode", Some(session_root)).await;
+        let workspace = temp.join("workspace");
+        let path = staged_page_session(
+            &host,
+            &harness.workspace_id,
+            &workspace,
+            "sess-mode",
+            3,
+            "--page-mode-bucket--",
+        );
+
+        // before and sessionFile are mutually exclusive; so are before and entryId.
+        let both = send_page_request(
+            &mut harness,
+            "mode-1a",
+            json!({
+                "sessionId": "sess-mode",
+                "before": "0".repeat(64),
+                "sessionFile": path.to_string_lossy()
+            }),
+        )
+        .await;
+        assert_eq!(both["error"]["code"], "invalid_page_request", "{both}");
+        let before_locate = send_page_request(
+            &mut harness,
+            "mode-1b",
+            json!({
+                "sessionId": "sess-mode",
+                "before": "0".repeat(64),
+                "entryId": "u0"
+            }),
+        )
+        .await;
+        assert_eq!(
+            before_locate["error"]["code"], "invalid_page_request",
+            "{before_locate}"
+        );
+
+        // A verified hint pins that file and serves the page.
+        let hinted = send_page_request(
+            &mut harness,
+            "mode-2a",
+            json!({
+                "sessionId": "sess-mode",
+                "sessionFile": path.to_string_lossy(),
+                "maxTurns": 1
+            }),
+        )
+        .await;
+        assert_eq!(hinted["type"], "data_response", "{hinted}");
+        assert_eq!(session_page_ids(&hinted), vec!["u2", "a2"]);
+
+        // A same-id header naming another cwd is rejected, never silently
+        // replaced by the bucket lookup.
+        let elsewhere = temp.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let foreign = fs::canonicalize(&path)
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("foreign-cwd.jsonl");
+        let foreign_cwd = serde_json::to_string(&elsewhere.to_string_lossy()).unwrap();
+        fs::write(
+            &foreign,
+            format!("{{\"type\":\"session\",\"id\":\"sess-mode\",\"cwd\":{foreign_cwd}}}\n"),
+        )
+        .unwrap();
+        let mismatch = send_page_request(
+            &mut harness,
+            "mode-2b",
+            json!({ "sessionId": "sess-mode", "sessionFile": foreign.to_string_lossy() }),
+        )
+        .await;
+        assert_eq!(
+            mismatch["error"]["code"], "session_file_mismatch",
+            "{mismatch}"
+        );
+
+        // Locate serves the page containing an active entry; absent entries are explicit.
+        let located = send_page_request(
+            &mut harness,
+            "mode-3a",
+            json!({ "sessionId": "sess-mode", "entryId": "u0" }),
+        )
+        .await;
+        assert_eq!(located["type"], "data_response", "{located}");
+        assert!(session_page_ids(&located).contains(&"u0".to_string()));
+        let ghost = send_page_request(
+            &mut harness,
+            "mode-3b",
+            json!({ "sessionId": "sess-mode", "entryId": "ghost" }),
+        )
+        .await;
+        assert_eq!(ghost["error"]["code"], "entry_not_found", "{ghost}");
+
+        let _ = harness.socket.close(None).await;
+        host.stop();
+        let _ = fs::remove_dir_all(page_root);
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[tokio::test]
+    async fn read_session_messages_page_op_owner_switch_invalidates_cursor() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let page_root = std::env::temp_dir().join(format!("picot-page-aba-{nonce}"));
+        let session_root = page_root.join("sessions");
+        let (host, mut harness, temp) = desktop_harness("page-aba", Some(session_root)).await;
+        let workspace = temp.join("workspace");
+        staged_page_session(
+            &host,
+            &harness.workspace_id,
+            &workspace,
+            "sess-aba",
+            3,
+            "--page-aba-bucket--",
+        );
+        let response = send_page_request(
+            &mut harness,
+            "aba-1",
+            json!({ "sessionId": "sess-aba", "maxTurns": 1 }),
+        )
+        .await;
+        assert_eq!(response["type"], "data_response", "{response}");
+        let token = response["before"].as_str().unwrap().to_string();
+
+        // Owner switches A -> B -> A; the workspace matches again but the
+        // generation is new, so the old cursor is dead.
+        let registry = host.owner_registry_for_tests().expect("registry");
+        let owner = OwnerId::from_string(harness.owner_id.clone());
+        let origin_b = format!("{}/workspaces/elsewhere/sessions/s1", host.origin());
+        let (generation_b, _permit_b) = registry
+            .prepare_navigation_with_permit(
+                &owner,
+                1,
+                temp.join("elsewhere"),
+                origin_b.clone(),
+                Duration::from_secs(30),
+            )
+            .expect("prepare B");
+        registry
+            .commit_workspace_transition_with_workspace(
+                &owner,
+                generation_b,
+                origin_b,
+                Some("elsewhere".to_string()),
+                crate::window_owner::TemporaryKind::DefaultStartup,
+            )
+            .expect("commit B");
+        let origin_a = format!(
+            "{}/workspaces/{}/sessions/sess-aba",
+            host.origin(),
+            harness.workspace_id
+        );
+        let (generation_a2, _permit_a) = registry
+            .prepare_navigation_with_permit(
+                &owner,
+                1,
+                workspace.clone(),
+                origin_a.clone(),
+                Duration::from_secs(30),
+            )
+            .expect("prepare A");
+        registry
+            .commit_workspace_transition_with_workspace(
+                &owner,
+                generation_a2,
+                origin_a,
+                Some(harness.workspace_id.clone()),
+                crate::window_owner::TemporaryKind::DefaultStartup,
+            )
+            .expect("commit A");
+
+        let stale = send_page_request(
+            &mut harness,
+            "aba-2",
+            json!({ "sessionId": "sess-aba", "before": token }),
+        )
+        .await;
+        assert_eq!(stale["error"]["code"], "invalid_cursor", "{stale}");
+
+        let _ = harness.socket.close(None).await;
+        host.stop();
+        let _ = fs::remove_dir_all(page_root);
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    async fn data_request_frame(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        request_id: &str,
+        body: Value,
+    ) -> Value {
+        use tokio_tungstenite::tungstenite::Message;
+        let mut frame = body.as_object().cloned().unwrap_or_default();
+        frame.insert("type".into(), json!("data_request"));
+        frame.insert("protocolVersion".into(), json!(2));
+        frame.insert("requestId".into(), json!(request_id));
+        socket
+            .send(Message::Text(Value::Object(frame).to_string()))
+            .await
+            .unwrap();
+        await_response_for(socket, request_id).await
+    }
+
+    async fn await_response_for(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        request_id: &str,
+    ) -> Value {
+        loop {
+            let frame = ws_next(socket).await;
+            if frame["requestId"] == request_id {
+                return frame;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_session_messages_page_op_binds_device_view_and_revocation() {
+        use tokio_tungstenite::tungstenite::Message;
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("picot-page-device-{nonce}"));
+        let public = temp.join("public");
+        fs::create_dir_all(&public).unwrap();
+        fs::create_dir_all(temp.join("ws")).unwrap();
+        fs::write(public.join("index.html"), "Picot").unwrap();
+        let workspace_root = temp.join("ws").canonicalize().unwrap();
+        let metadata = Arc::new(Mutex::new(
+            MetadataStore::open(&temp.join("picot.sqlite3")).unwrap(),
+        ));
+        let (row, _) = metadata
+            .lock()
+            .unwrap()
+            .add_workspace(&workspace_root)
+            .unwrap();
+        let workspace_id = row.workspace_id;
+        let auth = Arc::new(Mutex::new(RemoteAuth::new(Arc::clone(&metadata))));
+        let registry = Arc::new(crate::window_owner::WindowOwnerRegistry::default());
+        let host = HostServer::start_with_session_root(
+            public,
+            NativePiManager::new(8),
+            Arc::clone(&auth),
+            Arc::clone(&metadata),
+            Some(temp.join("sessions")),
+        )
+        .await
+        .unwrap();
+        let (owner, _capability) = registry
+            .create_owner_with_workspace(
+                "device-pairing-window".into(),
+                workspace_root.clone(),
+                0,
+                "http://127.0.0.1:1".into(),
+                Some(workspace_id.clone()),
+                crate::window_owner::TemporaryKind::DefaultStartup,
+            )
+            .unwrap();
+        host.set_owner_registry(registry);
+        staged_page_session(
+            &host,
+            &workspace_id,
+            &workspace_root,
+            "sess-dev",
+            2,
+            "--page-dev-bucket--",
+        );
+        let pairing = auth.lock().unwrap().create_pairing(1, Some(owner.as_str()));
+        let device_token = auth
+            .lock()
+            .unwrap()
+            .exchange(&pairing.token, "device-1", 2)
+            .unwrap();
+        let (mut socket, _) = tokio_tungstenite::connect_async(
+            // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket -- test connects only to HostServer's loopback origin
+            host.origin().replacen("http://", "ws://", 1) + "/v2/ws",
+        )
+        .await
+        .unwrap();
+        socket
+            .send(Message::Text(
+                json!({
+                    "type": "hello", "protocolVersion": 2, "clientType": "remote",
+                    "clientId": "device-client", "deviceToken": device_token
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        let ack: Value =
+            serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(ack["type"], "hello_ack", "{ack}");
+        let initial = data_request_frame(
+            &mut socket,
+            "dev-1",
+            json!({
+                "operation": "read_session_messages_page",
+                "workspaceId": workspace_id,
+                "sessionId": "sess-dev",
+                "maxTurns": 1
+            }),
+        )
+        .await;
+        assert_eq!(initial["type"], "data_response", "{initial}");
+        let token = initial["before"].as_str().expect("cursor").to_string();
+        let original_view = auth
+            .lock()
+            .unwrap()
+            .device_view("device-1")
+            .unwrap()
+            .expect("seeded view");
+
+        // A device view generation change invalidates the outstanding cursor.
+        auth.lock()
+            .unwrap()
+            .store_device_view(
+                "device-1",
+                &crate::remote_auth::DeviceView {
+                    workspace_id: workspace_id.clone(),
+                    session_id: None,
+                    generation: original_view.generation + 1,
+                },
+            )
+            .unwrap();
+        let stale = data_request_frame(
+            &mut socket,
+            "dev-2",
+            json!({
+                "operation": "read_session_messages_page",
+                "workspaceId": workspace_id,
+                "sessionId": "sess-dev",
+                "before": token
+            }),
+        )
+        .await;
+        assert_eq!(stale["error"]["code"], "invalid_cursor", "{stale}");
+
+        // A device view for another workspace rejects pagination (plan A).
+        auth.lock()
+            .unwrap()
+            .store_device_view(
+                "device-1",
+                &crate::remote_auth::DeviceView {
+                    workspace_id: "other-workspace".into(),
+                    session_id: None,
+                    generation: original_view.generation,
+                },
+            )
+            .unwrap();
+        let wrong_workspace = data_request_frame(
+            &mut socket,
+            "dev-3",
+            json!({
+                "operation": "read_session_messages_page",
+                "workspaceId": workspace_id,
+                "sessionId": "sess-dev"
+            }),
+        )
+        .await;
+        assert_eq!(
+            wrong_workspace["error"]["code"], "unauthorized_target",
+            "{wrong_workspace}"
+        );
+        auth.lock()
+            .unwrap()
+            .store_device_view("device-1", &original_view)
+            .unwrap();
+
+        // Revocation while parked behind the page permit is re-checked
+        // before the blocking read starts.
+        let hold_a = host
+            .state
+            .session_page_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let hold_b = host
+            .state
+            .session_page_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        socket
+            .send(Message::Text(
+                json!({
+                    "type": "data_request", "protocolVersion": 2, "requestId": "dev-4",
+                    "operation": "read_session_messages_page",
+                    "workspaceId": workspace_id, "sessionId": "sess-dev"
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        auth.lock().unwrap().revoke("device-1").unwrap();
+        drop(hold_a);
+        drop(hold_b);
+        let revoked = await_response_for(&mut socket, "dev-4").await;
+        assert_eq!(revoked["error"]["code"], "unauthorized_target", "{revoked}");
+        assert_eq!(host.state.session_page_permits.available_permits(), 2);
+
+        let _ = socket.close(None).await;
+        host.stop();
+        remove_temp_dir(&temp);
+    }
+
+    #[tokio::test]
+    async fn read_session_messages_page_op_permit_limit_switch_and_close() {
+        use tokio_tungstenite::tungstenite::Message;
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let page_root = std::env::temp_dir().join(format!("picot-page-permit-{nonce}"));
+        let session_root = page_root.join("sessions");
+        let (host, mut harness, temp) = desktop_harness("page-permit", Some(session_root)).await;
+        let workspace = temp.join("workspace");
+        staged_page_session(
+            &host,
+            &harness.workspace_id,
+            &workspace,
+            "sess-permit",
+            2,
+            "--page-permit-bucket--",
+        );
+
+        // Both permits held: the request waits, then runs once one frees.
+        let hold_a = host
+            .state
+            .session_page_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let hold_b = host
+            .state
+            .session_page_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        harness
+            .socket
+            .send(Message::Text(
+                json!({
+                    "type": "data_request", "protocolVersion": 2, "requestId": "permit-1",
+                    "operation": "read_session_messages_page",
+                    "workspaceId": harness.workspace_id,
+                    "sessionId": "sess-permit"
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), harness.socket.next())
+                .await
+                .is_err(),
+            "page read must wait while permits are exhausted"
+        );
+        drop(hold_a);
+        let reply = await_response_for(&mut harness.socket, "permit-1").await;
+        assert_eq!(reply["type"], "data_response", "{reply}");
+        assert_eq!(host.state.session_page_permits.available_permits(), 1);
+        drop(hold_b);
+        assert_eq!(host.state.session_page_permits.available_permits(), 2);
+
+        // A workspace switch while queued is detected after the permit lands.
+        let hold_a = host
+            .state
+            .session_page_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let hold_b = host
+            .state
+            .session_page_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        harness
+            .socket
+            .send(Message::Text(
+                json!({
+                    "type": "data_request", "protocolVersion": 2, "requestId": "permit-2",
+                    "operation": "read_session_messages_page",
+                    "workspaceId": harness.workspace_id,
+                    "sessionId": "sess-permit"
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let registry = host.owner_registry_for_tests().expect("registry");
+        let owner = OwnerId::from_string(harness.owner_id.clone());
+        let origin_b = format!("{}/workspaces/elsewhere/sessions/s1", host.origin());
+        let (generation_b, _permit) = registry
+            .prepare_navigation_with_permit(
+                &owner,
+                1,
+                temp.join("elsewhere"),
+                origin_b.clone(),
+                Duration::from_secs(30),
+            )
+            .expect("prepare switch");
+        registry
+            .commit_workspace_transition_with_workspace(
+                &owner,
+                generation_b,
+                origin_b,
+                Some("elsewhere".to_string()),
+                crate::window_owner::TemporaryKind::DefaultStartup,
+            )
+            .expect("commit switch");
+        drop(hold_a);
+        drop(hold_b);
+        let switched = await_response_for(&mut harness.socket, "permit-2").await;
+        assert_eq!(
+            switched["error"]["code"], "unauthorized_target",
+            "{switched}"
+        );
+        assert_eq!(host.state.session_page_permits.available_permits(), 2);
+
+        let _ = harness.socket.close(None).await;
+        host.stop();
+        let _ = fs::remove_dir_all(page_root);
+        remove_temp_dir(&temp);
+
+        // Socket close while queued releases the wait without consuming a
+        // permit, and the cancelled request never gets a reply.
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let close_root = std::env::temp_dir().join(format!("picot-page-close-{nonce}"));
+        let (close_host, mut close_harness, close_temp) =
+            desktop_harness("page-close", Some(close_root.join("sessions"))).await;
+        staged_page_session(
+            &close_host,
+            &close_harness.workspace_id,
+            &close_temp.join("workspace"),
+            "sess-close",
+            2,
+            "--page-close-bucket--",
+        );
+        let hold_a = close_host
+            .state
+            .session_page_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let hold_b = close_host
+            .state
+            .session_page_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        close_harness
+            .socket
+            .send(Message::Text(
+                json!({
+                    "type": "data_request", "protocolVersion": 2, "requestId": "close-1",
+                    "operation": "read_session_messages_page",
+                    "workspaceId": close_harness.workspace_id,
+                    "sessionId": "sess-close"
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = close_harness.socket.close(None).await;
+        // The queued task must exit on connection cancel before the permits
+        // are released: otherwise the writer/session teardown would still be
+        // waiting on its outgoing sender and the client would stay registered.
+        let mut disconnected = false;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if close_host
+                .state
+                .router
+                .lock()
+                .map(|router| router.client_context("page-close-client").is_none())
+                .unwrap_or(false)
+            {
+                disconnected = true;
+                break;
+            }
+        }
+        assert!(
+            disconnected,
+            "queued page request must cancel on socket close"
+        );
+        drop(hold_a);
+        drop(hold_b);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(close_host.state.session_page_permits.available_permits(), 2);
+        close_host.stop();
+        let _ = fs::remove_dir_all(close_root);
+        remove_temp_dir(&close_temp);
+    }
+
+    #[tokio::test]
+    async fn read_session_messages_page_op_mirror_is_read_only_and_rechecked() {
+        use tokio_tungstenite::tungstenite::Message;
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("picot-page-mirror-{nonce}"));
+        let public = temp.join("public");
+        fs::create_dir_all(&public).unwrap();
+        fs::create_dir_all(temp.join("ws")).unwrap();
+        fs::write(public.join("index.html"), "Picot").unwrap();
+        let workspace_root = temp.join("ws").canonicalize().unwrap();
+        let metadata = Arc::new(Mutex::new(
+            MetadataStore::open(&temp.join("picot.sqlite3")).unwrap(),
+        ));
+        let (row, _) = metadata
+            .lock()
+            .unwrap()
+            .add_workspace(&workspace_root)
+            .unwrap();
+        let workspace_id = row.workspace_id;
+        let auth = Arc::new(Mutex::new(RemoteAuth::new(Arc::clone(&metadata))));
+        let runtimes = NativePiManager::new(8);
+        let registry = Arc::new(crate::window_owner::WindowOwnerRegistry::default());
+        let (owner_a, capability_a) = registry
+            .create_owner_with_workspace(
+                "mirror-window-a".into(),
+                workspace_root.clone(),
+                0,
+                "http://127.0.0.1:1".into(),
+                Some(workspace_id.clone()),
+                crate::window_owner::TemporaryKind::DefaultStartup,
+            )
+            .unwrap();
+        let (owner_b, capability_b) = registry
+            .create_owner_with_workspace(
+                "mirror-window-b".into(),
+                workspace_root.clone(),
+                0,
+                "http://127.0.0.1:1".into(),
+                Some(workspace_id.clone()),
+                crate::window_owner::TemporaryKind::DefaultStartup,
+            )
+            .unwrap();
+        let (_owner_c, capability_c) = registry
+            .create_owner_with_workspace(
+                "mirror-window-c".into(),
+                workspace_root.clone(),
+                0,
+                "http://127.0.0.1:1".into(),
+                Some(workspace_id.clone()),
+                crate::window_owner::TemporaryKind::DefaultStartup,
+            )
+            .unwrap();
+        let target = RuntimeTarget::with_owner(
+            workspace_id.clone(),
+            "session-mirror",
+            "instance-mirror",
+            owner_a.as_str(),
+            0,
+        );
+        let _fake = runtimes.register_in_memory(target).unwrap();
+        let host = HostServer::start_with_session_root(
+            public,
+            runtimes,
+            auth,
+            metadata,
+            Some(temp.join("sessions")),
+        )
+        .await
+        .unwrap();
+        host.set_owner_registry(registry);
+        staged_page_session(
+            &host,
+            &workspace_id,
+            &workspace_root,
+            "session-mirror",
+            2,
+            "--page-mirror-bucket--",
+        );
+        assert!(host.native_manager().take_over_runtime_owner(
+            owner_a.as_str(),
+            owner_b.as_str(),
+            &workspace_id,
+            "session-mirror",
+            0,
+        ));
+
+        let ws_url = host.origin().replacen("http://", "ws://", 1) + "/v2/ws";
+        let mut sockets = Vec::new();
+        for (client_id, capability) in [
+            ("mirror-a", capability_a.as_str()),
+            ("mirror-b", capability_b.as_str()),
+            ("mirror-c", capability_c.as_str()),
+        ] {
+            let (mut socket, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+            socket
+                .send(Message::Text(
+                    json!({
+                        "type": "hello", "protocolVersion": 2, "clientType": "desktop",
+                        "clientId": client_id, "desktopCapability": capability
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+            let ack: Value =
+                serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(ack["type"], "hello_ack", "{ack}");
+            sockets.push(socket);
+        }
+        let (socket_a, rest) = sockets.split_first_mut().unwrap();
+        let (socket_b, rest) = rest.split_first_mut().unwrap();
+        let socket_c = &mut rest[0];
+        let body = json!({
+            "operation": "read_session_messages_page",
+            "workspaceId": workspace_id,
+            "sessionId": "session-mirror"
+        });
+        // Deposed A is admitted as a read-only mirror; live leaf is not
+        // implemented yet, so the admitted read fails as leaf_unknown.
+        let mirrored = data_request_frame(socket_a, "mirror-1", body.clone()).await;
+        assert_eq!(mirrored["error"]["code"], "leaf_unknown", "{mirrored}");
+        let owner_reply = data_request_frame(socket_b, "mirror-2", body.clone()).await;
+        assert_eq!(
+            owner_reply["error"]["code"], "leaf_unknown",
+            "{owner_reply}"
+        );
+        // A fresh window with no runtime/mirror relationship is refused.
+        let refused = data_request_frame(socket_c, "mirror-3", body).await;
+        assert_eq!(refused["error"]["code"], "unauthorized_target", "{refused}");
+
+        // Mirror identity is re-checked after the permit lands: reclaiming
+        // the runtime changes A's identity and discards the parked read.
+        let hold_a = host
+            .state
+            .session_page_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let hold_b = host
+            .state
+            .session_page_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        socket_a
+            .send(Message::Text(
+                json!({
+                    "type": "data_request", "protocolVersion": 2, "requestId": "mirror-4",
+                    "operation": "read_session_messages_page",
+                    "workspaceId": workspace_id, "sessionId": "session-mirror"
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(host.native_manager().take_over_runtime_owner(
+            owner_b.as_str(),
+            owner_a.as_str(),
+            &workspace_id,
+            "session-mirror",
+            0,
+        ));
+        drop(hold_a);
+        drop(hold_b);
+        let rechecked = await_response_for(socket_a, "mirror-4").await;
+        assert_eq!(
+            rechecked["error"]["code"], "unauthorized_target",
+            "{rechecked}"
+        );
+        assert_eq!(host.state.session_page_permits.available_permits(), 2);
+
+        for socket in sockets.iter_mut() {
+            let _ = socket.close(None).await;
+        }
+        host.stop();
+        remove_temp_dir(&temp);
+    }
+
+    #[tokio::test]
+    async fn read_session_messages_page_op_uses_reported_live_leaf_anchor() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let page_root = std::env::temp_dir().join(format!("picot-page-anchor-{nonce}"));
+        let (host, mut harness, temp) =
+            desktop_harness("page-anchor", Some(page_root.join("sessions"))).await;
+        let workspace = temp.join("workspace");
+        let path = staged_page_session(
+            &host,
+            &harness.workspace_id,
+            &workspace,
+            "sess-anchor",
+            4,
+            "--page-anchor-bucket--",
+        );
+        let target = RuntimeTarget::with_owner(
+            harness.workspace_id.clone(),
+            "sess-anchor",
+            "instance-anchor",
+            harness.owner_id.clone(),
+            0,
+        );
+        let mut fake = host.state.runtimes.register_in_memory(target).unwrap();
+        let send_marker = |marker: Value| {
+            json!({
+                "type": "extension_ui_request",
+                "id": "leaf-marker",
+                "method": "notify",
+                "message": serde_json::to_string(&json!({ "__picotLeaf": marker })).unwrap(),
+            })
+        };
+        fake.write_frame(send_marker(json!({
+            "reason": "session_start",
+            "leafId": "a2",
+            "sessionFile": path.to_string_lossy(),
+            "sessionId": "sess-anchor"
+        })))
+        .await
+        .unwrap();
+        let mut ready = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if host
+                .state
+                .runtimes
+                .runtime_leaf_anchor("instance-anchor")
+                .is_some_and(|anchor| {
+                    anchor.leaf == crate::native_pi_manager::RuntimeLeafState::Known("a2".into())
+                })
+            {
+                ready = true;
+                break;
+            }
+        }
+        assert!(ready, "leaf anchor reported");
+        // Pi's authoritative leaf is a2 (not the disk tail a3).
+        let initial = send_page_request(
+            &mut harness,
+            "anchor-1",
+            json!({ "sessionId": "sess-anchor", "maxTurns": 1 }),
+        )
+        .await;
+        assert_eq!(initial["type"], "data_response", "{initial}");
+        assert_eq!(initial["branch"]["leafId"], "a2");
+        assert_eq!(initial["branch"]["branchGeneration"], 0);
+        assert_eq!(session_page_ids(&initial), vec!["u2", "a2"]);
+        let token = initial["before"].as_str().unwrap().to_string();
+
+        // session_tree advances the branch generation when the leaf switches.
+        fake.write_frame(send_marker(json!({
+            "reason": "session_tree",
+            "leafId": "a3",
+            "sessionFile": path.to_string_lossy(),
+            "sessionId": "sess-anchor"
+        })))
+        .await
+        .unwrap();
+        let mut updated = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if host
+                .state
+                .runtimes
+                .runtime_leaf_anchor("instance-anchor")
+                .is_some_and(|anchor| {
+                    anchor.branch_generation == 1
+                        && anchor.leaf
+                            == crate::native_pi_manager::RuntimeLeafState::Known("a3".into())
+                })
+            {
+                updated = true;
+                break;
+            }
+        }
+        assert!(updated, "session_tree anchor update");
+        let stale = send_page_request(
+            &mut harness,
+            "anchor-2",
+            json!({ "sessionId": "sess-anchor", "before": token }),
+        )
+        .await;
+        assert_eq!(stale["error"]["code"], "invalid_cursor", "{stale}");
+        let after = send_page_request(
+            &mut harness,
+            "anchor-3",
+            json!({ "sessionId": "sess-anchor", "maxTurns": 1 }),
+        )
+        .await;
+        assert_eq!(after["type"], "data_response", "{after}");
+        assert_eq!(after["branch"]["leafId"], "a3");
+        assert_eq!(after["branch"]["branchGeneration"], 1);
+        assert_eq!(session_page_ids(&after), vec!["u3", "a3"]);
+
+        // An anchor naming another file is not trusted for this opened file;
+        // the host returns leaf_unknown instead of falling back to the disk tail.
+        fake.write_frame(send_marker(json!({
+            "reason": "session_start",
+            "leafId": "a3",
+            "sessionFile": "/tmp/picot-another-session.jsonl",
+            "sessionId": "sess-anchor"
+        })))
+        .await
+        .unwrap();
+        let mut reset = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if host
+                .state
+                .runtimes
+                .runtime_leaf_anchor("instance-anchor")
+                .is_some_and(|anchor| {
+                    anchor.session_file.as_deref()
+                        == Some(std::path::Path::new("/tmp/picot-another-session.jsonl"))
+                })
+            {
+                reset = true;
+                break;
+            }
+        }
+        assert!(reset, "anchor file updated");
+        let mismatched = send_page_request(
+            &mut harness,
+            "anchor-4",
+            json!({ "sessionId": "sess-anchor" }),
+        )
+        .await;
+        assert_eq!(mismatched["error"]["code"], "leaf_unknown", "{mismatched}");
+
+        let _ = harness.socket.close(None).await;
+        host.stop();
+        let _ = fs::remove_dir_all(page_root);
+        remove_temp_dir(&temp);
+    }
+
+    #[tokio::test]
+    async fn runtime_snapshot_metadata_does_not_request_full_messages() {
+        let (host, mut harness, temp) = desktop_harness("snap-meta", None).await;
+        let target = RuntimeTarget::with_owner(
+            harness.workspace_id.clone(),
+            "session-snap",
+            "instance-snap",
+            harness.owner_id.clone(),
+            0,
+        );
+        let mut fake = host
+            .state
+            .runtimes
+            .register_in_memory(target.clone())
+            .unwrap();
+        let commands = Arc::new(Mutex::new(Vec::<String>::new()));
+        let commands_for_task = Arc::clone(&commands);
+        let runtime_task = tokio::spawn(async move {
+            while let Some(request) = fake.read_request().await {
+                let command = request
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                commands_for_task.lock().unwrap().push(command.clone());
+                fake.write_frame(json!({
+                    "id": request["id"],
+                    "type": "response",
+                    "command": command,
+                    "success": true,
+                    "data": { "sessionId": "session-snap" },
+                }))
+                .await
+                .unwrap();
+            }
+        });
+        harness
+            .socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({
+                    "type": "runtime_snapshot_request",
+                    "requestId": "snap-meta-1",
+                    "target": {
+                        "workspaceId": harness.workspace_id,
+                        "sessionId": "session-snap",
+                        "instanceId": "instance-snap"
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        let response = await_response_for(&mut harness.socket, "snap-meta-1").await;
+        assert_eq!(response["type"], "runtime_snapshot", "{response}");
+        assert!(
+            response["state"].get("messages").is_none(),
+            "snapshot metadata must not carry a full transcript: {response}"
+        );
+        assert_eq!(response["state"]["pi"]["sessionId"], "session-snap");
+        assert_eq!(
+            commands.lock().unwrap().as_slice(),
+            ["get_state"],
+            "only metadata state is requested; never get_messages"
+        );
+        runtime_task.abort();
+        let _ = harness.socket.close(None).await;
+        host.stop();
+        remove_temp_dir(&temp);
     }
 
     /// `fork` replaces the runtime's active session in place, and Pi's fork
@@ -11749,5 +13824,466 @@ mod tests {
 
         host.stop();
         remove_temp_dir(&temp);
+    }
+    /// Real embedded Pi 1.10.0 through the host harness: the Pi leaf anchor
+    /// drives paged reads and branch invalidation, and a mirror take-over on
+    /// the same file/branch keeps the anchor and read access (no page reset).
+    /// Ignored by default (spawns the real binary, ~2s); run with:
+    /// `cargo test --manifest-path src-tauri/Cargo.toml -p picot-host --lib \
+    ///  native_smoke_real_pi_interleave_host_anchor_mirror -- --ignored --nocapture`
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "real embedded Pi 1.10.0 host anchor + mirror smoke"]
+    async fn native_smoke_real_pi_interleave_host_anchor_mirror() {
+        use crate::native_pi_manager::{
+            NativeCleanupResources, NativeLaunchSpec, NativeRuntimeType, ReadinessPolicy,
+            RuntimeLeafState,
+        };
+        use crate::pi_launch;
+        use std::os::unix::fs::PermissionsExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        struct RealPiCleanup {
+            runtimes: NativePiManager,
+            dirs: Vec<PathBuf>,
+        }
+        impl Drop for RealPiCleanup {
+            fn drop(&mut self) {
+                self.runtimes.stop_all();
+                for dir in &self.dirs {
+                    let _ = fs::remove_dir_all(dir);
+                }
+            }
+        }
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let page_root = std::env::temp_dir().join(format!("picot-real-pi-host-{nonce}"));
+        let session_root = page_root.join("sessions");
+        let (host, mut harness, temp) =
+            desktop_harness("real-pi-host", Some(session_root.clone())).await;
+        let workspace = temp.join("workspace");
+        let canonical_workspace = workspace.canonicalize().expect("workspace canonicalizes");
+        let bucket_name = "--real-pi-host-bucket--";
+        host.state
+            .data
+            .record_pi_session_bucket(
+                &harness.workspace_id,
+                &format!("/pi/sessions/{bucket_name}/session.jsonl"),
+            )
+            .unwrap();
+        let bucket_dir = session_root.join(bucket_name);
+        fs::create_dir_all(&bucket_dir).unwrap();
+        let fixture = bucket_dir.join("2026-12-16T00-00-00-000Z_real-pi-session.jsonl");
+        let timestamp = "2026-12-16T00:00:00.000Z";
+        let mut lines = vec![json!({
+            "type": "session", "version": 3, "id": "real-pi-session",
+            "timestamp": timestamp, "cwd": canonical_workspace.to_string_lossy()
+        })
+        .to_string()];
+        let mut parent = Value::Null;
+        for index in 0..3 {
+            let user_id = format!("u{index}");
+            let answer_id = format!("a{index}");
+            lines.push(
+                json!({
+                    "type": "message", "id": user_id, "parentId": parent, "timestamp": timestamp,
+                    "message": {
+                        "role": "user",
+                        "content": [{ "type": "text", "text": format!("question {index}") }],
+                        "timestamp": 1_798_000_000_000i64 + index as i64
+                    }
+                })
+                .to_string(),
+            );
+            lines.push(
+                json!({
+                    "type": "message", "id": answer_id, "parentId": user_id, "timestamp": timestamp,
+                    "message": {
+                        "role": "assistant",
+                        "content": [{ "type": "text", "text": format!("answer {index}") }],
+                        "api": "openai-completions", "provider": "picot-smoke",
+                        "model": "smoke-model",
+                        "usage": {
+                            "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0,
+                            "totalTokens": 0,
+                            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 }
+                        },
+                        "stopReason": "stop",
+                        "timestamp": 1_798_000_000_001i64 + index as i64
+                    }
+                })
+                .to_string(),
+            );
+            parent = json!(answer_id);
+        }
+        fs::write(&fixture, format!("{}\n", lines.join("\n"))).unwrap();
+        let fixture = fixture.canonicalize().expect("fixture canonicalizes");
+        let _cleanup = RealPiCleanup {
+            runtimes: host.state.runtimes.clone(),
+            dirs: vec![temp.clone(), page_root.clone()],
+        };
+
+        let static_dir = PathBuf::from(env!("PICOT_SRC_TAURI_DIR")).join("resources");
+        let pi = pi_launch::resolve_bundled_pi(&static_dir).expect("embedded Pi resolves");
+        let bridge = pi_launch::resolve_picot_bridge_extension_path(&static_dir)
+            .expect("picot bridge extension resolves");
+        assert!(
+            bridge.is_file(),
+            "built bridge extension missing at {} (run bun run build:extensions)",
+            bridge.display()
+        );
+        let isolated = page_root.join("isolated");
+        let home = isolated.join("home");
+        let agent = isolated.join("agent");
+        let isolated_tmp = isolated.join("tmp");
+        for dir in [&home, &agent, &isolated_tmp] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let shq =
+            |path: &std::path::Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
+        let wrapper = isolated.join("pi-wrapper.sh");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nexec /usr/bin/env -i HOME={} PATH=\"$PATH\" TMPDIR={} LANG=C.UTF-8 \
+                 PI_CODING_AGENT_DIR={} PI_OFFLINE=1 PI_SKIP_VERSION_CHECK=1 {} \
+                 --no-extensions --no-context-files --no-mcp --offline --session-dir {} \"$@\"\n",
+                shq(&home),
+                shq(&isolated_tmp),
+                shq(&agent),
+                shq(&pi),
+                shq(&bucket_dir),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let target = RuntimeTarget::with_owner(
+            harness.workspace_id.clone(),
+            "real-pi-session",
+            "real-pi-instance",
+            harness.owner_id.clone(),
+            0,
+        );
+        let spec = NativeLaunchSpec {
+            binary: wrapper,
+            cwd: workspace.clone(),
+            session_path: Some(fixture.clone()),
+            extensions: vec![bridge],
+            pi_version: pi_launch::locked_pi_version().to_owned(),
+            path_env: pi_launch::build_augmented_path(),
+            agent_root: Some(agent),
+            static_dir: Some(static_dir),
+            install_secret: None,
+            runtime_type: NativeRuntimeType::Primary,
+            no_tools: true,
+            readiness: ReadinessPolicy::default(),
+            cleanup: NativeCleanupResources::default(),
+            mcp_project_root: None,
+        };
+        host.state
+            .runtimes
+            .spawn(target.clone(), spec)
+            .expect("real embedded Pi spawns");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let anchor = loop {
+            if let Some(anchor) = host.state.runtimes.runtime_leaf_anchor("real-pi-instance") {
+                let file_matches = anchor
+                    .session_file
+                    .as_ref()
+                    .and_then(|file| fs::canonicalize(file).ok())
+                    .as_deref()
+                    == Some(fixture.as_path());
+                if matches!(anchor.leaf, RuntimeLeafState::Known(_))
+                    && file_matches
+                    && anchor.session_id.as_deref() == Some("real-pi-session")
+                {
+                    break anchor;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "real Pi leaf anchor did not arrive: {:?}",
+                host.state.runtimes.runtime_leaf_anchor("real-pi-instance")
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        let leaf_id = anchor.leaf.id().expect("known leaf").to_string();
+        let disk_tail = fs::read_to_string(&fixture)
+            .unwrap()
+            .lines()
+            .rfind(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .expect("fixture has a tail entry");
+        assert_eq!(
+            disk_tail["id"].as_str(),
+            Some(leaf_id.as_str()),
+            "Pi startup persists the thinking entry before reporting session_start: {disk_tail}"
+        );
+        assert_eq!(anchor.branch_generation, 0);
+        assert_eq!(anchor.leaf.state_str(), "known");
+
+        // Initial page follows the live Pi leaf anchor, not a guessed tail.
+        let initial = send_page_request(
+            &mut harness,
+            "real-page-1",
+            json!({ "sessionId": "real-pi-session", "maxTurns": 2 }),
+        )
+        .await;
+        assert_eq!(initial["type"], "data_response", "{initial}");
+        assert_eq!(initial["branch"]["leafState"], "known", "{initial}");
+        assert_eq!(initial["branch"]["leafId"], leaf_id, "{initial}");
+        assert_eq!(initial["branch"]["branchGeneration"], 0, "{initial}");
+        assert_eq!(initial["branch"]["runtimeInstanceId"], "real-pi-instance");
+        let message_ids = |response: &Value| -> Vec<String> {
+            response["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry["type"] == "message")
+                .map(|entry| entry["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(
+            message_ids(&initial),
+            vec!["u1", "a1", "u2", "a2"],
+            "{initial}"
+        );
+        assert_eq!(initial["hasMore"], true, "{initial}");
+        let owner_token = initial["before"]
+            .as_str()
+            .expect("owner page cursor")
+            .to_string();
+
+        // Mirror take-over on the same runtime/file/branch keeps the anchor.
+        let registry = host.owner_registry_for_tests().expect("owner registry");
+        let (owner_b, capability_b) = registry
+            .create_owner_with_workspace(
+                "real-pi-holder".into(),
+                workspace.clone(),
+                0,
+                host.origin().into(),
+                Some(harness.workspace_id.clone()),
+                crate::window_owner::TemporaryKind::DefaultStartup,
+            )
+            .unwrap();
+        assert!(host.state.runtimes.take_over_runtime_owner(
+            &harness.owner_id,
+            owner_b.as_str(),
+            &harness.workspace_id,
+            "real-pi-session",
+            0,
+        ));
+        let mirrored_anchor = host
+            .state
+            .runtimes
+            .runtime_leaf_anchor("real-pi-instance")
+            .expect("anchor after takeover");
+        assert_eq!(mirrored_anchor.leaf, anchor.leaf);
+        assert_eq!(mirrored_anchor.branch_generation, 0);
+        assert_eq!(mirrored_anchor.session_file, anchor.session_file);
+        assert_eq!(mirrored_anchor.session_id, anchor.session_id);
+        assert_eq!(mirrored_anchor.checkpoint, anchor.checkpoint);
+
+        // Holder B connects; the deposed A keeps read-only page access.
+        let ws_url = host.origin().replacen("http://", "ws://", 1) + "/v2/ws";
+        let (mut socket_b, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        socket_b
+            .send(Message::Text(
+                json!({
+                    "type": "hello", "protocolVersion": 2, "clientType": "desktop",
+                    "clientId": "real-pi-holder-client", "desktopCapability": capability_b
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        let ack: Value =
+            serde_json::from_str(socket_b.next().await.unwrap().unwrap().to_text().unwrap())
+                .unwrap();
+        assert_eq!(ack["type"], "hello_ack", "{ack}");
+
+        // A pre-takeover cursor observed through the mirror role.
+        let old_cursor_on_mirror = send_page_request(
+            &mut harness,
+            "real-page-mirror-old",
+            json!({ "sessionId": "real-pi-session", "before": owner_token }),
+        )
+        .await;
+        assert_eq!(
+            old_cursor_on_mirror["type"], "data_response",
+            "desktop->mirror takeover on the same file/branch must keep the existing cursor usable: {old_cursor_on_mirror}"
+        );
+        assert_eq!(
+            old_cursor_on_mirror["branch"]["branchGeneration"], 0,
+            "{old_cursor_on_mirror}"
+        );
+
+        let mirror_initial = send_page_request(
+            &mut harness,
+            "real-page-mirror",
+            json!({ "sessionId": "real-pi-session", "maxTurns": 2 }),
+        )
+        .await;
+        assert_eq!(mirror_initial["type"], "data_response", "{mirror_initial}");
+        assert_eq!(
+            mirror_initial["branch"]["leafId"], leaf_id,
+            "{mirror_initial}"
+        );
+        assert_eq!(mirror_initial["branch"]["branchGeneration"], 0);
+        let mirror_token = mirror_initial["before"]
+            .as_str()
+            .expect("mirror page cursor")
+            .to_string();
+        let holder_initial = data_request_frame(
+            &mut socket_b,
+            "real-page-holder",
+            json!({
+                "operation": "read_session_messages_page",
+                "workspaceId": harness.workspace_id,
+                "sessionId": "real-pi-session",
+                "maxTurns": 2
+            }),
+        )
+        .await;
+        assert_eq!(holder_initial["type"], "data_response", "{holder_initial}");
+        assert_eq!(
+            holder_initial["branch"]["leafId"], leaf_id,
+            "{holder_initial}"
+        );
+        assert_eq!(message_ids(&holder_initial), vec!["u1", "a1", "u2", "a2"]);
+        let holder_token = holder_initial["before"]
+            .as_str()
+            .expect("holder page cursor")
+            .to_string();
+
+        // Real Pi navigate_tree to the seeded root user: explicit null leaf,
+        // branch generation +1, and old cursors invalidated by the host.
+        let wire_target = json!({
+            "workspaceId": harness.workspace_id,
+            "sessionId": "real-pi-session",
+            "instanceId": "real-pi-instance",
+            "ownerId": owner_b.as_str(),
+            "workspaceGeneration": 0
+        });
+        let nav_message = format!(
+            "/picot-config {}",
+            json!({
+                "id": "real-pi-nav-root",
+                "op": "navigate_tree",
+                "params": { "targetId": "u0", "summarize": false }
+            })
+        );
+        socket_b
+            .send(Message::Text(
+                json!({
+                    "type": "runtime_request",
+                    "requestId": "real-pi-nav-1",
+                    "idempotencyKey": "real-pi-nav-1",
+                    "target": wire_target,
+                    "command": { "type": "prompt", "message": nav_message }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        let nav_reply = loop {
+            let frame: Value = serde_json::from_str(
+                tokio::time::timeout(std::time::Duration::from_secs(30), socket_b.next())
+                    .await
+                    .expect("navigation reply deadline")
+                    .unwrap()
+                    .unwrap()
+                    .to_text()
+                    .unwrap(),
+            )
+            .unwrap();
+            if frame["requestId"] == "real-pi-nav-1" {
+                break frame;
+            }
+        };
+        assert_eq!(nav_reply["type"], "runtime_response", "{nav_reply}");
+        assert_eq!(
+            nav_reply["response"]["success"], true,
+            "navigate_tree command must succeed: {nav_reply}"
+        );
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        let null_anchor = loop {
+            if let Some(anchor) = host.state.runtimes.runtime_leaf_anchor("real-pi-instance") {
+                if anchor.leaf == RuntimeLeafState::Null && anchor.branch_generation == 1 {
+                    break anchor;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "real Pi session_tree anchor did not arrive: {:?}",
+                host.state.runtimes.runtime_leaf_anchor("real-pi-instance")
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        assert_eq!(null_anchor.session_file, anchor.session_file);
+
+        // Both old cursors are invalidated by the real branch generation move.
+        let stale_mirror = send_page_request(
+            &mut harness,
+            "real-page-mirror-stale",
+            json!({ "sessionId": "real-pi-session", "before": mirror_token }),
+        )
+        .await;
+        assert_eq!(
+            stale_mirror["error"]["code"], "invalid_cursor",
+            "{stale_mirror}"
+        );
+        let stale_holder = data_request_frame(
+            &mut socket_b,
+            "real-page-holder-stale",
+            json!({
+                "operation": "read_session_messages_page",
+                "workspaceId": harness.workspace_id,
+                "sessionId": "real-pi-session",
+                "before": holder_token
+            }),
+        )
+        .await;
+        assert_eq!(
+            stale_holder["error"]["code"], "invalid_cursor",
+            "{stale_holder}"
+        );
+
+        // Explicit null leaf page: no invented tail, empty active history.
+        let null_page = send_page_request(
+            &mut harness,
+            "real-page-null",
+            json!({ "sessionId": "real-pi-session", "maxTurns": 2 }),
+        )
+        .await;
+        assert_eq!(null_page["type"], "data_response", "{null_page}");
+        assert_eq!(null_page["branch"]["leafState"], "null", "{null_page}");
+        assert_eq!(null_page["branch"]["leafId"], Value::Null, "{null_page}");
+        assert_eq!(null_page["branch"]["branchGeneration"], 1, "{null_page}");
+        assert_eq!(null_page["entries"], json!([]), "{null_page}");
+        assert_eq!(null_page["hasMore"], false, "{null_page}");
+        assert_eq!(null_page["before"], Value::Null, "{null_page}");
+        // The mirror follows the same live branch snapshot.
+        let null_mirror = send_page_request(
+            &mut harness,
+            "real-page-null-mirror",
+            json!({ "sessionId": "real-pi-session", "maxTurns": 2 }),
+        )
+        .await;
+        assert_eq!(
+            null_mirror["branch"]["branchGeneration"], 1,
+            "{null_mirror}"
+        );
+        assert_eq!(null_mirror["branch"]["leafState"], "null", "{null_mirror}");
+
+        let _ = socket_b.close(None).await;
+        let _ = harness.socket.close(None).await;
+        host.stop();
     }
 }

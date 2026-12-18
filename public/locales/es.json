@@ -31,6 +31,7 @@
     "sessionHistory": "Historial de sesión",
     "historyLoadFailed": "No se pudo cargar el historial. Usa Actualizar para reintentar.",
     "historyTruncated": "Parte del historial no se cargó.",
+    "entryNotOnActiveBranch": "Esta entrada está en otra rama",
     "loadingHistory": "Cargando historial…",
     "activePath": "Rama activa",
     "branch": "Rama",
@@ -558,6 +559,7 @@
     "turnWorkedFor": "Trabajó durante {duration}",
     "conversationNavigator": "Navegador de conversaciones",
     "loadOlderHistory": "Cargar historial anterior",
+    "loadingOlderHistory": "Cargando historial anterior…",
     "loadAllHistory": "Cargar todo el historial"
   },
   "onboarding": {
@@ -698,6 +700,7 @@
     "startingSession": "Iniciando sesión…",
     "retry": "Reintentar",
     "messageMatches": "Mensajes coincidentes",
+    "searchFailed": "Error al buscar mensajes. Inténtalo de nuevo.",
     "matchCount": "{count} coincidencias",
     "deleteSessionConfirmOne": "¿Eliminar permanentemente esta sesión? Esta acción no se puede deshacer.",
     "deleteSessionConfirmMany": "¿Eliminar permanentemente {count} sesiones? Esta acción no se puede deshacer.",

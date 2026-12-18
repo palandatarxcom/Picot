@@ -149,7 +149,10 @@ type ConfigContext = {
   modelRegistry?: CatalogRegistry;
   cwd?: string;
   model?: unknown;
-  sessionManager?: { getSessionFile: () => string | undefined };
+  sessionManager?: {
+    getSessionFile: () => string | undefined;
+    getLeafId?: () => string | null | undefined;
+  };
   navigateTree?: (
     targetId: string,
     options?: {
@@ -1522,7 +1525,14 @@ export async function handlePicotConfig(
             : {}),
           ...(typeof params.label === "string" ? { label: params.label } : {}),
         });
-        return { ok: true, data: result ?? { cancelled: false } };
+        const leaf = ctx.sessionManager?.getLeafId?.();
+        const leafFields =
+          typeof leaf === "string"
+            ? { leafId: leaf, leafState: "known" }
+            : leaf === null
+              ? { leafId: null, leafState: "null" }
+              : {};
+        return { ok: true, data: { ...(result ?? { cancelled: false }), ...leafFields } };
       }
       case "rename_historical_session": {
         const result = await renameHistoricalSession(params.filePath, params.name);

@@ -507,12 +507,47 @@ export class WsTransport {
     });
   }
 
+  /** Paged history request for the main chat. Initial/locate requests may
+   * carry the untrusted file hint; `before` is the host-issued opaque cursor
+   * and is mutually exclusive with the hint (the host still validates the
+   * hint strictly and never falls back to another file on mismatch). */
+  readSessionMessagesPage(
+    {
+      workspaceId,
+      sessionId,
+      sessionFile = null,
+      before = null,
+      entryId = null,
+      maxTurns = null,
+      maxBytes = null,
+    },
+    options = {},
+  ) {
+    const payload = { workspaceId, sessionId };
+    if (typeof sessionFile === "string" && sessionFile && !before) {
+      payload.sessionFile = sessionFile;
+    }
+    if (typeof before === "string" && before) payload.before = before;
+    if (typeof entryId === "string" && entryId) payload.entryId = entryId;
+    if (Number.isFinite(maxTurns)) payload.maxTurns = maxTurns;
+    if (Number.isFinite(maxBytes)) payload.maxBytes = maxBytes;
+    return this.wsClient.sendData("read_session_messages_page", payload, options);
+  }
+
   readSavedSessionTitle(workspaceId, sessionId, sessionFile) {
     return this.wsClient.sendData("read_saved_session_title", {
       workspaceId,
       sessionId,
       sessionFile,
     });
+  }
+
+  /** Lightweight Info tree metadata for paged hosts: projected previews and
+   * leaf state only, never full entries. */
+  readSessionTreeMeta({ workspaceId, sessionId, sessionFile = null }, options = {}) {
+    const payload = { workspaceId, sessionId };
+    if (typeof sessionFile === "string" && sessionFile) payload.sessionFile = sessionFile;
+    return this.wsClient.sendData("read_session_tree_meta", payload, options);
   }
 
   sessionRename(filePath, name) {

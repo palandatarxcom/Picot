@@ -31,6 +31,7 @@
     "sessionHistory": "セッション履歴",
     "historyLoadFailed": "履歴を読み込めませんでした。更新で再試行してください。",
     "historyTruncated": "一部の履歴内容が読み込まれませんでした。",
+    "entryNotOnActiveBranch": "このエントリは別のブランチにあります",
     "loadingHistory": "履歴を読み込んでいます…",
     "activePath": "アクティブな分岐",
     "branch": "分岐",
@@ -558,6 +559,7 @@
     "turnWorkedFor": "所要時間 {duration}",
     "conversationNavigator": "会話ナビゲーター",
     "loadOlderHistory": "過去の履歴を読み込む",
+    "loadingOlderHistory": "過去の履歴を読み込み中…",
     "loadAllHistory": "すべての履歴を読み込む"
   },
   "onboarding": {
@@ -698,6 +700,7 @@
     "startingSession": "セッションを開始中…",
     "retry": "再試行",
     "messageMatches": "メッセージの一致",
+    "searchFailed": "メッセージ検索に失敗しました。もう一度お試しください。",
     "matchCount": "{count}件の一致",
     "deleteSessionConfirmOne": "このセッションを完全に削除しますか？この操作は元に戻せません。",
     "deleteSessionConfirmMany": "セッション{count}件を完全に削除しますか？この操作は元に戻せません。",

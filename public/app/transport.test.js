@@ -124,6 +124,89 @@ describe("WsTransport", () => {
     });
   });
 
+  test("readSessionMessagesPage sends initial paging params and before cursor", async () => {
+    const ws = fakeWsClient();
+    const transport = new WsTransport(ws, {});
+
+    await transport.readSessionMessagesPage({
+      workspaceId: "workspace-1",
+      sessionId: "session-123",
+      sessionFile: "/sessions/s1.jsonl",
+      maxTurns: 5,
+    });
+    expect(ws.sendData).toHaveBeenLastCalledWith(
+      "read_session_messages_page",
+      {
+        workspaceId: "workspace-1",
+        sessionId: "session-123",
+        sessionFile: "/sessions/s1.jsonl",
+        maxTurns: 5,
+      },
+      {},
+    );
+
+    await transport.readSessionMessagesPage({
+      workspaceId: "workspace-1",
+      sessionId: "session-123",
+      sessionFile: "/sessions/s1.jsonl",
+      before: "cursor-1",
+      maxTurns: 2,
+      maxBytes: 1024,
+    });
+    expect(ws.sendData).toHaveBeenLastCalledWith(
+      "read_session_messages_page",
+      {
+        workspaceId: "workspace-1",
+        sessionId: "session-123",
+        before: "cursor-1",
+        maxTurns: 2,
+        maxBytes: 1024,
+      },
+      {},
+    );
+  });
+
+  test("readSessionMessagesPage forwards a confirmed file hint on locate too", async () => {
+    const ws = fakeWsClient();
+    const transport = new WsTransport(ws, {});
+    await transport.readSessionMessagesPage({
+      workspaceId: "workspace-1",
+      sessionId: "session-123",
+      sessionFile: "/sessions/s1.jsonl",
+      entryId: "entry-9",
+      maxTurns: 5,
+    });
+    expect(ws.sendData).toHaveBeenLastCalledWith(
+      "read_session_messages_page",
+      {
+        workspaceId: "workspace-1",
+        sessionId: "session-123",
+        sessionFile: "/sessions/s1.jsonl",
+        entryId: "entry-9",
+        maxTurns: 5,
+      },
+      {},
+    );
+    // before stays mutually exclusive with the hint.
+    await transport.readSessionMessagesPage({
+      workspaceId: "workspace-1",
+      sessionId: "session-123",
+      sessionFile: "/sessions/s1.jsonl",
+      before: "cursor-1",
+      maxTurns: 2,
+    });
+    expect(ws.sendData).toHaveBeenLastCalledWith(
+      "read_session_messages_page",
+      {
+        workspaceId: "workspace-1",
+        sessionId: "session-123",
+        before: "cursor-1",
+        maxTurns: 2,
+      },
+      {},
+    );
+  });
+
   test("mobile entry controls send host control commands", async () => {
     const ws = fakeWsClient();
     const transport = createTransport({ wsClient: ws, env: {} });

@@ -556,6 +556,9 @@ export class InfoPanel {
 
   _scrollToMessage(entryId) {
     this.selectEntry(entryId);
+    // One locate attempt per click: a newer click supersedes an older one.
+    this._scrollLocateSeq = (this._scrollLocateSeq ?? 0) + 1;
+    const locateSeq = this._scrollLocateSeq;
     // Attribute-safe escape (Pi entry ids are generated hex, but stay robust
     // for any id without depending on CSS.escape availability).
     const findAnchor = (id) => {
@@ -564,22 +567,9 @@ export class InfoPanel {
         (candidate) => !this.panel.contains(candidate),
       );
     };
-    let target = findAnchor(entryId);
-    if (!target && typeof this.ensureEntryMounted === "function" && !this._revealAttempted) {
-      // The history fold gate (P2) may hold this turn unmounted; reveal it
-      // through the app seam, then locate the anchor it just mounted. The
-      // one-shot flag keeps the retry from recursing when no anchor exists
-      // even after the reveal (the parent walk handles that case).
-      this._revealAttempted = true;
-      Promise.resolve(this.ensureEntryMounted(entryId))
-        .catch(() => {})
-        .then(() => {
-          this._revealAttempted = false;
-          this._scrollToMessage(entryId);
-        });
-      return;
-    }
-    if (!target) {
+    const locateAnchor = () => {
+      let target = findAnchor(entryId);
+      if (target) return target;
       // Folded rows — error-retry assistants on the active path — have no
       // anchor of their own (the transcript anchors one row per turn).
       // Spec (2026-08-21-info-panel-design.md 交互表): a row without an exact
@@ -596,18 +586,51 @@ export class InfoPanel {
           parentId = byId.get(parentId)?.parentId ?? null;
         }
       }
+      return target;
+    };
+    const reveal = (target, scrolled) => {
+      if (!scrolled) target.scrollIntoView?.({ behavior: "smooth", block: "center" });
+      target.classList.add("info-panel-flash");
+      target.addEventListener("animationend", () => target.classList.remove("info-panel-flash"), {
+        once: true,
+      });
+    };
+    const target = locateAnchor();
+    if (target) {
+      reveal(target, false);
+      return;
     }
-    // Diagnostic: distinguishes "no anchor anywhere in transcript" from
-    // "found but scroll failed" in one console paste.
-    if (!target) {
+    if (typeof this.ensureEntryMounted !== "function") {
+      // Diagnostic: distinguishes "no anchor anywhere in transcript" from
+      // "found but scroll failed" in one console paste.
       console.warn("[InfoPanel] no transcript anchor for entry", entryId);
       return;
     }
-    target.scrollIntoView({ behavior: "smooth", block: "center" });
-    target.classList.add("info-panel-flash");
-    target.addEventListener("animationend", () => target.classList.remove("info-panel-flash"), {
-      once: true,
-    });
+    // The history fold gate / paged history may hold this entry unmounted;
+    // reveal it once through the app seam, then locate the anchor it mounted.
+    // No recursion: a miss or failure stops here (no microtask retry loop).
+    Promise.resolve()
+      .then(() => this.ensureEntryMounted(entryId))
+      .catch(() => null)
+      .then((mounted) => {
+        if (locateSeq !== this._scrollLocateSeq) return;
+        const mountedElement =
+          mounted && mounted.nodeType === 1
+            ? mounted
+            : mounted?.element?.nodeType === 1
+              ? mounted.element
+              : null;
+        // A seam that already scrolled (paged locate) reports `scrolled`;
+        // avoid a duplicate scrollIntoView on the same anchor.
+        const alreadyScrolled = Boolean(mounted && mounted !== mountedElement && mounted.scrolled);
+        let resolved = locateAnchor();
+        if (!resolved && mountedElement?.isConnected) resolved = mountedElement;
+        if (!resolved) {
+          console.warn("[InfoPanel] no transcript anchor for entry", entryId);
+          return;
+        }
+        reveal(resolved, alreadyScrolled);
+      });
   }
 }
 

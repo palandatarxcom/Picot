@@ -9,6 +9,7 @@ import { createChatInterfaceMode } from "./app/chat-interface-mode.js";
 import { createClassicControlMirror } from "./app/classic-control-mirror.js";
 import { createComposerDraftStore } from "./app/composer-draft-store.js";
 import { resolveComposerSessionIdentity } from "./app/composer-session-identity.js";
+import { describeHistoryGate, HistoryPageState } from "./app/history-page-state.js";
 import {
   connectHost,
   HOST_PARAM,
@@ -2506,7 +2507,10 @@ function setFileSidebarTab(tab) {
   document.getElementById("file-sidebar-finder").classList.toggle("hidden", showInfo || showGit);
   if (showInfo) {
     infoPanel.updateSessionFile(activeSessionFilePath());
-    taskAnalysis?.refresh();
+    // Paged hosts load the Info tree through the lightweight metadata op;
+    // Task Debugger history stays lazy until its dialog opens, so opening
+    // Info never fires a full get_entries read.
+    if (!historyPagingEnabled()) taskAnalysis?.refresh();
     void refreshInfoTree();
     infoPanel.scrollToSelectedEntry();
   }
@@ -2814,6 +2818,42 @@ async function refreshInfoTree() {
   let liveOkEmpty = false;
   let runtimeError = null;
   try {
+    // Paged hosts serve the Info tree from the lightweight streaming metadata
+    // op: projected previews/leaf only, no get_entries or full disk tree.
+    if (historyPagingEnabled()) {
+      try {
+        const response = await transport.readSessionTreeMeta({
+          workspaceId: target.workspaceId,
+          sessionId: mirrorActivePiSessionId || target.sessionId,
+          sessionFile: mirrorActiveSessionFile || null,
+        });
+        if (!isCurrent()) return;
+        const tree = response?.tree;
+        if (!Array.isArray(tree?.entries)) {
+          throw new Error("read_session_tree_meta returned no entries");
+        }
+        sessionDebug.tree = {
+          source: "session-file-meta",
+          entries: tree.entries.length,
+          session: target.sessionId,
+          at: Date.now(),
+        };
+        infoPanel.updateTree({
+          entries: tree.entries,
+          leafId: tree.leafId ?? null,
+          truncated: Boolean(tree.truncated) || Boolean(tree.damage),
+        });
+        return;
+      } catch (error) {
+        if (!isCurrent()) return;
+        console.warn("[InfoPanel] tree refresh failed:", error);
+        // No implicit full-tree fallback: clear stale rows and raise the
+        // explicit failure notice instead of faking an empty history.
+        infoPanel.updateTree({ entries: [], leafId: null });
+        infoPanel.setTreeLoadFailed(true);
+        return;
+      }
+    }
     // A session whose tree once exceeded a frame limit skips the runtime
     // get_entries attempt (a timeout-sized wait per refresh) and goes
     // straight to the budget-windowed disk source (Dr. Lin 2026-12-07).
@@ -2943,6 +2983,18 @@ function frozenBridgeOptions(identity) {
 async function reanchorAfterTreeNavigation(identity = captureForegroundIdentity()) {
   const target = wsClient.getRuntimeTarget();
   if (!target?.workspaceId || !target?.sessionId) return;
+  if (historyPagingEnabled()) {
+    diskHistory = null;
+    await resyncPagedHistoryForBranch();
+    if (
+      isForegroundIdentityCurrent(identity) &&
+      infoPanel &&
+      !infoPanelEl?.classList.contains("hidden")
+    ) {
+      void refreshInfoTree();
+    }
+    return;
+  }
   diskHistory = null;
   try {
     const live = await wsRequest({ type: "get_entries" }, 15000, {
@@ -3214,6 +3266,22 @@ function ensureTurnMounted(turnId) {
 
 /** Entry-id seam: any entry (user, answer, folded retry) reveals its turn. */
 function ensureEntryMounted(entryId) {
+  if (historyPagingEnabled() && pageHistoryActive) {
+    if (typeof entryId !== "string" || !entryId) return Promise.resolve(null);
+    if (Array.isArray(pageHistory.prefetched)) {
+      const inPrefetch = pageHistory.prefetched.some((entry) => entry?.id === entryId);
+      if (inPrefetch) {
+        flushPagedPrefetch();
+      }
+    }
+    const anchor = findPagedEntryAnchor(entryId);
+    if (anchor) return Promise.resolve(anchor);
+    const alreadyLoaded = pageHistory.entries.some((entry) => entry?.id === entryId);
+    if (alreadyLoaded) return Promise.resolve(null);
+    return locatePagedEntry(entryId).then((located) =>
+      located ? { element: located, scrolled: true } : null,
+    );
+  }
   const gate = historyGate;
   if (!gate?.control?.isConnected || !gate.renderTurn) return Promise.resolve();
   if (typeof entryId !== "string" || !entryId) return Promise.resolve();
@@ -3601,6 +3669,15 @@ wsClient.addEventListener("projectTabsChanged", (e) => {
   sessionTabsUi?.render();
 });
 
+wsClient.addEventListener("hostError", (event) => {
+  if (event.detail?.code !== "event_sequence_gap") return;
+  if (!historyPagingEnabled() || !pageHistoryActive) return;
+  // The socket reports a missed runtime-event burst as an error frame, not a
+  // runtime_event. Route it into the paged live state so the tail is rebuilt
+  // from disk instead of silently showing a stale active turn.
+  handlePagedLeafEvent({ type: "event_sequence_gap" });
+});
+
 wsClient.addEventListener("runtimeSnapshot", (e) => {
   const frame = e.detail;
   const snapshotState = frame?.state || {};
@@ -3781,6 +3858,14 @@ function handleRPCEvent(event) {
       : null) ||
     null;
   const eventRuntimeId = runtimeIdForTarget(eventTarget || currentTarget);
+  if (historyPagingEnabled() && pageHistoryActive && event.type !== "session_leaf") {
+    const applied = pageHistory.applyLiveEvent(event);
+    if (applied.resync) {
+      pageHistory.clearResyncNeed();
+      if (pageHistory.entries.length > 0) void resyncPagedHistoryTail();
+      else void resyncPagedHistoryForBranch();
+    }
+  }
   noteTaskEvent(
     event,
     eventBelongsToCurrentRuntime
@@ -3986,11 +4071,17 @@ function handleRPCEvent(event) {
     case "session_name":
       handleSessionNameEvent(event);
       break;
+    case "session_leaf":
+      handlePagedLeafEvent(event);
+      break;
     case "session_tree":
-      // Pi moved the active leaf natively (Info panel Resume / message Edit).
-      // Re-sync from the authoritative snapshot: chat re-renders the new
-      // active path and the Info tree flips active/inactive state.
-      wsClient.requestSnapshot();
+      if (historyPagingEnabled() && pageHistoryActive) {
+        // Pi moved the active leaf natively: the paged history re-reads the
+        // new active branch from the host leaf anchor; no full snapshot.
+        void resyncPagedHistoryForBranch();
+      } else {
+        wsClient.requestSnapshot();
+      }
       break;
   }
 }
@@ -4913,6 +5004,19 @@ function handleExtensionUIRequest(
     case "notify":
       // Suppress /todos only when the matching runtime has visible mirrored state.
       if (widgetMirrorRegistry.handleCommandNotify(event.message, runtimeId)) break;
+      // A non-blocking notify must not land in the transcript while paged
+      // history is loading/rendering: it would flash ahead of the content or
+      // be wiped by the first render. Defer until the page settles, keeping
+      // the runtime/identity so a switch drops another session's notice.
+      if (pagedHistoryDeferringExtensionNotify()) {
+        deferredExtensionNotifies.push({
+          event,
+          runtimeId,
+          identity: captureForegroundIdentity(),
+          target: event.__target || wsClient.getRuntimeTarget(),
+        });
+        break;
+      }
       dialogHandler.showNotification(event);
       break;
     case "setStatus":
@@ -6970,7 +7074,7 @@ async function takeBackClassicControl() {
 
 // Public entry point: serializes selections so overlapping clicks don't
 // interleave their awaits and corrupt shared routing state.
-function handleSessionSelect(session, project) {
+function handleSessionSelect(session, project, options = {}) {
   // A switch starts with no activation until the new target is really adopted —
   // but a FAILED or cancelled switch leaves the previous session adopted, so its
   // identity is kept aside and restored when the target never moved.
@@ -6989,7 +7093,7 @@ function handleSessionSelect(session, project) {
   ) {
     sidebar.retireProvisionalSession();
   }
-  const run = sessionSelectChain.then(() => handleSessionSelectImpl(session, project));
+  const run = sessionSelectChain.then(() => handleSessionSelectImpl(session, project, options));
   // Keep the chain alive even if this selection rejects.
   sessionSelectChain = run.catch(() => {});
   const restore = () => restoreActivatedSession(previousActivation);
@@ -6997,7 +7101,8 @@ function handleSessionSelect(session, project) {
   return run;
 }
 
-async function handleSessionSelectImpl(session, project) {
+async function handleSessionSelectImpl(session, project, options = {}) {
+  rememberSearchLocate(session?.filePath, options?.entryId);
   logSessionRoute("select:start", {
     selectedSession: session?.filePath,
     projectPath: project?.path,
@@ -7214,6 +7319,10 @@ async function adoptPreparedRuntimeInDocument(
   });
   void syncSessionTabsAfterAdoption(target, sessionFile);
   mirrorActiveSessionFile = sessionFile;
+  // The Pi-persisted session id belongs to the session this window just left:
+  // Info reads before the new snapshot must use the adopted target id, never
+  // the previous file's header id (which fails as session_file_mismatch).
+  mirrorActivePiSessionId = null;
   pendingMirrorSessionFile = sessionFile;
   // F1: a user-initiated adoption invalidates operations frozen for the
   // previous foreground identity (and any fork prefill awaiting it).
@@ -7223,10 +7332,14 @@ async function adoptPreparedRuntimeInDocument(
   updateMirrorInputState();
   wsClient.subscribeRuntimeTarget(target);
   wsClient.requestRuntimeSnapshot(target);
-  // Upstream switch hydration: fetch the session file in parallel with the
-  // snapshot; whichever lands first paints, and the snapshot render then
-  // chooses between the two sources.
-  if (sessionFile) void fetchDiskHistory(target, sessionFile);
+  if (historyPagingEnabled()) {
+    // Task 3/4: the paged op owns the main transcript; the snapshot above is
+    // metadata only (the host no longer fetches get_messages for it).
+    void loadPagedHistory(target, sessionFile);
+  } else if (sessionFile) {
+    // Legacy host without historyPaging: keep the old disk snapshot path.
+    void fetchDiskHistory(target, sessionFile);
+  }
   finishTerminalTransition({ reattach: true });
   return target;
 }
@@ -7489,7 +7602,7 @@ function handleMirrorSync(data) {
       infoPanel &&
       !infoPanelEl.classList.contains("hidden")
     ) {
-      taskAnalysis?.refresh();
+      if (!historyPagingEnabled()) taskAnalysis?.refresh();
     }
   }
   if (!appliedForegroundSession) {
@@ -7702,8 +7815,14 @@ function handleMirrorSync(data) {
 
   // Clear and render message history. A lifecycle event from the previous
   // route must not leave the newly selected session's compact controls busy.
-  compactCoordinator.reset();
-  clearConversationRenderers();
+  // The paged path owns its transcript (cleared when the paged session loads
+  // and rendered by renderPagedHistory): a late metadata snapshot must not
+  // wipe the already-rendered pages or paint a welcome over them.
+  const pagedMainChat = historyPagingEnabled() && pageHistoryActive;
+  if (!pagedMainChat) {
+    compactCoordinator.reset();
+    clearConversationRenderers();
+  }
   lastInputTokens = 0;
   // Reset the aggregate before history replay; the authoritative hydration
   // runs after render so replayed totals never double-count.
@@ -7750,7 +7869,7 @@ function handleMirrorSync(data) {
     Boolean(diskMatches) &&
     diskHistory.messages.length > 0 &&
     (!diskHistory.truncated || snapshotEntries.length === 0);
-  if (useDisk) {
+  if (!pagedMainChat && useDisk) {
     sessionDebug.hydrate = {
       source: "disk-fallback",
       snapshot: snapshotEntries.length,
@@ -7761,7 +7880,7 @@ function handleMirrorSync(data) {
     renderSessionHistory(diskHistoryEntries(diskHistory.messages), {
       searchQuery: sidebar.searchQuery,
     });
-  } else if (snapshotEntries.length > 0) {
+  } else if (!pagedMainChat && snapshotEntries.length > 0) {
     sessionDebug.hydrate = {
       source: "snapshot",
       snapshot: snapshotEntries.length,
@@ -7773,6 +7892,9 @@ function handleMirrorSync(data) {
       searchQuery: sidebar.searchQuery,
       leafId: data.leafId,
     });
+  } else if (pagedMainChat) {
+    // The paged op owns the main-chat transcript; a metadata snapshot must
+    // not clear, replace or welcome over it.
   } else {
     renderWorkspaceWelcome();
     // A brand-new session has no record of its own, so it inherits the last
@@ -7782,8 +7904,9 @@ function handleMirrorSync(data) {
   }
 
   // Snapshot messages carry no entry ids — they cannot build the session
-  // tree. Re-fetch the authoritative tree; refreshInfoTree no-ops while the
-  // Info tab is hidden and the tab-open click re-fetches.
+  // tree. Re-fetch the authoritative tree after the snapshot confirms the Pi
+  // session id; refreshInfoTree no-ops while the Info tab is hidden and the
+  // tab-open click re-fetches. Paged hosts also read the lightweight meta op.
   void refreshInfoTree();
 
   updateTokenUsage();
@@ -7870,6 +7993,869 @@ globalThis.__picotRemoteTerminal = remoteTerminal
 // Upstream switch hydration state: the disk history captured once per
 // startup/switch. The snapshot render compares against it instead of
 // re-fetching (upstream's diskHistoryFallback).
+// Task 3/4: main chat history state. When the host advertises historyPaging,
+// the main transcript is loaded exclusively through read_session_messages_page;
+// runtime snapshots only supply metadata (model/lifecycle/session identity).
+const pageHistory = new HistoryPageState();
+let pageHistoryActive = false;
+let pageHistoryLoadToken = 0;
+let pendingPagedLocate = null;
+let pagedLocateDrainTimer = null;
+let pagedPrefetchPromise = null;
+const PAGED_CURSOR_RECOVERY_CODES = new Set(["cursor_file_changed", "session_file_changed"]);
+let pendingSearchLocate = null;
+let pendingSearchLocateSeq = 0;
+const PAGED_HISTORY_ANCHOR_TIMEOUT_MS = 15_000;
+let pagedHistoryWaitingLeaf = false;
+let pagedHistoryAnchorTimer = null;
+let deferredExtensionNotifies = [];
+
+function rememberSearchLocate(sessionFile, entryId) {
+  pendingSearchLocateSeq += 1;
+  if (!historyPagingEnabled() || typeof entryId !== "string" || !entryId) {
+    pendingSearchLocate = null;
+    return;
+  }
+  pendingSearchLocate = {
+    sessionFile: typeof sessionFile === "string" && sessionFile ? sessionFile : null,
+    entryId,
+    token: pendingSearchLocateSeq,
+  };
+}
+
+function takePendingSearchLocate(sessionFile) {
+  const pending = pendingSearchLocate;
+  pendingSearchLocate = null;
+  if (!pending) return null;
+  if (pending.sessionFile && sessionFile && pending.sessionFile !== sessionFile) return null;
+  return pending;
+}
+
+function historyPagingEnabled() {
+  return wsClient?.capabilities?.historyPaging === true;
+}
+
+function clearPagedHistoryAnchorWait() {
+  pagedHistoryWaitingLeaf = false;
+  if (pagedHistoryAnchorTimer !== null) {
+    clearTimeout(pagedHistoryAnchorTimer);
+    pagedHistoryAnchorTimer = null;
+  }
+}
+
+function pagedHistoryDeferringExtensionNotify() {
+  if (!historyPagingEnabled() || !pageHistoryActive) return false;
+  return pageHistory.loading || pagedHistoryWaitingLeaf;
+}
+
+function deferredNotifyStillCurrent(item) {
+  if (item.identity && isForegroundIdentityCurrent(item.identity)) return true;
+  return Boolean(item.target && mirrorFrameForActiveTab(item.target));
+}
+
+function flushDeferredExtensionNotifies() {
+  if (deferredExtensionNotifies.length === 0) return;
+  if (pagedHistoryDeferringExtensionNotify()) return;
+  const queued = deferredExtensionNotifies;
+  deferredExtensionNotifies = [];
+  for (const item of queued) {
+    if (!deferredNotifyStillCurrent(item)) continue;
+    if (widgetMirrorRegistry.handleCommandNotify(item.event.message, item.runtimeId)) continue;
+    dialogHandler.showNotification(item.event);
+  }
+}
+
+function showPagedHistoryLoading() {
+  clearConversationRenderers();
+  messageRenderer.renderSystemMessage(t("infoPanel.loadingHistory"));
+}
+
+function schedulePagedHistoryAnchorTimeout(loadToken) {
+  if (pagedHistoryAnchorTimer !== null) clearTimeout(pagedHistoryAnchorTimer);
+  pagedHistoryAnchorTimer = setTimeout(() => {
+    pagedHistoryAnchorTimer = null;
+    if (loadToken !== pageHistoryLoadToken || !pageHistoryActive) return;
+    if (!pagedHistoryWaitingLeaf) return;
+    clearPagedHistoryAnchorWait();
+    if (pageHistory.entries.length === 0) {
+      clearConversationRenderers();
+      messageRenderer.renderError(t("infoPanel.historyLoadFailed"));
+    }
+    flushDeferredExtensionNotifies();
+  }, PAGED_HISTORY_ANCHOR_TIMEOUT_MS);
+}
+
+function pageHistoryGateContext() {
+  return {
+    state: pageHistory,
+    onOlder: () => void loadPagedOlderPage(),
+    onAll: () => void loadPagedAllPages(),
+  };
+}
+
+async function performPagedRequest(request, depth = 0) {
+  const result = await performPagedRequestInner(request, depth);
+  if (!pageHistory.loading) schedulePagedLocateDrain();
+  return result;
+}
+
+async function performPagedRequestInner(request, depth = 0) {
+  if (!request) return { accepted: false, reason: "invalid" };
+  const loadToken = pageHistoryLoadToken;
+  const identity = captureForegroundIdentity();
+  try {
+    const payload = await transport.readSessionMessagesPage({
+      workspaceId: request.identity.workspaceId,
+      sessionId: request.identity.sessionId,
+      sessionFile: request.sessionFile,
+      before: request.before,
+      entryId: request.entryId,
+      maxTurns: request.maxTurns,
+      maxBytes: request.maxBytes ?? null,
+    });
+    if (loadToken !== pageHistoryLoadToken) {
+      if (pageHistory.pending?.token === request.token) {
+        pageHistory.pending = null;
+        pageHistory.loading = false;
+      }
+      return { accepted: false, reason: "stale" };
+    }
+    if (!isForegroundIdentityCurrent(identity)) {
+      if (pageHistory.pending?.token === request.token) {
+        pageHistory.pending = null;
+        pageHistory.loading = false;
+      }
+      return { accepted: false, reason: "stale" };
+    }
+    let result = pageHistory.acceptPage(request, payload);
+    if (result.accepted && result.status === "in_progress" && depth < 5) {
+      const retry = pageHistory.buildRetryRequest();
+      if (retry) result = await performPagedRequestInner(retry, depth + 1);
+    }
+    return result;
+  } catch (error) {
+    if (pageHistory.pending?.token === request.token) {
+      pageHistory.pending = null;
+      pageHistory.loading = false;
+      pageHistory.lastError = error?.code || error?.message || String(error);
+    }
+    return { accepted: false, reason: "error", error };
+  }
+}
+
+function isPagedCursorInvalidated(result) {
+  return (
+    result?.accepted === false &&
+    result?.reason === "error" &&
+    PAGED_CURSOR_RECOVERY_CODES.has(result?.error?.code)
+  );
+}
+
+const PAGED_PREFETCH_DISTANCE_PX = 600;
+let pagedPrefetchListenerAttached = false;
+
+/** Scroll proximity prefetch: roll within ~600px of the transcript top and
+ * the next older page is fetched ahead of the 96px reveal, so the reveal is
+ * a local incremental prepend with no network wait. */
+function ensurePagedPrefetchListener() {
+  if (pagedPrefetchListenerAttached) return;
+  pagedPrefetchListenerAttached = true;
+  messagesElement.addEventListener(
+    "scroll",
+    () => {
+      if (!historyPagingEnabled() || !pageHistoryActive) return;
+      if (messagesScrollOwner.lastScrollWasProgrammatic()) return;
+      if (messagesElement.scrollTop > PAGED_PREFETCH_DISTANCE_PX) return;
+      if (pageHistory.loading || pageHistory.loadAllActive || pageHistory.prefetched) return;
+      if (pageHistory.hasMore !== true || pageHistory.stalled || !pageHistory.before) return;
+      if (pageHistory.entries.length === 0 || pendingPagedLocate) return;
+      void prefetchPagedOlder();
+    },
+    { passive: true },
+  );
+}
+
+async function prefetchPagedOlder() {
+  if (!historyPagingEnabled() || !pageHistoryActive) return;
+  if (pageHistory.loading || pageHistory.loadAllActive || pageHistory.prefetched) return;
+  if (pageHistory.hasMore !== true || pageHistory.stalled || !pageHistory.before) return;
+  if (pageHistory.entries.length === 0 || pendingPagedLocate) return;
+  const request = pageHistory.buildRequest("older");
+  if (!request) return;
+  updatePagedGateControl();
+  pagedPrefetchPromise = (async () => {
+    const result = await performPagedRequest(request);
+    if (!pageHistoryActive) return;
+    if (result?.accepted && result.status === "complete") {
+      if (result.replaced) {
+        pageHistory.prefetched = null;
+        renderPagedHistory();
+        return;
+      }
+      const entries = Array.isArray(result.addedEntries) ? result.addedEntries : [];
+      pageHistory.prefetched = entries.length > 0 ? entries : null;
+      updatePagedGateControl();
+      if (pageHistory.needsDiskResync) consumePendingPagedResync();
+      return;
+    }
+    if (isPagedCursorInvalidated(result)) {
+      await recoverInvalidatedPagedCursor();
+      return;
+    }
+    // Prefetch failure leaves the manual gate actions available.
+    updatePagedGateControl();
+    if (pageHistory.needsDiskResync) consumePendingPagedResync();
+  })();
+  try {
+    await pagedPrefetchPromise;
+  } finally {
+    pagedPrefetchPromise = null;
+  }
+}
+
+function flushPagedPrefetch() {
+  const entries = pageHistory.prefetched;
+  pageHistory.prefetched = null;
+  if (!Array.isArray(entries) || entries.length === 0) {
+    updatePagedGateControl();
+    return false;
+  }
+  prependPagedEntries(entries);
+  return true;
+}
+
+function schedulePagedLocateDrain() {
+  if (!pendingPagedLocate || pagedLocateDrainTimer !== null) return;
+  pagedLocateDrainTimer = setTimeout(() => {
+    pagedLocateDrainTimer = null;
+    void drainQueuedPagedLocate();
+  }, 0);
+}
+
+function pagedLocateIdentityCurrent(intent) {
+  if (!pageHistoryActive || !historyPagingEnabled()) return false;
+  const saved = intent.identity;
+  const identity = pageHistory.identity;
+  if (!saved || saved.uiGeneration !== identity.uiGeneration) return false;
+  if (saved.workspaceId !== identity.workspaceId) return false;
+  if (saved.sessionId !== identity.sessionId) return false;
+  if (saved.sessionFile && identity.sessionFile && saved.sessionFile !== identity.sessionFile) {
+    return false;
+  }
+  if (saved.runtimeInstanceId !== identity.runtimeInstanceId) return false;
+  if (
+    saved.branchGeneration !== null &&
+    saved.branchGeneration !== undefined &&
+    identity.branchGeneration !== null &&
+    identity.branchGeneration !== undefined &&
+    saved.branchGeneration !== identity.branchGeneration
+  ) {
+    return false;
+  }
+  if (intent.searchToken != null && intent.searchToken !== pendingSearchLocateSeq) return false;
+  return true;
+}
+
+async function drainQueuedPagedLocate() {
+  const intent = pendingPagedLocate;
+  if (!intent || pageHistory.loading) return;
+  pendingPagedLocate = null;
+  if (!pagedLocateIdentityCurrent(intent)) {
+    intent.resolve(null);
+    return;
+  }
+  await executePagedLocate(intent);
+}
+
+async function executePagedLocate(intent) {
+  const { entryId, searchToken, resolve } = intent;
+  if (!pagedLocateIdentityCurrent(intent)) {
+    resolve(null);
+    return;
+  }
+  if (Array.isArray(pageHistory.prefetched)) {
+    const inPrefetch = pageHistory.prefetched.some((entry) => entry?.id === entryId);
+    if (inPrefetch) {
+      flushPagedPrefetch();
+      const anchor = scrollToPagedEntry(entryId);
+      flushDeferredExtensionNotifies();
+      resolve(anchor);
+      return;
+    }
+  }
+  if (pageHistory.loading) {
+    // Another request started in between: queue once more and share it.
+    pendingPagedLocate = { ...intent };
+    return;
+  }
+  const request = pageHistory.buildRequest("locate", { entryId });
+  if (!request) {
+    resolve(null);
+    return;
+  }
+  const result = await performPagedRequest(request);
+  if (searchToken != null && searchToken !== pendingSearchLocateSeq) {
+    flushDeferredExtensionNotifies();
+    resolve(null);
+    return;
+  }
+  if (!pagedLocateIdentityCurrent(intent)) {
+    flushDeferredExtensionNotifies();
+    resolve(null);
+    return;
+  }
+  if (!result?.accepted || result.status !== "complete") {
+    if (result?.reason === "stale") {
+      flushDeferredExtensionNotifies();
+      resolve(null);
+      return;
+    }
+    const detail = `${result?.error?.code || ""} ${result?.error?.message || ""}`;
+    if (detail.includes("entry_not_active")) {
+      messageRenderer.renderError(t("infoPanel.entryNotOnActiveBranch"));
+    } else {
+      messageRenderer.renderError(t("infoPanel.historyLoadFailed"));
+    }
+    flushDeferredExtensionNotifies();
+    resolve(null);
+    return;
+  }
+  renderPagedHistory();
+  const anchor = scrollToPagedEntry(entryId);
+  flushDeferredExtensionNotifies();
+  resolve(anchor);
+}
+
+async function recoverInvalidatedPagedCursor() {
+  if (!historyPagingEnabled() || !pageHistoryActive) return false;
+  if (!pageHistory.dropInvalidatedCursor()) {
+    updatePagedGateControl();
+    return false;
+  }
+  updatePagedGateControl();
+  const target = wsClient.getRuntimeTarget();
+  if (!target?.workspaceId || !target?.sessionId) return false;
+  if (pageHistory.entries.length > 0) {
+    await resyncPagedHistoryTail();
+  } else {
+    await loadPagedHistory(target, mirrorActiveSessionFile, {
+      preserveSession: true,
+      retry: 0,
+    });
+  }
+  return true;
+}
+
+function maybeAutoLoadPagedOlder() {
+  if (
+    pageHistoryActive &&
+    pageHistory.hasMore === true &&
+    !pageHistory.loading &&
+    !pageHistory.stalled &&
+    messagesElement.scrollHeight > 0 &&
+    messagesElement.scrollHeight <= messagesElement.clientHeight
+  ) {
+    void loadPagedOlderPage();
+  }
+}
+
+function renderPagedHistory({ autoOlder = true, flushNotifies = true } = {}) {
+  pageHistory.prefetched = null;
+  clearPagedHistoryAnchorWait();
+  compactCoordinator.reset();
+  clearConversationRenderers();
+  lastInputTokens = 0;
+  resetHeaderStatusBar();
+  renderSessionHistory(pageHistory.entries, {
+    searchQuery: sidebar.searchQuery,
+    paged: pageHistoryGateContext(),
+  });
+  maybeOpenAdoptedLiveTurn();
+  updateTokenUsage();
+  void hydrateHeaderSessionStats();
+  if (autoOlder) maybeAutoLoadPagedOlder();
+  if (flushNotifies) flushDeferredExtensionNotifies();
+}
+
+/** A live checkpoint/anchor arrived while another page request was in
+ * flight: consume the deferred resync once that request settles. */
+function consumePendingPagedResync() {
+  if (!historyPagingEnabled() || !pageHistoryActive || !pageHistory.needsDiskResync) return;
+  if (pageHistory.loading) return;
+  if (pageHistory.entries.length > 0) {
+    void resyncPagedHistoryTail();
+    return;
+  }
+  pageHistory.clearResyncNeed();
+  const target = wsClient.getRuntimeTarget();
+  if (target) void loadPagedHistory(target, mirrorActiveSessionFile, { preserveSession: true });
+}
+
+async function loadPagedHistory(
+  target,
+  sessionFile = null,
+  { preserveSession = false, retry = 0 } = {},
+) {
+  if (!historyPagingEnabled() || !target?.workspaceId || !target?.sessionId) return;
+  if (preserveSession && pageHistoryActive && pageHistory.loading) return;
+  const loadToken = ++pageHistoryLoadToken;
+  clearPagedHistoryAnchorWait();
+  const searchLocate = takePendingSearchLocate(sessionFile);
+  if (!preserveSession || !pageHistoryActive) {
+    if (pendingPagedLocate) {
+      pendingPagedLocate.resolve(null);
+      pendingPagedLocate = null;
+    }
+    // A different session owns the transcript from here: drop the previous
+    // session's rendered nodes at adoption so a late snapshot cannot wipe the
+    // new pages and no old-session content is attributed to the new tab.
+    compactCoordinator.reset();
+    clearConversationRenderers();
+    lastInputTokens = 0;
+    resetHeaderStatusBar();
+    pageHistory.startSession({
+      workspaceId: target.workspaceId,
+      sessionId: target.sessionId,
+      sessionFile: sessionFile || mirrorActiveSessionFile || null,
+      runtimeInstanceId: target.instanceId ?? wsClient.getRuntimeTarget()?.instanceId ?? null,
+      // Unknown until the host's page/anchor reports it: carrying the previous
+      // tab's generation here rejects the new session's first page as
+      // branch_changed.
+      branchGeneration: null,
+    });
+  }
+  pageHistoryActive = true;
+  const request = pageHistory.buildRequest("initial");
+  if (!request) return;
+  const result = await performPagedRequest(request);
+  if (loadToken !== pageHistoryLoadToken) return;
+  const searchLocateCurrent =
+    searchLocate && searchLocate.token === pendingSearchLocateSeq && !pendingSearchLocate;
+  if (result?.accepted && (result.status === "complete" || result.status === "in_progress")) {
+    if (!searchLocateCurrent) {
+      renderPagedHistory();
+      consumePendingPagedResync();
+      return;
+    }
+    const alreadyLoaded = pageHistory.entries.some((entry) => entry?.id === searchLocate.entryId);
+    renderPagedHistory({ autoOlder: alreadyLoaded, flushNotifies: alreadyLoaded });
+    consumePendingPagedResync();
+    if (alreadyLoaded) {
+      scrollToPagedEntry(searchLocate.entryId);
+    } else {
+      await locateSearchHitEntry(searchLocate.entryId, searchLocate.token);
+      if (pageHistoryActive) maybeAutoLoadPagedOlder();
+    }
+    flushDeferredExtensionNotifies();
+  } else if (result?.reason === "error" && result?.error?.code === "leaf_unknown") {
+    // The runtime has not published its authoritative leaf yet: wait for the
+    // session_leaf event instead of painting a failure (or a welcome page).
+    // A pending search locate survives the wait and runs after the retry.
+    if (searchLocateCurrent) pendingSearchLocate = searchLocate;
+    if (pageHistory.needsDiskResync && pageHistory.entries.length === 0) {
+      pageHistory.clearResyncNeed();
+      await loadPagedHistory(target, mirrorActiveSessionFile || sessionFile, {
+        preserveSession: true,
+      });
+      return;
+    }
+    if (pageHistory.entries.length === 0) {
+      pagedHistoryWaitingLeaf = true;
+      showPagedHistoryLoading();
+      schedulePagedHistoryAnchorTimeout(loadToken);
+    }
+    flushDeferredExtensionNotifies();
+    return;
+  } else if (result?.reason === "error" && searchLocateCurrent) {
+    clearConversationRenderers();
+    messageRenderer.renderError(t("infoPanel.historyLoadFailed"));
+    flushDeferredExtensionNotifies();
+  } else if (result?.reason === "error" && pageHistory.entries.length === 0) {
+    // A paging error is explicit, never a welcome page: the session has
+    // history, the read failed. A later leaf anchor retries automatically.
+    clearConversationRenderers();
+    messageRenderer.renderError(t("infoPanel.historyLoadFailed"));
+    flushDeferredExtensionNotifies();
+  } else if (
+    isPagedCursorInvalidated(result) &&
+    pageHistoryActive &&
+    retry < 1 &&
+    pageHistory.dropInvalidatedCursor()
+  ) {
+    // The consumed cursor died with a file rewrite: one fresh initial page.
+    const nextTarget = wsClient.getRuntimeTarget();
+    if (nextTarget) {
+      await loadPagedHistory(nextTarget, mirrorActiveSessionFile, {
+        preserveSession: true,
+        retry: retry + 1,
+      });
+    }
+  } else if (result?.reason === "branch_changed" && pageHistoryActive && retry < 1) {
+    // acceptPage forgot the stale generation; re-request once so the host's
+    // authoritative branch generation is adopted.
+    const nextTarget = wsClient.getRuntimeTarget();
+    if (nextTarget) {
+      await loadPagedHistory(nextTarget, mirrorActiveSessionFile, {
+        preserveSession: true,
+        retry: retry + 1,
+      });
+    }
+  } else if (result?.reason === "stale" && pageHistoryActive && !pageHistory.loading && retry < 1) {
+    // The foreground identity moved while the request was in flight and no
+    // newer load replaced this one: retry once against the settled identity.
+    const nextTarget = wsClient.getRuntimeTarget();
+    if (nextTarget) {
+      await loadPagedHistory(nextTarget, mirrorActiveSessionFile, {
+        preserveSession: true,
+        retry: retry + 1,
+      });
+    }
+  }
+}
+
+function updatePagedGateControl() {
+  const gateState = describeHistoryGate({
+    status: pageHistory.status,
+    hasMore: pageHistory.hasMore === true || Boolean(pageHistory.prefetched),
+    loading: pageHistory.loading,
+  });
+  const control = messagesElement.querySelector(".history-gate");
+  if (!gateState.visible) {
+    control?.remove();
+    disconnectGateAutoReveal();
+    return;
+  }
+  if (!control) return;
+  const olderBtn = control.querySelector(".history-gate-btn");
+  if (olderBtn) {
+    olderBtn.textContent = t(gateState.labelKey);
+    olderBtn.disabled = gateState.disabled;
+  }
+  const allBtn = control.querySelector(".history-gate-all");
+  if (allBtn) allBtn.disabled = gateState.disabled;
+}
+
+function prependPagedEntries(entries) {
+  if (!Array.isArray(entries) || entries.length === 0) {
+    updatePagedGateControl();
+    flushDeferredExtensionNotifies();
+    return;
+  }
+  const control = messagesElement.querySelector(".history-gate");
+  const anchorEl =
+    messagesElement.querySelector("[data-turn-id]") ||
+    (control ? control.nextElementSibling : null);
+  const anchorTop = anchorEl?.getBoundingClientRect?.().top;
+  const fragment = document.createDocumentFragment();
+  renderSessionHistory(entries, {
+    incrementalOlder: true,
+    targetRoot: fragment,
+    paged: pageHistoryGateContext(),
+  });
+  const insertBefore = control ? control.nextSibling : messagesElement.firstChild;
+  messagesElement.insertBefore(fragment, insertBefore);
+  updatePagedGateControl();
+  if (anchorEl?.isConnected && Number.isFinite(anchorTop)) {
+    const desired = messagesElement.scrollTop + (anchorEl.getBoundingClientRect().top - anchorTop);
+    const maxTop = Math.max(0, messagesElement.scrollHeight - messagesElement.clientHeight);
+    messagesScrollOwner.noteProgrammatic(Math.min(Math.max(0, desired), maxTop));
+    messagesElement.scrollTop = desired;
+  } else {
+    messagesScrollOwner.noteProgrammatic(messagesElement.scrollTop);
+  }
+  if (searchQueryActive()) messageRenderer.highlightSearchQuery(sidebar.searchQuery);
+  if (
+    pageHistoryActive &&
+    pageHistory.hasMore === true &&
+    !pageHistory.loading &&
+    !pageHistory.stalled &&
+    messagesElement.scrollHeight > 0 &&
+    messagesElement.scrollHeight <= messagesElement.clientHeight
+  ) {
+    void loadPagedOlderPage();
+  }
+  flushDeferredExtensionNotifies();
+}
+
+function searchQueryActive() {
+  return Boolean(sidebar.searchQuery);
+}
+
+async function loadPagedOlderPage() {
+  if (!pageHistoryActive || !historyPagingEnabled()) return;
+  if (pageHistory.prefetched) {
+    // The next page is already cached: reveal it locally, no round-trip.
+    flushPagedPrefetch();
+    return;
+  }
+  if (pageHistory.loading) {
+    if (pagedPrefetchPromise) {
+      await pagedPrefetchPromise;
+      if (pageHistoryActive && pageHistory.prefetched) {
+        flushPagedPrefetch();
+      }
+    }
+    return;
+  }
+  let request = null;
+  if (pageHistory.status === "in_progress") {
+    request = pageHistory.buildRetryRequest();
+  } else if (pageHistory.hasMore === true && pageHistory.before && !pageHistory.stalled) {
+    request = pageHistory.buildRequest("older");
+  }
+  if (!request) return;
+  updatePagedGateControl();
+  const result = await performPagedRequest(request);
+  if (!pageHistoryActive) return;
+  if (result?.accepted && result.status === "complete") {
+    if (result.replaced) renderPagedHistory();
+    else prependPagedEntries(result.addedEntries);
+    consumePendingPagedResync();
+  } else if (isPagedCursorInvalidated(result)) {
+    await recoverInvalidatedPagedCursor();
+  } else if (result?.reason === "error") {
+    // Explicit failure: keep the rendered page and leave the gate's manual
+    // buttons usable; never auto-retry from the short-viewport path.
+    updatePagedGateControl();
+  } else {
+    updatePagedGateControl();
+  }
+  flushDeferredExtensionNotifies();
+}
+
+async function loadPagedAllPages() {
+  if (!pageHistoryActive || !historyPagingEnabled() || pageHistory.loading) return;
+  const token = pageHistory.beginLoadAll();
+  if (!token) return;
+  flushPagedPrefetch();
+  const step = async () => {
+    if (!pageHistory.loadAllTokenValid(token)) return;
+    const next = pageHistory.nextLoadAllRequest(token);
+    if (next.done || !next.request) {
+      consumePendingPagedResync();
+      return;
+    }
+    updatePagedGateControl();
+    const result = await performPagedRequest(next.request);
+    if (!pageHistoryActive) return;
+    if (result?.accepted && result.status === "complete") {
+      if (result.replaced) renderPagedHistory();
+      else prependPagedEntries(result.addedEntries);
+      if (result.emptyProgress || pageHistory.hasMore !== true) {
+        consumePendingPagedResync();
+        return;
+      }
+      if (!pageHistory.loadAllTokenValid(token)) return;
+      await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+      await step();
+      return;
+    }
+    if (result?.accepted && result.status === "in_progress") {
+      await step();
+      return;
+    }
+    pageHistory.cancelLoadAll();
+    if (isPagedCursorInvalidated(result)) {
+      await recoverInvalidatedPagedCursor();
+      return;
+    }
+    updatePagedGateControl();
+  };
+  await step();
+  flushDeferredExtensionNotifies();
+}
+
+function handlePagedLeafEvent(event) {
+  const applied = pageHistory.applyLiveEvent(event);
+  if (!pageHistoryActive || !historyPagingEnabled()) return;
+  if (
+    (event.reason === "session_tree" || applied.anchorArrived) &&
+    infoPanel &&
+    !infoPanelEl?.classList.contains("hidden")
+  ) {
+    void refreshInfoTree();
+  }
+  if (applied.resync) {
+    // One request in flight: keep needsDiskResync so the settling request
+    // consumes it, instead of bumping the load token for a request that
+    // buildRequest refuses (which stranded the transcript).
+    if (pageHistory.loading) return;
+    pageHistory.clearResyncNeed();
+    if (pageHistory.entries.length > 0) {
+      void resyncPagedHistoryTail();
+    } else {
+      const target = wsClient.getRuntimeTarget();
+      if (target) {
+        void loadPagedHistory(target, mirrorActiveSessionFile, { preserveSession: true });
+      }
+    }
+  }
+}
+
+async function resyncPagedHistoryForBranch() {
+  if (!historyPagingEnabled() || !pageHistoryActive || pageHistory.loading) return;
+  const target = wsClient.getRuntimeTarget();
+  if (!target?.workspaceId || !target?.sessionId) return;
+  clearPagedHistoryAnchorWait();
+  pageHistory.clearResyncNeed();
+  const request = pageHistory.buildRequest("initial");
+  if (!request) return;
+  const loadToken = ++pageHistoryLoadToken;
+  const result = await performPagedRequest(request);
+  if (loadToken !== pageHistoryLoadToken) return;
+  if (result?.accepted && (result.status === "complete" || result.status === "in_progress")) {
+    renderPagedHistory();
+    consumePendingPagedResync();
+  }
+  flushDeferredExtensionNotifies();
+}
+function findPagedEntryAnchor(entryId) {
+  const entryAnchors = () => [...messagesElement.querySelectorAll("[data-entry-id]")];
+  const exact = entryAnchors().find((element) => element.dataset.entryId === entryId);
+  if (exact) return exact;
+  const index = pageHistory.entries.findIndex((entry) => entry?.id === entryId);
+  if (index < 0) return null;
+  const turn = pageHistory.turns.find(
+    (candidate) => index >= candidate.start && index < candidate.end,
+  );
+  if (turn) {
+    const turnIds = [turn.userEntryId, pageHistory.entries[turn.start]?.id].filter(
+      (id) => typeof id === "string" && id,
+    );
+    for (const turnId of turnIds) {
+      const section = [...messagesElement.querySelectorAll("[data-turn-id]")].find(
+        (element) => element.dataset.turnId === turnId,
+      );
+      if (section) return section;
+    }
+  }
+  const byId = new Map(
+    pageHistory.entries.filter((entry) => entry?.id).map((entry) => [entry.id, entry]),
+  );
+  let parentId = byId.get(entryId)?.parentId ?? null;
+  const visited = new Set();
+  while (parentId && !visited.has(parentId)) {
+    visited.add(parentId);
+    const anchor = entryAnchors().find((element) => element.dataset.entryId === parentId);
+    if (anchor) return anchor;
+    parentId = byId.get(parentId)?.parentId ?? null;
+  }
+  return null;
+}
+
+function scrollToPagedEntry(entryId) {
+  const target = findPagedEntryAnchor(entryId);
+  if (!target) return null;
+  target.scrollIntoView?.({ block: "center" });
+  return target;
+}
+
+async function locateSearchHitEntry(entryId, searchToken = null) {
+  if (!historyPagingEnabled() || !pageHistoryActive) return null;
+  const existing = scrollToPagedEntry(entryId);
+  if (existing) return existing;
+  return locatePagedEntry(entryId, { searchToken });
+}
+
+function locatePagedEntry(entryId, { searchToken = null } = {}) {
+  if (!historyPagingEnabled() || !pageHistoryActive) return Promise.resolve(null);
+  if (typeof entryId !== "string" || !entryId) return Promise.resolve(null);
+  const existing = scrollToPagedEntry(entryId);
+  if (existing) return Promise.resolve(existing);
+  const identity = { ...pageHistory.identity };
+  if (pageHistory.loading || pendingPagedLocate) {
+    // Busy: remember the latest intent and run it once the in-flight page
+    // (or tail) request settles, while the same identity is still current.
+    if (pendingPagedLocate) pendingPagedLocate.resolve(null);
+    return new Promise((resolve) => {
+      pendingPagedLocate = { entryId, searchToken, identity, resolve };
+    });
+  }
+  return new Promise((resolve) => {
+    void executePagedLocate({ entryId, searchToken, identity, resolve });
+  });
+}
+
+function applyPagedTailResync(tailEntries, previousIds) {
+  if (!Array.isArray(tailEntries) || tailEntries.length === 0) {
+    updatePagedGateControl();
+    flushDeferredExtensionNotifies();
+    return;
+  }
+  const tailIds = new Set(
+    tailEntries.map((entry) => (typeof entry?.id === "string" ? entry.id : null)).filter(Boolean),
+  );
+  const sections = [...messagesElement.querySelectorAll("[data-turn-id]")];
+  let firstOverlap = sections.findIndex((section) => tailIds.has(section.dataset.turnId));
+  if (firstOverlap < 0) {
+    let lastPrevious = -1;
+    sections.forEach((section, index) => {
+      if (previousIds.has(section.dataset.turnId)) lastPrevious = index;
+    });
+    firstOverlap = lastPrevious + 1;
+  }
+  for (const section of sections.slice(firstOverlap)) {
+    const id = section.dataset.turnId;
+    if (id) turnRegistry.delete(id);
+    section.remove();
+  }
+  for (const id of tailIds) turnRegistry.delete(id);
+  const fragment = document.createDocumentFragment();
+  renderSessionHistory(tailEntries, {
+    incrementalOlder: true,
+    incrementalTail: true,
+    targetRoot: fragment,
+    paged: pageHistoryGateContext(),
+  });
+  messagesElement.appendChild(fragment);
+  updatePagedGateControl();
+  messagesScrollOwner.noteProgrammatic(messagesElement.scrollTop);
+  flushDeferredExtensionNotifies();
+}
+
+async function resyncPagedHistoryTail() {
+  if (!historyPagingEnabled() || !pageHistoryActive) return;
+  flushPagedPrefetch();
+  clearPagedHistoryAnchorWait();
+  pageHistory.clearResyncNeed();
+  const request = pageHistory.buildTailResyncRequest();
+  if (!request) return;
+  const previousIds = new Set(
+    pageHistory.entries
+      .map((entry) => (typeof entry?.id === "string" ? entry.id : null))
+      .filter(Boolean),
+  );
+  const result = await performPagedRequest(request);
+  if (!pageHistoryActive) return;
+  if (result?.accepted && result.status === "complete") {
+    if (result.resync && result.tailEntries?.length) {
+      if (previousIds.size === 0) renderPagedHistory();
+      else applyPagedTailResync(result.tailEntries, previousIds);
+    } else if (result.replaced) {
+      renderPagedHistory();
+    } else {
+      prependPagedEntries(result.addedEntries);
+    }
+    consumePendingPagedResync();
+  } else if (isPagedCursorInvalidated(result)) {
+    // The recovery resync itself hit an invalidated cursor: clear it and stop.
+    pageHistory.dropInvalidatedCursor();
+    updatePagedGateControl();
+  }
+  flushDeferredExtensionNotifies();
+}
+
+globalThis.__picotPagedHistory = {
+  state: pageHistory,
+  load: (target, sessionFile = null) => loadPagedHistory(target, sessionFile),
+  older: () => loadPagedOlderPage(),
+  all: () => loadPagedAllPages(),
+  leaf: (event) => handlePagedLeafEvent(event),
+  render: () => renderPagedHistory(),
+  locate: (entryId) => locatePagedEntry(entryId),
+  active: () => pageHistoryActive,
+};
+
 let diskHistory = null; // { sessionId: string, messages: Array } | null
 
 /** Map the data plane's disk messages (entryId-bearing) to session-file
@@ -8176,12 +9162,23 @@ function updateHistoryGateControl(gate = historyGate) {
   if (btn) btn.textContent = `${t("messages.loadOlderHistory")} (${remaining})`;
 }
 
-function renderSessionHistory(entries, { searchQuery = "", leafId = null } = {}) {
+function renderSessionHistory(
+  entries,
+  {
+    searchQuery = "",
+    leafId = null,
+    paged = null,
+    incrementalOlder = false,
+    incrementalTail = false,
+    targetRoot = null,
+  } = {},
+) {
   renderedTranscriptFile = mirrorActiveSessionFile;
   console.log(`[History] Rendering ${entries.length} entries`);
   // P5.1: the rail's turn source is this registry, rebuilt per render. A
   // session switch therefore resets it with the transcript.
-  turnRegistry.clear();
+  if (!incrementalOlder && !incrementalTail) turnRegistry.clear();
+  const existingTurnIds = incrementalOlder ? new Set(turnRegistry.keys()) : null;
   let userCount = 0,
     assistantCount = 0,
     toolCardCount = 0,
@@ -8241,15 +9238,17 @@ function renderSessionHistory(entries, { searchQuery = "", leafId = null } = {})
   // arriving blocking request can rebuild its card from the log alone. Keyed by
   // the identity dialogs use, and only the newest turn counts: an unanswered
   // call in an older turn is history, not someone waiting on an answer.
-  const pendingQuestion = findPendingQuestionnaire(
-    messages,
-    toolResults,
-    turns[turns.length - 1][0],
-  );
-  const historySessionKey = sessionKeyForDialogs();
-  if (historySessionKey) {
-    if (pendingQuestion) pendingQuestionsBySession.set(historySessionKey, pendingQuestion);
-    else pendingQuestionsBySession.delete(historySessionKey);
+  if (!incrementalOlder) {
+    const pendingQuestion = findPendingQuestionnaire(
+      messages,
+      toolResults,
+      turns[turns.length - 1][0],
+    );
+    const historySessionKey = sessionKeyForDialogs();
+    if (historySessionKey) {
+      if (pendingQuestion) pendingQuestionsBySession.set(historySessionKey, pendingQuestion);
+      else pendingQuestionsBySession.delete(historySessionKey);
+    }
   }
 
   const renderUserFromMsg = (msg, entryId = null, host = null) => {
@@ -8304,7 +9303,8 @@ function renderSessionHistory(entries, { searchQuery = "", leafId = null } = {})
     // unconditional on purpose — a streaming flag, a snapshot or any other cached
     // signal can be momentarily wrong exactly when the model is blocked, and a
     // folded question reads as "still working" when it is actually waiting.
-    const newestTurn = start === turns[turns.length - 1]?.[0];
+    const newestTurn =
+      (!incrementalOlder || incrementalTail) && start === turns[turns.length - 1]?.[0];
     let bodyStart = start;
     let turnUserEl = null;
     const turnId = messageEntryIds[start] ?? `hist-${start}`;
@@ -8459,6 +9459,8 @@ function renderSessionHistory(entries, { searchQuery = "", leafId = null } = {})
       .join("\n");
   };
   for (const [start, end] of turns) {
+    const turnKey = messageEntryIds[start] ?? `hist-${start}`;
+    if (existingTurnIds?.has(turnKey)) continue;
     let answerPreview = "";
     for (let i = end - 1; i > start; i -= 1) {
       if (messages[i]?.role === "assistant" && assistantHasText(messages[i].content)) {
@@ -8471,12 +9473,35 @@ function renderSessionHistory(entries, { searchQuery = "", leafId = null } = {})
       }
     }
     registerTurn({
-      id: messageEntryIds[start] ?? `hist-${start}`,
+      id: turnKey,
       promptPreview: textOf(messages[start]),
       answerPreview,
       entryId: messageEntryIds[start] ?? null,
       mountedElement: null,
     });
+  }
+  if (incrementalOlder || incrementalTail) {
+    const root = targetRoot || document.createDocumentFragment();
+    const pageTurnIds = [];
+    for (const [start, end] of turns) {
+      const turnKey = messageEntryIds[start] ?? `hist-${start}`;
+      if (existingTurnIds?.has(turnKey)) continue;
+      renderHistoryTurnInto([start, end], root);
+      pageTurnIds.push(turnKey);
+    }
+    const pageIdSet = new Set(pageTurnIds);
+    const pageEntries = [...turnRegistry.entries()].filter(([id]) => pageIdSet.has(id));
+    const existingEntries = [...turnRegistry.entries()].filter(([id]) => !pageIdSet.has(id));
+    turnRegistry.clear();
+    if (incrementalOlder) {
+      for (const [id, entry] of pageEntries) turnRegistry.set(id, entry);
+      for (const [id, entry] of existingEntries) turnRegistry.set(id, entry);
+    } else {
+      for (const [id, entry] of existingEntries) turnRegistry.set(id, entry);
+      for (const [id, entry] of pageEntries) turnRegistry.set(id, entry);
+    }
+    convNav?.refresh();
+    return root;
   }
 
   // ── P2 fold gate: which turns mount ──
@@ -8509,10 +9534,55 @@ function renderSessionHistory(entries, { searchQuery = "", leafId = null } = {})
   // compacted snapshot renders first with fewer turns (compaction drops
   // pre-compaction messages the disk read keeps), and that smaller render
   // must not re-gate the disk render that follows it.
-  const revealedCount = searchRender
-    ? turns.length
-    : Math.min(Math.max(historyGate.revealedCount, HISTORY_FULL_MOUNT_TURNS), turns.length);
-  const gateApplies = turns.length > revealedCount && !searchRender;
+  const pagedMode = Boolean(paged);
+  const revealedCount =
+    searchRender || pagedMode
+      ? turns.length
+      : Math.min(Math.max(historyGate.revealedCount, HISTORY_FULL_MOUNT_TURNS), turns.length);
+  const gateApplies = !pagedMode && turns.length > revealedCount && !searchRender;
+
+  if (pagedMode) {
+    teardownHistoryGate();
+    historyGate.control = null;
+    const gateState = describeHistoryGate({
+      status: paged.state.status,
+      hasMore: paged.state.hasMore === true || Boolean(paged.state.prefetched),
+      loading: paged.state.loading,
+    });
+    if (gateState.visible) {
+      const control = document.createElement("div");
+      control.className = "history-gate";
+      const olderBtn = document.createElement("button");
+      olderBtn.type = "button";
+      olderBtn.className = "history-gate-btn";
+      olderBtn.textContent = t(gateState.labelKey);
+      olderBtn.disabled = gateState.disabled;
+      olderBtn.addEventListener("click", () => paged.onOlder());
+      const allBtn = document.createElement("button");
+      allBtn.type = "button";
+      allBtn.className = "history-gate-all";
+      allBtn.textContent = t("messages.loadAllHistory");
+      allBtn.disabled = gateState.disabled;
+      allBtn.addEventListener("click", () => paged.onAll());
+      control.append(olderBtn, allBtn);
+      messagesElement.appendChild(control);
+      historyGate.control = control;
+      ensurePagedPrefetchListener();
+      observeGateAutoReveal(
+        messagesElement,
+        () => {
+          if (paged.state.prefetched) {
+            paged.onOlder();
+            return 1;
+          }
+          if (paged.state.loading || paged.state.hasMore !== true) return 0;
+          paged.onOlder();
+          return 1;
+        },
+        { isProgrammaticScroll: () => messagesScrollOwner.lastScrollWasProgrammatic() },
+      );
+    }
+  }
 
   // Batch control first, then the newest revealed turns.
   if (gateApplies) {
@@ -8572,7 +9642,7 @@ function renderSessionHistory(entries, { searchQuery = "", leafId = null } = {})
       },
       { isProgrammaticScroll: () => messagesScrollOwner.lastScrollWasProgrammatic() },
     );
-  } else {
+  } else if (!pagedMode) {
     teardownHistoryGate();
     historyGate.control = null;
   }

@@ -31,6 +31,7 @@
     "sessionHistory": "Session history",
     "historyLoadFailed": "History failed to load — use Refresh to retry.",
     "historyTruncated": "Some history content wasn't loaded.",
+    "entryNotOnActiveBranch": "This entry is on another branch",
     "loadingHistory": "Loading history…",
     "activePath": "Active path",
     "branch": "Branch",
@@ -558,6 +559,7 @@
     "turnWorkedFor": "Worked for {duration}",
     "conversationNavigator": "Conversation navigator",
     "loadOlderHistory": "Load older history",
+    "loadingOlderHistory": "Loading older history…",
     "loadAllHistory": "Load all history"
   },
   "onboarding": {
@@ -698,6 +700,7 @@
     "startingSession": "Starting session…",
     "retry": "Retry",
     "messageMatches": "Message matches",
+    "searchFailed": "Message search failed. Try again.",
     "matchCount": "{count} matches",
     "deleteSessionConfirmOne": "Delete this session permanently? This cannot be undone.",
     "deleteSessionConfirmMany": "Delete {count} sessions permanently? This cannot be undone.",

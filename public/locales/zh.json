@@ -31,6 +31,7 @@
     "sessionHistory": "会话历史",
     "historyLoadFailed": "历史加载失败，请使用刷新重试。",
     "historyTruncated": "部分历史内容未加载",
+    "entryNotOnActiveBranch": "该条目不在当前活动分支上",
     "loadingHistory": "正在加载历史记录…",
     "activePath": "当前分支",
     "branch": "分支",
@@ -558,6 +559,7 @@
     "turnWorkedFor": "用时 {duration}",
     "conversationNavigator": "会话导航器",
     "loadOlderHistory": "载入更早的历史",
+    "loadingOlderHistory": "正在载入更早的历史…",
     "loadAllHistory": "载入全部历史"
   },
   "onboarding": {
@@ -698,6 +700,7 @@
     "startingSession": "正在启动会话…",
     "retry": "重试",
     "messageMatches": "消息匹配",
+    "searchFailed": "消息搜索失败，请重试。",
     "matchCount": "{count} 个匹配",
     "deleteSessionConfirmOne": "永久删除此会话？此操作不可撤销。",
     "deleteSessionConfirmMany": "永久删除 {count} 个会话？此操作不可撤销。",
