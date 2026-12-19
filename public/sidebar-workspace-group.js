@@ -147,8 +147,7 @@ export function buildSidebarSection({
 
 /**
  * Builds a single workspace group with a disclosure header, folder name,
- * session count, and an optional new-chat button. Used inside both PINNED
- * and PROJECTS regions.
+ * and session count. Used inside both PINNED and PROJECTS regions.
  *
  * All dynamic values (folder name, path, count, labels) are assigned via
  * textContent or DOM properties — never innerHTML — so HTML-like content
@@ -161,10 +160,8 @@ export function buildSidebarSection({
  * @param {number}  [opts.sessionCount=0]    Session count.
  * @param {boolean} [opts.expanded=false]    Initial expanded state.
  * @param {function} [opts.onToggle]         Called with the new expanded boolean.
- * @param {function} [opts.onNewChat]        New-chat callback (button shown only when provided).
  * @param {function} [opts.onContextMenu]    Workspace context-menu callback.
  * @param {function} [opts.onMoreActions]    Workspace actions-button callback.
- * @param {string}  [opts.newChatTitleKey]   i18n key for the new-chat aria-label.
  * @param {string}  [opts.moreActionsTitleKey] i18n key for the actions-button aria-label.
  * @param {function} [opts.renderSessions]   Receives the sessions container element.
  * @param {function} [opts.renderFooter]     Receives a footer element (shown only when provided).
@@ -181,12 +178,10 @@ export function buildSidebarWorkspaceGroup({
   metaPath = "",
   taskState = null,
   onToggle = null,
-  onNewChat = null,
   onContextMenu = null,
   onMoreActions = null,
   focusEnabled = false,
   onFocus = null,
-  newChatTitleKey = "sidebar.newChat",
   moreActionsTitleKey = "sidebar.workspaceActions",
   renderSessions = null,
   renderFooter = null,
@@ -294,22 +289,6 @@ export function buildSidebarWorkspaceGroup({
       onMoreActions(event);
     });
     header.appendChild(moreActionsBtn);
-  }
-
-  if (onNewChat) {
-    const label = t(newChatTitleKey, { path: folderName });
-    const newChatBtn = document.createElement("button");
-    newChatBtn.type = "button";
-    newChatBtn.className = "project-new-chat-btn workspace-new-chat-btn";
-    newChatBtn.title = label;
-    newChatBtn.setAttribute("aria-label", label);
-    const newChatIcon = createIcon("plus", { size: 12 });
-    if (newChatIcon) newChatBtn.replaceChildren(newChatIcon);
-    newChatBtn.addEventListener("click", (event) => {
-      event.stopPropagation();
-      onNewChat(event);
-    });
-    header.appendChild(newChatBtn);
   }
 
   if (focusEnabled && onFocus) {

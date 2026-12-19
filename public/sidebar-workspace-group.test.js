@@ -270,36 +270,15 @@ describe("buildSidebarWorkspaceGroup", () => {
     expect(onToggle).toHaveBeenCalledWith(true);
   });
 
-  test("renders new-chat button only when onNewChat is provided and stops propagation", () => {
+  test("renders no header new-chat button (the action lives in the workspace menu)", () => {
     setupDom();
-    const onNewChat = vi.fn();
-    const onToggle = vi.fn();
-    const { group } = buildSidebarWorkspaceGroup({
+    const { group, header } = buildSidebarWorkspaceGroup({
       workspaceId: "history:eps",
       folderName: "eps",
-      onNewChat,
-      onToggle,
-    });
-    document.getElementById("container").appendChild(group);
-
-    const btn = group.querySelector(".workspace-new-chat-btn");
-    expect(btn).not.toBeNull();
-    expect(btn.type).toBe("button");
-    expect(btn.getAttribute("aria-label")).toContain("eps");
-
-    btn.click();
-    expect(onNewChat).toHaveBeenCalledTimes(1);
-    // header click (toggle) must not fire because button stops propagation
-    expect(onToggle).not.toHaveBeenCalled();
-  });
-
-  test("does not render new-chat button when onNewChat is absent", () => {
-    setupDom();
-    const { group } = buildSidebarWorkspaceGroup({
-      workspaceId: "history:zeta",
-      folderName: "zeta",
+      onNewChat: vi.fn(),
     });
     expect(group.querySelector(".workspace-new-chat-btn")).toBeNull();
+    expect(header.querySelector(".project-new-chat-btn")).toBeNull();
   });
 
   test("click on header does not trigger toggle when originating from a nested button", () => {
@@ -387,20 +366,6 @@ describe("buildSidebarWorkspaceGroup", () => {
       folderName: "kappa",
     });
     expect(group.hasAttribute("data-workspace-id")).toBe(false);
-  });
-
-  test("new-chat button has a localized aria-label using the folder name", () => {
-    setupDom();
-    const onNewChat = vi.fn();
-    const { group } = buildSidebarWorkspaceGroup({
-      workspaceId: "history:lambda",
-      folderName: "lambda",
-      onNewChat,
-    });
-    const btn = group.querySelector(".workspace-new-chat-btn");
-    // The en.json fixture has newChat: "New chat in {path}"
-    expect(btn.getAttribute("aria-label")).toBe("New chat in lambda");
-    expect(btn.title).toBe("New chat in lambda");
   });
 });
 

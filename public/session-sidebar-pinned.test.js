@@ -267,8 +267,11 @@ describe("SessionSidebar context menu", () => {
     expect(menu).toContain("Remove from list");
     expect(menu).toContain("Delete all main sessions");
 
-    // Second item opens Finder with the whole row object.
-    document.querySelector(".sidebar-context-menu .context-menu-item:nth-child(2)").click();
+    // The platform file-manager item opens Finder with the whole row object.
+    const fileManagerItem = [
+      ...document.querySelectorAll(".sidebar-context-menu .context-menu-item"),
+    ].find((button) => button.textContent.includes("Open in File Manager"));
+    fileManagerItem.click();
     expect(onOpenProject).toHaveBeenCalledWith(
       expect.objectContaining({ workspaceId: "ws:uuid-alpha", path: "/work/alpha" }),
     );
@@ -353,7 +356,7 @@ describe("SessionSidebar PINNED section", () => {
     expect(body.classList.contains("collapsed")).toBe(true);
   });
 
-  test("PINNED workspace new-chat passes the workspace object with its path", () => {
+  test("PINNED workspace new-chat menu item passes the workspace object with its path", () => {
     const onNewChat = vi.fn();
     const sidebar = makeRegistrySidebar({
       transport: makeTransport(),
@@ -363,7 +366,13 @@ describe("SessionSidebar PINNED section", () => {
       { id: "ws:uuid-alpha", path: "/work/alpha" },
     ]);
 
-    document.querySelector(".pinned-group .workspace-new-chat-btn").click();
+    const header = document.querySelector(".pinned-group .workspace-header");
+    expect(header.querySelector(".workspace-new-chat-btn")).toBeNull();
+    header.querySelector(".workspace-more-actions-btn").click();
+    const item = [...document.querySelectorAll(".sidebar-context-menu .context-menu-item")].find(
+      (button) => button.textContent.includes("New chat in alpha"),
+    );
+    item.click();
     expect(onNewChat).toHaveBeenCalledWith(expect.objectContaining({ path: "/work/alpha" }));
   });
 });

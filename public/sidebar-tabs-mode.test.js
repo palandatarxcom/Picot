@@ -35,9 +35,13 @@ function setup(options = {}) {
     runtimeInstances: vi.fn(async () => ({ instances: [] })),
     workspaceSessions: vi.fn(async () => ({ sessions: [], sessionCount: 0, dirName: "b" })),
   };
-  const sidebar = new SessionSidebar(container, vi.fn(), vi.fn(), { transport, ...options });
+  const { onNewChat = vi.fn(), ...sidebarOptions } = options;
+  const sidebar = new SessionSidebar(container, vi.fn(), onNewChat, {
+    transport,
+    ...sidebarOptions,
+  });
   sidebar.projects = [project()];
-  return { dom, container, sidebar, transport };
+  return { dom, container, sidebar, transport, onNewChat };
 }
 
 beforeEach(async () => {
@@ -403,19 +407,30 @@ describe("tabbed project row affordances (Dr. Lin 2026-11-30)", () => {
     return result;
   }
 
-  test("the new-session button names the session and reads the project path", () => {
+  test("tabbed rows render no header new-chat button", () => {
     const { container, sidebar } = twoProjects();
     sidebar.render();
-    const button = container.querySelector(".workspace-new-chat-btn");
-    expect(button.title).toBe("New session in alpha");
-    expect(button.getAttribute("aria-label")).toBe("New session in alpha");
+    expect(container.querySelector(".workspace-new-chat-btn")).toBeNull();
   });
 
-  test("classic mode keeps the new-chat wording", () => {
-    const { container, sidebar } = setup();
+  test("classic row menu offers New chat and calls onNewChat with the workspace", () => {
+    const onNewChat = vi.fn();
+    const { container, sidebar } = setup({ onNewChat });
+    sidebar.projects = [project({ path: "/work/alpha", workspaceId: "ws-alpha" })];
     sidebar.render();
-    const button = container.querySelector(".workspace-new-chat-btn");
-    expect(button.title).toBe("New chat in alpha");
+    expect(container.querySelector(".workspace-new-chat-btn")).toBeNull();
+
+    sidebar.showWorkspaceContextMenu(
+      { preventDefault() {}, clientX: 0, clientY: 0 },
+      sidebar.projects[0],
+    );
+    const items = [...container.ownerDocument.querySelectorAll(".context-menu-item")];
+    expect(items[0].textContent.trim()).toBe("New chat in alpha");
+    items[0].click();
+    expect(onNewChat).toHaveBeenCalledWith(
+      expect.objectContaining({ path: "/work/alpha", workspaceId: "ws-alpha" }),
+    );
+    sidebar.closeContextMenu();
   });
 
   test("hovering a project names it and shows its full directory", () => {

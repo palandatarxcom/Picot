@@ -1089,30 +1089,6 @@ html.macos-overlay .sidebar-header {
   font-size: var(--font-size-md);
 }
 
-.project-new-chat-btn {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  background: none;
-  border: none;
-  border-radius: var(--radius-xs);
-  color: var(--text-dim);
-  cursor: pointer;
-  opacity: 1;
-  transition:
-    background var(--duration) var(--ease),
-    color var(--duration) var(--ease);
-  flex-shrink: 0;
-}
-
-.project-new-chat-btn:hover {
-  background: var(--accent);
-  color: var(--bg-solid);
-}
-
 .workspace-more-actions-btn {
   display: flex;
   width: 20px;

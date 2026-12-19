@@ -1266,6 +1266,16 @@ export class SessionSidebar {
     const registryRow = workspace?.source === "registry";
     const isPinned = Boolean(registryRow && workspace.pinned);
     const items = [
+      // Classic rows: new chat moved from the header "+" into this menu.
+      ...(!this.tabsMode && this.onNewChat
+        ? [
+            {
+              iconKind: "message-square-plus",
+              label: t("sidebar.newChat", { path: this.workspaceDisplayName(workspace) }),
+              action: () => this.onNewChat(workspace),
+            },
+          ]
+        : []),
       // Tabbed mode: the tab bar's own two entries, scoped to THIS row's
       // project (Dr. Lin 2026-12-04). Registry rows only — a live-only row has
       // no workspace id, and the shell cannot enter a project it cannot name.
@@ -2431,7 +2441,6 @@ export class SessionSidebar {
               // the project's tab set behind a dead click.
               if (expanded) this.enterTabProject(expansionWorkspace);
             },
-            onNewChat: !pinned.unavailable && workspace ? () => this.onNewChat(workspace) : null,
             onContextMenu:
               !pinned.unavailable && workspace
                 ? (event) => this.showWorkspaceContextMenu(event, workspace)
@@ -2442,9 +2451,6 @@ export class SessionSidebar {
                 : null,
             focusEnabled,
             onFocus: focusEnabled ? () => this.onWorkspaceFocus?.(workspace) : null,
-            // Tabs mode creates a session (a tab), so the "+" says so in the
-            // tooltip and the accessible name; classic keeps "New chat".
-            newChatTitleKey: this.tabsMode ? "sidebar.newSessionIn" : "sidebar.newChat",
             renderSessions: (container) => {
               if (this.tabsMode) return;
               if (pinned.unavailable) {
@@ -2603,12 +2609,10 @@ export class SessionSidebar {
         }
         this.setWorkspaceExpanded(project, expanded);
       },
-      onNewChat: this.onNewChat ? () => this.onNewChat(project) : null,
       onContextMenu: (event) => this.showWorkspaceContextMenu(event, project),
       onMoreActions: (event) => this.showWorkspaceContextMenu(event, project),
       focusEnabled,
       onFocus: focusEnabled ? () => this.onWorkspaceFocus?.(project) : null,
-      newChatTitleKey: this.tabsMode ? "sidebar.newSessionIn" : "sidebar.newChat",
       renderSessions: (sessionsDiv) => {
         if (this.tabsMode) return;
         sessionsContainer = sessionsDiv;
