@@ -79,6 +79,7 @@ export class HistoryPageState {
     this.turns = [];
     this.before = null;
     this.hasMore = false;
+    this.atLatest = true;
     this.status = "idle";
     this.loading = false;
     this.pending = null;
@@ -93,8 +94,6 @@ export class HistoryPageState {
     this.liveEvents = [];
     this.liveTruncated = false;
     this.needsDiskResync = false;
-    // Accepted older page awaiting local DOM reveal (prefetch cache).
-    this.prefetched = null;
     // One cursor-invalidation recovery per failure until a cursor page works.
     this.cursorRecoveryUsed = false;
   }
@@ -131,6 +130,7 @@ export class HistoryPageState {
     this.turns = [];
     this.before = null;
     this.hasMore = false;
+    this.atLatest = true;
     this.status = "idle";
     this.loading = false;
     this.pending = null;
@@ -138,7 +138,6 @@ export class HistoryPageState {
     this.lastError = null;
     this.continuationPending = false;
     this.retryMode = null;
-    this.prefetched = null;
     this.cursorRecoveryUsed = false;
   }
 
@@ -368,6 +367,7 @@ export class HistoryPageState {
         resync: true,
         tailEntries: deduped,
         hasMore: this.hasMore,
+        atLatest: this.atLatest,
         emptyProgress: false,
         omitted: payload.omitted === true,
         before: this.before,
@@ -404,9 +404,9 @@ export class HistoryPageState {
       const deduped = dedupeEntriesByStableId(pageEntries);
       addedEntries = deduped;
       replaced = true;
-      this.prefetched = null;
       this.entries = deduped;
       this.turns = pageTurns;
+      this.atLatest = request.mode !== "locate";
       if (payload.hasMore === false) this.stalled = false;
     }
     this.pending = null;
@@ -424,6 +424,7 @@ export class HistoryPageState {
       addedEntries,
       replaced,
       hasMore: this.hasMore,
+      atLatest: this.atLatest,
       emptyProgress,
       omitted: payload.omitted === true,
       before: this.before,
@@ -517,7 +518,6 @@ export class HistoryPageState {
     const canRecover = !this.cursorRecoveryUsed;
     this.cursorRecoveryUsed = true;
     this.before = null;
-    this.prefetched = null;
     this.hasMore = false;
     this.status = "idle";
     this.stalled = false;
@@ -529,7 +529,7 @@ export class HistoryPageState {
   gate() {
     return describeHistoryGate({
       status: this.status,
-      hasMore: this.hasMore === true || Boolean(this.prefetched),
+      hasMore: this.hasMore === true,
       loading: this.loading,
     });
   }

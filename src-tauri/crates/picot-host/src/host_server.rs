@@ -5,7 +5,8 @@ use crate::git_service::GitService;
 use crate::host_capability::HostCapabilityStore;
 use crate::host_control::{ControlHandler, HostEventSink, ProgressSink, VerifiedClientContext};
 use crate::host_data::{
-    HostDataError, HostDataPlane, SessionSearchResult, WorkspaceSessionBucketResult,
+    jsonl_file_size, session_history_mode_for_bytes, HostDataError, HostDataPlane,
+    SessionSearchResult, WorkspaceSessionBucketResult,
 };
 use crate::host_router::{HostClientContext, HostRouter, RoutedAction, PROTOCOL_VERSION};
 use crate::metadata_store::SharedMetadataStore;
@@ -4316,6 +4317,7 @@ async fn dispatch(
                             .map_err(|message| ("session_binding_failed", message))?;
                     }
                 }
+                let mut canonical_session_path: Option<std::path::PathBuf> = None;
                 if let Some(session_file) = state_response
                     .pointer("/data/sessionFile")
                     .and_then(Value::as_str)
@@ -4324,7 +4326,10 @@ async fn dispatch(
                     // Retain the host-validated file so runtime_instance_summaries
                     // reads it without rescanning the workspace bucket.
                     if let Some(session_path) = state.data.canonical_session_file(session_file) {
-                        let _ = state.runtimes.note_session_file(&target, session_path);
+                        let _ = state
+                            .runtimes
+                            .note_session_file(&target, session_path.clone());
+                        canonical_session_path = Some(session_path);
                     }
                     match state
                         .data
@@ -4345,19 +4350,100 @@ async fn dispatch(
                         }
                     }
                 }
+                let session_path = canonical_session_path
+                    .or_else(|| state.runtimes.session_file_for(&target))
+                    .or_else(|| {
+                        state
+                            .data
+                            .session_file_path(&target.workspace_id, &target.session_id)
+                    });
+                let session_bytes = session_path.as_deref().and_then(jsonl_file_size);
+                let history_mode = session_history_mode_for_bytes(session_bytes);
+                // Normal sessions keep the original full-transcript snapshot;
+                // only oversized sessions skip get_messages and read pages.
+                let messages = if history_mode == "legacy" {
+                    let response = match state
+                        .runtimes
+                        .request(
+                            &target,
+                            json!({ "type": "get_messages" }),
+                            None,
+                            Duration::from_secs(10),
+                        )
+                        .await
+                    {
+                        Ok(response) => response,
+                        Err(message) if message.contains("frame exceeded") => {
+                            // Pi's full reply crossed the bridge frame cap (and
+                            // the bridge failed it immediately rather than at
+                            // timeout). Degrade to the bounded disk transcript
+                            // — newest turns within budget, oversized turns as
+                            // previews — instead of failing the whole snapshot:
+                            // the session file is the same history Pi serves.
+                            // Any other failure stays an explicit error.
+                            let persistent_id = state_response
+                                .pointer("/data/sessionId")
+                                .and_then(Value::as_str)
+                                .filter(|session_id| !session_id.is_empty())
+                                .map(str::to_owned);
+                            let session_file = state_response
+                                .pointer("/data/sessionFile")
+                                .and_then(Value::as_str)
+                                .filter(|session_file| !session_file.is_empty())
+                                .map(str::to_owned);
+                            let Some(persistent_id) = persistent_id else {
+                                return Err(("snapshot_failed", message));
+                            };
+                            let data_plane = state.data.clone();
+                            let workspace_id = target.workspace_id.clone();
+                            let disk = tokio::task::spawn_blocking(move || {
+                                data_plane.read_session_messages_bounded(
+                                    &workspace_id,
+                                    &persistent_id,
+                                    session_file.as_deref(),
+                                )
+                            })
+                            .await;
+                            match disk {
+                                Ok(Ok((messages, _truncated))) => json!(messages),
+                                _ => {
+                                    return Err((
+                                        "snapshot_failed",
+                                        format!("{message}; disk transcript fallback also failed"),
+                                    ));
+                                }
+                            }
+                        }
+                        Err(message) => return Err(("snapshot_failed", message)),
+                    };
+                    Some(
+                        response
+                            .pointer("/data/messages")
+                            .cloned()
+                            .unwrap_or_else(|| json!([])),
+                    )
+                } else {
+                    None
+                };
                 let host_snapshot = state
                     .runtimes
                     .snapshot(&target)
                     .map_err(|message| ("snapshot_failed", message))?;
+                let mut snapshot_state = json!({
+                    "lifecycle": host_snapshot.state,
+                    "pi": state_response.get("data").cloned().unwrap_or(Value::Null)
+                });
+                if let Some(messages) = messages {
+                    snapshot_state["messages"] = messages;
+                }
                 return Ok(json!({
                     "type": "runtime_snapshot",
                     "requestId": request_id,
                     "target": target,
                     "sequence": host_snapshot.sequence,
-                    "state": {
-                        "lifecycle": host_snapshot.state,
-                        "pi": state_response.get("data").cloned().unwrap_or(Value::Null)
-                    }
+                    "historyMode": history_mode,
+                    "sessionBytes": session_bytes,
+                    "state": snapshot_state
                 }));
             }
             if frame.get("type").and_then(Value::as_str) == Some("runtime_capabilities_request") {
@@ -6998,6 +7084,7 @@ mod tests {
         let messages = response["messages"].as_array().expect("messages array");
         assert_eq!(messages.len(), 1, "{response}");
         assert_eq!(messages[0]["content"], "hello");
+        assert_eq!(response["truncated"], false, "{response}");
 
         harness
             .socket
@@ -7021,6 +7108,83 @@ mod tests {
         let response: Value = serde_json::from_str(response.to_text().unwrap()).unwrap();
         assert_eq!(response["operation"], "read_saved_session_title");
         assert_eq!(response["title"], "hello");
+
+        let _ = harness.socket.close(None).await;
+        host.stop();
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    /// `read_session_messages` reports a byte-budget cut via `truncated: true`
+    /// so the client can upgrade a legacy session to paged instead of painting
+    /// the newest turns as the whole transcript. Uses a session over the 8 MiB
+    /// transcript budget but below the 16 MiB legacy/paged routing threshold.
+    #[tokio::test]
+    async fn read_session_messages_data_op_reports_truncated_for_budget_cut() {
+        use tokio_tungstenite::tungstenite::Message;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("picot-host-msgs-truncated-op-{nonce}"));
+        let session_root = temp.join("sessions");
+        let (host, mut harness, harness_temp) =
+            desktop_harness("msgs-truncated-op", Some(session_root.clone())).await;
+        host.state
+            .data
+            .record_pi_session_bucket(
+                &harness.workspace_id,
+                "/pi/sessions/--msgs-truncated-op-bucket--/session.jsonl",
+            )
+            .unwrap();
+        let bucket_dir = host
+            .state
+            .data
+            .session_bucket_for_workspace(&harness.workspace_id)
+            .expect("persisted bucket");
+        fs::create_dir_all(&bucket_dir).unwrap();
+        let workspace = harness_temp.join("workspace");
+        let cwd = serde_json::to_string(&workspace.to_string_lossy()).unwrap();
+        let path = bucket_dir.join("2026-01-01T00-00-00-000Z_msgs-truncated-op.jsonl");
+        let older = "a".repeat(5 * 1024 * 1024);
+        let newer = "b".repeat(5 * 1024 * 1024);
+        fs::write(
+            &path,
+            format!(
+                "{{\"type\":\"session\",\"id\":\"msgs-truncated-op\",\"cwd\":{cwd}}}\n\
+                 {{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"message\":{{\"role\":\"user\",\"content\":\"{older}\"}}}}\n\
+                 {{\"type\":\"message\",\"id\":\"u2\",\"parentId\":\"u1\",\"message\":{{\"role\":\"user\",\"content\":\"{newer}\"}}}}\n"
+            ),
+        )
+        .unwrap();
+        assert!(fs::metadata(&path).unwrap().len() < 16 * 1024 * 1024);
+
+        harness
+            .socket
+            .send(Message::Text(
+                json!({
+                    "type": "data_request", "protocolVersion": 2, "requestId": "msgs-trunc-1",
+                    "operation": "read_session_messages",
+                    "workspaceId": harness.workspace_id,
+                    "sessionId": "msgs-truncated-op",
+                    "sessionFile": path.to_string_lossy(),
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(10), harness.socket.next())
+            .await
+            .expect("reply within 10s")
+            .unwrap()
+            .unwrap();
+        let response: Value = serde_json::from_str(response.to_text().unwrap()).unwrap();
+        assert_eq!(response["type"], "data_response", "{response}");
+        assert_eq!(response["operation"], "read_session_messages");
+        assert_eq!(response["truncated"], true, "{response}");
+        let messages = response["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1, "only the newest message fits");
+        assert_eq!(messages[0]["entryId"], "u2");
 
         let _ = harness.socket.close(None).await;
         host.stop();
@@ -8430,7 +8594,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runtime_snapshot_metadata_does_not_request_full_messages() {
+    async fn runtime_snapshot_legacy_session_returns_messages_without_paging() {
         let (host, mut harness, temp) = desktop_harness("snap-meta", None).await;
         let target = RuntimeTarget::with_owner(
             harness.workspace_id.clone(),
@@ -8454,12 +8618,22 @@ mod tests {
                     .unwrap_or("")
                     .to_string();
                 commands_for_task.lock().unwrap().push(command.clone());
+                let data = if command == "get_messages" {
+                    json!({
+                        "messages": [
+                            { "role": "user", "content": "hello" },
+                            { "role": "assistant", "content": [{ "type": "text", "text": "hi" }] }
+                        ]
+                    })
+                } else {
+                    json!({ "sessionId": "session-snap" })
+                };
                 fake.write_frame(json!({
                     "id": request["id"],
                     "type": "response",
                     "command": command,
                     "success": true,
-                    "data": { "sessionId": "session-snap" },
+                    "data": data,
                 }))
                 .await
                 .unwrap();
@@ -8483,20 +8657,120 @@ mod tests {
             .unwrap();
         let response = await_response_for(&mut harness.socket, "snap-meta-1").await;
         assert_eq!(response["type"], "runtime_snapshot", "{response}");
-        assert!(
-            response["state"].get("messages").is_none(),
-            "snapshot metadata must not carry a full transcript: {response}"
-        );
+        assert_eq!(response["historyMode"], "legacy", "{response}");
+        assert!(response["sessionBytes"].is_null(), "{response}");
+        let messages = response["state"]["messages"]
+            .as_array()
+            .expect("legacy snapshot carries messages");
+        assert_eq!(messages.len(), 2, "{response}");
         assert_eq!(response["state"]["pi"]["sessionId"], "session-snap");
         assert_eq!(
             commands.lock().unwrap().as_slice(),
-            ["get_state"],
-            "only metadata state is requested; never get_messages"
+            ["get_state", "get_messages"],
+            "legacy snapshot keeps the original full-message path"
         );
         runtime_task.abort();
         let _ = harness.socket.close(None).await;
         host.stop();
         remove_temp_dir(&temp);
+    }
+
+    #[tokio::test]
+    async fn runtime_snapshot_paged_session_never_fetches_full_messages() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let session_root =
+            std::env::temp_dir().join(format!("picot-host-snap-paged-sessions-{nonce}"));
+        let bucket = session_root.join("--snap--");
+        fs::create_dir_all(&bucket).unwrap();
+        let session_file = bucket.join("paged.jsonl");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&session_file)
+            .unwrap();
+        file.set_len(crate::host_data::SESSION_PAGING_THRESHOLD_BYTES + 1)
+            .unwrap();
+        drop(file);
+
+        let (host, mut harness, temp) =
+            desktop_harness("snap-paged", Some(session_root.clone())).await;
+        let target = RuntimeTarget::with_owner(
+            harness.workspace_id.clone(),
+            "session-snap",
+            "instance-snap",
+            harness.owner_id.clone(),
+            0,
+        );
+        let mut fake = host
+            .state
+            .runtimes
+            .register_in_memory(target.clone())
+            .unwrap();
+        let commands = Arc::new(Mutex::new(Vec::<String>::new()));
+        let commands_for_task = Arc::clone(&commands);
+        let session_file_text = session_file.to_string_lossy().into_owned();
+        let runtime_task = tokio::spawn(async move {
+            while let Some(request) = fake.read_request().await {
+                let command = request
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                commands_for_task.lock().unwrap().push(command.clone());
+                fake.write_frame(json!({
+                    "id": request["id"],
+                    "type": "response",
+                    "command": command,
+                    "success": true,
+                    "data": { "sessionId": "session-snap", "sessionFile": session_file_text },
+                }))
+                .await
+                .unwrap();
+            }
+        });
+        harness
+            .socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({
+                    "type": "runtime_snapshot_request",
+                    "requestId": "snap-paged-1",
+                    "target": {
+                        "workspaceId": harness.workspace_id,
+                        "sessionId": "session-snap",
+                        "instanceId": "instance-snap"
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        let response = await_response_for(&mut harness.socket, "snap-paged-1").await;
+        assert_eq!(response["type"], "runtime_snapshot", "{response}");
+        assert_eq!(response["historyMode"], "paged", "{response}");
+        assert_eq!(
+            response["sessionBytes"],
+            crate::host_data::SESSION_PAGING_THRESHOLD_BYTES + 1,
+            "{response}"
+        );
+        assert!(
+            response["state"].get("messages").is_none(),
+            "paged snapshot must not carry a full transcript: {response}"
+        );
+        assert_eq!(response["state"]["pi"]["sessionId"], "session-snap");
+        assert_eq!(
+            commands.lock().unwrap().as_slice(),
+            ["get_state"],
+            "paged snapshot never requests get_messages"
+        );
+        runtime_task.abort();
+        let _ = harness.socket.close(None).await;
+        host.stop();
+        remove_temp_dir(&temp);
+        let _ = fs::remove_dir_all(&session_root);
     }
 
     /// `fork` replaces the runtime's active session in place, and Pi's fork

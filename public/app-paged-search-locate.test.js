@@ -19,6 +19,7 @@ class FakeWebSocket extends EventTarget {
   static historyPaging = true;
   static searchResults = [];
   static prepared = new Map();
+  static sessionModes = new Map();
   static snapshotSeq = 0;
 
   constructor() {
@@ -58,6 +59,8 @@ class FakeWebSocket extends EventTarget {
         requestId: envelope.requestId,
         sequence: ++FakeWebSocket.snapshotSeq,
         target: envelope.target,
+        historyMode: FakeWebSocket.sessionModes.get(envelope.target?.sessionId) || "legacy",
+        sessionBytes: null,
         state: {
           lifecycle: "Idle",
           pi: {
@@ -121,12 +124,15 @@ class FakeWebSocket extends EventTarget {
           (frame) => frame.operation === "workspace_target_prepare",
         ).length;
         FakeWebSocket.prepared.set(generation, targetSessionId);
+        FakeWebSocket.sessionModes.set(targetSessionId, "paged");
         response = {
           classification: "same",
           transitionGeneration: generation,
           targetWorkspaceId: "w1",
           targetSessionId,
           targetInstanceId: "primary",
+          historyMode: "paged",
+          sessionBytes: 170 * 1024 * 1024,
           targetOrigin: `${globalThis.location.origin}/workspaces/w1/sessions/${targetSessionId}`,
         };
       } else if (envelope.operation === "workspace_transition_commit") {
@@ -161,6 +167,7 @@ beforeEach(async () => {
   FakeWebSocket.historyPaging = true;
   FakeWebSocket.searchResults = [];
   FakeWebSocket.prepared = new Map();
+  FakeWebSocket.sessionModes = new Map();
   FakeWebSocket.snapshotSeq = 0;
   window.history.pushState(null, "", "/workspaces/w1/sessions/s1");
   document.documentElement.innerHTML = readFileSync(

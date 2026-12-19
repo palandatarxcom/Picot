@@ -480,18 +480,20 @@ test("tail resync preserves older loaded pages and dedupes overlapping stable id
   ]);
 });
 
-test("prefetched pages are discarded on session switch, branch reset and replaced pages", () => {
+test("atLatest survives older prepends and clears on locate until a fresh initial page", () => {
   const state = startState();
   const initial = state.buildRequest("initial");
   state.acceptPage(initial, pagePayload({ ids: ["u2", "a2"], before: "c2", hasMore: true }));
-  // A replaced page (locate/initial) owns the transcript now.
-  state.prefetched = [entry("u1")];
+  expect(state.atLatest).toBe(true);
+  const older = state.buildRequest("older");
+  state.acceptPage(older, pagePayload({ ids: ["u1", "a1"], before: "c1", hasMore: true }));
+  expect(state.atLatest).toBe(true);
+  // Locate replaces the window with an older page: not the latest tail.
   const locate = state.buildRequest("locate", { entryId: "u0" });
   const located = state.acceptPage(locate, pagePayload({ ids: ["u0", "a0"] }));
   expect(located.replaced).toBe(true);
-  expect(state.prefetched).toBeNull();
-  // Session switch.
-  state.prefetched = [entry("u1")];
+  expect(state.atLatest).toBe(false);
+  // Session/branch reset restores latest.
   state.startSession({
     workspaceId: "ws-1",
     sessionId: "sess-2",
@@ -499,13 +501,14 @@ test("prefetched pages are discarded on session switch, branch reset and replace
     runtimeInstanceId: "inst-1",
     branchGeneration: 0,
   });
-  expect(state.prefetched).toBeNull();
-  // Branch/file anchor reset.
-  const initial2 = state.buildRequest("initial");
-  state.acceptPage(initial2, pagePayload({ ids: ["u2", "a2"], before: "c2", hasMore: true }));
-  state.prefetched = [entry("u1")];
-  state.applyLeafAnchor({ branchGeneration: 1 });
-  expect(state.prefetched).toBeNull();
+  expect(state.atLatest).toBe(true);
+  // A fresh initial page restores latest from a located window.
+  const locate2 = state.buildRequest("locate", { entryId: "u0" });
+  state.acceptPage(locate2, pagePayload({ ids: ["u0", "a0"] }));
+  expect(state.atLatest).toBe(false);
+  const fresh = state.buildRequest("initial");
+  state.acceptPage(fresh, pagePayload({ ids: ["u4", "a4"] }));
+  expect(state.atLatest).toBe(true);
 });
 
 test("dropInvalidatedCursor clears the consumed cursor and recovers once until a cursor page succeeds", () => {
@@ -516,10 +519,8 @@ test("dropInvalidatedCursor clears the consumed cursor and recovers once until a
   // The app clears pending/loading when the request settles as an error.
   state.pending = null;
   state.loading = false;
-  state.prefetched = [entry("u1")];
   expect(state.dropInvalidatedCursor()).toBe(true);
   expect(state.before).toBeNull();
-  expect(state.prefetched).toBeNull();
   expect(state.hasMore).toBe(false);
   expect(state.status).toBe("idle");
   expect(state.entries.map((item) => item.id)).toEqual(["u2", "a2"]);

@@ -199,11 +199,12 @@ async function waitFor(predicate, timeout = 2000) {
   throw new Error("waitFor timed out");
 }
 
-async function boot(query) {
+async function boot(query, historyMode = "paged") {
   if (query === "paged-info-meta") await import("./app.js?paged-info-meta");
   else if (query === "paged-info-truncated") await import("./app.js?paged-info-truncated");
   else if (query === "paged-info-failure") await import("./app.js?paged-info-failure");
   else if (query === "paged-info-legacy-host") await import("./app.js?paged-info-legacy-host");
+  else if (query === "paged-info-legacy-mode") await import("./app.js?paged-info-legacy-mode");
   else if (query === "paged-info-locate") await import("./app.js?paged-info-locate");
   else if (query === "paged-info-locate-busy") await import("./app.js?paged-info-locate-busy");
   else if (query === "paged-info-locate-busy-switch")
@@ -215,6 +216,7 @@ async function boot(query) {
   const ws = wsInstances.at(-1);
   await waitFor(() => globalThis.__picotPagedHistory && ws.readyState === FakeWebSocket.OPEN);
   await new Promise((resolve) => setTimeout(resolve, 20));
+  globalThis.__picotPagedHistory.setMode(historyMode);
   return ws;
 }
 
@@ -328,6 +330,20 @@ test("old host without historyPaging keeps the get_entries/read_session_tree fal
   await waitFor(() => infoPanel().textContent.includes("legacy tree question"));
   expect(legacyRequests().length).toBeGreaterThan(0);
   expect(metaRequests()).toHaveLength(0);
+});
+
+test("new host legacy session keeps the old Info tree path and never calls meta", async () => {
+  FakeWebSocket.historyPaging = true;
+  FakeWebSocket.legacyGetEntries = {
+    entries: [metaEntry("r1", null, "user", "legacy-mode question")],
+    leafId: "r1",
+  };
+  const ws = await boot("paged-info-legacy-mode", "legacy");
+  document.getElementById("file-sidebar-info-tab").click();
+  await waitFor(() => infoPanel().textContent.includes("legacy-mode question"));
+  expect(getEntriesRequests(ws).length).toBeGreaterThan(0);
+  expect(metaRequests()).toHaveLength(0);
+  expect(legacyRequests()).toHaveLength(0);
 });
 
 test("Info row click on an unloaded active entry still locates through the page op", async () => {
@@ -488,6 +504,11 @@ test("Info click during an in-flight page waits, locates once and scrolls once",
     turns: [{ start: 0, end: 2 }],
   });
   await load;
+  const messages = document.getElementById("messages");
+  Object.defineProperty(messages, "scrollHeight", { configurable: true, value: 800 });
+  Element.prototype.scrollIntoView.mockImplementation(function () {
+    if (this.dataset?.entryId === "u0") messages.scrollTop = 123;
+  });
   await waitFor(() => pageRequests().length >= 2);
   const locate = pageRequests().at(-1);
   expect(locate.entryId).toBe("u0");
@@ -501,7 +522,6 @@ test("Info click during an in-flight page waits, locates once and scrolls once",
     turns: [{ start: 0, end: 2 }],
     leafId: "a1",
   });
-  const messages = document.getElementById("messages");
   await waitFor(() => messages.textContent.includes("older prompt"));
   const targetAnchor = [...document.querySelectorAll("[data-entry-id='u0']")].at(-1);
   expect(targetAnchor).toBeTruthy();
@@ -509,7 +529,10 @@ test("Info click during an in-flight page waits, locates once and scrolls once",
     (element) => element?.dataset?.entryId === "u0",
   );
   expect(scrolls).toHaveLength(1);
-  await new Promise((resolve) => setTimeout(resolve, 40));
+  // The locate render's delayed bottom-anchor passes must not override the
+  // target position after scrollToPagedEntry centered the entry.
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  expect(messages.scrollTop).toBe(123);
   expect(pageRequests().filter((frame) => frame.entryId === "u0")).toHaveLength(1);
 });
 

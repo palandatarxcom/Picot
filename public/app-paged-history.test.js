@@ -400,8 +400,8 @@ test("a sequence-gap error frame triggers paged tail resync without full transcr
   expect(fullRequests()).toHaveLength(fullBefore);
 });
 
-test("paged history prefetches the next page and reveals it locally at the top scroll", async () => {
-  await import("./app.js?paged-history-prefetch");
+test("a 96px top scroll loads the next older page directly without a proximity prefetch cache", async () => {
+  await import("./app.js?paged-history-auto-older");
   const ws = wsInstances.at(-1);
   await waitFor(() => globalThis.__picotPagedHistory && ws.readyState === FakeWebSocket.OPEN);
   await new Promise((resolve) => setTimeout(resolve, 20));
@@ -418,39 +418,35 @@ test("paged history prefetches the next page and reveals it locally at the top s
   const messages = document.getElementById("messages");
   Object.defineProperty(messages, "scrollHeight", { configurable: true, value: 3000 });
   Object.defineProperty(messages, "clientHeight", { configurable: true, value: 800 });
-  // Scrolling within ~600px of the top prefetches the next older page.
+  // No 600px proximity prefetch: a mid-list scroll makes no request.
   messages.scrollTop = 500;
   messages.dispatchEvent(new Event("scroll"));
-  await waitFor(() => pages().length >= 2);
-  const prefetch = pages().at(-1);
-  expect(prefetch.before).toBe("c2");
-  expect(prefetch.maxTurns).toBe(2);
-  expect(prefetch.sessionFile).toBeUndefined();
-  // Waiting for the next page exposes no clickable gate buttons.
-  expect(messages.querySelector(".history-gate-btn").disabled).toBe(true);
-  expect(messages.querySelector(".history-gate-all").disabled).toBe(true);
-  answerPage(ws, prefetch, pagePayload({ indices: [2, 3], before: "c1", hasMore: true }));
-  await waitFor(() => globalThis.__picotPagedHistory.state.prefetched !== null);
-  // Cached but not rendered: the transcript still shows the initial page.
-  expect(messages.textContent).not.toContain("prompt 2");
-  expect(pages().length).toBe(2);
-  const oldTurnNode = messages.querySelector("[data-turn-id]");
-  // Real scroll to the top: the cached page prepends locally with no wait.
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  expect(pages().length).toBe(1);
+  // Crossing the 96px top threshold requests the next older page directly;
+  // gate buttons stay disabled while the request is in flight.
   messages.scrollTop = 40;
   messages.dispatchEvent(new Event("scroll"));
+  await waitFor(() => pages().length >= 2);
+  const older = pages().at(-1);
+  expect(older.before).toBe("c2");
+  expect(older.maxTurns).toBe(2);
+  expect(older.sessionFile).toBeUndefined();
+  expect(messages.querySelector(".history-gate-btn").disabled).toBe(true);
+  expect(messages.querySelector(".history-gate-all").disabled).toBe(true);
+  const oldTurnNode = messages.querySelector("[data-turn-id]");
+  answerPage(ws, older, pagePayload({ indices: [2, 3], before: "c1", hasMore: true }));
   await waitFor(() => messages.textContent.includes("prompt 2"));
-  expect(pages().length).toBe(2);
   expect(oldTurnNode.isConnected).toBe(true);
   expect(messages.textContent).toContain("prompt 3");
-  // Scrolling near the top again prefetches the following page.
-  messages.scrollTop = 500;
-  messages.dispatchEvent(new Event("scroll"));
+  // The manual gate button requests the following page from the new cursor.
+  messages.querySelector(".history-gate-btn").click();
   await waitFor(() => pages().length >= 3);
   expect(pages().at(-1).before).toBe("c1");
 });
 
-test("a failed prefetch leaves the manual gate buttons usable without retry storm", async () => {
-  await import("./app.js?paged-history-prefetch-fail");
+test("a failed automatic older-page load leaves the manual gate buttons usable without retry storm", async () => {
+  await import("./app.js?paged-history-auto-older-fail");
   const ws = wsInstances.at(-1);
   await waitFor(() => globalThis.__picotPagedHistory && ws.readyState === FakeWebSocket.OPEN);
   await new Promise((resolve) => setTimeout(resolve, 20));
@@ -465,13 +461,15 @@ test("a failed prefetch leaves the manual gate buttons usable without retry stor
   );
   await loadPromise;
   const messages = document.getElementById("messages");
-  messages.scrollTop = 500;
+  Object.defineProperty(messages, "scrollHeight", { configurable: true, value: 3000 });
+  Object.defineProperty(messages, "clientHeight", { configurable: true, value: 800 });
+  messages.scrollTop = 40;
   messages.dispatchEvent(new Event("scroll"));
   await waitFor(() => pages().length >= 2);
-  const prefetch = pages().at(-1);
+  const auto = pages().at(-1);
   ws.reply({
     type: "error",
-    requestId: prefetch.requestId,
+    requestId: auto.requestId,
     error: { code: "session_read_failed", message: "boom" },
   });
   await waitFor(() => messages.querySelector(".history-gate-btn").disabled === false);
@@ -486,8 +484,8 @@ test("a failed prefetch leaves the manual gate buttons usable without retry stor
   await waitFor(() => messages.textContent.includes("prompt 2"));
 });
 
-test("switching sessions discards a cached prefetch page", async () => {
-  await import("./app.js?paged-history-prefetch-switch");
+test("switching sessions resets the paged window and drops the previous cursor", async () => {
+  await import("./app.js?paged-history-switch");
   const ws = wsInstances.at(-1);
   await waitFor(() => globalThis.__picotPagedHistory && ws.readyState === FakeWebSocket.OPEN);
   await new Promise((resolve) => setTimeout(resolve, 20));
@@ -501,33 +499,28 @@ test("switching sessions discards a cached prefetch page", async () => {
     pagePayload({ indices: [4, 5, 6, 7, 8], before: "c2", hasMore: true }),
   );
   await loadPromise;
-  const messages = document.getElementById("messages");
-  messages.scrollTop = 500;
-  messages.dispatchEvent(new Event("scroll"));
-  await waitFor(() => pages().length >= 2);
-  answerPage(ws, pages().at(-1), pagePayload({ indices: [2, 3], before: "c1", hasMore: true }));
-  await waitFor(() => globalThis.__picotPagedHistory.state.prefetched !== null);
-  expect(messages.textContent).not.toContain("prompt 2");
 
   const switchLoad = globalThis.__picotPagedHistory.load(
     { workspaceId: "w1", sessionId: "s2", instanceId: "primary" },
     "/sessions/s2.jsonl",
   );
   await waitFor(() => pages().some((frame) => frame.sessionId === "s2"));
-  expect(globalThis.__picotPagedHistory.state.prefetched).toBeNull();
   expect(globalThis.__picotPagedHistory.state.identity.sessionId).toBe("s2");
+  expect(globalThis.__picotPagedHistory.state.atLatest).toBe(true);
   answerPage(
     ws,
     pages().find((frame) => frame.sessionId === "s2"),
     pagePayload({ indices: [9], hasMore: false }),
   );
   await switchLoad;
+  const messages = document.getElementById("messages");
   await waitFor(() => messages.textContent.includes("prompt 9"));
-  expect(messages.textContent).not.toContain("prompt 2");
+  expect(messages.textContent).not.toContain("prompt 4");
+  expect(globalThis.__picotPagedHistory.state.before).toBeNull();
 });
 
-test("a branch anchor reset discards a cached prefetch page", async () => {
-  await import("./app.js?paged-history-prefetch-branch");
+test("a branch anchor reset drops loaded older pages and refetches the active branch", async () => {
+  await import("./app.js?paged-history-branch-reset");
   const ws = wsInstances.at(-1);
   await waitFor(() => globalThis.__picotPagedHistory && ws.readyState === FakeWebSocket.OPEN);
   await new Promise((resolve) => setTimeout(resolve, 20));
@@ -542,11 +535,13 @@ test("a branch anchor reset discards a cached prefetch page", async () => {
   );
   await loadPromise;
   const messages = document.getElementById("messages");
-  messages.scrollTop = 500;
+  Object.defineProperty(messages, "scrollHeight", { configurable: true, value: 3000 });
+  Object.defineProperty(messages, "clientHeight", { configurable: true, value: 800 });
+  messages.scrollTop = 40;
   messages.dispatchEvent(new Event("scroll"));
   await waitFor(() => pages().length >= 2);
   answerPage(ws, pages().at(-1), pagePayload({ indices: [2, 3], before: "c1", hasMore: true }));
-  await waitFor(() => globalThis.__picotPagedHistory.state.prefetched !== null);
+  await waitFor(() => messages.textContent.includes("prompt 2"));
 
   globalThis.__picotPagedHistory.leaf({
     type: "session_leaf",
@@ -558,13 +553,13 @@ test("a branch anchor reset discards a cached prefetch page", async () => {
     sessionId: "s1",
     runtimeInstanceId: "primary",
   });
-  expect(globalThis.__picotPagedHistory.state.prefetched).toBeNull();
   await waitFor(() => pages().length >= 3);
   const refreshed = pages().at(-1);
   expect(refreshed.before).toBeUndefined();
   answerPage(ws, refreshed, pagePayload({ indices: [0, 1], hasMore: false, branchGeneration: 1 }));
   await waitFor(() => messages.textContent.includes("prompt 1"));
   expect(messages.textContent).not.toContain("prompt 2");
+  expect(messages.textContent).not.toContain("prompt 4");
 });
 
 test("a cursor_file_changed older response drops the cursor and refetches the tail once", async () => {
@@ -583,7 +578,7 @@ test("a cursor_file_changed older response drops the cursor and refetches the ta
   );
   await loadPromise;
   const messages = document.getElementById("messages");
-  messages.scrollTop = 500;
+  messages.scrollTop = 40;
   messages.dispatchEvent(new Event("scroll"));
   await waitFor(() => pages().length >= 2);
   const stale = pages().at(-1);
@@ -602,11 +597,9 @@ test("a cursor_file_changed older response drops the cursor and refetches the ta
   answerPage(ws, resync, pagePayload({ indices: [4, 5, 6, 7, 8, 9], before: "c9", hasMore: true }));
   await waitFor(() => messages.textContent.includes("prompt 9"));
   expect(messages.textContent).toContain("prompt 4");
-  expect(globalThis.__picotPagedHistory.state.prefetched).toBeNull();
-  // The next prefetch uses the new cursor; a second invalidation is not
+  // The next request uses the new cursor; a second invalidation is not
   // retried again (recovery is one-shot until a cursor page succeeds).
-  messages.scrollTop = 300;
-  messages.dispatchEvent(new Event("scroll"));
+  messages.querySelector(".history-gate-btn").click();
   await waitFor(() => pages().length >= 4);
   const next = pages().at(-1);
   expect(next.before).toBe("c9");
@@ -657,8 +650,7 @@ test("short-viewport auto loading does not storm on repeated cursor_file_changed
   expect(resync.maxTurns).toBe(5);
   answerPage(ws, resync, pagePayload({ indices: [4, 5, 6, 7, 8, 9], before: "c9", hasMore: true }));
   await waitFor(() => messages.textContent.includes("prompt 9"));
-  messages.scrollTop = 500;
-  messages.dispatchEvent(new Event("scroll"));
+  messages.querySelector(".history-gate-btn").click();
   await waitFor(() => pages().length >= 4);
   const afterRecovery = pages().at(-1);
   expect(afterRecovery.before).toBe("c9");
@@ -674,4 +666,40 @@ test("short-viewport auto loading does not storm on repeated cursor_file_changed
       .slice(1)
       .filter((frame) => frame.before === undefined && frame.maxTurns === 5),
   ).toHaveLength(1);
+});
+
+test("a session_leaf file change resets the paged identity and refetches the new file", async () => {
+  await import("./app.js?paged-history-file-change");
+  const ws = wsInstances.at(-1);
+  await waitFor(() => globalThis.__picotPagedHistory && ws.readyState === FakeWebSocket.OPEN);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const pages = () =>
+    dataRequests.filter((frame) => frame.operation === "read_session_messages_page");
+  const loadPromise = globalThis.__picotPagedHistory.load(target, sessionFile);
+  await waitFor(() => pages().length >= 1);
+  answerPage(ws, pages()[0], pagePayload({ indices: [4, 5], hasMore: false }));
+  await loadPromise;
+  await waitFor(() => document.getElementById("messages").textContent.includes("prompt 4"));
+
+  globalThis.__picotPagedHistory.leaf({
+    type: "session_leaf",
+    reason: "session_tree",
+    leafState: "known",
+    leafId: "a1",
+    branchGeneration: 1,
+    sessionFile: "/sessions/s1-fork.jsonl",
+    sessionId: "s1",
+    runtimeInstanceId: "primary",
+  });
+  await waitFor(() => pages().length >= 2);
+  const refetched = pages().at(-1);
+  expect(refetched.before).toBeUndefined();
+  expect(refetched.sessionFile).toBe("/sessions/s1-fork.jsonl");
+  expect(refetched.maxTurns).toBe(5);
+  answerPage(ws, refetched, pagePayload({ indices: [0, 1], hasMore: false, branchGeneration: 1 }));
+  const messages = document.getElementById("messages");
+  await waitFor(() => messages.textContent.includes("prompt 1"));
+  expect(messages.textContent).not.toContain("prompt 4");
+  expect(globalThis.__picotPagedHistory.state.identity.sessionFile).toBe("/sessions/s1-fork.jsonl");
+  expect(globalThis.__picotPagedHistory.state.atLatest).toBe(true);
 });

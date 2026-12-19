@@ -6,6 +6,33 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
 
+/// Sessions at or below this size (16 MiB) keep the full-history legacy path;
+/// only files larger than it are read through unidirectional paging. The local
+/// session scan put 715/722 files at or below 16 MiB, leaving 7 paged.
+pub const SESSION_PAGING_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
+
+pub fn session_history_mode_for_bytes(bytes: Option<u64>) -> &'static str {
+    match bytes {
+        Some(len) if len > SESSION_PAGING_THRESHOLD_BYTES => "paged",
+        _ => "legacy",
+    }
+}
+
+/// Canonical size of an existing `.jsonl` regular file; `None` for missing,
+/// non-JSONL, or unreadable paths (callers route those through legacy).
+pub fn jsonl_file_size(path: &Path) -> Option<u64> {
+    let canonical = path.canonicalize().ok()?;
+    if canonical
+        .extension()
+        .and_then(|extension| extension.to_str())
+        != Some("jsonl")
+    {
+        return None;
+    }
+    let metadata = std::fs::metadata(&canonical).ok()?;
+    metadata.is_file().then_some(metadata.len())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileMentionCandidate {
@@ -7376,5 +7403,37 @@ mod tests {
         assert_eq!(results[0].matches[0].entry_id.as_deref(), Some("u1"));
         assert_eq!(results[0].matches[1].entry_id.as_deref(), Some("a1"));
         let _ = fs::remove_dir_all(&temp);
+    }
+}
+
+#[cfg(test)]
+mod history_mode_tests {
+    use super::*;
+
+    #[test]
+    fn history_mode_threshold_keeps_sessions_at_or_below_16_mib_legacy() {
+        assert_eq!(SESSION_PAGING_THRESHOLD_BYTES, 16 * 1024 * 1024);
+        assert_eq!(session_history_mode_for_bytes(None), "legacy");
+        assert_eq!(session_history_mode_for_bytes(Some(0)), "legacy");
+        assert_eq!(
+            session_history_mode_for_bytes(Some(4 * 1024 * 1024)),
+            "legacy"
+        );
+        assert_eq!(
+            session_history_mode_for_bytes(Some(SESSION_PAGING_THRESHOLD_BYTES)),
+            "legacy"
+        );
+        assert_eq!(
+            session_history_mode_for_bytes(Some(SESSION_PAGING_THRESHOLD_BYTES + 1)),
+            "paged"
+        );
+        assert_eq!(
+            session_history_mode_for_bytes(Some(20 * 1024 * 1024)),
+            "paged"
+        );
+        assert_eq!(
+            session_history_mode_for_bytes(Some(170 * 1024 * 1024)),
+            "paged"
+        );
     }
 }

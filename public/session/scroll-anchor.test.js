@@ -64,4 +64,32 @@ describe("anchorHistoryToBottom", () => {
     expect(setTimeoutFn).not.toHaveBeenCalled();
     expect(messagesEl.style.scrollBehavior).toBe("smooth");
   });
+
+  test("preserving a target cancels earlier settle passes", () => {
+    const messagesEl = {
+      scrollTop: 0,
+      scrollHeight: 120,
+      style: { scrollBehavior: "smooth" },
+    };
+    const timeouts = [];
+    anchorHistoryToBottom(messagesEl, {
+      requestAnimationFrame: (cb) => {
+        cb();
+        return 1;
+      },
+      setTimeout: (cb) => timeouts.push(cb),
+      settleDelayMs: 80,
+      settlePasses: 2,
+    });
+    expect(messagesEl.scrollTop).toBe(120);
+
+    messagesEl.scrollTop = 123;
+    anchorHistoryToBottom(messagesEl, {
+      preserveScrollTarget: true,
+    });
+    timeouts.forEach((cb) => {
+      cb();
+    });
+    expect(messagesEl.scrollTop).toBe(123);
+  });
 });

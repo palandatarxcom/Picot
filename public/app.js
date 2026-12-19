@@ -763,6 +763,151 @@ let mirrorActivePiSessionId = null;
 let foregroundSeq = 0;
 let lastForegroundTriple = "";
 let lastForegroundFile = "";
+// Per-session history routing decided by the host (prepare reply / snapshot):
+// only targets the host marked "paged" may use the page ops; an old host
+// without the capability stays on the legacy path.
+const historyModes = new Map();
+// Sessions whose legacy disk/Info read came back truncated are upgraded to
+// paged for this document's lifetime. The override outranks every later
+// legacy prepare/snapshot and is keyed by workspace + session identity +
+// confirmed file so another workspace/file with the same id cannot inherit it.
+const pagedHistoryOverrides = new Map();
+// New-host cold boot defers legacy disk hydration until the snapshot names
+// the session's historyMode; one hydration only (adoption handles switches).
+let canonicalBootHistoryPending = false;
+let diskHistoryStartKey = null;
+function normalizeHistoryMode(value) {
+  return value === "paged" || value === "legacy" ? value : null;
+}
+function historyTargetKey(target) {
+  if (!target?.workspaceId || !target?.sessionId) return null;
+  return `${target.workspaceId}\u0000${target.sessionId}`;
+}
+function rememberHistoryMode(target, mode) {
+  const normalized = normalizeHistoryMode(mode);
+  const key = historyTargetKey(target);
+  if (!normalized || !key) return;
+  historyModes.set(key, normalized);
+}
+function normalizeSessionIdentityFile(value) {
+  return typeof value === "string" && value ? value : null;
+}
+function pagedHistoryOverrideMatches(record, target, sessionFile, persistentSessionId) {
+  if (!record || record.workspaceId !== target.workspaceId) return false;
+  const file = normalizeSessionIdentityFile(sessionFile);
+  const persistent = normalizeSessionIdentityFile(persistentSessionId);
+  if (record.persistentSessionId && persistent && record.persistentSessionId !== persistent) {
+    return false;
+  }
+  // A known file on both sides is the strongest identity: a different file
+  // with the same session id is another history, never this override.
+  if (record.sessionFile && file) return record.sessionFile === file;
+  if (record.sessionId === target.sessionId) return true;
+  if (record.persistentSessionId && record.persistentSessionId === target.sessionId) return true;
+  return Boolean(
+    persistent && (record.sessionId === persistent || record.persistentSessionId === persistent),
+  );
+}
+function pagedHistoryOverrideFor(target, sessionFile = null, persistentSessionId = null) {
+  if (!target?.workspaceId || !target?.sessionId) return null;
+  for (const record of pagedHistoryOverrides.values()) {
+    if (pagedHistoryOverrideMatches(record, target, sessionFile, persistentSessionId)) {
+      return record;
+    }
+  }
+  return null;
+}
+function rememberPagedHistoryOverride(target, sessionFile = null, persistentSessionId = null) {
+  if (!target?.workspaceId || !target?.sessionId) return false;
+  if (pagedHistoryOverrideFor(target, sessionFile, persistentSessionId)) return false;
+  const record = {
+    workspaceId: target.workspaceId,
+    sessionId: target.sessionId,
+    sessionFile: normalizeSessionIdentityFile(sessionFile),
+    persistentSessionId: normalizeSessionIdentityFile(persistentSessionId),
+  };
+  pagedHistoryOverrides.set(
+    `${record.workspaceId}\u0000${record.sessionId}\u0000${record.sessionFile || ""}\u0000${record.persistentSessionId || ""}`,
+    record,
+  );
+  return true;
+}
+function currentForegroundFileContext(target) {
+  const current = wsClient.getRuntimeTarget?.();
+  if (
+    current &&
+    target?.workspaceId === current.workspaceId &&
+    target?.sessionId === current.sessionId &&
+    (!target?.instanceId || !current.instanceId || target.instanceId === current.instanceId)
+  ) {
+    return {
+      sessionFile: normalizeSessionIdentityFile(mirrorActiveSessionFile),
+      persistentSessionId: normalizeSessionIdentityFile(mirrorActivePiSessionId),
+    };
+  }
+  return { sessionFile: null, persistentSessionId: null };
+}
+function historyPagingCapable() {
+  return wsClient?.capabilities?.historyPaging === true;
+}
+function historyModeForTarget(target, sessionFile = undefined, persistentSessionId = undefined) {
+  if (!historyPagingCapable()) return "legacy";
+  const key = historyTargetKey(target);
+  if (!key) return null;
+  const fallback = currentForegroundFileContext(target);
+  const file =
+    sessionFile === undefined ? fallback.sessionFile : normalizeSessionIdentityFile(sessionFile);
+  const persistent =
+    persistentSessionId === undefined
+      ? fallback.persistentSessionId
+      : normalizeSessionIdentityFile(persistentSessionId);
+  if (pagedHistoryOverrideFor(target, file, persistent)) return "paged";
+  return historyModes.get(key) ?? null;
+}
+function isPagedHistoryTarget(target, sessionFile = undefined, persistentSessionId = undefined) {
+  return (
+    historyPagingCapable() &&
+    historyModeForTarget(target, sessionFile, persistentSessionId) === "paged"
+  );
+}
+function isPagedHistoryForeground() {
+  return isPagedHistoryTarget(wsClient?.getRuntimeTarget?.());
+}
+/** Legacy disk/Info truncation means the full-history path cannot deliver the
+ * session: upgrade this foreground session to paged once and reload its latest
+ * page. Idempotent; a stale identity or a newer file/session never upgrades. */
+function upgradeLegacySessionToPaged(
+  target,
+  { sessionFile = null, persistentSessionId = null, identity = null } = {},
+) {
+  if (!historyPagingCapable() || !target?.workspaceId || !target?.sessionId) return false;
+  const current = wsClient.getRuntimeTarget();
+  if (
+    !current ||
+    current.workspaceId !== target.workspaceId ||
+    current.sessionId !== target.sessionId ||
+    (target.instanceId && current.instanceId && target.instanceId !== current.instanceId)
+  ) {
+    return false;
+  }
+  if (identity && !isForegroundIdentityCurrent(identity)) return false;
+  const currentContext = currentForegroundFileContext(target);
+  const file = normalizeSessionIdentityFile(sessionFile) || currentContext.sessionFile || null;
+  const persistent =
+    normalizeSessionIdentityFile(persistentSessionId) || currentContext.persistentSessionId || null;
+  if (pagedHistoryOverrideFor(target, file, persistent)) return false;
+  // The host already routed this target to paged via prepare/snapshot; normal
+  // routing owns the initial page load (and avoids a duplicate request).
+  if (historyModes.get(historyTargetKey(target)) === "paged") return false;
+  if (!rememberPagedHistoryOverride(target, file, persistent)) return false;
+  diskHistory = null;
+  leavePagedHistory();
+  void loadPagedHistory(target, file, { retry: 0 });
+  if (infoPanel && !infoPanelEl?.classList.contains("hidden")) {
+    void refreshInfoTree();
+  }
+  return true;
+}
 // Session file whose transcript is currently painted (null on Welcome).
 // Edit/Fork buttons living in a stale transcript must not dispatch.
 let renderedTranscriptFile = null;
@@ -795,7 +940,15 @@ if (wsClient.canonicalRoute) {
   // runtime — the file read does not wait for Pi to start.
   const canonicalTarget = wsClient.getRuntimeTarget();
   if (canonicalTarget?.workspaceId && canonicalTarget?.sessionId) {
-    void fetchDiskHistory(canonicalTarget);
+    // Old hosts (no historyPaging capability) keep the original parallel disk
+    // hydration. New hosts publish the per-session historyMode first: legacy
+    // sessions then hydrate from disk and paged ones load pages on snapshot.
+    const startCanonicalBootHistory = () => {
+      if (!historyPagingCapable()) void fetchDiskHistory(canonicalTarget);
+      else canonicalBootHistoryPending = true;
+    };
+    if (wsClient.authenticated) startCanonicalBootHistory();
+    else wsClient.addEventListener("hostCapabilities", startCanonicalBootHistory, { once: true });
 
     // Workspace-scoped panels (file tree, git status) previously waited for
     // the runtime snapshot's mirror_sync to supply the workspace file path.
@@ -863,6 +1016,13 @@ const toolCardRenderer = new ToolCardRenderer(messagesElement, {
 // button previously had no handler at all — the badge showed but did nothing.
 const scrollBottomBtn = document.getElementById("scroll-bottom-btn");
 scrollBottomBtn?.addEventListener("click", () => {
+  // A located older paged window has dropped the newest tail: the arrow
+  // restores the latest page (including any new messages) and lands at the
+  // bottom. The latest window keeps the normal scroll-to-bottom behavior.
+  if (pageHistoryActiveForForeground() && pageHistory.atLatest === false) {
+    void returnToPagedLatest();
+    return;
+  }
   messagesScrollOwner.followBottom();
   scrollBottomBtn.classList.add("hidden");
   scrollBottomBadge.classList.add("hidden");
@@ -2510,7 +2670,7 @@ function setFileSidebarTab(tab) {
     // Paged hosts load the Info tree through the lightweight metadata op;
     // Task Debugger history stays lazy until its dialog opens, so opening
     // Info never fires a full get_entries read.
-    if (!historyPagingEnabled()) taskAnalysis?.refresh();
+    if (historyModeForTarget(wsClient.getRuntimeTarget()) === "legacy") taskAnalysis?.refresh();
     void refreshInfoTree();
     infoPanel.scrollToSelectedEntry();
   }
@@ -2811,16 +2971,41 @@ async function refreshInfoTree() {
     infoPanel.updateTree({ entries: [], leafId: null });
   }
   infoPanel.setTreeLoading(true);
+  const historyMode = historyModeForTarget(
+    target,
+    mirrorActiveSessionFile,
+    mirrorActivePiSessionId,
+  );
+  // A new host has not published this session's historyMode yet: wait for
+  // the prepare/snapshot decision instead of guessing a tree source.
+  if (historyMode === null) return;
   // A response paints only while its request still owns the panel: no newer
   // refresh started, and the frozen foreground identity is still current.
   // A stale completion neither paints nor touches loading/failure state.
   const isCurrent = () => seq === infoTreeSeq && isForegroundIdentityCurrent(identity);
+  // A legacy tree cut by the host's budget cannot show the full session tree;
+  // upgrade this foreground session to paged and let the metadata op reload.
+  const upgradeIfTruncated = () => {
+    if (!historyPagingCapable()) return false;
+    if (
+      upgradeLegacySessionToPaged(target, {
+        sessionFile: mirrorActiveSessionFile,
+        persistentSessionId: mirrorActivePiSessionId,
+        identity,
+      })
+    ) {
+      return true;
+    }
+    // A concurrent truncation source already upgraded this session: never
+    // paint the stale truncated legacy tree over the paged one.
+    return isPagedHistoryTarget(target, mirrorActiveSessionFile, mirrorActivePiSessionId);
+  };
   let liveOkEmpty = false;
   let runtimeError = null;
   try {
     // Paged hosts serve the Info tree from the lightweight streaming metadata
     // op: projected previews/leaf only, no get_entries or full disk tree.
-    if (historyPagingEnabled()) {
+    if (historyMode === "paged") {
       try {
         const response = await transport.readSessionTreeMeta({
           workspaceId: target.workspaceId,
@@ -2861,6 +3046,9 @@ async function refreshInfoTree() {
       try {
         const data = await wsRequest({ type: "get_entries" });
         if (!isCurrent()) return;
+        if (data?.truncated === true || data?.tree?.truncated === true) {
+          if (upgradeIfTruncated()) return;
+        }
         if (Array.isArray(data?.entries) && data.entries.length > 0) {
           sessionDebug.tree = {
             source: "runtime",
@@ -2898,7 +3086,9 @@ async function refreshInfoTree() {
         view: "info",
       });
       if (!isCurrent()) return;
-      const entries = response?.tree?.entries;
+      const tree = response?.tree;
+      if (tree?.truncated === true && upgradeIfTruncated()) return;
+      const entries = tree?.entries;
       if (Array.isArray(entries)) {
         // Any successful read is a confirmed history — including an empty
         // one (header-only file), which paints the empty state.
@@ -2918,8 +3108,8 @@ async function refreshInfoTree() {
         }
         infoPanel.updateTree({
           entries,
-          leafId: response?.tree?.leafId ?? null,
-          truncated: Boolean(response?.tree?.truncated),
+          leafId: tree?.leafId ?? null,
+          truncated: Boolean(tree?.truncated),
         });
         return;
       }
@@ -2983,7 +3173,7 @@ function frozenBridgeOptions(identity) {
 async function reanchorAfterTreeNavigation(identity = captureForegroundIdentity()) {
   const target = wsClient.getRuntimeTarget();
   if (!target?.workspaceId || !target?.sessionId) return;
-  if (historyPagingEnabled()) {
+  if (isPagedHistoryForeground()) {
     diskHistory = null;
     await resyncPagedHistoryForBranch();
     if (
@@ -3266,14 +3456,8 @@ function ensureTurnMounted(turnId) {
 
 /** Entry-id seam: any entry (user, answer, folded retry) reveals its turn. */
 function ensureEntryMounted(entryId) {
-  if (historyPagingEnabled() && pageHistoryActive) {
+  if (pageHistoryActiveForForeground()) {
     if (typeof entryId !== "string" || !entryId) return Promise.resolve(null);
-    if (Array.isArray(pageHistory.prefetched)) {
-      const inPrefetch = pageHistory.prefetched.some((entry) => entry?.id === entryId);
-      if (inPrefetch) {
-        flushPagedPrefetch();
-      }
-    }
     const anchor = findPagedEntryAnchor(entryId);
     if (anchor) return Promise.resolve(anchor);
     const alreadyLoaded = pageHistory.entries.some((entry) => entry?.id === entryId);
@@ -3341,7 +3525,10 @@ messagesContainer.addEventListener("scroll", () => {
   if (atBottom) scrollBottomBadge.classList.add("hidden");
   // The jump-to-bottom button is position-driven only (Paseo semantics);
   // new messages stay the badge's job.
-  scrollBottomBtn?.classList.toggle("hidden", atBottom);
+  // In a located older paged window it also means "return to the latest page",
+  // so it stays available even when the older window is scrolled to its end.
+  const olderPagedWindow = pageHistoryActiveForForeground() && pageHistory.atLatest === false;
+  scrollBottomBtn?.classList.toggle("hidden", atBottom && !olderPagedWindow);
 });
 window.addEventListener("resize", () => convNav.refresh());
 
@@ -3671,7 +3858,7 @@ wsClient.addEventListener("projectTabsChanged", (e) => {
 
 wsClient.addEventListener("hostError", (event) => {
   if (event.detail?.code !== "event_sequence_gap") return;
-  if (!historyPagingEnabled() || !pageHistoryActive) return;
+  if (!pageHistoryActiveForForeground()) return;
   // The socket reports a missed runtime-event burst as an error frame, not a
   // runtime_event. Route it into the paged live state so the tail is rebuilt
   // from disk instead of silently showing a stale active turn.
@@ -3710,6 +3897,8 @@ wsClient.addEventListener("runtimeSnapshot", (e) => {
   handleMirrorSync({
     ...pi,
     mirrorRender: isBackgroundSnapshot === true,
+    historyMode: frame.historyMode,
+    sessionBytes: frame.sessionBytes,
     workspaceId: frame.target?.workspaceId,
     // The host state machine is the authority on "this run is going": it flips
     // to Working on agent_start and back to Idle on agent_end/agent_settled.
@@ -3858,12 +4047,16 @@ function handleRPCEvent(event) {
       : null) ||
     null;
   const eventRuntimeId = runtimeIdForTarget(eventTarget || currentTarget);
-  if (historyPagingEnabled() && pageHistoryActive && event.type !== "session_leaf") {
+  if (pageHistoryActiveForForeground() && event.type !== "session_leaf") {
     const applied = pageHistory.applyLiveEvent(event);
     if (applied.resync) {
       pageHistory.clearResyncNeed();
-      if (pageHistory.entries.length > 0) void resyncPagedHistoryTail();
-      else void resyncPagedHistoryForBranch();
+      // A located older window waits for the reader to return to the latest
+      // page; appending a tail to it would lose the latest-window ordering.
+      if (pageHistory.atLatest !== false) {
+        if (pageHistory.entries.length > 0) void resyncPagedHistoryTail();
+        else void resyncPagedHistoryForBranch();
+      }
     }
   }
   noteTaskEvent(
@@ -4075,7 +4268,7 @@ function handleRPCEvent(event) {
       handlePagedLeafEvent(event);
       break;
     case "session_tree":
-      if (historyPagingEnabled() && pageHistoryActive) {
+      if (pageHistoryActiveForForeground()) {
         // Pi moved the active leaf natively: the paged history re-reads the
         // new active branch from the host leaf anchor; no full snapshot.
         void resyncPagedHistoryForBranch();
@@ -7276,6 +7469,9 @@ async function adoptPreparedRuntimeInDocument(
   const instances = (await transport.runtimeInstances())?.instances || [];
   const target = resolvePreparedRuntimeTarget(instances, prepared);
   if (!target) throw new Error("Prepared session runtime is unavailable");
+  canonicalBootHistoryPending = false;
+  const preparedHistoryMode = normalizeHistoryMode(prepared?.historyMode);
+  if (preparedHistoryMode) rememberHistoryMode(target, preparedHistoryMode);
   // Keep reload and browser navigation anchored to the adopted runtime.
   // The target comes from host prepare/commit, never sidebar input.
   const targetRoute = new URL(
@@ -7332,13 +7528,15 @@ async function adoptPreparedRuntimeInDocument(
   updateMirrorInputState();
   wsClient.subscribeRuntimeTarget(target);
   wsClient.requestRuntimeSnapshot(target);
-  if (historyPagingEnabled()) {
-    // Task 3/4: the paged op owns the main transcript; the snapshot above is
-    // metadata only (the host no longer fetches get_messages for it).
+  const historyMode = historyModeForTarget(target, sessionFile, mirrorActivePiSessionId);
+  if (historyMode === "paged") {
+    diskHistory = null;
+    // The paged op owns the main transcript; the snapshot above is metadata only.
     void loadPagedHistory(target, sessionFile);
-  } else if (sessionFile) {
-    // Legacy host without historyPaging: keep the old disk snapshot path.
-    void fetchDiskHistory(target, sessionFile);
+  } else if (historyMode === "legacy") {
+    leavePagedHistory();
+    clearPendingSearchLocate();
+    if (sessionFile) void fetchDiskHistory(target, sessionFile);
   }
   finishTerminalTransition({ reattach: true });
   return target;
@@ -7554,6 +7752,18 @@ function handleMirrorSync(data) {
   // process's session, causing the user's next message to be sent into
   // that previous session instead of the one they're now viewing.
   const receivedSessionFile = data.sessionFile || data.stats?.sessionFile || null;
+  const snapshotTarget = {
+    workspaceId: data.runtimeWorkspaceId || data.workspaceId || null,
+    sessionId: data.runtimeSessionId || data.sessionId || null,
+    instanceId: data.runtimeInstanceId || data.instanceId || null,
+  };
+  const snapshotHistoryModeValue = normalizeHistoryMode(data.historyMode);
+  if (snapshotHistoryModeValue) rememberHistoryMode(snapshotTarget, snapshotHistoryModeValue);
+  // A per-session paged override outranks the host's legacy snapshot: the
+  // upgraded session must never fall back to legacy messages or local gating.
+  const snapshotHistoryMode =
+    historyModeForTarget(snapshotTarget, receivedSessionFile, data.sessionId) ??
+    snapshotHistoryModeValue;
   const currentTarget = wsClient.getRuntimeTarget();
   const snapshotRuntimeId = runtimeIdForTarget(
     currentTarget || {
@@ -7602,7 +7812,7 @@ function handleMirrorSync(data) {
       infoPanel &&
       !infoPanelEl.classList.contains("hidden")
     ) {
-      if (!historyPagingEnabled()) taskAnalysis?.refresh();
+      if (snapshotHistoryMode === "legacy") taskAnalysis?.refresh();
     }
   }
   if (!appliedForegroundSession) {
@@ -7706,6 +7916,29 @@ function handleMirrorSync(data) {
       pendingPostSyncComposer?.previousSessionFile === fileBeforeSync &&
       pendingPostSyncComposer.previousSessionFile !== receivedSessionFile,
   });
+  // Apply the host's per-session historyMode for this foreground identity:
+  // legacy keeps the full-history/disk path; paged starts the initial page
+  // once per target (adoption already did, so a matching page state no-ops).
+  const routingTarget = wsClient.getRuntimeTarget();
+  const foregroundHistoryMode = historyModeForTarget(
+    routingTarget,
+    receivedSessionFile,
+    mirrorActivePiSessionId,
+  );
+  if (foregroundHistoryMode === "paged") {
+    canonicalBootHistoryPending = false;
+    if (!pageHistoryMatchesTarget(routingTarget)) {
+      leavePagedHistory();
+      void loadPagedHistory(routingTarget, receivedSessionFile);
+    }
+  } else if (foregroundHistoryMode === "legacy") {
+    leavePagedHistory();
+    clearPendingSearchLocate();
+    if (canonicalBootHistoryPending) {
+      canonicalBootHistoryPending = false;
+      maybeFetchLegacyDiskHistory(routingTarget, receivedSessionFile);
+    }
+  }
   // F2: a confirmed-file change ends the previous session's tree ownership
   // now (the post-render refresh below then re-reads for the new file).
   if (fileBeforeSync !== receivedSessionFile) {
@@ -7818,7 +8051,7 @@ function handleMirrorSync(data) {
   // The paged path owns its transcript (cleared when the paged session loads
   // and rendered by renderPagedHistory): a late metadata snapshot must not
   // wipe the already-rendered pages or paint a welcome over them.
-  const pagedMainChat = historyPagingEnabled() && pageHistoryActive;
+  const pagedMainChat = pageHistoryActiveForForeground();
   if (!pagedMainChat) {
     compactCoordinator.reset();
     clearConversationRenderers();
@@ -7993,15 +8226,13 @@ globalThis.__picotRemoteTerminal = remoteTerminal
 // Upstream switch hydration state: the disk history captured once per
 // startup/switch. The snapshot render compares against it instead of
 // re-fetching (upstream's diskHistoryFallback).
-// Task 3/4: main chat history state. When the host advertises historyPaging,
-// the main transcript is loaded exclusively through read_session_messages_page;
-// runtime snapshots only supply metadata (model/lifecycle/session identity).
+// Main chat paged-history state, used only when the host marks this session
+// `historyMode: "paged"`; normal sessions stay on the legacy full-history path.
 const pageHistory = new HistoryPageState();
 let pageHistoryActive = false;
 let pageHistoryLoadToken = 0;
 let pendingPagedLocate = null;
 let pagedLocateDrainTimer = null;
-let pagedPrefetchPromise = null;
 const PAGED_CURSOR_RECOVERY_CODES = new Set(["cursor_file_changed", "session_file_changed"]);
 let pendingSearchLocate = null;
 let pendingSearchLocateSeq = 0;
@@ -8010,9 +8241,47 @@ let pagedHistoryWaitingLeaf = false;
 let pagedHistoryAnchorTimer = null;
 let deferredExtensionNotifies = [];
 
+function pageHistoryActiveForForeground() {
+  return pageHistoryActive && isPagedHistoryForeground();
+}
+
+function pageHistoryMatchesTarget(target) {
+  if (!pageHistoryActive || !target) return false;
+  const identity = pageHistory.identity;
+  return (
+    identity.workspaceId === (target.workspaceId || null) &&
+    identity.sessionId === (target.sessionId || null) &&
+    (!identity.runtimeInstanceId ||
+      !target.instanceId ||
+      identity.runtimeInstanceId === target.instanceId)
+  );
+}
+
+function leavePagedHistory() {
+  if (!pageHistoryActive && !pageHistory.loading && !pendingPagedLocate) return;
+  pageHistoryLoadToken += 1;
+  pageHistoryActive = false;
+  clearPagedHistoryAnchorWait();
+  if (pendingPagedLocate) {
+    pendingPagedLocate.resolve(null);
+    pendingPagedLocate = null;
+  }
+  if (pagedLocateDrainTimer !== null) {
+    clearTimeout(pagedLocateDrainTimer);
+    pagedLocateDrainTimer = null;
+  }
+  pageHistory.cancelLoadAll();
+  pageHistory.resetPageHistory();
+}
+
+function clearPendingSearchLocate() {
+  pendingSearchLocateSeq += 1;
+  pendingSearchLocate = null;
+}
+
 function rememberSearchLocate(sessionFile, entryId) {
   pendingSearchLocateSeq += 1;
-  if (!historyPagingEnabled() || typeof entryId !== "string" || !entryId) {
+  if (!historyPagingCapable() || typeof entryId !== "string" || !entryId) {
     pendingSearchLocate = null;
     return;
   }
@@ -8031,10 +8300,6 @@ function takePendingSearchLocate(sessionFile) {
   return pending;
 }
 
-function historyPagingEnabled() {
-  return wsClient?.capabilities?.historyPaging === true;
-}
-
 function clearPagedHistoryAnchorWait() {
   pagedHistoryWaitingLeaf = false;
   if (pagedHistoryAnchorTimer !== null) {
@@ -8044,7 +8309,7 @@ function clearPagedHistoryAnchorWait() {
 }
 
 function pagedHistoryDeferringExtensionNotify() {
-  if (!historyPagingEnabled() || !pageHistoryActive) return false;
+  if (!pageHistoryActiveForForeground()) return false;
   return pageHistory.loading || pagedHistoryWaitingLeaf;
 }
 
@@ -8151,79 +8416,6 @@ function isPagedCursorInvalidated(result) {
   );
 }
 
-const PAGED_PREFETCH_DISTANCE_PX = 600;
-let pagedPrefetchListenerAttached = false;
-
-/** Scroll proximity prefetch: roll within ~600px of the transcript top and
- * the next older page is fetched ahead of the 96px reveal, so the reveal is
- * a local incremental prepend with no network wait. */
-function ensurePagedPrefetchListener() {
-  if (pagedPrefetchListenerAttached) return;
-  pagedPrefetchListenerAttached = true;
-  messagesElement.addEventListener(
-    "scroll",
-    () => {
-      if (!historyPagingEnabled() || !pageHistoryActive) return;
-      if (messagesScrollOwner.lastScrollWasProgrammatic()) return;
-      if (messagesElement.scrollTop > PAGED_PREFETCH_DISTANCE_PX) return;
-      if (pageHistory.loading || pageHistory.loadAllActive || pageHistory.prefetched) return;
-      if (pageHistory.hasMore !== true || pageHistory.stalled || !pageHistory.before) return;
-      if (pageHistory.entries.length === 0 || pendingPagedLocate) return;
-      void prefetchPagedOlder();
-    },
-    { passive: true },
-  );
-}
-
-async function prefetchPagedOlder() {
-  if (!historyPagingEnabled() || !pageHistoryActive) return;
-  if (pageHistory.loading || pageHistory.loadAllActive || pageHistory.prefetched) return;
-  if (pageHistory.hasMore !== true || pageHistory.stalled || !pageHistory.before) return;
-  if (pageHistory.entries.length === 0 || pendingPagedLocate) return;
-  const request = pageHistory.buildRequest("older");
-  if (!request) return;
-  updatePagedGateControl();
-  pagedPrefetchPromise = (async () => {
-    const result = await performPagedRequest(request);
-    if (!pageHistoryActive) return;
-    if (result?.accepted && result.status === "complete") {
-      if (result.replaced) {
-        pageHistory.prefetched = null;
-        renderPagedHistory();
-        return;
-      }
-      const entries = Array.isArray(result.addedEntries) ? result.addedEntries : [];
-      pageHistory.prefetched = entries.length > 0 ? entries : null;
-      updatePagedGateControl();
-      if (pageHistory.needsDiskResync) consumePendingPagedResync();
-      return;
-    }
-    if (isPagedCursorInvalidated(result)) {
-      await recoverInvalidatedPagedCursor();
-      return;
-    }
-    // Prefetch failure leaves the manual gate actions available.
-    updatePagedGateControl();
-    if (pageHistory.needsDiskResync) consumePendingPagedResync();
-  })();
-  try {
-    await pagedPrefetchPromise;
-  } finally {
-    pagedPrefetchPromise = null;
-  }
-}
-
-function flushPagedPrefetch() {
-  const entries = pageHistory.prefetched;
-  pageHistory.prefetched = null;
-  if (!Array.isArray(entries) || entries.length === 0) {
-    updatePagedGateControl();
-    return false;
-  }
-  prependPagedEntries(entries);
-  return true;
-}
-
 function schedulePagedLocateDrain() {
   if (!pendingPagedLocate || pagedLocateDrainTimer !== null) return;
   pagedLocateDrainTimer = setTimeout(() => {
@@ -8233,7 +8425,7 @@ function schedulePagedLocateDrain() {
 }
 
 function pagedLocateIdentityCurrent(intent) {
-  if (!pageHistoryActive || !historyPagingEnabled()) return false;
+  if (!pageHistoryActiveForForeground()) return false;
   const saved = intent.identity;
   const identity = pageHistory.identity;
   if (!saved || saved.uiGeneration !== identity.uiGeneration) return false;
@@ -8273,16 +8465,6 @@ async function executePagedLocate(intent) {
     resolve(null);
     return;
   }
-  if (Array.isArray(pageHistory.prefetched)) {
-    const inPrefetch = pageHistory.prefetched.some((entry) => entry?.id === entryId);
-    if (inPrefetch) {
-      flushPagedPrefetch();
-      const anchor = scrollToPagedEntry(entryId);
-      flushDeferredExtensionNotifies();
-      resolve(anchor);
-      return;
-    }
-  }
   if (pageHistory.loading) {
     // Another request started in between: queue once more and share it.
     pendingPagedLocate = { ...intent };
@@ -8320,14 +8502,14 @@ async function executePagedLocate(intent) {
     resolve(null);
     return;
   }
-  renderPagedHistory();
+  renderPagedHistory({ preserveScrollTarget: true });
   const anchor = scrollToPagedEntry(entryId);
   flushDeferredExtensionNotifies();
   resolve(anchor);
 }
 
 async function recoverInvalidatedPagedCursor() {
-  if (!historyPagingEnabled() || !pageHistoryActive) return false;
+  if (!pageHistoryActiveForForeground()) return false;
   if (!pageHistory.dropInvalidatedCursor()) {
     updatePagedGateControl();
     return false;
@@ -8348,7 +8530,7 @@ async function recoverInvalidatedPagedCursor() {
 
 function maybeAutoLoadPagedOlder() {
   if (
-    pageHistoryActive &&
+    pageHistoryActiveForForeground() &&
     pageHistory.hasMore === true &&
     !pageHistory.loading &&
     !pageHistory.stalled &&
@@ -8359,8 +8541,11 @@ function maybeAutoLoadPagedOlder() {
   }
 }
 
-function renderPagedHistory({ autoOlder = true, flushNotifies = true } = {}) {
-  pageHistory.prefetched = null;
+function renderPagedHistory({
+  autoOlder = true,
+  flushNotifies = true,
+  preserveScrollTarget = false,
+} = {}) {
   clearPagedHistoryAnchorWait();
   compactCoordinator.reset();
   clearConversationRenderers();
@@ -8369,6 +8554,7 @@ function renderPagedHistory({ autoOlder = true, flushNotifies = true } = {}) {
   renderSessionHistory(pageHistory.entries, {
     searchQuery: sidebar.searchQuery,
     paged: pageHistoryGateContext(),
+    preserveScrollTarget,
   });
   maybeOpenAdoptedLiveTurn();
   updateTokenUsage();
@@ -8380,7 +8566,11 @@ function renderPagedHistory({ autoOlder = true, flushNotifies = true } = {}) {
 /** A live checkpoint/anchor arrived while another page request was in
  * flight: consume the deferred resync once that request settles. */
 function consumePendingPagedResync() {
-  if (!historyPagingEnabled() || !pageHistoryActive || !pageHistory.needsDiskResync) return;
+  if (!pageHistoryActiveForForeground() || !pageHistory.needsDiskResync) return;
+  if (pageHistory.atLatest === false) {
+    pageHistory.clearResyncNeed();
+    return;
+  }
   if (pageHistory.loading) return;
   if (pageHistory.entries.length > 0) {
     void resyncPagedHistoryTail();
@@ -8396,7 +8586,13 @@ async function loadPagedHistory(
   sessionFile = null,
   { preserveSession = false, retry = 0 } = {},
 ) {
-  if (!historyPagingEnabled() || !target?.workspaceId || !target?.sessionId) return;
+  if (
+    !isPagedHistoryTarget(target, sessionFile ?? mirrorActiveSessionFile) ||
+    !target?.workspaceId ||
+    !target?.sessionId
+  ) {
+    return;
+  }
   if (preserveSession && pageHistoryActive && pageHistory.loading) return;
   const loadToken = ++pageHistoryLoadToken;
   clearPagedHistoryAnchorWait();
@@ -8438,7 +8634,11 @@ async function loadPagedHistory(
       return;
     }
     const alreadyLoaded = pageHistory.entries.some((entry) => entry?.id === searchLocate.entryId);
-    renderPagedHistory({ autoOlder: alreadyLoaded, flushNotifies: alreadyLoaded });
+    renderPagedHistory({
+      autoOlder: alreadyLoaded,
+      flushNotifies: alreadyLoaded,
+      preserveScrollTarget: true,
+    });
     consumePendingPagedResync();
     if (alreadyLoaded) {
       scrollToPagedEntry(searchLocate.entryId);
@@ -8513,25 +8713,59 @@ async function loadPagedHistory(
   }
 }
 
+function ensurePagedGateControl(gateState) {
+  let control = messagesElement.querySelector(".history-gate");
+  if (control) return control;
+  const paged = pageHistoryGateContext();
+  control = document.createElement("div");
+  control.className = "history-gate";
+  const olderBtn = document.createElement("button");
+  olderBtn.type = "button";
+  olderBtn.className = "history-gate-btn";
+  olderBtn.textContent = t(gateState.labelKey);
+  olderBtn.disabled = gateState.disabled;
+  olderBtn.addEventListener("click", () => paged.onOlder());
+  const allBtn = document.createElement("button");
+  allBtn.type = "button";
+  allBtn.className = "history-gate-all";
+  allBtn.textContent = t("messages.loadAllHistory");
+  allBtn.disabled = gateState.disabled;
+  allBtn.addEventListener("click", () => paged.onAll());
+  control.append(olderBtn, allBtn);
+  messagesElement.insertBefore(control, messagesElement.firstChild);
+  if (historyGate) historyGate.control = control;
+  observeGateAutoReveal(
+    messagesElement,
+    () => {
+      if (pageHistory.loading || pageHistory.hasMore !== true) return 0;
+      paged.onOlder();
+      return 1;
+    },
+    { isProgrammaticScroll: () => messagesScrollOwner.lastScrollWasProgrammatic() },
+  );
+  return control;
+}
+
 function updatePagedGateControl() {
   const gateState = describeHistoryGate({
     status: pageHistory.status,
-    hasMore: pageHistory.hasMore === true || Boolean(pageHistory.prefetched),
+    hasMore: pageHistory.hasMore === true,
     loading: pageHistory.loading,
   });
   const control = messagesElement.querySelector(".history-gate");
   if (!gateState.visible) {
     control?.remove();
     disconnectGateAutoReveal();
+    if (historyGate) historyGate.control = null;
     return;
   }
-  if (!control) return;
-  const olderBtn = control.querySelector(".history-gate-btn");
+  const mounted = ensurePagedGateControl(gateState);
+  const olderBtn = mounted.querySelector(".history-gate-btn");
   if (olderBtn) {
     olderBtn.textContent = t(gateState.labelKey);
     olderBtn.disabled = gateState.disabled;
   }
-  const allBtn = control.querySelector(".history-gate-all");
+  const allBtn = mounted.querySelector(".history-gate-all");
   if (allBtn) allBtn.disabled = gateState.disabled;
 }
 
@@ -8565,7 +8799,7 @@ function prependPagedEntries(entries) {
   }
   if (searchQueryActive()) messageRenderer.highlightSearchQuery(sidebar.searchQuery);
   if (
-    pageHistoryActive &&
+    pageHistoryActiveForForeground() &&
     pageHistory.hasMore === true &&
     !pageHistory.loading &&
     !pageHistory.stalled &&
@@ -8582,21 +8816,7 @@ function searchQueryActive() {
 }
 
 async function loadPagedOlderPage() {
-  if (!pageHistoryActive || !historyPagingEnabled()) return;
-  if (pageHistory.prefetched) {
-    // The next page is already cached: reveal it locally, no round-trip.
-    flushPagedPrefetch();
-    return;
-  }
-  if (pageHistory.loading) {
-    if (pagedPrefetchPromise) {
-      await pagedPrefetchPromise;
-      if (pageHistoryActive && pageHistory.prefetched) {
-        flushPagedPrefetch();
-      }
-    }
-    return;
-  }
+  if (!pageHistoryActiveForForeground() || pageHistory.loading) return;
   let request = null;
   if (pageHistory.status === "in_progress") {
     request = pageHistory.buildRetryRequest();
@@ -8624,10 +8844,9 @@ async function loadPagedOlderPage() {
 }
 
 async function loadPagedAllPages() {
-  if (!pageHistoryActive || !historyPagingEnabled() || pageHistory.loading) return;
+  if (!pageHistoryActiveForForeground() || pageHistory.loading) return;
   const token = pageHistory.beginLoadAll();
   if (!token) return;
-  flushPagedPrefetch();
   const step = async () => {
     if (!pageHistory.loadAllTokenValid(token)) return;
     const next = pageHistory.nextLoadAllRequest(token);
@@ -8666,8 +8885,8 @@ async function loadPagedAllPages() {
 }
 
 function handlePagedLeafEvent(event) {
+  if (!pageHistoryActiveForForeground()) return;
   const applied = pageHistory.applyLiveEvent(event);
-  if (!pageHistoryActive || !historyPagingEnabled()) return;
   if (
     (event.reason === "session_tree" || applied.anchorArrived) &&
     infoPanel &&
@@ -8681,6 +8900,7 @@ function handlePagedLeafEvent(event) {
     // buildRequest refuses (which stranded the transcript).
     if (pageHistory.loading) return;
     pageHistory.clearResyncNeed();
+    if (pageHistory.atLatest === false) return;
     if (pageHistory.entries.length > 0) {
       void resyncPagedHistoryTail();
     } else {
@@ -8693,7 +8913,7 @@ function handlePagedLeafEvent(event) {
 }
 
 async function resyncPagedHistoryForBranch() {
-  if (!historyPagingEnabled() || !pageHistoryActive || pageHistory.loading) return;
+  if (!pageHistoryActiveForForeground() || pageHistory.loading) return;
   const target = wsClient.getRuntimeTarget();
   if (!target?.workspaceId || !target?.sessionId) return;
   clearPagedHistoryAnchorWait();
@@ -8751,14 +8971,14 @@ function scrollToPagedEntry(entryId) {
 }
 
 async function locateSearchHitEntry(entryId, searchToken = null) {
-  if (!historyPagingEnabled() || !pageHistoryActive) return null;
+  if (!pageHistoryActiveForForeground()) return null;
   const existing = scrollToPagedEntry(entryId);
   if (existing) return existing;
   return locatePagedEntry(entryId, { searchToken });
 }
 
 function locatePagedEntry(entryId, { searchToken = null } = {}) {
-  if (!historyPagingEnabled() || !pageHistoryActive) return Promise.resolve(null);
+  if (!pageHistoryActiveForForeground()) return Promise.resolve(null);
   if (typeof entryId !== "string" || !entryId) return Promise.resolve(null);
   const existing = scrollToPagedEntry(entryId);
   if (existing) return Promise.resolve(existing);
@@ -8814,8 +9034,7 @@ function applyPagedTailResync(tailEntries, previousIds) {
 }
 
 async function resyncPagedHistoryTail() {
-  if (!historyPagingEnabled() || !pageHistoryActive) return;
-  flushPagedPrefetch();
+  if (!pageHistoryActiveForForeground()) return;
   clearPagedHistoryAnchorWait();
   pageHistory.clearResyncNeed();
   const request = pageHistory.buildTailResyncRequest();
@@ -8826,7 +9045,7 @@ async function resyncPagedHistoryTail() {
       .filter(Boolean),
   );
   const result = await performPagedRequest(request);
-  if (!pageHistoryActive) return;
+  if (!pageHistoryActiveForForeground()) return;
   if (result?.accepted && result.status === "complete") {
     if (result.resync && result.tailEntries?.length) {
       if (previousIds.size === 0) renderPagedHistory();
@@ -8845,11 +9064,43 @@ async function resyncPagedHistoryTail() {
   flushDeferredExtensionNotifies();
 }
 
+async function returnToPagedLatest() {
+  if (!pageHistoryActiveForForeground() || pageHistory.atLatest !== false) return false;
+  if (pageHistory.loading) return false;
+  const request = pageHistory.buildRequest("initial");
+  if (!request) return false;
+  pageHistory.clearResyncNeed();
+  updatePagedGateControl();
+  const result = await performPagedRequest(request);
+  if (!pageHistoryActiveForForeground()) return false;
+  if (result?.accepted && result.status === "complete") {
+    renderPagedHistory();
+    messagesScrollOwner.followBottom();
+    scrollBottomBtn?.classList.add("hidden");
+    scrollBottomBadge?.classList.add("hidden");
+    consumePendingPagedResync();
+    flushDeferredExtensionNotifies();
+    return true;
+  }
+  if (isPagedCursorInvalidated(result)) {
+    await recoverInvalidatedPagedCursor();
+    return false;
+  }
+  updatePagedGateControl();
+  flushDeferredExtensionNotifies();
+  return false;
+}
+
 globalThis.__picotPagedHistory = {
   state: pageHistory,
-  load: (target, sessionFile = null) => loadPagedHistory(target, sessionFile),
+  load: (target, sessionFile = null) => {
+    rememberHistoryMode(target, "paged");
+    return loadPagedHistory(target, sessionFile);
+  },
+  setMode: (mode, target = wsClient.getRuntimeTarget()) => rememberHistoryMode(target, mode),
   older: () => loadPagedOlderPage(),
   all: () => loadPagedAllPages(),
+  returnToLatest: () => returnToPagedLatest(),
   leaf: (event) => handlePagedLeafEvent(event),
   render: () => renderPagedHistory(),
   locate: (entryId) => locatePagedEntry(entryId),
@@ -8857,6 +9108,21 @@ globalThis.__picotPagedHistory = {
 };
 
 let diskHistory = null; // { sessionId: string, messages: Array } | null
+
+function legacyDiskHistoryKey(identity, sessionFile) {
+  return `${identity.seq}\u0000${identity.workspaceId}\u0000${identity.sessionId}\u0000${identity.instanceId}\u0000${sessionFile || ""}`;
+}
+
+/** Start one legacy disk hydration per foreground identity/file (cold boot
+ * learns its legacy mode from the snapshot; adoption starts it directly). */
+function maybeFetchLegacyDiskHistory(target, sessionFile) {
+  if (!target?.workspaceId || !target?.sessionId || !sessionFile) return;
+  if (isPagedHistoryTarget(target, sessionFile)) return;
+  const identity = captureForegroundIdentity();
+  const key = legacyDiskHistoryKey(identity, sessionFile);
+  if (diskHistoryStartKey === key) return;
+  void fetchDiskHistory(target, sessionFile);
+}
 
 /** Map the data plane's disk messages (entryId-bearing) to session-file
  * entry shape for renderSessionHistory. */
@@ -8890,12 +9156,16 @@ function renderTranscriptEntries(entries, { leafId = null } = {}) {
  * against. Best-effort: a session whose file does not exist yet (brand-new
  * chat) keeps the snapshot as the only source. */
 async function fetchDiskHistory(target, sessionFile = null) {
+  if (isPagedHistoryTarget(target, sessionFile || mirrorActiveSessionFile)) return;
   // F1: freeze the foreground identity BEFORE the read. The reply is
   // verified against it before anything is cached or painted — a disk
   // reply for a session the user has since left (even A->B->A, where ids
   // match again) must not overwrite the cache or the transcript.
   const identity = captureForegroundIdentity();
   if (sessionFile) identity.sessionFile = sessionFile;
+  const modeFile = sessionFile || identity.sessionFile || mirrorActiveSessionFile || null;
+  if (isPagedHistoryTarget(target, modeFile)) return;
+  diskHistoryStartKey = legacyDiskHistoryKey(identity, sessionFile || identity.sessionFile || "");
   try {
     // Pass the sidebar's scanned JSONL path when known so the host skips its
     // bucket rescan; the host re-validates it and falls back to its own id
@@ -8910,6 +9180,27 @@ async function fetchDiskHistory(target, sessionFile = null) {
         at: Date.now(),
       };
       return;
+    }
+    // Another truncation source upgraded this session while the legacy read
+    // was in flight: the paged window owns the transcript now.
+    if (isPagedHistoryTarget(target, modeFile)) return;
+    if (data?.truncated) {
+      if (historyPagingCapable()) {
+        const upgraded = upgradeLegacySessionToPaged(target, {
+          sessionFile: modeFile,
+          persistentSessionId: mirrorActivePiSessionId,
+          identity,
+        });
+        sessionDebug.diskFetch = {
+          status: upgraded ? "truncated-upgraded" : "truncated-paged",
+          messages: messages.length,
+          session: target.sessionId,
+          at: Date.now(),
+        };
+        return;
+      }
+      // Old hosts without historyPaging keep the original truncated-cache
+      // behavior: the snapshot stays the source of truth.
     }
     if (messages.length === 0) {
       sessionDebug.diskFetch = {
@@ -9168,6 +9459,7 @@ function renderSessionHistory(
     searchQuery = "",
     leafId = null,
     paged = null,
+    preserveScrollTarget = false,
     incrementalOlder = false,
     incrementalTail = false,
     targetRoot = null,
@@ -9546,7 +9838,7 @@ function renderSessionHistory(
     historyGate.control = null;
     const gateState = describeHistoryGate({
       status: paged.state.status,
-      hasMore: paged.state.hasMore === true || Boolean(paged.state.prefetched),
+      hasMore: paged.state.hasMore === true,
       loading: paged.state.loading,
     });
     if (gateState.visible) {
@@ -9567,14 +9859,9 @@ function renderSessionHistory(
       control.append(olderBtn, allBtn);
       messagesElement.appendChild(control);
       historyGate.control = control;
-      ensurePagedPrefetchListener();
       observeGateAutoReveal(
         messagesElement,
         () => {
-          if (paged.state.prefetched) {
-            paged.onOlder();
-            return 1;
-          }
           if (paged.state.loading || paged.state.hasMore !== true) return 0;
           paged.onOlder();
           return 1;
@@ -9686,7 +9973,7 @@ function renderSessionHistory(
   fetchContextWindow();
 
   anchorHistoryToBottom(document.getElementById("messages"), {
-    preserveScrollTarget: Boolean(searchQuery),
+    preserveScrollTarget: Boolean(searchQuery) || preserveScrollTarget,
   });
   // The transcript wipe above can leave a still-pending questionnaire
   // detached: re-anchor it at the tail of the fresh stream.

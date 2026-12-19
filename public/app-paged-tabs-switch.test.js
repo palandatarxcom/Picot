@@ -232,6 +232,8 @@ class FakeWebSocket extends EventTarget {
             targetSessionId: sessionId,
             targetInstanceId: live?.instanceId || `inst-${sessionId}`,
             targetCwd: W1,
+            historyMode: "paged",
+            sessionBytes: 170 * 1024 * 1024,
           });
           return;
         }
@@ -495,7 +497,7 @@ function answerPage(
   });
 }
 
-function answerSnapshot(ws, request, { sessionFile, sessionId }) {
+function answerSnapshot(ws, request, { sessionFile, sessionId, historyMode = "paged" }) {
   answeredSnapshots.add(request.requestId);
   ws.reply({
     type: "runtime_snapshot",
@@ -503,6 +505,8 @@ function answerSnapshot(ws, request, { sessionFile, sessionId }) {
     requestId: request.requestId,
     sequence: ++sequence,
     target: request.target,
+    historyMode,
+    sessionBytes: historyMode === "paged" ? 170 * 1024 * 1024 : 1024,
     state: {
       lifecycle: "Idle",
       pi: {
@@ -549,6 +553,8 @@ async function importApp(query) {
     await import("./app.js?paged-tabs-leaf-unknown-timeout");
   else if (query === "paged-tabs-deferred-notify-switch")
     await import("./app.js?paged-tabs-deferred-notify-switch");
+  else if (query === "paged-tabs-return-latest") await import("./app.js?paged-tabs-return-latest");
+  else if (query === "paged-tabs-cold-start") await import("./app.js?paged-tabs-cold-start");
 }
 
 async function boot(query, { answerBootSnapshot = true, bootPiSessionId = "s1" } = {}) {
@@ -578,10 +584,10 @@ test("first switch to an already-open tab keeps chat history when the foreground
   const ws = await boot("paged-tabs-late-snapshot", { answerBootSnapshot: false });
   await waitFor(() => document.querySelectorAll(".chat-tab-item").length === 2);
 
-  // Info succeeds for both sessions before any snapshot sets a Pi session id.
+  // With no snapshot yet the mode is unknown: Info waits instead of guessing.
   openInfoTab();
-  await waitFor(() => treeRequests.some((request) => request.sessionId === "s1"));
-  await waitFor(() => infoPanel().textContent.includes("Info s1"));
+  await idle(20);
+  expect(treeRequests).toHaveLength(0);
 
   clickTab("s2");
   await waitFor(() => pagesFor("s2").length >= 1);
@@ -641,7 +647,8 @@ test("opening a history session from the sidebar shows history on first open and
   await waitFor(() => document.getElementById("tabs-empty-state")?.hidden === false);
 
   openInfoTab();
-  await waitFor(() => treeRequests.some((request) => request.sessionId === "s1"));
+  await idle(20);
+  expect(treeRequests).toHaveLength(0);
 
   const fullBefore = fullRequests.length;
   document.querySelector('#session-tab-bar [data-action="open"]').click();
@@ -934,9 +941,10 @@ test("switching from a tab with a newer branch generation to another tab renders
 
   const snapshot = await pendingSnapshot("s1");
   answerSnapshot(ws, snapshot, { sessionFile: S1, sessionId: "s1" });
+  const beforeS1 = pagesFor("s1").length;
   clickTab("s1");
-  await waitFor(() => pagesFor("s1").length >= 1);
-  answerPage(ws, pagesFor("s1")[0], { entries: entriesFor("s1"), branchGeneration: 0 });
+  await waitFor(() => pagesFor("s1").length > beforeS1);
+  answerPage(ws, pagesFor("s1").at(-1), { entries: entriesFor("s1"), branchGeneration: 0 });
   await waitFor(() => document.getElementById("messages").textContent.includes("prompt s1"));
   expect(document.getElementById("messages").textContent).not.toContain("prompt s2");
 });
@@ -948,9 +956,10 @@ test("A to B to A discards the abandoned tab's late page response", async () => 
   clickTab("s2");
   await waitFor(() => pagesFor("s2").length >= 1);
   const pageB = pagesFor("s2")[0];
+  const beforeA = pagesFor("s1").length;
   clickTab("s1");
-  await waitFor(() => pagesFor("s1").length >= 1);
-  const pageA = pagesFor("s1")[0];
+  await waitFor(() => pagesFor("s1").length > beforeA);
+  const pageA = pagesFor("s1").at(-1);
 
   const snapshotA = await pendingSnapshot("s1");
   answerSnapshot(ws, snapshotA, { sessionFile: S1, sessionId: "s1" });
@@ -1008,11 +1017,174 @@ test("a deferred notify is dropped when the tab switches before the page renders
   });
   await idle(20);
 
+  const beforeS1 = pagesFor("s1").length;
   clickTab("s1");
-  await waitFor(() => pagesFor("s1").length >= 1);
+  await waitFor(() => pagesFor("s1").length > beforeS1);
   answerPage(ws, pagesFor("s1").at(-1), { entries: entriesFor("s1") });
   const messages = document.getElementById("messages");
   await waitFor(() => messages.textContent.includes("prompt s1"));
   expect(messages.textContent).not.toContain("Advisor restored");
   expect(messages.querySelector(".error-message")).toBeNull();
+});
+
+test("Info locate to an older page returns to the newest page via the floating down arrow", async () => {
+  const ws = await boot("paged-tabs-return-latest");
+  await waitFor(() => document.querySelectorAll(".chat-tab-item").length === 2);
+  harness.treeHandler = (envelope) => {
+    if (envelope.sessionId !== "s2") return { tree: lightTreeFor(envelope.sessionId) };
+    return {
+      tree: {
+        entries: [
+          {
+            id: "u0",
+            parentId: null,
+            type: "message",
+            message: { role: "user", content: "older prompt" },
+          },
+          {
+            id: "a0",
+            parentId: "u0",
+            type: "message",
+            message: { role: "assistant", content: [{ type: "text", text: "older answer" }] },
+          },
+          {
+            id: "u-s2",
+            parentId: "a0",
+            type: "message",
+            message: { role: "user", content: "latest prompt" },
+          },
+          {
+            id: "a-s2",
+            parentId: "u-s2",
+            type: "message",
+            message: { role: "assistant", content: [{ type: "text", text: "latest answer" }] },
+          },
+        ],
+        leafId: "a-s2",
+        leafState: "known",
+        truncated: false,
+        damage: null,
+      },
+    };
+  };
+  clickTab("s2");
+  await waitFor(() => pagesFor("s2").length >= 1);
+  answerPage(ws, pagesFor("s2")[0], { entries: entriesFor("s2") });
+  await waitFor(() => document.getElementById("messages").textContent.includes("prompt s2"));
+
+  openInfoTab();
+  await waitFor(() => infoPanel().textContent.includes("older prompt"));
+  const row = [...infoPanel().querySelectorAll(".info-panel-row")].find(
+    (candidate) => candidate.dataset.entryId === "u0",
+  );
+  expect(row).not.toBeNull();
+  const beforeLocate = pagesFor("s2").length;
+  row.click();
+  await waitFor(() => pagesFor("s2").length > beforeLocate);
+  const locate = pagesFor("s2").at(-1);
+  expect(locate.entryId).toBe("u0");
+  expect(locate.before).toBeUndefined();
+  expect(locate.maxTurns).toBe(5);
+  expect(locate.after).toBeUndefined();
+  expect(locate.newer).toBeUndefined();
+  answerPage(ws, locate, {
+    entries: [
+      {
+        id: "u0",
+        parentId: null,
+        type: "message",
+        message: { role: "user", content: "prompt older" },
+      },
+      {
+        id: "a0",
+        parentId: "u0",
+        type: "message",
+        message: { role: "assistant", content: [{ type: "text", text: "answer older" }] },
+      },
+    ],
+  });
+  const messages = document.getElementById("messages");
+  await waitFor(() => messages.textContent.includes("prompt older"));
+  expect(globalThis.__picotPagedHistory.state.atLatest).toBe(false);
+
+  // No top banner and no bidirectional newer controls exist.
+  expect(messages.querySelector(".history-banner, .history-newer, .load-newer")).toBeNull();
+  expect(messages.textContent).not.toMatch(/viewing earlier history|load newer|back to latest/i);
+
+  // A checkpoint while the located older window is open must not trigger an
+  // automatic tail/newer request.
+  const beforeCheckpoint = pagesFor("s2").length;
+  ws.event(TARGET2, {
+    type: "session_leaf",
+    reason: "turn_end",
+    leafState: "known",
+    leafId: "a-s2",
+    branchGeneration: 0,
+    sessionFile: S2,
+    sessionId: "s2",
+    runtimeInstanceId: "inst-two",
+    checkpoint: { leafId: "a-s2", entryIds: ["u-s2", "a-s2"] },
+  });
+  await idle(40);
+  expect(pagesFor("s2").length).toBe(beforeCheckpoint);
+  messages.scrollTop = 0;
+  messages.dispatchEvent(new Event("scroll"));
+  await idle(20);
+  expect(pagesFor("s2").length).toBe(beforeCheckpoint);
+
+  // The floating down arrow loads the latest page (fresh tail included) and
+  // lands at the bottom.
+  document.getElementById("scroll-bottom-btn").click();
+  await waitFor(() => pagesFor("s2").length > beforeCheckpoint);
+  const latest = pagesFor("s2").at(-1);
+  expect(latest.entryId).toBeUndefined();
+  expect(latest.before).toBeUndefined();
+  expect(latest.maxTurns).toBe(5);
+  expect(latest.sessionFile).toBe(S2);
+  answerPage(ws, latest, {
+    entries: [
+      {
+        id: "u-s2",
+        parentId: "a0",
+        type: "message",
+        message: { role: "user", content: "prompt s2" },
+      },
+      {
+        id: "a-s2",
+        parentId: "u-s2",
+        type: "message",
+        message: { role: "assistant", content: [{ type: "text", text: "answer s2" }] },
+      },
+      {
+        id: "u-new",
+        parentId: "a-s2",
+        type: "message",
+        message: { role: "user", content: "new message while older" },
+      },
+      {
+        id: "a-new",
+        parentId: "u-new",
+        type: "message",
+        message: { role: "assistant", content: [{ type: "text", text: "new answer while older" }] },
+      },
+    ],
+  });
+  await waitFor(() => messages.textContent.includes("new message while older"));
+  expect(messages.textContent).not.toContain("prompt older");
+  expect(globalThis.__picotPagedHistory.state.atLatest).toBe(true);
+  expect(document.getElementById("scroll-bottom-btn").classList.contains("hidden")).toBe(true);
+  expect(fullRequests.filter((request) => request.sessionId === "s2")).toHaveLength(0);
+});
+
+test("cold start snapshot historyMode paged loads the initial page without prepare", async () => {
+  const ws = await boot("paged-tabs-cold-start", { answerBootSnapshot: false });
+  const snapshot = await pendingSnapshot("s1");
+  answerSnapshot(ws, snapshot, { sessionFile: S1, sessionId: "s1", historyMode: "paged" });
+  await waitFor(() => pagesFor("s1").length >= 1);
+  const initial = pagesFor("s1")[0];
+  expect(initial.sessionFile).toBe(S1);
+  expect(initial.maxTurns).toBe(5);
+  answerPage(ws, initial, { entries: entriesFor("s1") });
+  await waitFor(() => document.getElementById("messages").textContent.includes("prompt s1"));
+  expect(fullRequests.filter((request) => request.sessionId === "s1")).toHaveLength(0);
 });

@@ -2248,6 +2248,9 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                 )
                             })
                             .transpose()?;
+                        let (history_mode, session_bytes) = session_history_mode_for_prepare(
+                            session_path.as_deref().map(std::path::Path::new),
+                        );
                         let force_new_session = arg_bool("forceNewSession").unwrap_or(false);
                         reject_contradictory_prepare(force_new_session, session_path.is_some())?;
                         // Empty-project entry: bind the window to a registered
@@ -2315,6 +2318,8 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                 "transitionGeneration": generation,
                                 "permitId": permit_id,
                                 "targetWorkspaceId": workspace_id,
+                                "historyMode": history_mode,
+                                "sessionBytes": session_bytes,
                                 // The caller navigates HERE: an empty project has
                                 // no session route, only the workspace shell.
                                 "targetOrigin": origin,
@@ -2602,6 +2607,8 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                             // matches a persisted JSONL header), so the
                             // adopting page must not depend on that summary.
                             "targetInstanceId": target.instance_id,
+                            "historyMode": history_mode,
+                            "sessionBytes": session_bytes,
                             "settleRequired": !same_cwd,
                         }))
                     }
@@ -3651,6 +3658,19 @@ pub fn runtime_instance_summaries(
         .collect()
 }
 
+/// Host-authoritative history routing for a prepared session target: the
+/// canonical session file's metadata decides legacy vs paged; a new session,
+/// missing/unknown file, or non-JSONL path stays legacy.
+fn session_history_mode_for_prepare(
+    session_path: Option<&std::path::Path>,
+) -> (&'static str, Option<u64>) {
+    let session_bytes = session_path.and_then(host_data::jsonl_file_size);
+    (
+        host_data::session_history_mode_for_bytes(session_bytes),
+        session_bytes,
+    )
+}
+
 pub fn persisted_session_id_for_workspace(
     session_path: &std::path::Path,
     workspace_cwd: &std::path::Path,
@@ -4138,6 +4158,8 @@ async fn device_target_prepare(
             persisted_session_id_for_workspace(std::path::Path::new(path), &canonical_target)
         })
         .transpose()?;
+    let (history_mode, session_bytes) =
+        session_history_mode_for_prepare(session_path.as_deref().map(std::path::Path::new));
     let force_new_session = args
         .get("forceNewSession")
         .and_then(Value::as_bool)
@@ -4245,6 +4267,8 @@ async fn device_target_prepare(
         // partial replies forced a summarization lookup that a fresh spawn is
         // invisible to (B4).
         "targetInstanceId": target.instance_id,
+        "historyMode": history_mode,
+        "sessionBytes": session_bytes,
         "settleRequired": !same_cwd,
     }))
 }
@@ -5086,5 +5110,57 @@ mod contradictory_prepare_tests {
         assert!(reject_contradictory_prepare(true, false).is_ok());
         assert!(reject_contradictory_prepare(false, true).is_ok());
         assert!(reject_contradictory_prepare(false, false).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod prepare_history_mode_tests {
+    use super::session_history_mode_for_prepare;
+    use crate::host_data::SESSION_PAGING_THRESHOLD_BYTES;
+    use std::fs::OpenOptions;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn sparse_file(dir: &std::path::Path, name: &str, len: u64) -> std::path::PathBuf {
+        let path = dir.join(name);
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(len).unwrap();
+        path
+    }
+
+    #[test]
+    fn prepare_history_mode_uses_canonical_file_metadata_threshold() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("picot-prepare-mode-{nonce}"));
+        std::fs::create_dir_all(&temp).unwrap();
+
+        assert_eq!(session_history_mode_for_prepare(None), ("legacy", None));
+        assert_eq!(
+            session_history_mode_for_prepare(Some(&temp.join("missing.jsonl"))),
+            ("legacy", None)
+        );
+        let non_jsonl = sparse_file(&temp, "not-jsonl.txt", SESSION_PAGING_THRESHOLD_BYTES + 1);
+        assert_eq!(
+            session_history_mode_for_prepare(Some(&non_jsonl)),
+            ("legacy", None)
+        );
+        let exact = sparse_file(&temp, "exact.jsonl", SESSION_PAGING_THRESHOLD_BYTES);
+        assert_eq!(
+            session_history_mode_for_prepare(Some(&exact)),
+            ("legacy", Some(SESSION_PAGING_THRESHOLD_BYTES))
+        );
+        let over = sparse_file(&temp, "over.jsonl", SESSION_PAGING_THRESHOLD_BYTES + 1);
+        assert_eq!(
+            session_history_mode_for_prepare(Some(&over)),
+            ("paged", Some(SESSION_PAGING_THRESHOLD_BYTES + 1))
+        );
+        std::fs::remove_dir_all(&temp).unwrap();
     }
 }
