@@ -488,6 +488,217 @@ describe("picot config subagents default operations", () => {
   });
 });
 
+describe("picot config subagents timeout operations", () => {
+  const DEFAULT_TIMEOUT_MS = 1_800_000;
+  const MAX_TIMEOUT_MS = 2_147_483_647;
+
+  const configPath = (home: string) =>
+    join(home, ".pi", "agent", "extensions", "subagent", "config.json");
+
+  it("reports an absent config file as unset with the built-in 30-minute default", async () => {
+    const { home, handlePicotConfig } = await loadConfigWithTempHome();
+    const path = configPath(home);
+
+    await expect(handlePicotConfig("subagents.timeout.get", {}, {})).resolves.toEqual({
+      ok: true,
+      data: {
+        timeoutMs: null,
+        effectiveTimeoutMs: DEFAULT_TIMEOUT_MS,
+        defaultTimeoutMs: DEFAULT_TIMEOUT_MS,
+        invalid: false,
+        path,
+      },
+    });
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it("reads timeoutMs while preserving sibling config such as waitTool", async () => {
+    const { home, handlePicotConfig } = await loadConfigWithTempHome();
+    const path = configPath(home);
+    mkdirSync(dirname(path), { recursive: true });
+    const original = JSON.stringify({
+      timeoutMs: 3_600_000,
+      waitTool: { defaultTimeoutMs: 120_000 },
+    });
+    writeFileSync(path, original, "utf8");
+
+    await expect(handlePicotConfig("subagents.timeout.get", {}, {})).resolves.toEqual({
+      ok: true,
+      data: {
+        timeoutMs: 3_600_000,
+        effectiveTimeoutMs: 3_600_000,
+        defaultTimeoutMs: DEFAULT_TIMEOUT_MS,
+        invalid: false,
+        path,
+      },
+    });
+    expect(readFileSync(path, "utf8")).toBe(original);
+  });
+
+  it("creates the file and parent directories when setting timeoutMs", async () => {
+    const { home, handlePicotConfig } = await loadConfigWithTempHome();
+    const path = configPath(home);
+
+    await expect(
+      handlePicotConfig("subagents.timeout.set", { timeoutMs: 600_000 }, {}),
+    ).resolves.toEqual({
+      ok: true,
+      data: {
+        timeoutMs: 600_000,
+        effectiveTimeoutMs: 600_000,
+        defaultTimeoutMs: DEFAULT_TIMEOUT_MS,
+        invalid: false,
+        path,
+      },
+    });
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ timeoutMs: 600_000 });
+  });
+
+  it("preserves waitTool and unrelated keys when replacing or clearing timeoutMs", async () => {
+    const { home, handlePicotConfig } = await loadConfigWithTempHome();
+    const path = configPath(home);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(
+      path,
+      JSON.stringify({
+        timeoutMs: 3_600_000,
+        waitTool: { defaultTimeoutMs: 120_000, something: "keep" },
+        other: true,
+      }),
+      "utf8",
+    );
+
+    await expect(
+      handlePicotConfig("subagents.timeout.set", { timeoutMs: 900_000 }, {}),
+    ).resolves.toMatchObject({ ok: true, data: { timeoutMs: 900_000 } });
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
+      timeoutMs: 900_000,
+      waitTool: { defaultTimeoutMs: 120_000, something: "keep" },
+      other: true,
+    });
+
+    await expect(
+      handlePicotConfig("subagents.timeout.set", { timeoutMs: null }, {}),
+    ).resolves.toEqual({
+      ok: true,
+      data: {
+        timeoutMs: null,
+        effectiveTimeoutMs: DEFAULT_TIMEOUT_MS,
+        defaultTimeoutMs: DEFAULT_TIMEOUT_MS,
+        invalid: false,
+        path,
+      },
+    });
+    const cleared = JSON.parse(readFileSync(path, "utf8"));
+    expect(cleared).toEqual({
+      waitTool: { defaultTimeoutMs: 120_000, something: "keep" },
+      other: true,
+    });
+    expect("timeoutMs" in cleared).toBe(false);
+  });
+
+  it("reports an invalid stored timeoutMs as ignored without overwriting it", async () => {
+    const { home, handlePicotConfig } = await loadConfigWithTempHome();
+    const path = configPath(home);
+    mkdirSync(dirname(path), { recursive: true });
+    const original = JSON.stringify({ timeoutMs: "soon", waitTool: { keep: 1 } });
+    writeFileSync(path, original, "utf8");
+
+    await expect(handlePicotConfig("subagents.timeout.get", {}, {})).resolves.toEqual({
+      ok: true,
+      data: {
+        timeoutMs: null,
+        effectiveTimeoutMs: DEFAULT_TIMEOUT_MS,
+        defaultTimeoutMs: DEFAULT_TIMEOUT_MS,
+        invalid: true,
+        path,
+      },
+    });
+    expect(readFileSync(path, "utf8")).toBe(original);
+  });
+
+  it("rejects invalid timeoutMs values without modifying the file", async () => {
+    const { home, handlePicotConfig } = await loadConfigWithTempHome();
+    const path = configPath(home);
+    mkdirSync(dirname(path), { recursive: true });
+    const original = JSON.stringify({ timeoutMs: 600_000, waitTool: { keep: 1 } });
+    writeFileSync(path, original, "utf8");
+
+    for (const bad of [
+      0,
+      -1,
+      1.5,
+      "600000",
+      MAX_TIMEOUT_MS + 1,
+      Number.MAX_SAFE_INTEGER,
+      undefined,
+    ]) {
+      await expect(
+        handlePicotConfig("subagents.timeout.set", { timeoutMs: bad }, {}),
+      ).resolves.toEqual({
+        ok: false,
+        error: `timeoutMs must be a positive integer no larger than ${MAX_TIMEOUT_MS} or null`,
+      });
+      expect(readFileSync(path, "utf8")).toBe(original);
+    }
+    // The host accepts the timer-ceiling boundary as an integer millisecond value.
+    await expect(
+      handlePicotConfig("subagents.timeout.set", { timeoutMs: MAX_TIMEOUT_MS }, {}),
+    ).resolves.toMatchObject({ ok: true, data: { timeoutMs: MAX_TIMEOUT_MS } });
+    expect(JSON.parse(readFileSync(path, "utf8")).timeoutMs).toBe(MAX_TIMEOUT_MS);
+  });
+
+  it("fails visibly on malformed or non-object config and never overwrites it", async () => {
+    const { home, handlePicotConfig } = await loadConfigWithTempHome();
+    const path = configPath(home);
+    mkdirSync(dirname(path), { recursive: true });
+
+    for (const [contents, message] of [
+      ["{ not json", "valid JSON"],
+      ["[]", "JSON object"],
+      ["null", "JSON object"],
+    ] as const) {
+      writeFileSync(path, contents, "utf8");
+      await expect(handlePicotConfig("subagents.timeout.get", {}, {})).resolves.toEqual({
+        ok: false,
+        error: expect.stringContaining(message),
+      });
+      await expect(
+        handlePicotConfig("subagents.timeout.set", { timeoutMs: 600_000 }, {}),
+      ).resolves.toEqual({
+        ok: false,
+        error: expect.stringContaining(message),
+      });
+      expect(readFileSync(path, "utf8")).toBe(contents);
+    }
+  });
+
+  it("waits for the shared settings lock before writing timeout config", async () => {
+    const { home, handlePicotConfig } = await loadConfigWithTempHome();
+    const path = configPath(home);
+    mkdirSync(dirname(path), { recursive: true });
+    const initial = JSON.stringify({ timeoutMs: 3_600_000, waitTool: { keep: 1 } });
+    writeFileSync(path, initial, "utf8");
+    const lockDir = `${path}.lock`;
+    mkdirSync(lockDir);
+
+    const pending = handlePicotConfig("subagents.timeout.set", { timeoutMs: 600_000 }, {});
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      // A lockless writer would have replaced the file while the lock is held.
+      expect(readFileSync(path, "utf8")).toBe(initial);
+    } finally {
+      rmSync(lockDir, { recursive: true, force: true });
+    }
+    await expect(pending).resolves.toMatchObject({ ok: true, data: { timeoutMs: 600_000 } });
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
+      timeoutMs: 600_000,
+      waitTool: { keep: 1 },
+    });
+    expect(existsSync(lockDir)).toBe(false);
+  });
+});
+
 describe("picot config skills operations", () => {
   it("lists and mutates global skills through the config command bridge", async () => {
     const { home, handlePicotConfig } = await loadConfigWithTempHome();

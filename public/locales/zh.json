@@ -559,6 +559,7 @@
     "turnWorkedFor": "用时 {duration}",
     "conversationNavigator": "会话导航器",
     "loadOlderHistory": "载入更早的历史",
+    "historyContentOmitted": "已载入的历史中有部分内容被省略。",
     "loadingOlderHistory": "正在载入更早的历史…",
     "loadAllHistory": "载入全部历史"
   },
@@ -1288,7 +1289,9 @@
         "writeLayerProjectUnknown": "当前项目 .pi/settings.json",
         "enable": "启用",
         "disabled": "停用",
-        "notSet": "不设置（继承父代理）"
+        "notSet": "不设置（继承父代理）",
+        "timeout": "超时",
+        "timeoutUnset": "未设置（使用全局默认）"
       },
       "diagnostics": {
         "scanBudget": "发现预算已用尽。",
@@ -1338,6 +1341,19 @@
       "inheritGlobal": {
         "label": "继承全局上下文",
         "hint": "用户级默认：子代理同时接收全局上下文文件（~/.pi/agent/AGENTS.md）。代理级显式设置仍然优先。新会话生效。"
+      },
+      "timeout": {
+        "label": "全局超时（分钟）",
+        "save": "保存超时",
+        "reset": "恢复默认",
+        "unset": "未设置（默认 {minutes} 分钟）",
+        "current": "{minutes} 分钟（{ms} 毫秒）",
+        "invalid": "配置中的超时值无效；将使用默认 {minutes} 分钟",
+        "invalidInput": "请输入 1–{max} 的正整数分钟。",
+        "saved": "超时已保存到磁盘；对新运行生效。",
+        "resetDone": "已从配置中移除超时；将使用默认 {minutes} 分钟。",
+        "loadFailed": "无法读取子代理配置：{error}",
+        "saveFailed": "无法保存子代理配置：{error}"
       }
     },
     "updates": "更新",

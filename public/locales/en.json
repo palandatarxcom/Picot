@@ -559,6 +559,7 @@
     "turnWorkedFor": "Worked for {duration}",
     "conversationNavigator": "Conversation navigator",
     "loadOlderHistory": "Load older history",
+    "historyContentOmitted": "Some content in the loaded history was omitted.",
     "loadingOlderHistory": "Loading older history…",
     "loadAllHistory": "Load all history"
   },
@@ -1288,7 +1289,9 @@
         "writeLayerProjectUnknown": "Current project .pi/settings.json",
         "enable": "Enable",
         "disabled": "Disable",
-        "notSet": "Not set (inherit parent)"
+        "notSet": "Not set (inherit parent)",
+        "timeout": "Timeout",
+        "timeoutUnset": "Not set (uses global default)"
       },
       "diagnostics": {
         "scanBudget": "Discovery budget exhausted.",
@@ -1338,6 +1341,19 @@
       "inheritGlobal": {
         "label": "Inherit global context",
         "hint": "User-level default: subagents also receive the global context file (~/.pi/agent/AGENTS.md). Explicit per-agent settings still win. Takes effect in new sessions."
+      },
+      "timeout": {
+        "label": "Global timeout (minutes)",
+        "save": "Save timeout",
+        "reset": "Reset to default",
+        "unset": "Not set (default {minutes} min)",
+        "current": "{minutes} min ({ms} ms)",
+        "invalid": "Invalid timeout value in config; default {minutes} min applies",
+        "invalidInput": "Enter a positive whole number of minutes (1–{max}).",
+        "saved": "Timeout saved to disk; applies to new runs.",
+        "resetDone": "Removed timeout from config; default {minutes} min applies.",
+        "loadFailed": "Could not read subagent config: {error}",
+        "saveFailed": "Could not save subagent config: {error}"
       }
     },
     "updates": "Updates",

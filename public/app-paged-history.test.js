@@ -224,7 +224,7 @@ test("paged main chat renders 5 turns, prepends older page incrementally and rem
   expect(messages.querySelector(".history-gate")).toBeNull();
 });
 
-test("load-all cancel stops requesting further pages and stale older responses are ignored", async () => {
+test("load-all cancel stops further requests without skipping the in-flight older page", async () => {
   await import("./app.js?paged-history-loadall");
   const ws = wsInstances.at(-1);
   await waitFor(() => globalThis.__picotPagedHistory && ws.readyState === FakeWebSocket.OPEN);
@@ -249,6 +249,15 @@ test("load-all cancel stops requesting further pages and stale older responses a
   await allPromise;
   await new Promise((resolve) => setTimeout(resolve, 30));
   expect(pageRequests().length).toBe(beforeCount + 1);
+  expect(document.querySelector("#messages").textContent).toContain("prompt 2");
+  const next = globalThis.__picotPagedHistory.older();
+  await waitFor(() => pageRequests().length === beforeCount + 2);
+  expect(pageRequests().at(-1).before).toBe("c1");
+  answerPage(ws, pageRequests().at(-1), pagePayload({ indices: [0, 1] }));
+  await next;
+  expect(
+    [...document.querySelectorAll("#messages [data-turn-id]")].map((el) => el.dataset.turnId),
+  ).toEqual(Array.from({ length: 9 }, (_, i) => `u${i}`));
 });
 
 test("Info locate requests an unloaded entry via read_session_messages_page entryId", async () => {
@@ -349,7 +358,11 @@ test("checkpoint tail resync preserves older loaded turns and replaces only the 
   const resync = pages().at(-1);
   expect(resync.before).toBeUndefined();
   expect(resync.maxTurns).toBe(5);
-  answerPage(ws, resync, pagePayload({ indices: [4, 5, 6, 7, 8, 9], hasMore: false }));
+  answerPage(
+    ws,
+    resync,
+    pagePayload({ indices: [4, 5, 6, 7, 8, 9], before: "tail-before", hasMore: true }),
+  );
   await waitFor(() =>
     [...messages.querySelectorAll(".message.user")].some((el) =>
       el.textContent.includes("prompt 9"),
@@ -358,6 +371,20 @@ test("checkpoint tail resync preserves older loaded turns and replaces only the 
   const userTexts = [...messages.querySelectorAll(".message.user")].map((el) => el.textContent);
   expect(userTexts.filter((text) => text.includes("prompt 4"))).toHaveLength(1);
   expect(userTexts.filter((text) => text.includes("prompt 9"))).toHaveLength(1);
+  messages.querySelector(".history-gate-btn").click();
+  await waitFor(() => pages().length === 4);
+  expect(pages()[3].before).toBe("c1");
+  answerPage(ws, pages()[3], pagePayload({ indices: [2, 3], before: "advanced", hasMore: true }));
+  const button = () => messages.querySelector(".history-gate-btn:not(:disabled)");
+  await waitFor(button);
+  button().click();
+  await waitFor(() => pages().length === 5);
+  expect(pages()[4].before).toBe("advanced");
+  answerPage(ws, pages()[4], pagePayload({ indices: [0, 1] }));
+  await waitFor(() => messages.textContent.includes("prompt 0"));
+  expect([...messages.querySelectorAll("[data-turn-id]")].map((el) => el.dataset.turnId)).toEqual(
+    Array.from({ length: 10 }, (_, i) => `u${i}`),
+  );
   expect(userTexts[0]).toContain("prompt 2");
   expect(olderTurn.isConnected).toBe(true);
 });
@@ -702,4 +729,211 @@ test("a session_leaf file change resets the paged identity and refetches the new
   expect(messages.textContent).not.toContain("prompt 4");
   expect(globalThis.__picotPagedHistory.state.identity.sessionFile).toBe("/sessions/s1-fork.jsonl");
   expect(globalThis.__picotPagedHistory.state.atLatest).toBe(true);
+});
+
+test("a mounted click supersedes a pending locate before it can replace the transcript", async () => {
+  await import("./app.js?paged-history-locate-race");
+  const ws = wsInstances.at(-1);
+  await waitFor(() => ws.readyState === FakeWebSocket.OPEN);
+  const pages = () => dataRequests.filter((f) => f.operation === "read_session_messages_page");
+  const history = globalThis.__picotPagedHistory;
+  const initial = history.load(target, sessionFile);
+  await waitFor(() => pages().length === 1);
+  answerPage(ws, pages()[0], pagePayload({ indices: [78, 79] }));
+  await initial;
+  const old = history.locate("u0");
+  await waitFor(() => pages().length === 2);
+  expect((await history.locate("u79"))?.dataset.entryId).toBe("u79");
+  answerPage(ws, pages()[1], pagePayload({ indices: [0] }));
+  expect(await old).toBeNull();
+  expect(
+    [...document.querySelectorAll("#messages [data-turn-id]")].map((el) => el.dataset.turnId),
+  ).toEqual(["u78", "u79"]);
+});
+
+test("locate resumes after the automatic scan budget and scrolls to its original target", async () => {
+  await import("./app.js?paged-history-locate-continue");
+  const ws = wsInstances.at(-1);
+  await waitFor(() => ws.readyState === FakeWebSocket.OPEN);
+  const pages = () => dataRequests.filter((f) => f.operation === "read_session_messages_page");
+  const history = globalThis.__picotPagedHistory;
+  const initial = history.load(target, sessionFile);
+  await waitFor(() => pages().length === 1);
+  answerPage(ws, pages()[0], pagePayload({ indices: [78, 79] }));
+  await initial;
+  const result = history.locate("u42");
+  for (let i = 1; i <= 6; i++) {
+    await waitFor(() => pages().length === i + 1);
+    answerPage(ws, pages()[i], {
+      type: "data_response",
+      operation: "read_session_messages_page",
+      status: "in_progress",
+      before: `scan-${i}`,
+      hasMore: null,
+    });
+  }
+  await waitFor(() => document.querySelector(".history-gate-all:not(:disabled)"));
+  document.querySelector(".history-gate-all").click();
+  await waitFor(() => pages().length === 8);
+  expect(pages()[7].before).toBe("scan-6");
+  expect(pages()[7].entryId).toBeUndefined();
+  answerPage(ws, pages()[7], pagePayload({ indices: [41, 42] }));
+  expect((await result)?.dataset.entryId).toBe("u42");
+});
+
+test("omitted content is announced even when there are no older turns", async () => {
+  await import("./app.js?paged-history-omitted");
+  const ws = wsInstances.at(-1);
+  await waitFor(() => ws.readyState === FakeWebSocket.OPEN);
+  const pages = () => dataRequests.filter((f) => f.operation === "read_session_messages_page");
+  const history = globalThis.__picotPagedHistory;
+  const initial = history.load(target, sessionFile);
+  await waitFor(() => pages().length === 1);
+  answerPage(ws, pages()[0], { ...pagePayload({ indices: [0] }), omitted: true });
+  await initial;
+  expect(document.querySelector("#messages .history-gate")).toBeNull();
+  expect(document.querySelector("#messages").textContent).toMatch(/omitted/i);
+  const changed = history.load(target, sessionFile);
+  await waitFor(() => pages().length === 2);
+  answerPage(ws, pages()[1], pagePayload({ indices: [2], before: "older", hasMore: true }));
+  await changed;
+  expect(document.querySelector("#messages .history-gate")).not.toBeNull();
+  expect(document.querySelector("#messages").textContent).not.toMatch(/omitted/i);
+});
+
+test("invalidated older cursor never joins a non-overlapping tail onto the old window", async () => {
+  await import("./app.js?paged-history-cursor-disjoint");
+  const ws = wsInstances.at(-1);
+  await waitFor(() => ws.readyState === FakeWebSocket.OPEN);
+  const pages = () => dataRequests.filter((f) => f.operation === "read_session_messages_page");
+  const history = globalThis.__picotPagedHistory;
+  const initial = history.load(target, sessionFile);
+  await waitFor(() => pages().length === 1);
+  answerPage(ws, pages()[0], pagePayload({ indices: [10, 11], before: "old", hasMore: true }));
+  await initial;
+  const older = history.older();
+  await waitFor(() => pages().length === 2);
+  ws.reply({
+    type: "error",
+    requestId: pages()[1].requestId,
+    error: { code: "cursor_file_changed", message: "Session file changed" },
+  });
+  await waitFor(() => pages().length === 3);
+  answerPage(
+    ws,
+    pages()[2],
+    pagePayload({ indices: [78, 79, 80, 81], before: "fresh", hasMore: true }),
+  );
+  await older;
+  expect(
+    [...document.querySelectorAll("#messages [data-turn-id]")].map((el) => el.dataset.turnId),
+  ).toEqual(["u78", "u79", "u80", "u81"]);
+  const next = history.older();
+  await waitFor(() => pages().length === 4);
+  expect(pages()[3].before).toBe("fresh");
+  answerPage(ws, pages()[3], pagePayload({ indices: [76, 77], hasMore: false }));
+  await next;
+  expect(
+    [...document.querySelectorAll("#messages [data-turn-id]")].map((el) => el.dataset.turnId),
+  ).toEqual(["u76", "u77", "u78", "u79", "u80", "u81"]);
+});
+
+test("paged rail lists all chunks of the active history and locates an unmounted turn", async () => {
+  await import("./app.js?paged-history-full-rail");
+  const ws = wsInstances.at(-1);
+  await waitFor(() => ws.readyState === FakeWebSocket.OPEN);
+  const pages = () => dataRequests.filter((f) => f.operation === "read_session_messages_page");
+  const indexes = () => dataRequests.filter((f) => f.operation === "read_session_navigation");
+  const history = globalThis.__picotPagedHistory;
+  const nav = document.querySelector("#conv-nav-track");
+  const labels = () => [...nav.querySelectorAll("[role=option]")].map((el) => el.ariaLabel);
+  const indexReply = (request, indices, version, nextOffset = null) =>
+    ws.reply({
+      type: "data_response",
+      operation: request.operation,
+      requestId: request.requestId,
+      tree: {
+        version,
+        nextOffset,
+        turns: indices.map((i) => ({
+          entryId: `u${i}`,
+          promptPreview: `prompt ${i}`,
+          answerPreview: `answer ${i}`,
+        })),
+      },
+    });
+  const initial = history.load(target, sessionFile);
+  await waitFor(() => pages().length === 1);
+  answerPage(ws, pages()[0], pagePayload({ indices: [78, 79] }));
+  await initial;
+  await waitFor(() => indexes().length === 1);
+  indexReply(indexes()[0], [0, 42], "old-branch", 2);
+  await waitFor(() => indexes().length === 2);
+  expect(labels()).toEqual([]);
+  expect(indexes()[1]).toMatchObject({ offset: 2, version: "old-branch", sessionFile });
+  indexReply(indexes()[1], [78, 79], "old-branch");
+  await waitFor(() => labels().length === 4);
+  expect(labels()).toEqual(["prompt 0", "prompt 42", "prompt 78", "prompt 79"]);
+  for (const key of ["Home", "Enter"]) nav.dispatchEvent(new KeyboardEvent("keydown", { key }));
+  await waitFor(() => pages().length === 2);
+  expect(pages()[1].entryId).toBe("u0");
+  answerPage(ws, pages()[1], pagePayload({ indices: [0] }));
+  await waitFor(() => document.querySelector('#messages [data-entry-id="u0"]'));
+  expect(labels()).toHaveLength(4);
+
+  history.leaf({
+    type: "session_leaf",
+    reason: "session_tree",
+    leafState: "known",
+    leafId: "a2",
+    branchGeneration: 1,
+    sessionFile,
+    sessionId: "s1",
+    runtimeInstanceId: "primary",
+  });
+  expect(labels()).toEqual([]);
+  await waitFor(() => pages().length === 3 && indexes().length === 3);
+  answerPage(ws, pages()[2], pagePayload({ indices: [1, 2], branchGeneration: 1 }));
+  indexReply(indexes()[2], [1, 2], "new-branch");
+  await waitFor(() => labels().length === 2);
+  expect(labels()).toEqual(["prompt 1", "prompt 2"]);
+});
+
+test("returning to latest cancels a paused locate and a switch discards a later in-flight locate", async () => {
+  await import("./app.js?paged-history-cancel-locate");
+  const ws = wsInstances.at(-1);
+  await waitFor(() => ws.readyState === FakeWebSocket.OPEN);
+  const pages = () => dataRequests.filter((f) => f.operation === "read_session_messages_page");
+  const history = globalThis.__picotPagedHistory;
+  const initial = history.load(target, sessionFile);
+  await waitFor(() => pages().length === 1);
+  answerPage(ws, pages()[0], pagePayload({ indices: [78, 79] }));
+  await initial;
+  const paused = history.locate("u42");
+  for (let i = 1; i <= 6; i++) {
+    await waitFor(() => pages().length === i + 1);
+    answerPage(ws, pages()[i], {
+      type: "data_response",
+      operation: "read_session_messages_page",
+      status: "in_progress",
+      before: `pause-${i}`,
+      hasMore: null,
+    });
+  }
+  await waitFor(() => document.querySelector(".history-gate-btn:not(:disabled)"));
+  await history.returnToLatest();
+  expect(await paused).toBeNull();
+  expect(document.querySelector(".history-gate")).toBeNull();
+  const pending = history.locate("u0");
+  await waitFor(() => pages().length === 8);
+  const switching = history.load({ ...target, sessionId: "s2" }, "/sessions/s2.jsonl");
+  await waitFor(() => pages().length === 9);
+  expect(await pending).toBeNull();
+  answerPage(ws, pages()[8], pagePayload({ indices: [99] }));
+  await switching;
+  answerPage(ws, pages()[7], pagePayload({ indices: [0] }));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(
+    [...document.querySelectorAll("#messages [data-turn-id]")].map((el) => el.dataset.turnId),
+  ).toEqual(["u99"]);
 });

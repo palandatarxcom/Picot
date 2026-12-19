@@ -43,6 +43,7 @@ pub struct Candidate {
     pub write_diagnostic: Option<Diagnostic>,
     pub saved_override: Value,
     pub inferred_value: Option<Value>,
+    pub timeout_ms: Option<u64>,
     pub settings_revision: String,
     #[serde(skip)]
     pub(crate) aliases: Vec<String>,
@@ -160,7 +161,26 @@ fn settings(path: &Path, diagnostics: &mut Vec<Diagnostic>) -> Value {
 // indented continuation lines are folded into the description. The parser is still
 // permissive rather than full YAML: reject other ambiguous values instead of
 // manufacturing a valid winner from a malformed definition.
-fn frontmatter(raw: &str) -> Result<(String, String, String, Vec<String>, String), &'static str> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Frontmatter {
+    runtime_name: String,
+    local_name: String,
+    description: String,
+    aliases: Vec<String>,
+    runner: String,
+    timeout_ms: Option<u64>,
+}
+
+fn parse_timeout_ms(raw: &str) -> Option<u64> {
+    let value = raw.trim();
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let parsed = value.parse::<u64>().ok()?;
+    (parsed > 0 && parsed <= 2_147_483_647).then_some(parsed)
+}
+
+fn frontmatter(raw: &str) -> Result<Frontmatter, &'static str> {
     let mut lines = raw.lines();
     if lines.next() != Some("---") {
         return Err("missing frontmatter");
@@ -293,7 +313,17 @@ fn frontmatter(raw: &str) -> Result<(String, String, String, Vec<String>, String
         .get("runner")
         .cloned()
         .unwrap_or_else(|| "native".to_string());
-    Ok((runtime, name, description, aliases, runner))
+    let timeout_ms = fields
+        .get("timeoutMs")
+        .and_then(|raw| parse_timeout_ms(raw));
+    Ok(Frontmatter {
+        runtime_name: runtime,
+        local_name: name,
+        description,
+        aliases,
+        runner,
+        timeout_ms,
+    })
 }
 
 fn walk(dir: &Path, files: &mut Vec<PathBuf>, diagnostics: &mut Vec<Diagnostic>) {
@@ -887,7 +917,14 @@ pub fn inventory(
                     continue;
                 }
             };
-            let (runtime_name, local_name, description, aliases, runner) = match frontmatter(&raw) {
+            let Frontmatter {
+                runtime_name,
+                local_name,
+                description,
+                aliases,
+                runner,
+                timeout_ms,
+            } = match frontmatter(&raw) {
                 Ok(fields) => fields,
                 Err(reason) => {
                     diagnostics.push(diagnostic(source, reason));
@@ -903,6 +940,10 @@ pub fn inventory(
                 hasher.update(alias.as_bytes());
             }
             hasher.update(runner.as_bytes());
+            if let Some(timeout_ms) = timeout_ms {
+                hasher.update(b"timeoutMs");
+                hasher.update(timeout_ms.to_string().as_bytes());
+            }
             let id = format!("{:x}", hasher.finalize());
             let layer = if workspace_root.is_some() {
                 &project
@@ -945,7 +986,7 @@ pub fn inventory(
                     "builtin disabled by settings; edit disabled state separately",
                 ));
             }
-            entries.push(Candidate { id, runtime_name, local_name: local_name.clone(), source: source.to_string(), source_scope: source_scope.to_string(), package_identity: package_identity.clone(), file_path: (!builtin).then_some(canonical), parsed_fields: json!({ "name": local_name, "description": description, "runner": runner }), status: if disabled { "disabled" } else { "candidate" }.into(), winner_id: None, read_only: true, native_override_supported: runner == "native", write_qualified: false, write_diagnostic: disabled.then(|| diagnostic("builtin", "builtin disabled by settings; edit disabled state separately")), saved_override, inferred_value: None, settings_revision, aliases, detail_root: (!builtin).then_some(directory.clone()), additional_scopes: extra_scopes.clone() });
+            entries.push(Candidate { id, runtime_name, local_name: local_name.clone(), source: source.to_string(), source_scope: source_scope.to_string(), package_identity: package_identity.clone(), file_path: (!builtin).then_some(canonical), parsed_fields: json!({ "name": local_name, "description": description, "runner": runner }), status: if disabled { "disabled" } else { "candidate" }.into(), winner_id: None, read_only: true, native_override_supported: runner == "native", write_qualified: false, write_diagnostic: disabled.then(|| diagnostic("builtin", "builtin disabled by settings; edit disabled state separately")), saved_override, inferred_value: None, timeout_ms, settings_revision, aliases, detail_root: (!builtin).then_some(directory.clone()), additional_scopes: extra_scopes.clone() });
         }
     }
     entries.sort_by(|a, b| {
@@ -1054,7 +1095,7 @@ pub fn inventory(
 /// runtime name and description the bounded frontmatter parser would read
 /// back. Malformed or ambiguous input errors; never invents fields.
 pub(crate) fn parse_definition(raw: &str) -> Result<(String, String), &'static str> {
-    frontmatter(raw).map(|(runtime, _, description, _, _)| (runtime, description))
+    frontmatter(raw).map(|parsed| (parsed.runtime_name, parsed.description))
 }
 
 pub fn resolve_candidate<'a>(inventory: &'a Inventory, id: &str) -> Option<&'a Candidate> {
@@ -1072,13 +1113,20 @@ pub fn detail(inventory: &Inventory, id: &str) -> Result<String, &'static str> {
     }
     let raw = String::from_utf8(bounded(file).map_err(|_| "candidate_stale")?)
         .map_err(|_| "candidate_stale")?;
-    let (runtime, name, description, aliases, runner) =
-        frontmatter(&raw).map_err(|_| "candidate_stale")?;
-    if runtime != candidate.runtime_name
-        || name != candidate.local_name
+    let Frontmatter {
+        runtime_name,
+        local_name,
+        description,
+        aliases,
+        runner,
+        timeout_ms,
+    } = frontmatter(&raw).map_err(|_| "candidate_stale")?;
+    if runtime_name != candidate.runtime_name
+        || local_name != candidate.local_name
         || aliases != candidate.aliases
+        || timeout_ms != candidate.timeout_ms
         || candidate.parsed_fields
-            != json!({"name": name, "description": description, "runner": runner})
+            != json!({"name": local_name, "description": description, "runner": runner})
     {
         return Err("candidate_stale");
     }
@@ -2006,43 +2054,52 @@ mod tests {
     }
     #[test]
     fn subagents_inventory_block_scalar_description_folds_continuation_lines() {
-        let (_, _, description, _, _) =
+        let parsed =
             frontmatter("---\nname: x\ndescription: |-\n  first line\n  second line\n---\nbody")
                 .unwrap();
-        assert_eq!(description, "first line second line");
-        let (_, _, description, _, _) =
+        assert_eq!(parsed.description, "first line second line");
+        let parsed =
             frontmatter("---\nname: x\ndescription: |\n  first line\n\n  second line\n---\nbody")
                 .unwrap();
-        assert_eq!(description, "first line second line");
+        assert_eq!(parsed.description, "first line second line");
         for marker in ["|", "|-", "|+", ">", ">-", ">+"] {
             let raw = format!("---\nname: x\ndescription: {marker}\n  one\n  two\n---\nbody");
-            let (_, _, description, _, _) = frontmatter(&raw).unwrap();
-            assert_eq!(description, "one two", "marker {marker}");
+            let parsed = frontmatter(&raw).unwrap();
+            assert_eq!(parsed.description, "one two", "marker {marker}");
         }
     }
     #[test]
     fn subagents_inventory_block_scalar_keeps_neighbouring_fields() {
-        let (runtime, name, description, aliases, runner) = frontmatter(
+        let parsed = frontmatter(
             "---\nname: x\ndescription: >-\n  first\n  second\naliases: a, b\nrunner:\n  type: cli\n---\nbody",
         )
         .unwrap();
-        assert_eq!((runtime.as_str(), name.as_str()), ("x", "x"));
-        assert_eq!(description, "first second");
-        assert_eq!(aliases, vec!["a".to_string(), "b".to_string()]);
-        assert_eq!(runner, "cli");
+        assert_eq!(
+            (parsed.runtime_name.as_str(), parsed.local_name.as_str()),
+            ("x", "x")
+        );
+        assert_eq!(parsed.description, "first second");
+        assert_eq!(parsed.aliases, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(parsed.runner, "cli");
         // Shape emitted by pi-subagents >=0.76.0 serializeAgent: the block scalar is
         // followed by advertise/tools/model keys and an indented runner block.
-        let (runtime, name, description, aliases, runner) = frontmatter(
+        let parsed = frontmatter(
             "---\nname: reviewer\npackage: core\ndescription: |-\n  Review diffs for\n  correctness and scope.\nadvertise: true\naliases: rvw, review\ntools: read, grep\nmodel: sonnet\nrunner:\n  type: cli\n  command: claude\n---\nbody",
         )
         .unwrap();
         assert_eq!(
-            (runtime.as_str(), name.as_str()),
+            (parsed.runtime_name.as_str(), parsed.local_name.as_str()),
             ("core.reviewer", "reviewer")
         );
-        assert_eq!(description, "Review diffs for correctness and scope.");
-        assert_eq!(aliases, vec!["rvw".to_string(), "review".to_string()]);
-        assert_eq!(runner, "cli");
+        assert_eq!(
+            parsed.description,
+            "Review diffs for correctness and scope."
+        );
+        assert_eq!(
+            parsed.aliases,
+            vec!["rvw".to_string(), "review".to_string()]
+        );
+        assert_eq!(parsed.runner, "cli");
     }
     #[test]
     fn subagents_inventory_block_scalar_hash_lines_are_content() {
@@ -2053,7 +2110,7 @@ mod tests {
         assert_eq!(
             frontmatter("---\nname: x\ndescription: |\n\n  # only a heading\n---\nbody")
                 .unwrap()
-                .2,
+                .description,
             "# only a heading"
         );
     }
@@ -2063,9 +2120,8 @@ mod tests {
             frontmatter("---\nname: x\ndescription: d\n  stray\n---\nbody"),
             Err("unsupported frontmatter")
         );
-        let (_, _, description, _, _) =
-            frontmatter("---\nname: x\ndescription: \"|\"\n---\nbody").unwrap();
-        assert_eq!(description, "|");
+        let parsed = frontmatter("---\nname: x\ndescription: \"|\"\n---\nbody").unwrap();
+        assert_eq!(parsed.description, "|");
     }
     #[test]
     fn subagents_inventory_block_scalar_description_lists_entry() {
@@ -2088,5 +2144,132 @@ mod tests {
             .diagnostics
             .iter()
             .all(|d| d.message != "unsupported frontmatter"));
+    }
+
+    #[test]
+    fn subagents_frontmatter_timeout_ms_accepts_only_positive_timer_values() {
+        let parse = |value: &str| {
+            frontmatter(&format!(
+                "---\nname: x\ndescription: d\ntimeoutMs: {value}\n---\nbody"
+            ))
+            .unwrap()
+            .timeout_ms
+        };
+        for bad in ["0", "-1", "1.5", "abc", "", "2147483648", "600000ms", "1e3"] {
+            assert_eq!(parse(bad), None, "{bad}");
+        }
+        assert_eq!(parse("1"), Some(1));
+        assert_eq!(parse("3600000"), Some(3_600_000));
+        assert_eq!(parse("2147483647"), Some(2_147_483_647));
+        assert_eq!(parse("\"600000\""), Some(600_000));
+        assert_eq!(
+            frontmatter("---\nname: x\ndescription: d\n---\nbody")
+                .unwrap()
+                .timeout_ms,
+            None
+        );
+    }
+
+    #[test]
+    fn subagents_inventory_reads_timeout_ms_across_sources_and_ignores_invalid() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = root.path().join("agent");
+        let workspace = root.path().join("workspace");
+        fs::create_dir_all(agent.join("agents")).unwrap();
+        fs::create_dir_all(workspace.join(".pi/agents")).unwrap();
+        fs::create_dir_all(agent.join("npm/node_modules/pi-subagents/agents")).unwrap();
+        fs::create_dir_all(agent.join("npm/node_modules/pkg/agents")).unwrap();
+        fs::write(
+            agent.join("npm/node_modules/pkg/package.json"),
+            r#"{"name":"pkg","pi-subagents":{"agents":["agents"]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            agent.join("agents/user-timed.md"),
+            "---\nname: user-timed\ndescription: D\ntimeoutMs: 3600000\n---\nBODY",
+        )
+        .unwrap();
+        fs::write(
+            workspace.join(".pi/agents/project-timed.md"),
+            "---\nname: project-timed\ndescription: D\ntimeoutMs: 90000\n---\nBODY",
+        )
+        .unwrap();
+        fs::write(
+            agent.join("npm/node_modules/pkg/agents/pkg-timed.md"),
+            "---\nname: pkg-timed\ndescription: D\ntimeoutMs: 120000\n---\nBODY",
+        )
+        .unwrap();
+        fs::write(
+            agent.join("npm/node_modules/pi-subagents/agents/builtin-timed.md"),
+            "---\nname: builtin-timed\ndescription: D\ntimeoutMs: 300000\n---\nBODY",
+        )
+        .unwrap();
+        fs::write(
+            agent.join("agents/unset.md"),
+            "---\nname: unset\ndescription: D\n---\nBODY",
+        )
+        .unwrap();
+        fs::write(
+            agent.join("agents/invalid-timeout.md"),
+            "---\nname: invalid-timeout\ndescription: D\ntimeoutMs: nope\n---\nBODY",
+        )
+        .unwrap();
+        let result = inventory(&agent, Some(&workspace), ParityEvidence::default()).unwrap();
+        let timeout = |name: &str| {
+            result
+                .entries
+                .iter()
+                .find(|e| e.runtime_name == name)
+                .unwrap()
+                .timeout_ms
+        };
+        assert_eq!(timeout("user-timed"), Some(3_600_000));
+        assert_eq!(timeout("project-timed"), Some(90_000));
+        assert_eq!(timeout("pkg-timed"), Some(120_000));
+        assert_eq!(timeout("builtin-timed"), Some(300_000));
+        assert_eq!(timeout("unset"), None);
+        assert_eq!(timeout("invalid-timeout"), None);
+        let wire = serde_json::to_value(&result).unwrap();
+        let entry = |name: &str| {
+            wire["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["runtimeName"] == name)
+                .unwrap()
+        };
+        assert_eq!(entry("user-timed")["timeoutMs"].as_u64(), Some(3_600_000));
+        assert_eq!(entry("project-timed")["timeoutMs"].as_u64(), Some(90_000));
+        assert_eq!(entry("pkg-timed")["timeoutMs"].as_u64(), Some(120_000));
+        assert_eq!(entry("builtin-timed")["timeoutMs"].as_u64(), Some(300_000));
+        assert!(entry("unset")["timeoutMs"].is_null());
+        assert!(entry("invalid-timeout")["timeoutMs"].is_null());
+        assert!(!wire.to_string().contains("\"timeoutMs\":\"nope\""));
+    }
+
+    #[test]
+    fn subagents_detail_rejects_changed_frontmatter_timeout() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = root.path().join("agent");
+        fs::create_dir_all(agent.join("agents")).unwrap();
+        let file = agent.join("agents/timed.md");
+        fs::write(
+            &file,
+            "---\nname: timed\ndescription: D\ntimeoutMs: 3600000\n---\nBODY",
+        )
+        .unwrap();
+        let snapshot = inventory(&agent, None, ParityEvidence::default()).unwrap();
+        let entry = snapshot
+            .entries
+            .iter()
+            .find(|e| e.runtime_name == "timed")
+            .unwrap();
+        assert!(detail(&snapshot, &entry.id).is_ok());
+        fs::write(
+            &file,
+            "---\nname: timed\ndescription: D\ntimeoutMs: 600000\n---\nBODY",
+        )
+        .unwrap();
+        assert_eq!(detail(&snapshot, &entry.id), Err("candidate_stale"));
     }
 }

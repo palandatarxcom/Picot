@@ -4098,6 +4098,14 @@ async fn handle_session_tree_meta(
         .to_string();
     let session_file = optional_page_string(frame, "sessionFile")?.filter(|hint| !hint.is_empty());
     let max_bytes = parse_page_limit(frame, "maxBytes")?;
+    let navigation = if frame["operation"] == crate::session_page_service::NAVIGATION_OPERATION {
+        Some((
+            parse_page_limit(frame, "offset")?.unwrap_or(0),
+            optional_page_string(frame, "version")?,
+        ))
+    } else {
+        None
+    };
     // Re-check current authority before queueing for a blocking permit.
     let authority = derive_page_authority(state, context, &workspace_id, &session_id)?;
     let cancel = connection_cancel.unwrap_or_else(ConnectionCancel::new);
@@ -4134,6 +4142,7 @@ async fn handle_session_tree_meta(
         session_id: session_id.clone(),
         session_file_hint: session_file,
         max_bytes,
+        navigation,
         request_id: request_id.to_string(),
         cancel: Some(cancel.flag()),
     };
@@ -4146,6 +4155,7 @@ async fn handle_session_tree_meta(
     let principal_check = move |principal: &PagePrincipal| {
         principal == &request_principal && task_authority.still_authorized()
     };
+    let operation = call.operation();
     let outcome = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         service.execute_tree(&call, &resolver, &principal_check)
@@ -4170,7 +4180,7 @@ async fn handle_session_tree_meta(
     Ok(json!({
         "type": "data_response",
         "requestId": request_id,
-        "operation": SESSION_TREE_META_OPERATION,
+        "operation": operation,
         "workspaceId": workspace_id,
         "sessionId": session_id,
         "tree": outcome.payload,
@@ -4361,8 +4371,8 @@ async fn dispatch(
                 let history_mode = session_history_mode_for_bytes(session_bytes);
                 // Normal sessions keep the original full-transcript snapshot;
                 // only oversized sessions skip get_messages and read pages.
-                let messages = if history_mode == "legacy" {
-                    let response = match state
+                let (messages, truncated) = if history_mode == "legacy" {
+                    let (messages, truncated) = match state
                         .runtimes
                         .request(
                             &target,
@@ -4372,7 +4382,13 @@ async fn dispatch(
                         )
                         .await
                     {
-                        Ok(response) => response,
+                        Ok(response) => (
+                            response
+                                .pointer("/data/messages")
+                                .cloned()
+                                .unwrap_or_else(|| json!([])),
+                            false,
+                        ),
                         Err(message) if message.contains("frame exceeded") => {
                             // Pi's full reply crossed the bridge frame cap (and
                             // the bridge failed it immediately rather than at
@@ -4405,7 +4421,7 @@ async fn dispatch(
                             })
                             .await;
                             match disk {
-                                Ok(Ok((messages, _truncated))) => json!(messages),
+                                Ok(Ok((messages, truncated))) => (json!(messages), truncated),
                                 _ => {
                                     return Err((
                                         "snapshot_failed",
@@ -4416,14 +4432,9 @@ async fn dispatch(
                         }
                         Err(message) => return Err(("snapshot_failed", message)),
                     };
-                    Some(
-                        response
-                            .pointer("/data/messages")
-                            .cloned()
-                            .unwrap_or_else(|| json!([])),
-                    )
+                    (Some(messages), truncated)
                 } else {
-                    None
+                    (None, false)
                 };
                 let host_snapshot = state
                     .runtimes
@@ -4442,6 +4453,7 @@ async fn dispatch(
                     "target": target,
                     "sequence": host_snapshot.sequence,
                     "historyMode": history_mode,
+                    "truncated": truncated,
                     "sessionBytes": session_bytes,
                     "state": snapshot_state
                 }));
@@ -5399,7 +5411,9 @@ async fn dispatch(
                     )
                     .await;
                 }
-                Some(SESSION_TREE_META_OPERATION) => {
+                Some(
+                    SESSION_TREE_META_OPERATION | crate::session_page_service::NAVIGATION_OPERATION,
+                ) => {
                     return handle_session_tree_meta(
                         state,
                         context,
@@ -7291,6 +7305,72 @@ mod tests {
         assert_eq!(
             response["error"]["code"], "session_file_mismatch",
             "{response}"
+        );
+
+        // The navigation projection uses the same identity lock, but can
+        // continue past the response budget without dropping active turns.
+        let turns = (2..=9)
+            .map(|i| {
+                json!({
+                    "type": "message", "id": format!("u{i}"),
+                    "parentId": if i == 2 { "a1".to_string() } else { format!("u{}", i - 1) },
+                    "message": { "role": "user", "content": "p".repeat(150) },
+                })
+                .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let previous = fs::read_to_string(&path).unwrap();
+        fs::write(&path, format!("{previous}{turns}\n")).unwrap();
+        let mut args = json!({
+            "operation": "read_session_navigation",
+            "workspaceId": harness.workspace_id,
+            "sessionId": "tree-meta-op",
+            "sessionFile": path.to_string_lossy(),
+            "maxBytes": 768,
+        });
+        let mut ids = Vec::new();
+        for i in 0..10 {
+            let response = send_data_request_body(
+                &mut harness,
+                &format!("nav-{i}"),
+                args.as_object().unwrap().clone(),
+            )
+            .await;
+            assert_eq!(response["type"], "data_response", "{response}");
+            assert!(response.to_string().len() <= 768);
+            let projection = &response["tree"];
+            assert!(projection["damage"].is_null());
+            ids.extend(
+                projection["turns"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|turn| turn["entryId"].as_str().unwrap().to_string()),
+            );
+            if projection["nextOffset"].is_null() {
+                break;
+            }
+            args["offset"] = projection["nextOffset"].clone();
+            args["version"] = projection["version"].clone();
+        }
+        assert!(args["offset"].as_u64().unwrap() > 0);
+        assert_eq!(ids, (1..=9).map(|i| format!("u{i}")).collect::<Vec<_>>());
+        fs::write(&path, format!("{previous}{turns}\n\n")).unwrap();
+        let stale =
+            send_data_request_body(&mut harness, "nav-stale", args.as_object().unwrap().clone())
+                .await;
+        assert_eq!(stale["error"]["code"], "session_file_changed", "{stale}");
+        args["sessionFile"] = json!(foreign.to_string_lossy());
+        let mismatch = send_data_request_body(
+            &mut harness,
+            "nav-mismatch",
+            args.as_object().unwrap().clone(),
+        )
+        .await;
+        assert_eq!(
+            mismatch["error"]["code"], "session_file_mismatch",
+            "{mismatch}"
         );
 
         let _ = harness.socket.close(None).await;
@@ -13238,7 +13318,7 @@ mod tests {
         fs::create_dir_all(workspace.join(".pi/agents")).unwrap();
         fs::write(
             agent_root.join("agents/global-agent.md"),
-            "---\nname: global-agent\ndescription: fixture\n---\nWS_RAW_PROMPT",
+            "---\nname: global-agent\ndescription: fixture\ntimeoutMs: 3600000\n---\nWS_RAW_PROMPT",
         )
         .unwrap();
         fs::write(
@@ -13336,6 +13416,14 @@ mod tests {
         assert!(entries
             .iter()
             .any(|entry| entry["runtimeName"] == "global-agent"));
+        assert_eq!(
+            entries
+                .iter()
+                .find(|entry| entry["runtimeName"] == "global-agent")
+                .unwrap()["timeoutMs"]
+                .as_u64(),
+            Some(3_600_000)
+        );
         assert!(!global.to_string().contains("PROJECT_PROMPT"));
 
         // Project identity smuggled onto global scope is refused.
@@ -13376,6 +13464,11 @@ mod tests {
         assert!(project_entries
             .iter()
             .any(|entry| entry["runtimeName"] == "project-agent"));
+        assert!(project_entries
+            .iter()
+            .find(|entry| entry["runtimeName"] == "project-agent")
+            .unwrap()["timeoutMs"]
+            .is_null());
 
         // Detail over the wire: forged candidate IDs fail closed.
         let forged_detail = roundtrip(

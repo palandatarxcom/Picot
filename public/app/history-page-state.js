@@ -83,6 +83,8 @@ export class HistoryPageState {
     this.status = "idle";
     this.loading = false;
     this.pending = null;
+    this.continuation = null;
+    this.omitted = false;
     this.requestSeq = 0;
     this.retryMode = null;
     this.loadAllToken = 0;
@@ -96,6 +98,7 @@ export class HistoryPageState {
     this.needsDiskResync = false;
     // One cursor-invalidation recovery per failure until a cursor page works.
     this.cursorRecoveryUsed = false;
+    this.cursorInvalidated = false;
   }
 
   startSession({
@@ -136,9 +139,11 @@ export class HistoryPageState {
     this.pending = null;
     this.stalled = false;
     this.lastError = null;
-    this.continuationPending = false;
+    this.continuation = null;
+    this.omitted = false;
     this.retryMode = null;
     this.cursorRecoveryUsed = false;
+    this.cursorInvalidated = false;
   }
 
   identityMatches(identity) {
@@ -204,7 +209,7 @@ export class HistoryPageState {
     let before = null;
     if (mode === "older") {
       if (!this.before) return null;
-      if (!this.hasMore && this.status !== "in_progress" && !this.continuationPending) return null;
+      if (!this.hasMore) return null;
       before = this.before;
     } else if (mode !== "initial" && mode !== "locate") {
       return null;
@@ -232,7 +237,7 @@ export class HistoryPageState {
    * originating mode, so the client repeats that mode's budget (initial 5 /
    * older 2) and still sends only the opaque cursor. */
   buildRetryRequest() {
-    if (this.loading || !this.before || this.status !== "in_progress") return null;
+    if (this.loading || !this.continuation || this.status !== "in_progress") return null;
     const retryMode = this.retryMode ?? "older";
     const token = ++this.requestSeq;
     const request = {
@@ -241,13 +246,21 @@ export class HistoryPageState {
       uiGeneration: this.identity.uiGeneration,
       identity: { ...this.identity },
       sessionFile: null,
-      before: this.before,
+      before: this.continuation.before,
       entryId: null,
+      locateEntryId: this.continuation.locateEntryId,
       maxTurns: retryMode === "older" ? SCROLL_PAGE_TURNS : INITIAL_PAGE_TURNS,
     };
     this.loading = true;
     this.pending = request;
     return request;
+  }
+
+  discardContinuation() {
+    if (this.continuation) this.hasMore = this.continuation.hasMore;
+    this.continuation = null;
+    this.retryMode = null;
+    if (this.status === "in_progress") this.status = "complete";
   }
 
   /** Refetch the newest disk tail after a proven persistence checkpoint,
@@ -323,8 +336,11 @@ export class HistoryPageState {
       this.loading = false;
       this.lastError = null;
       this.status = "in_progress";
-      this.before = payload.before;
-      this.continuationPending = true;
+      this.continuation = {
+        before: payload.before,
+        hasMore: this.continuation ? this.continuation.hasMore : this.hasMore,
+        locateEntryId: request.locateEntryId ?? request.entryId,
+      };
       this.hasMore = null;
       this.retryMode = request.mode;
       return {
@@ -337,33 +353,59 @@ export class HistoryPageState {
       };
     }
     const pageEntries = Array.isArray(payload.entries) ? payload.entries : [];
+    // Host previews keep stable IDs too. Without the requested ID, this
+    // reply cannot replace the window or claim a successful locate.
+    if (
+      request.mode === "locate" &&
+      !pageEntries.some(
+        (entry) => stableEntryId(entry) === (request.locateEntryId ?? request.entryId),
+      )
+    ) {
+      this.pending = null;
+      this.loading = false;
+      this.lastError = "locate_target_missing";
+      return { accepted: false, reason: "invalid" };
+    }
     const pageTurns = Array.isArray(payload.turns) ? payload.turns : [];
     let addedEntries;
     let emptyProgress = false;
     let replaced = false;
     if (request.mode === "resync") {
       const deduped = dedupeEntriesByStableId(pageEntries);
-      const pageIds = new Set(deduped.map(stableEntryId).filter(Boolean));
-      const preserved = this.entries.filter((entry) => {
-        const id = stableEntryId(entry);
-        return !id || !pageIds.has(id);
-      });
+      const firstTailId = stableEntryId(deduped[0]);
+      const overlap = firstTailId
+        ? this.entries.findIndex((entry) => stableEntryId(entry) === firstTailId)
+        : -1;
+      // Keep the prefix only when the tail extends its exact overlapping
+      // suffix and the older boundary has not been invalidated.
+      const keepPrefix =
+        overlap > 0 &&
+        !this.cursorInvalidated &&
+        this.entries.slice(overlap).every((entry, index) => {
+          const id = stableEntryId(entry);
+          return id && id === stableEntryId(deduped[index]);
+        });
+      this.discardContinuation();
       this.pending = null;
       this.loading = false;
       this.lastError = null;
       this.status = "complete";
-      this.entries = [...preserved, ...deduped];
+      this.entries = keepPrefix ? [...this.entries.slice(0, overlap), ...deduped] : deduped;
+      this.atLatest = true;
+      this.cursorInvalidated = false;
       this.turns = turnsFromEntries(this.entries);
-      this.before = typeof payload.before === "string" && payload.before ? payload.before : null;
-      this.hasMore = payload.hasMore === true;
-      this.retryMode = null;
-      this.continuationPending = false;
+      if (!keepPrefix) {
+        this.before = normalizeId(payload.before);
+        this.hasMore = payload.hasMore === true;
+        this.stalled = false;
+      }
+      this.omitted = (keepPrefix && this.omitted) || payload.omitted === true;
       if (!this.hasMore) this.stalled = false;
       return {
         accepted: true,
         status: "complete",
         addedEntries: deduped,
-        replaced: false,
+        replaced: !keepPrefix && overlap !== 0,
         resync: true,
         tailEntries: deduped,
         hasMore: this.hasMore,
@@ -376,30 +418,42 @@ export class HistoryPageState {
     // Any accepted cursor/initial/locate page re-arms cursor invalidation
     // recovery; a recovery resync deliberately does not (no retry loops).
     this.cursorRecoveryUsed = false;
+    this.cursorInvalidated = false;
     if (request.mode === "older") {
       const existingIds = new Set(
         this.entries.map(stableEntryId).filter((id) => typeof id === "string" && id),
       );
       addedEntries = [];
+      const indices = [];
       for (const entry of pageEntries) {
+        indices.push(addedEntries.length);
         const id = stableEntryId(entry);
         if (id && existingIds.has(id)) continue;
         if (id) existingIds.add(id);
         addedEntries.push(entry);
       }
+      const nextBefore = normalizeId(payload.before);
       emptyProgress =
-        addedEntries.length === 0 && pageEntries.length >= 0 && payload.hasMore === true;
+        addedEntries.length === 0 &&
+        payload.hasMore === true &&
+        (!nextBefore || nextBefore === this.before || nextBefore === request.before);
       const offset = addedEntries.length;
       this.entries = [...addedEntries, ...this.entries];
+      indices.push(offset);
       this.turns = [
-        ...pageTurns,
+        ...pageTurns.flatMap((turn) => {
+          const start = indices[turn.start];
+          const end = indices[turn.end];
+          return start < end ? [{ ...turn, start, end }] : [];
+        }),
         ...this.turns.map((turn) => ({
           ...turn,
           start: Number.isFinite(turn.start) ? turn.start + offset : turn.start,
           end: Number.isFinite(turn.end) ? turn.end + offset : turn.end,
         })),
       ];
-      if (emptyProgress) this.stalled = true;
+      this.stalled = emptyProgress;
+      this.omitted ||= payload.omitted === true;
     } else {
       const deduped = dedupeEntriesByStableId(pageEntries);
       addedEntries = deduped;
@@ -407,7 +461,8 @@ export class HistoryPageState {
       this.entries = deduped;
       this.turns = pageTurns;
       this.atLatest = request.mode !== "locate";
-      if (payload.hasMore === false) this.stalled = false;
+      this.stalled = false;
+      this.omitted = payload.omitted === true;
     }
     this.pending = null;
     this.loading = false;
@@ -416,7 +471,7 @@ export class HistoryPageState {
     this.before = typeof payload.before === "string" && payload.before ? payload.before : null;
     this.hasMore = payload.hasMore === true;
     this.retryMode = null;
-    this.continuationPending = false;
+    this.continuation = null;
     if (!this.hasMore) this.stalled = false;
     return {
       accepted: true,
@@ -450,6 +505,9 @@ export class HistoryPageState {
 
   nextLoadAllRequest(token) {
     if (!this.loadAllTokenValid(token)) return { done: true, cancelled: true, request: null };
+    if (this.status === "in_progress") {
+      return { done: false, cancelled: false, request: this.buildRetryRequest() };
+    }
     if (!this.hasMore || !this.before || this.stalled) {
       this.loadAllActive = false;
       return { done: true, cancelled: false, request: null };
@@ -517,12 +575,13 @@ export class HistoryPageState {
   dropInvalidatedCursor() {
     const canRecover = !this.cursorRecoveryUsed;
     this.cursorRecoveryUsed = true;
+    this.cursorInvalidated = true;
     this.before = null;
     this.hasMore = false;
     this.status = "idle";
     this.stalled = false;
     this.retryMode = null;
-    this.continuationPending = false;
+    this.continuation = null;
     return canRecover;
   }
 

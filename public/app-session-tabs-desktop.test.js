@@ -1123,6 +1123,8 @@ test("the static empty state yields to the session the user opened", async () =>
   const empty = document.getElementById("tabs-empty-state");
   await vi.waitFor(() => expect(empty.hidden).toBe(false), { timeout: 3000 });
   expect(document.body.classList.contains("tabs-empty-project")).toBe(true);
+  const infoTab = document.getElementById("file-sidebar-info-tab");
+  expect(infoTab.classList.contains("hidden")).toBe(true);
 
   document.querySelector('#session-tab-bar [data-action="open"]').click();
   await vi.waitFor(
@@ -1137,6 +1139,7 @@ test("the static empty state yields to the session the user opened", async () =>
   // above the history is the field defect.
   await vi.waitFor(() => {
     expect(document.querySelectorAll(".chat-tab-item")).toHaveLength(1);
+    expect(infoTab.classList.contains("hidden")).toBe(false);
     expect(empty.hidden).toBe(true);
     expect(document.body.classList.contains("tabs-empty-project")).toBe(false);
   });
@@ -1513,6 +1516,11 @@ test("closing the last tab returns to the static empty state", async () => {
     tabs: [{ sessionId: "s1", sessionFile: S1 }],
     activeSessionId: "s1",
   };
+  harness.snapshotMessages.s1 = Array.from({ length: 6 }, (_, i) => ({
+    role: "user",
+    content: `rail turn ${i}`,
+    entryId: `rail-u${i}`,
+  }));
   harness.instances = [
     { sessionId: "s1", instanceId: "inst-current", sessionFile: S1, cwd: W1, streaming: false },
   ];
@@ -1531,10 +1539,24 @@ test("closing the last tab returns to the static empty state", async () => {
   await expectTabsMounted();
   // The restore of the active tab must finish before the click, or its pending
   // adoption would re-add the tab this test just closed.
+  const infoTab = document.getElementById("file-sidebar-info-tab");
+  const filesTab = document.getElementById("file-sidebar-files-tab");
+  const infoPanel = document.getElementById("info-panel");
+  await vi.waitFor(() => expect(infoTab.classList.contains("hidden")).toBe(false));
+  infoTab.click();
+  expect(infoTab.getAttribute("aria-selected")).toBe("true");
+  expect(infoPanel.classList.contains("hidden")).toBe(false);
   await vi.waitFor(() =>
     expect(socket.snapshotTargets().some((target) => target?.sessionId === "s1")).toBe(true),
   );
 
+  const labels = () =>
+    [...document.querySelectorAll("#conv-nav-track [role=option]")].map(
+      (option) => option.ariaLabel,
+    );
+  await vi.waitFor(() => expect(labels()).toContain("rail turn 0"));
+  expect(labels()).toHaveLength(6);
+  expect(document.querySelector('#messages [data-entry-id="rail-u0"]')).toBeNull();
   document.querySelector('.chat-tab-item[data-session-id="s1"] .chat-tab-close').click();
 
   const empty = document.getElementById("tabs-empty-state");
@@ -1543,7 +1565,17 @@ test("closing the last tab returns to the static empty state", async () => {
     expect(empty.hidden).toBe(false);
     expect(document.body.classList.contains("tabs-empty-project")).toBe(true);
   });
+  expect(infoTab.classList.contains("hidden")).toBe(true);
+  expect(infoTab.getAttribute("aria-selected")).toBe("false");
+  expect(filesTab.getAttribute("aria-selected")).toBe("true");
+  expect(infoPanel.classList.contains("hidden")).toBe(true);
   expect(ipc.calls.filter((call) => call.command === "daemon_agent_stop")).toHaveLength(1);
+  expect(labels()).toEqual([]);
+  openProjectRowMenu(W1_ID)[1].click();
+  await vi.waitFor(() =>
+    expect(document.querySelector('.chat-tab-item[data-session-id^="spawn-"]')).not.toBeNull(),
+  );
+  expect(labels()).toEqual([]);
 });
 
 test("each project row reports that project's open tab count", async () => {

@@ -413,6 +413,11 @@ pub fn set_override(
     agent_root: &Path,
 ) -> Result<Value, SubagentsError> {
     let scope = authorize_scope(args, snapshot, agent_root)?;
+    if args.get("timeoutMs").is_some() {
+        return Err(SubagentsError::InvalidDefinition(
+            "timeoutMs is frontmatter-only and cannot be written through overrides".into(),
+        ));
+    }
     let fresh = fresh_inventory(&scope, agent_root)?;
     if scope.project && !fresh.resolution_context.project_writes_allowed {
         return Err(SubagentsError::ProjectRootMismatch);
@@ -2355,5 +2360,33 @@ mod tests {
         );
         assert!(!elsewhere.join("esc.md").exists());
         assert!(no_stray_temp(&elsewhere));
+    }
+
+    #[test]
+    fn set_override_rejects_timeout_ms_payload_without_writing() {
+        let fx = make_fixture();
+        let owner = registered(&fx, "w1", 3);
+        let args = json!({"scope": "project", "workspaceId": "w1", "workspaceGeneration": 3});
+        let inventory = handle_inventory(&args, &owner, &fx.agent_root).unwrap();
+        let entry = inventory
+            .entries
+            .iter()
+            .find(|entry| entry.runtime_name == "project-agent")
+            .unwrap();
+        let error = set_override(
+            &json!({
+                "scope": "project", "workspaceId": "w1", "workspaceGeneration": 3,
+                "candidateId": entry.id, "expectedRevision": entry.settings_revision,
+                "timeoutMs": {"op": "set", "value": 600000},
+                "model": {"op": "keep"}, "thinking": {"op": "keep"},
+                "advertise": {"op": "keep"}, "disabled": {"op": "keep"},
+            }),
+            &owner,
+            &fx.agent_root,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "invalid_definition");
+        assert!(error.message().contains("timeoutMs"));
+        assert!(!fx.workspace.join(".pi/settings.json").exists());
     }
 }

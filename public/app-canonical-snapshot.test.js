@@ -336,6 +336,7 @@ beforeEach(async () => {
   );
   document.documentElement.replaceChildren(...fixture.documentElement.childNodes);
   const storage = new Map();
+  storage.set("ui.chatInterface", "classic");
   const storageApi = {
     getItem: (key) => storage.get(key) ?? null,
     setItem: (key, value) => storage.set(key, String(value)),

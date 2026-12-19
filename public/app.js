@@ -19,6 +19,7 @@ import {
 } from "./app/host-connection.js";
 import { installHostOriginFetch } from "./app/host-origin.js";
 import { createPromptDelivery } from "./app/prompt-delivery.js";
+import { readSessionNavigationIndex } from "./app/session-navigation-index.js";
 import { createSessionStoppedBanner } from "./app/session-stopped-banner.js";
 import { StateManager } from "./app/state.js";
 import { initTransport } from "./app/transport.js";
@@ -1090,6 +1091,7 @@ function clearConversationRenderers() {
   // rail keeps rendering the cleared registry's stale ticks until the next
   // registration happens to fire.
   turnRegistry.clear();
+  turnAnchors.clear();
   convNav?.refresh();
   // P1.3: a session switch clears the pending optimistic bubble reference and
   // settles any still-open turn — a stale bubble can never cross sessions.
@@ -1521,6 +1523,7 @@ function noteForegroundAdoption({ allowForkPrefill = false } = {}) {
     (lastForegroundFile && file && file !== lastForegroundFile);
   if (changed) {
     foregroundSeq += 1;
+    clearNavigationIndex();
     liveNavStaleDisk = null;
     if (pendingPostSyncComposer && !allowForkPrefill) {
       pendingPostSyncComposer.invalidated = true;
@@ -2645,9 +2648,29 @@ fileSidebarToggle.addEventListener("click", () => {
 
 const FILE_SIDEBAR_TAB_STORAGE_KEY = "pi-studio-file-sidebar-tab";
 
+let sessionInfoTabAvailable = /^\/workspaces\/[^/]+\/sessions\/[^/]+(?:\/|$)/.test(
+  window.location.pathname || "",
+);
+
+function setSessionInfoTabAvailable(available) {
+  const next = Boolean(available);
+  const changed = sessionInfoTabAvailable !== next;
+  sessionInfoTabAvailable = next;
+  fileSidebarInfoTab.classList.toggle("hidden", !next);
+  if (!next && fileSidebarInfoTab.getAttribute("aria-selected") === "true") {
+    setFileSidebarTab("files");
+  }
+  if (!next && changed && infoPanel) {
+    infoPanel.updateSessionFile("");
+    infoPanel.updateTree({ entries: [], leafId: null });
+  }
+}
+
 function setFileSidebarTab(tab) {
-  const showInfo = tab === "info";
-  const showGit = tab === "git";
+  const resolved = tab === "info" && !sessionInfoTabAvailable ? "files" : tab;
+  const showInfo = resolved === "info";
+  const showGit = resolved === "git";
+  fileSidebarInfoTab.classList.toggle("hidden", !sessionInfoTabAvailable);
   fileSidebarInfoTab.classList.toggle("active", showInfo);
   fileSidebarInfoTab.setAttribute("aria-selected", String(showInfo));
   fileSidebarFilesTab.classList.toggle("active", !showInfo && !showGit);
@@ -2674,7 +2697,7 @@ function setFileSidebarTab(tab) {
     void refreshInfoTree();
     infoPanel.scrollToSelectedEntry();
   }
-  localStorage.setItem(FILE_SIDEBAR_TAB_STORAGE_KEY, tab);
+  localStorage.setItem(FILE_SIDEBAR_TAB_STORAGE_KEY, resolved);
   if (showGit) {
     // Clear any stale snapshot from a previous workspace so the panel
     // never shows old data while waiting for a fresh status response.
@@ -3173,8 +3196,10 @@ function frozenBridgeOptions(identity) {
 async function reanchorAfterTreeNavigation(identity = captureForegroundIdentity()) {
   const target = wsClient.getRuntimeTarget();
   if (!target?.workspaceId || !target?.sessionId) return;
+  clearNavigationIndex();
   if (isPagedHistoryForeground()) {
     diskHistory = null;
+    void refreshPagedNavigation();
     await resyncPagedHistoryForBranch();
     if (
       isForegroundIdentityCurrent(identity) &&
@@ -3334,6 +3359,8 @@ if (infoPanelEl) {
   });
 }
 
+setSessionInfoTabAvailable(sessionInfoTabAvailable);
+
 // Restore file sidebar state
 const fileSidebarIsOpen = localStorage.getItem("pi-studio-file-sidebar") === "open";
 fileSidebarToggle.setAttribute("aria-pressed", String(fileSidebarIsOpen));
@@ -3400,30 +3427,89 @@ document.addEventListener("visibilitychange", () => {
 // Conversation navigator rail (Codex-style)
 // ═══════════════════════════════════════
 
-// Build the list of conversations: each entry is the user message el + its
-// immediately following assistant message el (may be null mid-stream).
-// ── Conversation navigator rail (spec P5) ─────────────────────────────────
-// Registry-sourced turns replace the DOM walk: the rail lists every turn of
-// the session regardless of what is mounted, settled turns carry their answer
-// preview again (the DOM pairing was dead), and one keyboard-reachable
-// listbox owns the hit surface with windowed, constant-pitch ticks.
+// Legacy replay indexes the full transcript, including folded turns. Paged
+// history gets its complete index separately; neither index owns DOM nodes.
 const turnRegistry = new Map();
+const turnAnchors = new Map();
+let pageHistoryActive = false;
+let pagedNavigationTurns = [];
+let navigationSeq = 0;
+let navigationKey = null;
 
-function registerTurn(entry) {
-  const existing = turnRegistry.get(entry.id) || {};
+function registerTurn({ mountedElement, ...entry }) {
+  const existing = turnRegistry.get(entry.id);
+  if (mountedElement) turnAnchors.set(entry.id, mountedElement);
   turnRegistry.set(entry.id, {
     ...existing,
     ...entry,
-    promptPreview: entry.promptPreview ?? existing.promptPreview ?? "",
-    answerPreview: entry.answerPreview ?? existing.answerPreview ?? "",
-    entryId: entry.entryId ?? existing.entryId ?? null,
-    mountedElement: entry.mountedElement ?? existing.mountedElement ?? null,
+    promptPreview: entry.promptPreview ?? existing?.promptPreview ?? "",
+    answerPreview: entry.answerPreview ?? existing?.answerPreview ?? "",
+    entryId: entry.entryId ?? existing?.entryId ?? null,
+    get mountedElement() {
+      return turnAnchors.get(entry.id);
+    },
   });
   convNav?.refresh();
 }
 
 function registryTurns() {
-  return [...turnRegistry.values()];
+  return pageHistoryActiveForForeground() ? pagedNavigationTurns : [...turnRegistry.values()];
+}
+
+function clearNavigationIndex() {
+  navigationSeq += 1;
+  navigationKey = null;
+  pagedNavigationTurns = [];
+  turnRegistry.clear();
+  turnAnchors.clear();
+  convNav?.reset();
+}
+
+async function refreshPagedNavigation() {
+  if (!pageHistoryActiveForForeground()) return;
+  const identity = captureForegroundIdentity();
+  const sessionFile = pageHistory.identity.sessionFile;
+  if (!sessionFile || identity.sessionId !== pageHistory.identity.sessionId) return;
+  const sessionId = mirrorActivePiSessionId || identity.sessionId;
+  const key = JSON.stringify([
+    identity.seq,
+    sessionFile,
+    sessionId,
+    pageHistory.identity.branchGeneration,
+    pageHistory.anchor?.leafId,
+  ]);
+  if (navigationKey === key) return;
+  navigationKey = key;
+  const seq = ++navigationSeq;
+  const current = () => seq === navigationSeq && isForegroundIdentityCurrent(identity);
+  try {
+    const turns = await readSessionNavigationIndex(
+      (continuation) =>
+        wsClient.sendData("read_session_navigation", {
+          workspaceId: identity.workspaceId,
+          sessionId,
+          sessionFile,
+          ...continuation,
+        }),
+      current,
+    );
+    if (!turns || !current()) return;
+    pagedNavigationTurns = turns.map((turn) => ({
+      ...turn,
+      id: turn.entryId,
+      get mountedElement() {
+        return turnAnchors.get(turn.entryId);
+      },
+    }));
+    convNav.refresh();
+  } catch (error) {
+    if (!current()) return;
+    navigationKey = null;
+    pagedNavigationTurns = [];
+    convNav.reset();
+    if (error?.code !== "leaf_unknown")
+      console.warn("[History] Navigation index unavailable:", error);
+  }
 }
 
 /** Reveal turns so that turn index `turnIdx` is mounted; shared by the rail
@@ -3447,33 +3533,43 @@ function revealTurnsUpTo(turnIdx) {
 // P2/P5 seam: a folded turn reveals through the gate, then its mounted
 // element resolves for the rail's jump. Registry-mounted turns short-circuit.
 function ensureTurnMounted(turnId) {
-  const entry = turnRegistry.get(turnId);
-  if (entry?.mountedElement?.isConnected) return Promise.resolve(entry.mountedElement);
+  if (pageHistoryActiveForForeground()) {
+    return locatePagedEntry(turnId, { scroll: false }).then(
+      (element) => element?.closest("[data-turn-id]") ?? element,
+    );
+  }
+  const existing = turnAnchors.get(turnId);
+  if (existing?.isConnected) return existing;
   const index = registryTurns().findIndex((turn) => turn.id === turnId);
   if (index >= 0) revealTurnsUpTo(index);
-  return Promise.resolve(turnRegistry.get(turnId)?.mountedElement ?? null);
+  return turnAnchors.get(turnId) ?? null;
 }
 
 /** Entry-id seam: any entry (user, answer, folded retry) reveals its turn. */
+function findTranscriptEntryAnchor(entryId) {
+  return [...messagesElement.querySelectorAll("[data-entry-id]")].find(
+    (element) => element.dataset.entryId === entryId,
+  );
+}
+
 function ensureEntryMounted(entryId) {
+  if (typeof entryId !== "string" || !entryId) return null;
   if (pageHistoryActiveForForeground()) {
-    if (typeof entryId !== "string" || !entryId) return Promise.resolve(null);
-    const anchor = findPagedEntryAnchor(entryId);
-    if (anchor) return Promise.resolve(anchor);
-    const alreadyLoaded = pageHistory.entries.some((entry) => entry?.id === entryId);
-    if (alreadyLoaded) return Promise.resolve(null);
-    return locatePagedEntry(entryId).then((located) =>
-      located ? { element: located, scrolled: true } : null,
-    );
+    return locatePagedEntry(entryId).then((element) => element && { element, scrolled: true });
   }
+  const existing = findTranscriptEntryAnchor(entryId);
+  if (existing) return existing;
   const gate = historyGate;
-  if (!gate?.control?.isConnected || !gate.renderTurn) return Promise.resolve();
-  if (typeof entryId !== "string" || !entryId) return Promise.resolve();
-  const idx = (gate.messageEntryIds ?? []).indexOf(entryId);
-  if (idx < 0) return Promise.resolve();
-  const turnIdx = gate.turns.findIndex(([s, e]) => idx >= s && idx < e);
-  if (turnIdx >= 0) revealTurnsUpTo(turnIdx);
-  return Promise.resolve();
+  if (!gate) return null;
+  const idx = gate.messageEntryIds.indexOf(entryId);
+  if (idx < 0) return null;
+  const turnIdx = gate.turns.findIndex(([start, end]) => idx >= start && idx < end);
+  if (turnIdx < 0) return null;
+  revealTurnsUpTo(turnIdx);
+  return (
+    findTranscriptEntryAnchor(entryId) ??
+    findTranscriptEntryAnchor(gate.messageEntryIds[gate.turns[turnIdx][0]])
+  );
 }
 
 const convNav = createConversationNav({
@@ -3898,6 +3994,7 @@ wsClient.addEventListener("runtimeSnapshot", (e) => {
     ...pi,
     mirrorRender: isBackgroundSnapshot === true,
     historyMode: frame.historyMode,
+    truncated: frame.truncated === true,
     sessionBytes: frame.sessionBytes,
     workspaceId: frame.target?.workspaceId,
     // The host state machine is the authority on "this run is going": it flips
@@ -4268,12 +4365,16 @@ function handleRPCEvent(event) {
       handlePagedLeafEvent(event);
       break;
     case "session_tree":
+      clearNavigationIndex();
       if (pageHistoryActiveForForeground()) {
+        void refreshPagedNavigation();
         // Pi moved the active leaf natively: the paged history re-reads the
         // new active branch from the host leaf anchor; no full snapshot.
         void resyncPagedHistoryForBranch();
       } else {
-        wsClient.requestSnapshot();
+        const identity = captureForegroundIdentity();
+        markLiveNavStaleDisk(identity);
+        void reanchorAfterTreeNavigation(identity);
       }
       break;
   }
@@ -7091,11 +7192,14 @@ async function resetUiForNewSession() {
   questionnaireCard.handleSessionSwitch();
   pendingNewSessionPreviousFile = mirrorActiveSessionFile || sidebar.activeSessionFile || null;
   state.reset();
+  leavePagedHistory();
+  clearNavigationIndex();
   clearConversationRenderers();
   filePreviewFollow.clear();
   cancelFileBrowserRefresh();
   renderWorkspaceWelcome();
   sidebar.clearActive();
+  setSessionInfoTabAvailable(true);
   resolveAndApplyFocus();
   mirrorActiveSessionFile = null;
   viewingActiveSession = true;
@@ -7314,6 +7418,7 @@ async function handleSessionSelectImpl(session, project, options = {}) {
   filePreviewFollow.clear();
   cancelFileBrowserRefresh();
   sidebar.setActive(session.filePath);
+  setSessionInfoTabAvailable(true);
   restoreSessionUiState(session.filePath);
   resolveAndApplyFocus();
   const targetLiveInstance =
@@ -7525,6 +7630,7 @@ async function adoptPreparedRuntimeInDocument(
   noteForegroundAdoption();
   beginInfoTreeForAdoptedSession(sessionFile);
   viewingActiveSession = true;
+  setSessionInfoTabAvailable(true);
   updateMirrorInputState();
   wsClient.subscribeRuntimeTarget(target);
   wsClient.requestRuntimeSnapshot(target);
@@ -7800,6 +7906,7 @@ function handleMirrorSync(data) {
     // persisted row instead of showing both.
     sidebar.rebindProvisionalSession(receivedSessionFile);
     sidebar.setActive(receivedSessionFile);
+    if (!sessionTabs) setSessionInfoTabAvailable(true);
     restoreSessionUiState(receivedSessionFile);
     resolveAndApplyFocus();
     // An in-place switch keeps this document, so nothing re-fires the Info
@@ -7920,6 +8027,13 @@ function handleMirrorSync(data) {
   // legacy keeps the full-history/disk path; paged starts the initial page
   // once per target (adoption already did, so a matching page state no-ops).
   const routingTarget = wsClient.getRuntimeTarget();
+  if (data.truncated && snapshotBelongsToCurrentRuntime) {
+    upgradeLegacySessionToPaged(routingTarget, {
+      sessionFile: receivedSessionFile,
+      persistentSessionId: mirrorActivePiSessionId,
+      identity: captureForegroundIdentity(),
+    });
+  }
   const foregroundHistoryMode = historyModeForTarget(
     routingTarget,
     receivedSessionFile,
@@ -8229,9 +8343,8 @@ globalThis.__picotRemoteTerminal = remoteTerminal
 // Main chat paged-history state, used only when the host marks this session
 // `historyMode: "paged"`; normal sessions stay on the legacy full-history path.
 const pageHistory = new HistoryPageState();
-let pageHistoryActive = false;
 let pageHistoryLoadToken = 0;
-let pendingPagedLocate = null;
+let pagedLocateIntent = null;
 let pagedLocateDrainTimer = null;
 const PAGED_CURSOR_RECOVERY_CODES = new Set(["cursor_file_changed", "session_file_changed"]);
 let pendingSearchLocate = null;
@@ -8258,14 +8371,12 @@ function pageHistoryMatchesTarget(target) {
 }
 
 function leavePagedHistory() {
-  if (!pageHistoryActive && !pageHistory.loading && !pendingPagedLocate) return;
+  if (!pageHistoryActive && !pageHistory.loading && !pagedLocateIntent) return;
   pageHistoryLoadToken += 1;
   pageHistoryActive = false;
+  clearNavigationIndex();
   clearPagedHistoryAnchorWait();
-  if (pendingPagedLocate) {
-    pendingPagedLocate.resolve(null);
-    pendingPagedLocate = null;
-  }
+  cancelPagedLocate();
   if (pagedLocateDrainTimer !== null) {
     clearTimeout(pagedLocateDrainTimer);
     pagedLocateDrainTimer = null;
@@ -8358,13 +8469,13 @@ function pageHistoryGateContext() {
   };
 }
 
-async function performPagedRequest(request, depth = 0) {
-  const result = await performPagedRequestInner(request, depth);
+async function performPagedRequest(request, intent = null) {
+  const result = await performPagedRequestInner(request, intent, 0);
   if (!pageHistory.loading) schedulePagedLocateDrain();
   return result;
 }
 
-async function performPagedRequestInner(request, depth = 0) {
+async function performPagedRequestInner(request, intent, depth) {
   if (!request) return { accepted: false, reason: "invalid" };
   const loadToken = pageHistoryLoadToken;
   const identity = captureForegroundIdentity();
@@ -8378,14 +8489,11 @@ async function performPagedRequestInner(request, depth = 0) {
       maxTurns: request.maxTurns,
       maxBytes: request.maxBytes ?? null,
     });
-    if (loadToken !== pageHistoryLoadToken) {
-      if (pageHistory.pending?.token === request.token) {
-        pageHistory.pending = null;
-        pageHistory.loading = false;
-      }
-      return { accepted: false, reason: "stale" };
-    }
-    if (!isForegroundIdentityCurrent(identity)) {
+    if (
+      loadToken !== pageHistoryLoadToken ||
+      !isForegroundIdentityCurrent(identity) ||
+      (intent && !pagedLocateIdentityCurrent(intent))
+    ) {
       if (pageHistory.pending?.token === request.token) {
         pageHistory.pending = null;
         pageHistory.loading = false;
@@ -8395,7 +8503,7 @@ async function performPagedRequestInner(request, depth = 0) {
     let result = pageHistory.acceptPage(request, payload);
     if (result.accepted && result.status === "in_progress" && depth < 5) {
       const retry = pageHistory.buildRetryRequest();
-      if (retry) result = await performPagedRequestInner(retry, depth + 1);
+      if (retry) result = await performPagedRequestInner(retry, intent, depth + 1);
     }
     return result;
   } catch (error) {
@@ -8417,7 +8525,7 @@ function isPagedCursorInvalidated(result) {
 }
 
 function schedulePagedLocateDrain() {
-  if (!pendingPagedLocate || pagedLocateDrainTimer !== null) return;
+  if (!pagedLocateIntent || pagedLocateIntent.started || pagedLocateDrainTimer !== null) return;
   pagedLocateDrainTimer = setTimeout(() => {
     pagedLocateDrainTimer = null;
     void drainQueuedPagedLocate();
@@ -8425,7 +8533,7 @@ function schedulePagedLocateDrain() {
 }
 
 function pagedLocateIdentityCurrent(intent) {
-  if (!pageHistoryActiveForForeground()) return false;
+  if (pagedLocateIntent !== intent || !pageHistoryActiveForForeground()) return false;
   const saved = intent.identity;
   const identity = pageHistory.identity;
   if (!saved || saved.uiGeneration !== identity.uiGeneration) return false;
@@ -8448,64 +8556,65 @@ function pagedLocateIdentityCurrent(intent) {
   return true;
 }
 
-async function drainQueuedPagedLocate() {
-  const intent = pendingPagedLocate;
-  if (!intent || pageHistory.loading) return;
-  pendingPagedLocate = null;
-  if (!pagedLocateIdentityCurrent(intent)) {
-    intent.resolve(null);
-    return;
+function cancelPagedLocate() {
+  const intent = pagedLocateIntent;
+  pagedLocateIntent = null;
+  if (pageHistory.pending?.mode === "locate") {
+    pageHistory.pending = null;
+    pageHistory.loading = false;
   }
-  await executePagedLocate(intent);
+  if (pageHistory.retryMode === "locate") pageHistory.discardContinuation();
+  intent?.resolve(null);
 }
 
-async function executePagedLocate(intent) {
-  const { entryId, searchToken, resolve } = intent;
+async function drainQueuedPagedLocate() {
+  const intent = pagedLocateIntent;
+  if (!intent || intent.started || pageHistory.loading || pageHistory.status === "in_progress")
+    return;
   if (!pagedLocateIdentityCurrent(intent)) {
-    resolve(null);
+    cancelPagedLocate();
     return;
   }
-  if (pageHistory.loading) {
-    // Another request started in between: queue once more and share it.
-    pendingPagedLocate = { ...intent };
-    return;
-  }
-  const request = pageHistory.buildRequest("locate", { entryId });
-  if (!request) {
-    resolve(null);
-    return;
-  }
-  const result = await performPagedRequest(request);
-  if (searchToken != null && searchToken !== pendingSearchLocateSeq) {
-    flushDeferredExtensionNotifies();
-    resolve(null);
-    return;
-  }
+  intent.started = true;
+  await executePagedLocate(pageHistory.buildRequest("locate", intent), intent);
+}
+
+async function executePagedLocate(request, intent = pagedLocateIntent) {
+  if (!intent || !pagedLocateIdentityCurrent(intent)) return { accepted: false, reason: "stale" };
+  const result = await performPagedRequest(request, intent);
+  // The accept path checks the same intent before mutating page state.
   if (!pagedLocateIdentityCurrent(intent)) {
-    flushDeferredExtensionNotifies();
-    resolve(null);
-    return;
+    if (pagedLocateIntent === intent) cancelPagedLocate();
+    return { accepted: false, reason: "stale" };
   }
-  if (!result?.accepted || result.status !== "complete") {
-    if (result?.reason === "stale") {
-      flushDeferredExtensionNotifies();
-      resolve(null);
-      return;
-    }
-    const detail = `${result?.error?.code || ""} ${result?.error?.message || ""}`;
-    if (detail.includes("entry_not_active")) {
-      messageRenderer.renderError(t("infoPanel.entryNotOnActiveBranch"));
-    } else {
-      messageRenderer.renderError(t("infoPanel.historyLoadFailed"));
-    }
+  if (result.accepted && result.status === "in_progress") {
+    updatePagedGateControl();
     flushDeferredExtensionNotifies();
-    resolve(null);
-    return;
+    return result;
   }
-  renderPagedHistory({ preserveScrollTarget: true });
-  const anchor = scrollToPagedEntry(entryId);
+  pagedLocateIntent = null;
+  if (result.accepted && result.status === "complete") {
+    renderPagedHistory({ preserveScrollTarget: true });
+    intent.resolve(
+      intent.scroll ? scrollToPagedEntry(intent.entryId) : findPagedEntryAnchor(intent.entryId),
+    );
+  } else {
+    pageHistory.discardContinuation();
+    if (result.reason !== "stale" && result.reason !== "branch_changed") {
+      const detail = `${result.error?.code || ""} ${result.error?.message || ""}`;
+      messageRenderer.renderError(
+        t(
+          detail.includes("entry_not_active")
+            ? "infoPanel.entryNotOnActiveBranch"
+            : "infoPanel.historyLoadFailed",
+        ),
+      );
+    }
+    updatePagedGateControl();
+    intent.resolve(null);
+  }
   flushDeferredExtensionNotifies();
-  resolve(anchor);
+  return result;
 }
 
 async function recoverInvalidatedPagedCursor() {
@@ -8533,6 +8642,7 @@ function maybeAutoLoadPagedOlder() {
     pageHistoryActiveForForeground() &&
     pageHistory.hasMore === true &&
     !pageHistory.loading &&
+    !pageHistory.loadAllActive &&
     !pageHistory.stalled &&
     messagesElement.scrollHeight > 0 &&
     messagesElement.scrollHeight <= messagesElement.clientHeight
@@ -8571,7 +8681,7 @@ function consumePendingPagedResync() {
     pageHistory.clearResyncNeed();
     return;
   }
-  if (pageHistory.loading) return;
+  if (pageHistory.loading || pageHistory.status === "in_progress") return;
   if (pageHistory.entries.length > 0) {
     void resyncPagedHistoryTail();
     return;
@@ -8598,10 +8708,8 @@ async function loadPagedHistory(
   clearPagedHistoryAnchorWait();
   const searchLocate = takePendingSearchLocate(sessionFile);
   if (!preserveSession || !pageHistoryActive) {
-    if (pendingPagedLocate) {
-      pendingPagedLocate.resolve(null);
-      pendingPagedLocate = null;
-    }
+    clearNavigationIndex();
+    cancelPagedLocate();
     // A different session owns the transcript from here: drop the previous
     // session's rendered nodes at adoption so a late snapshot cannot wipe the
     // new pages and no old-session content is attributed to the new tab.
@@ -8628,6 +8736,7 @@ async function loadPagedHistory(
   const searchLocateCurrent =
     searchLocate && searchLocate.token === pendingSearchLocateSeq && !pendingSearchLocate;
   if (result?.accepted && (result.status === "complete" || result.status === "in_progress")) {
+    void refreshPagedNavigation();
     if (!searchLocateCurrent) {
       renderPagedHistory();
       consumePendingPagedResync();
@@ -8641,7 +8750,7 @@ async function loadPagedHistory(
     });
     consumePendingPagedResync();
     if (alreadyLoaded) {
-      scrollToPagedEntry(searchLocate.entryId);
+      void locateSearchHitEntry(searchLocate.entryId, searchLocate.token);
     } else {
       await locateSearchHitEntry(searchLocate.entryId, searchLocate.token);
       if (pageHistoryActive) maybeAutoLoadPagedOlder();
@@ -8746,7 +8855,22 @@ function ensurePagedGateControl(gateState) {
   return control;
 }
 
+function updatePagedOmittedNotice() {
+  let notice = messagesElement.querySelector(".history-omitted-notice");
+  if (!pageHistory.omitted) {
+    notice?.remove();
+  } else if (!notice) {
+    notice = document.createElement("p");
+    notice.className = "history-omitted-notice";
+    notice.setAttribute("role", "status");
+    notice.textContent = t("messages.historyContentOmitted");
+    const gate = messagesElement.querySelector(".history-gate");
+    messagesElement.insertBefore(notice, gate?.nextSibling ?? messagesElement.firstChild);
+  }
+}
+
 function updatePagedGateControl() {
+  updatePagedOmittedNotice();
   const gateState = describeHistoryGate({
     status: pageHistory.status,
     hasMore: pageHistory.hasMore === true,
@@ -8769,7 +8893,7 @@ function updatePagedGateControl() {
   if (allBtn) allBtn.disabled = gateState.disabled;
 }
 
-function prependPagedEntries(entries) {
+function prependPagedEntries(entries, { autoOlder = true } = {}) {
   if (!Array.isArray(entries) || entries.length === 0) {
     updatePagedGateControl();
     flushDeferredExtensionNotifies();
@@ -8799,9 +8923,11 @@ function prependPagedEntries(entries) {
   }
   if (searchQueryActive()) messageRenderer.highlightSearchQuery(sidebar.searchQuery);
   if (
+    autoOlder &&
     pageHistoryActiveForForeground() &&
     pageHistory.hasMore === true &&
     !pageHistory.loading &&
+    !pageHistory.loadAllActive &&
     !pageHistory.stalled &&
     messagesElement.scrollHeight > 0 &&
     messagesElement.scrollHeight <= messagesElement.clientHeight
@@ -8825,11 +8951,14 @@ async function loadPagedOlderPage() {
   }
   if (!request) return;
   updatePagedGateControl();
+  if (request.mode === "locate") {
+    await executePagedLocate(request);
+    return;
+  }
   const result = await performPagedRequest(request);
   if (!pageHistoryActive) return;
   if (result?.accepted && result.status === "complete") {
-    if (result.replaced) renderPagedHistory();
-    else prependPagedEntries(result.addedEntries);
+    applyPagedResult(result);
     consumePendingPagedResync();
   } else if (isPagedCursorInvalidated(result)) {
     await recoverInvalidatedPagedCursor();
@@ -8845,6 +8974,7 @@ async function loadPagedOlderPage() {
 
 async function loadPagedAllPages() {
   if (!pageHistoryActiveForForeground() || pageHistory.loading) return;
+  const loadToken = pageHistoryLoadToken;
   const token = pageHistory.beginLoadAll();
   if (!token) return;
   const step = async () => {
@@ -8855,21 +8985,31 @@ async function loadPagedAllPages() {
       return;
     }
     updatePagedGateControl();
-    const result = await performPagedRequest(next.request);
-    if (!pageHistoryActive) return;
+    const locating = next.request.mode === "locate";
+    const result = locating
+      ? await executePagedLocate(next.request)
+      : await performPagedRequest(next.request);
+    if (loadToken !== pageHistoryLoadToken) return;
     if (result?.accepted && result.status === "complete") {
-      if (result.replaced) renderPagedHistory();
-      else prependPagedEntries(result.addedEntries);
+      // An accepted older page has consumed its cursor. Keep the DOM in
+      // sync with that page even if cancellation stopped the Load All loop.
+      if (!locating) applyPagedResult(result, { autoOlder: false });
+      if (!pageHistory.loadAllTokenValid(token)) return;
       if (result.emptyProgress || pageHistory.hasMore !== true) {
+        pageHistory.cancelLoadAll();
         consumePendingPagedResync();
         return;
       }
-      if (!pageHistory.loadAllTokenValid(token)) return;
       await new Promise((resolve) => requestAnimationFrame(() => resolve()));
       await step();
       return;
     }
+    if (!pageHistory.loadAllTokenValid(token)) {
+      updatePagedGateControl();
+      return;
+    }
     if (result?.accepted && result.status === "in_progress") {
+      await new Promise((resolve) => setTimeout(resolve, 0));
       await step();
       return;
     }
@@ -8886,7 +9026,18 @@ async function loadPagedAllPages() {
 
 function handlePagedLeafEvent(event) {
   if (!pageHistoryActiveForForeground()) return;
+  const previous = pageHistory.identity;
   const applied = pageHistory.applyLiveEvent(event);
+  if (
+    event.reason === "session_tree" ||
+    (previous !== pageHistory.identity &&
+      (previous.sessionFile !== pageHistory.identity.sessionFile ||
+        previous.branchGeneration !== null))
+  ) {
+    clearNavigationIndex();
+  }
+  if (applied.resync) void refreshPagedNavigation();
+  if (pagedLocateIntent && !pagedLocateIdentityCurrent(pagedLocateIntent)) cancelPagedLocate();
   if (
     (event.reason === "session_tree" || applied.anchorArrived) &&
     infoPanel &&
@@ -8898,7 +9049,7 @@ function handlePagedLeafEvent(event) {
     // One request in flight: keep needsDiskResync so the settling request
     // consumes it, instead of bumping the load token for a request that
     // buildRequest refuses (which stranded the transcript).
-    if (pageHistory.loading) return;
+    if (pageHistory.loading || pageHistory.status === "in_progress") return;
     pageHistory.clearResyncNeed();
     if (pageHistory.atLatest === false) return;
     if (pageHistory.entries.length > 0) {
@@ -8913,7 +9064,10 @@ function handlePagedLeafEvent(event) {
 }
 
 async function resyncPagedHistoryForBranch() {
-  if (!pageHistoryActiveForForeground() || pageHistory.loading) return;
+  if (!pageHistoryActiveForForeground()) return;
+  cancelPagedLocate();
+  if (pageHistory.loading) return;
+  pageHistory.discardContinuation();
   const target = wsClient.getRuntimeTarget();
   if (!target?.workspaceId || !target?.sessionId) return;
   clearPagedHistoryAnchorWait();
@@ -8930,37 +9084,20 @@ async function resyncPagedHistoryForBranch() {
   flushDeferredExtensionNotifies();
 }
 function findPagedEntryAnchor(entryId) {
-  const entryAnchors = () => [...messagesElement.querySelectorAll("[data-entry-id]")];
-  const exact = entryAnchors().find((element) => element.dataset.entryId === entryId);
-  if (exact) return exact;
   const index = pageHistory.entries.findIndex((entry) => entry?.id === entryId);
   if (index < 0) return null;
+  const exact = findTranscriptEntryAnchor(entryId);
+  if (exact) return exact;
   const turn = pageHistory.turns.find(
     (candidate) => index >= candidate.start && index < candidate.end,
   );
-  if (turn) {
-    const turnIds = [turn.userEntryId, pageHistory.entries[turn.start]?.id].filter(
-      (id) => typeof id === "string" && id,
-    );
-    for (const turnId of turnIds) {
-      const section = [...messagesElement.querySelectorAll("[data-turn-id]")].find(
-        (element) => element.dataset.turnId === turnId,
-      );
-      if (section) return section;
-    }
-  }
-  const byId = new Map(
-    pageHistory.entries.filter((entry) => entry?.id).map((entry) => [entry.id, entry]),
+  if (!turn) return null;
+  const turnId = turn.userEntryId ?? pageHistory.entries[turn.start]?.id;
+  return (
+    [...messagesElement.querySelectorAll("[data-turn-id]")].find(
+      (element) => element.dataset.turnId === turnId,
+    ) ?? null
   );
-  let parentId = byId.get(entryId)?.parentId ?? null;
-  const visited = new Set();
-  while (parentId && !visited.has(parentId)) {
-    visited.add(parentId);
-    const anchor = entryAnchors().find((element) => element.dataset.entryId === parentId);
-    if (anchor) return anchor;
-    parentId = byId.get(parentId)?.parentId ?? null;
-  }
-  return null;
 }
 
 function scrollToPagedEntry(entryId) {
@@ -8970,56 +9107,52 @@ function scrollToPagedEntry(entryId) {
   return target;
 }
 
-async function locateSearchHitEntry(entryId, searchToken = null) {
-  if (!pageHistoryActiveForForeground()) return null;
-  const existing = scrollToPagedEntry(entryId);
-  if (existing) return existing;
+function locateSearchHitEntry(entryId, searchToken = null) {
   return locatePagedEntry(entryId, { searchToken });
 }
 
-function locatePagedEntry(entryId, { searchToken = null } = {}) {
+function locatePagedEntry(entryId, { searchToken = null, scroll = true } = {}) {
   if (!pageHistoryActiveForForeground()) return Promise.resolve(null);
   if (typeof entryId !== "string" || !entryId) return Promise.resolve(null);
-  const existing = scrollToPagedEntry(entryId);
-  if (existing) return Promise.resolve(existing);
-  const identity = { ...pageHistory.identity };
-  if (pageHistory.loading || pendingPagedLocate) {
-    // Busy: remember the latest intent and run it once the in-flight page
-    // (or tail) request settles, while the same identity is still current.
-    if (pendingPagedLocate) pendingPagedLocate.resolve(null);
-    return new Promise((resolve) => {
-      pendingPagedLocate = { entryId, searchToken, identity, resolve };
-    });
+  if (searchToken != null && searchToken !== pendingSearchLocateSeq) return Promise.resolve(null);
+  cancelPagedLocate();
+  if (pageHistory.entries.some((entry) => entry?.id === entryId)) {
+    updatePagedGateControl();
+    return Promise.resolve(scroll ? scrollToPagedEntry(entryId) : findPagedEntryAnchor(entryId));
   }
+  const identity = { ...pageHistory.identity };
   return new Promise((resolve) => {
-    void executePagedLocate({ entryId, searchToken, identity, resolve });
+    pagedLocateIntent = { entryId, searchToken, scroll, identity, resolve, started: false };
+    void drainQueuedPagedLocate();
   });
 }
 
-function applyPagedTailResync(tailEntries, previousIds) {
-  if (!Array.isArray(tailEntries) || tailEntries.length === 0) {
-    updatePagedGateControl();
-    flushDeferredExtensionNotifies();
-    return;
-  }
-  const tailIds = new Set(
-    tailEntries.map((entry) => (typeof entry?.id === "string" ? entry.id : null)).filter(Boolean),
-  );
+function applyPagedResult(result, options) {
+  if (result.replaced) renderPagedHistory(options);
+  else if (result.resync) applyPagedTailResync(result.tailEntries);
+  else prependPagedEntries(result.addedEntries, options);
+}
+
+function applyPagedTailResync(tailEntries) {
+  const tailIds = new Set(tailEntries.map((entry) => entry?.id).filter(Boolean));
   const sections = [...messagesElement.querySelectorAll("[data-turn-id]")];
-  let firstOverlap = sections.findIndex((section) => tailIds.has(section.dataset.turnId));
+  const firstOverlap = sections.findIndex((section) => tailIds.has(section.dataset.turnId));
   if (firstOverlap < 0) {
-    let lastPrevious = -1;
-    sections.forEach((section, index) => {
-      if (previousIds.has(section.dataset.turnId)) lastPrevious = index;
-    });
-    firstOverlap = lastPrevious + 1;
+    renderPagedHistory();
+    return;
   }
   for (const section of sections.slice(firstOverlap)) {
     const id = section.dataset.turnId;
-    if (id) turnRegistry.delete(id);
+    if (id) {
+      turnRegistry.delete(id);
+      turnAnchors.delete(id);
+    }
     section.remove();
   }
-  for (const id of tailIds) turnRegistry.delete(id);
+  for (const id of tailIds) {
+    turnRegistry.delete(id);
+    turnAnchors.delete(id);
+  }
   const fragment = document.createDocumentFragment();
   renderSessionHistory(tailEntries, {
     incrementalOlder: true,
@@ -9034,28 +9167,18 @@ function applyPagedTailResync(tailEntries, previousIds) {
 }
 
 async function resyncPagedHistoryTail() {
-  if (!pageHistoryActiveForForeground()) return;
-  clearPagedHistoryAnchorWait();
-  pageHistory.clearResyncNeed();
+  if (!pageHistoryActiveForForeground() || pageHistory.status === "in_progress") return;
   const request = pageHistory.buildTailResyncRequest();
   if (!request) return;
-  const previousIds = new Set(
-    pageHistory.entries
-      .map((entry) => (typeof entry?.id === "string" ? entry.id : null))
-      .filter(Boolean),
-  );
+  clearPagedHistoryAnchorWait();
+  pageHistory.clearResyncNeed();
   const result = await performPagedRequest(request);
   if (!pageHistoryActiveForForeground()) return;
   if (result?.accepted && result.status === "complete") {
-    if (result.resync && result.tailEntries?.length) {
-      if (previousIds.size === 0) renderPagedHistory();
-      else applyPagedTailResync(result.tailEntries, previousIds);
-    } else if (result.replaced) {
-      renderPagedHistory();
-    } else {
-      prependPagedEntries(result.addedEntries);
-    }
+    applyPagedResult(result);
     consumePendingPagedResync();
+  } else if (result?.accepted && result.status === "in_progress") {
+    updatePagedGateControl();
   } else if (isPagedCursorInvalidated(result)) {
     // The recovery resync itself hit an invalidated cursor: clear it and stop.
     pageHistory.dropInvalidatedCursor();
@@ -9065,8 +9188,11 @@ async function resyncPagedHistoryTail() {
 }
 
 async function returnToPagedLatest() {
-  if (!pageHistoryActiveForForeground() || pageHistory.atLatest !== false) return false;
-  if (pageHistory.loading) return false;
+  if (!pageHistoryActiveForForeground()) return false;
+  cancelPagedLocate();
+  updatePagedGateControl();
+  if (pageHistory.atLatest !== false || pageHistory.loading) return false;
+  pageHistory.discardContinuation();
   const request = pageHistory.buildRequest("initial");
   if (!request) return false;
   pageHistory.clearResyncNeed();
@@ -9469,7 +9595,10 @@ function renderSessionHistory(
   console.log(`[History] Rendering ${entries.length} entries`);
   // P5.1: the rail's turn source is this registry, rebuilt per render. A
   // session switch therefore resets it with the transcript.
-  if (!incrementalOlder && !incrementalTail) turnRegistry.clear();
+  if (!incrementalOlder && !incrementalTail) {
+    turnRegistry.clear();
+    turnAnchors.clear();
+  }
   const existingTurnIds = incrementalOlder ? new Set(turnRegistry.keys()) : null;
   let userCount = 0,
     assistantCount = 0,
@@ -9869,6 +9998,7 @@ function renderSessionHistory(
         { isProgrammaticScroll: () => messagesScrollOwner.lastScrollWasProgrammatic() },
       );
     }
+    updatePagedOmittedNotice();
   }
 
   // Batch control first, then the newest revealed turns.
@@ -10852,6 +10982,9 @@ async function restoreTabsProjection(workspaceId) {
 /** A bound project with no open tab: the static empty page. */
 function showEmptyTabsProject() {
   tabsEmptyState = true;
+  setSessionInfoTabAvailable(false);
+  leavePagedHistory();
+  clearNavigationIndex();
   clearConversationRenderers();
   renderWorkspaceWelcome();
   updateUI();
@@ -10942,7 +11075,10 @@ function dropTabsProjection({ navigate = true } = {}) {
   tabsProjectRegistryId = null;
   sessionTabs?.forget?.(null);
   tabsEmptyState = true;
+  setSessionInfoTabAvailable(false);
   sessionTabsUi?.render();
+  leavePagedHistory();
+  clearNavigationIndex();
   clearConversationRenderers();
   updateUI();
   if (navigate) navigateToLanding();
@@ -10968,6 +11104,7 @@ async function applyWorkspaceForeground(workspace) {
     console.warn("[tabs] clearing the foreground target failed:", error);
   }
   foregroundWorkspacePath = workspace.path;
+  setSessionInfoTabAvailable(false);
   updateWorkspaceIndicator(workspace.path);
   mirrorActiveSessionFile = null;
   pendingMirrorSessionFile = null;
@@ -11451,6 +11588,9 @@ async function initSessionTabs() {
     // still belongs to the closed session.
     onEmptyActive: async () => {
       tabsEmptyState = true;
+      setSessionInfoTabAvailable(false);
+      leavePagedHistory();
+      clearNavigationIndex();
       clearConversationRenderers();
       widgetMirrorRegistry.handleSessionSwitch([]);
       renderWorkspaceWelcome();
@@ -11506,6 +11646,7 @@ async function initSessionTabs() {
     // torn down (test teardown, navigation), and must not throw there.
     barRoot.ownerDocument?.body?.classList.toggle("tabs-empty-project", !hasActiveTab);
     tabsEmptyState = !hasActiveTab;
+    setSessionInfoTabAvailable(hasActiveTab);
     void refreshProjectMeta();
   };
 

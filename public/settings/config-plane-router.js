@@ -33,6 +33,9 @@ const GLOBAL_CONFIG_OPS = new Set([
   // Settings → Subagents global context inheritance
   "subagents.config.get",
   "subagents.config.set",
+  // Settings → Subagents global timeout (pi-subagents config.json)
+  "subagents.timeout.get",
+  "subagents.timeout.set",
   // Settings → MCP (global layer)
   "mcp_list_servers",
   "mcp_save_server",

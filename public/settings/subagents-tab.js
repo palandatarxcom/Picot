@@ -63,6 +63,19 @@ const controlValue = (value) => {
 // per-model capability data, so they are all offered and the hint says so.
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
+const TIMEOUT_MS_PER_MINUTE = 60_000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const MAX_TIMEOUT_MINUTES = Math.floor(MAX_TIMEOUT_MS / TIMEOUT_MS_PER_MINUTE);
+const DEFAULT_SUBAGENT_TIMEOUT_MS = 1_800_000;
+
+const validTimeoutMs = (value) =>
+  typeof value === "number" && Number.isInteger(value) && value > 0 && value <= MAX_TIMEOUT_MS;
+
+const formatTimeoutMinutes = (ms) => {
+  const minutes = ms / TIMEOUT_MS_PER_MINUTE;
+  return Number.isInteger(minutes) ? String(minutes) : String(Number(minutes.toFixed(2)));
+};
+
 // The host's own shape for a free-text model id: a nonempty provider and a
 // model part, no whitespace anywhere. Deliberately not narrower than the
 // writer's check.
@@ -120,6 +133,12 @@ export function setupSubagentsTab({
   let saving = false;
   // 用户级 pi-subagents 默认开关的缓存值；null = 未加载（行禁用）。
   let inheritGlobal = null;
+  let timeoutConfig = null;
+  let timeoutLoadError = null;
+  let timeoutNotice = "";
+  let timeoutDraft = null;
+  let timeoutSaving = false;
+  let timeoutRequest = 0;
   const drafts = new Map();
   const draftKey = (id) => `${identityKey}:${active}:${id}`;
   const getDraft = (id) => drafts.get(draftKey(id)) || {};
@@ -216,6 +235,97 @@ export function setupSubagentsTab({
     }
   }
 
+  async function refreshTimeoutConfig() {
+    if (!configGateway) return;
+    const request = ++timeoutRequest;
+    timeoutDraft = null;
+    timeoutNotice = "";
+    try {
+      const result = await configGateway.call("subagents.timeout.get");
+      if (request !== timeoutRequest) return;
+      if (result?.ok) {
+        timeoutConfig = result.data;
+        timeoutLoadError = null;
+      } else {
+        timeoutConfig = null;
+        timeoutLoadError = String(result?.error || result);
+      }
+    } catch (failure) {
+      if (request !== timeoutRequest) return;
+      timeoutConfig = null;
+      timeoutLoadError = String(failure?.message || failure);
+    }
+  }
+
+  async function persistTimeout(timeoutMs, successKey) {
+    timeoutSaving = true;
+    timeoutNotice = "";
+    render();
+    const request = token;
+    try {
+      const result = await configGateway.call("subagents.timeout.set", { timeoutMs });
+      if (request !== token || !visible) return;
+      if (result?.ok) {
+        timeoutConfig = result.data;
+        timeoutLoadError = null;
+        timeoutDraft = null;
+        const minutes = formatTimeoutMinutes(
+          timeoutConfig?.defaultTimeoutMs ?? DEFAULT_SUBAGENT_TIMEOUT_MS,
+        );
+        timeoutNotice = t(`settings.subagents.timeout.${successKey}`).replace("{minutes}", minutes);
+      } else {
+        timeoutNotice = t("settings.subagents.timeout.saveFailed").replace(
+          "{error}",
+          String(result?.error || result),
+        );
+      }
+    } catch (failure) {
+      if (request !== token || !visible) return;
+      timeoutNotice = t("settings.subagents.timeout.saveFailed").replace(
+        "{error}",
+        String(failure?.message || failure),
+      );
+    } finally {
+      timeoutSaving = false;
+      if (visible) render();
+    }
+  }
+
+  async function saveTimeout() {
+    if (!configGateway || !timeoutConfig || timeoutSaving) return;
+    const stored = timeoutConfig.timeoutMs;
+    const raw =
+      timeoutDraft !== null
+        ? timeoutDraft
+        : validTimeoutMs(stored)
+          ? formatTimeoutMinutes(stored)
+          : "";
+    const trimmed = String(raw).trim();
+    const minutes = /^[1-9]\d*$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+    const invalidInput = () => {
+      timeoutNotice = t("settings.subagents.timeout.invalidInput").replace(
+        "{max}",
+        String(MAX_TIMEOUT_MINUTES),
+      );
+      render();
+    };
+    if (!Number.isSafeInteger(minutes) || minutes > MAX_TIMEOUT_MINUTES) {
+      invalidInput();
+      return;
+    }
+    const timeoutMs = minutes * TIMEOUT_MS_PER_MINUTE;
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs > MAX_TIMEOUT_MS) {
+      invalidInput();
+      return;
+    }
+    await persistTimeout(timeoutMs, "saved");
+  }
+
+  async function resetTimeout() {
+    if (!configGateway || !timeoutConfig || timeoutSaving) return;
+    await persistTimeout(null, "resetDone");
+  }
+
   function render() {
     // Rebuilding the DOM would otherwise snap the master list back to the top
     // on every selection render; carry the scroll offset across.
@@ -303,6 +413,86 @@ export function setupSubagentsTab({
       );
       row.append(copy);
       frame.append(row);
+
+      const timeoutRow = text("div", "subagents-timeout", "");
+      const defaultMinutes = formatTimeoutMinutes(
+        timeoutConfig?.defaultTimeoutMs ?? DEFAULT_SUBAGENT_TIMEOUT_MS,
+      );
+      const timeoutField = text("label", "subagents-field subagents-timeout-field", "");
+      timeoutField.append(
+        text("span", "subagents-field-label", t("settings.subagents.timeout.label")),
+      );
+      const timeoutInput = text("input", "subagents-timeout-input", "");
+      timeoutInput.type = "text";
+      timeoutInput.inputMode = "numeric";
+      timeoutInput.setAttribute("aria-label", t("settings.subagents.timeout.label"));
+      timeoutInput.placeholder = defaultMinutes;
+      const storedTimeout = timeoutConfig?.timeoutMs;
+      timeoutInput.value =
+        timeoutDraft !== null
+          ? timeoutDraft
+          : validTimeoutMs(storedTimeout)
+            ? formatTimeoutMinutes(storedTimeout)
+            : "";
+      timeoutInput.disabled = !timeoutConfig || timeoutSaving;
+      timeoutInput.addEventListener("input", () => {
+        timeoutDraft = timeoutInput.value;
+      });
+      timeoutField.append(timeoutInput);
+      timeoutRow.append(timeoutField);
+      const timeoutActions = text("div", "subagents-timeout-actions", "");
+      const timeoutSave = text(
+        "button",
+        "subagents-timeout-save settings-value-btn",
+        t("settings.subagents.timeout.save"),
+      );
+      timeoutSave.type = "button";
+      timeoutSave.disabled = !timeoutConfig || timeoutSaving;
+      timeoutSave.addEventListener("click", () => {
+        void saveTimeout();
+      });
+      const timeoutReset = text(
+        "button",
+        "subagents-timeout-reset settings-value-btn",
+        t("settings.subagents.timeout.reset"),
+      );
+      timeoutReset.type = "button";
+      timeoutReset.disabled =
+        !timeoutConfig ||
+        timeoutSaving ||
+        (timeoutConfig.timeoutMs == null && timeoutConfig.invalid !== true);
+      timeoutReset.addEventListener("click", () => {
+        void resetTimeout();
+      });
+      timeoutActions.append(timeoutSave, timeoutReset);
+      timeoutRow.append(timeoutActions);
+      if (timeoutLoadError) {
+        const loadFailure = text(
+          "p",
+          "subagents-timeout-error subagents-error",
+          t("settings.subagents.timeout.loadFailed").replace("{error}", timeoutLoadError),
+        );
+        loadFailure.setAttribute("role", "alert");
+        timeoutRow.append(loadFailure);
+      } else if (timeoutConfig) {
+        let statusCopy;
+        if (validTimeoutMs(timeoutConfig.timeoutMs)) {
+          statusCopy = t("settings.subagents.timeout.current")
+            .replace("{minutes}", formatTimeoutMinutes(timeoutConfig.timeoutMs))
+            .replace("{ms}", String(timeoutConfig.timeoutMs));
+        } else if (timeoutConfig.invalid === true) {
+          statusCopy = t("settings.subagents.timeout.invalid").replace("{minutes}", defaultMinutes);
+        } else {
+          statusCopy = t("settings.subagents.timeout.unset").replace("{minutes}", defaultMinutes);
+        }
+        timeoutRow.append(text("p", "subagents-timeout-status settings-help", statusCopy));
+      }
+      if (timeoutNotice) {
+        const feedback = text("p", "subagents-timeout-feedback settings-help", timeoutNotice);
+        feedback.setAttribute("role", "status");
+        timeoutRow.append(feedback);
+      }
+      frame.append(timeoutRow);
     }
     frame.append(subTabRow);
     // Counter line between the sub-tab row and the master/detail layout,
@@ -504,10 +694,16 @@ export function setupSubagentsTab({
         header.append(nameRow);
         detail.append(header);
         const grid = text("div", "pkg-manager-status-grid", "");
+        const timeoutCopy = validTimeoutMs(selected.timeoutMs)
+          ? t("settings.subagents.timeout.current")
+              .replace("{minutes}", formatTimeoutMinutes(selected.timeoutMs))
+              .replace("{ms}", String(selected.timeoutMs))
+          : t("settings.subagents.detail.timeoutUnset");
         for (const [field, value, wrap] of [
           ["runtimeName", selected.runtimeName, false],
           ["source", selected.source, false],
           ["scope", selected.sourceScope, false],
+          ["timeout", timeoutCopy, false],
           ["path", selected.filePath || t("settings.subagents.detail.noFile"), true],
         ]) {
           grid.append(metaRow(t(`settings.subagents.detail.${field}`), value, wrap));
@@ -888,6 +1084,12 @@ export function setupSubagentsTab({
         subtab = SUBTABS[0];
         mode = "detail";
         notice = "";
+        timeoutConfig = null;
+        timeoutLoadError = null;
+        timeoutNotice = "";
+        timeoutDraft = null;
+        timeoutSaving = false;
+        timeoutRequest += 1;
       }
       visible = true;
       // Kick off the shared bridge loader so the model dropdown has items
@@ -898,6 +1100,9 @@ export function setupSubagentsTab({
         })
         .catch(() => {});
       void refreshInheritGlobal().then(() => {
+        if (visible) render();
+      });
+      void refreshTimeoutConfig().then(() => {
         if (visible) render();
       });
       await load();

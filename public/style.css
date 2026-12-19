@@ -2851,7 +2851,8 @@ html.macos-overlay .settings-drag-region {
 }
 
 .subagents-view .subagents-create-input,
-.subagents-view .subagents-override-input {
+.subagents-view .subagents-override-input,
+.subagents-view .subagents-timeout-input {
   width: 100%;
   min-width: 0;
   padding: var(--space-2);
@@ -2864,7 +2865,8 @@ html.macos-overlay .settings-drag-region {
 }
 
 .subagents-view .subagents-create-input:focus-visible,
-.subagents-view .subagents-override-input:focus-visible {
+.subagents-view .subagents-override-input:focus-visible,
+.subagents-view .subagents-timeout-input:focus-visible {
   outline: none;
   border-color: var(--accent);
 }
@@ -2875,7 +2877,8 @@ html.macos-overlay .settings-drag-region {
 }
 
 .subagents-view .subagents-create-input:disabled,
-.subagents-view .subagents-override-input:disabled {
+.subagents-view .subagents-override-input:disabled,
+.subagents-view .subagents-timeout-input:disabled {
   opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
@@ -4442,6 +4445,32 @@ html.macos-overlay .settings-drag-region {
 
 .subagents-view .subagents-inherit-global-copy .settings-help {
   margin: 0;
+}
+
+.subagents-view .subagents-timeout {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin-bottom: var(--space-2);
+}
+
+.subagents-view .subagents-timeout-field {
+  max-width: 220px;
+  margin-bottom: 0;
+}
+
+.subagents-view .subagents-timeout-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.subagents-view .subagents-timeout-status,
+.subagents-view .subagents-timeout-feedback {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  overflow-wrap: anywhere;
 }
 
 .settings-value-btn {

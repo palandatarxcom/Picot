@@ -34,6 +34,19 @@ const REQUIRED_COPY = [
   "detail.inheritDefinition",
   "detail.booleanOn",
   "detail.booleanOff",
+  "detail.timeout",
+  "detail.timeoutUnset",
+  "timeout.label",
+  "timeout.save",
+  "timeout.reset",
+  "timeout.unset",
+  "timeout.current",
+  "timeout.invalid",
+  "timeout.invalidInput",
+  "timeout.saved",
+  "timeout.resetDone",
+  "timeout.loadFailed",
+  "timeout.saveFailed",
   "status.disabledOverride",
 ];
 
@@ -1399,9 +1412,10 @@ describe("subagents layout structure", () => {
       "Runtime name:",
       "Source:",
       "Scope:",
+      "Timeout:",
       "File:",
     ]);
-    const path = rows[3].querySelector("span.is-wrap");
+    const path = rows[4].querySelector("span.is-wrap");
     expect(path).not.toBeNull();
     expect(path.textContent).toContain("/agents/coder.md");
   });
@@ -1539,7 +1553,14 @@ describe("subagents sub-tabs", () => {
         .querySelector(".subagents-detail .pkg-manager-status-grid")
         .querySelectorAll(".pkg-manager-status-row"),
     ].map((node) => node.querySelector("span:first-child").textContent.trim());
-    expect(captions).toEqual(["Runtime name:", "Source:", "Scope:", "File:", "Package:"]);
+    expect(captions).toEqual([
+      "Runtime name:",
+      "Source:",
+      "Scope:",
+      "Timeout:",
+      "File:",
+      "Package:",
+    ]);
     expect(container.querySelector(".subagents-detail").textContent).toContain("tool");
   });
 
@@ -1831,5 +1852,268 @@ describe("subagents tab inherit-global default switch", () => {
     await flush();
     await flush();
     expect(container.querySelector(".subagents-inherit-global")).toBeNull();
+  });
+});
+
+describe("subagents tab global timeout control", () => {
+  const TIMEOUT_PATH = "/home/u/.pi/agent/extensions/subagent/config.json";
+  const DEFAULT_TIMEOUT_MS = 1_800_000;
+
+  const timeoutData = (overrides = {}) => ({
+    timeoutMs: null,
+    effectiveTimeoutMs: DEFAULT_TIMEOUT_MS,
+    defaultTimeoutMs: DEFAULT_TIMEOUT_MS,
+    invalid: false,
+    path: TIMEOUT_PATH,
+    ...overrides,
+  });
+
+  function makeGateway({ get = { ok: true, data: timeoutData() }, set } = {}) {
+    return {
+      call: vi.fn(async (op, params) => {
+        if (op === "subagents.timeout.get") return typeof get === "function" ? get() : get;
+        if (op === "subagents.timeout.set") {
+          if (typeof set === "function") return set(params);
+          return (
+            set ?? {
+              ok: true,
+              data: timeoutData({
+                timeoutMs: params?.timeoutMs ?? null,
+                effectiveTimeoutMs: params?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+              }),
+            }
+          );
+        }
+        if (op === "subagents.config.get")
+          return { ok: true, data: { value: null, effective: false } };
+        return { ok: true, data: {} };
+      }),
+    };
+  }
+
+  async function activateWith(gateway) {
+    const transport = makeTransport();
+    transport.listSubagents.mockResolvedValue(inventory([]));
+    const { page } = setup(transport, { configGateway: gateway });
+    await page.activate();
+    await flush();
+    await flush();
+    return transport;
+  }
+
+  const setCalls = (gateway) =>
+    gateway.call.mock.calls.filter(([op]) => op === "subagents.timeout.set");
+
+  it("shows the built-in 30-minute default when unset and saves minutes as milliseconds", async () => {
+    const gateway = makeGateway({
+      set: (params) => ({
+        ok: true,
+        data: timeoutData({
+          timeoutMs: params.timeoutMs,
+          effectiveTimeoutMs: params.timeoutMs,
+        }),
+      }),
+    });
+    await activateWith(gateway);
+    const input = container.querySelector(".subagents-timeout-input");
+    expect(input).not.toBeNull();
+    expect(input.value).toBe("");
+    expect(container.querySelector(".subagents-timeout-status").textContent).toContain("Not set");
+    expect(container.querySelector(".subagents-timeout-status").textContent).toContain("30");
+    expect(container.querySelector(".subagents-timeout-reset").disabled).toBe(true);
+    expect(container.querySelector(".subagents-timeout-save").disabled).toBe(false);
+    input.value = "15";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    container.querySelector(".subagents-timeout-save").click();
+    await flush();
+    await flush();
+    expect(setCalls(gateway)).toEqual([["subagents.timeout.set", { timeoutMs: 900_000 }]]);
+    expect(container.querySelector(".subagents-timeout-input").value).toBe("15");
+    expect(container.querySelector(".subagents-timeout-status").textContent).toContain(
+      "15 min (900000 ms)",
+    );
+    expect(container.querySelector(".subagents-timeout-feedback").textContent).toContain(
+      "Timeout saved",
+    );
+  });
+
+  it("renders configured minutes and rejects invalid values and overflow", async () => {
+    const gateway = makeGateway({
+      get: {
+        ok: true,
+        data: timeoutData({ timeoutMs: 3_600_000, effectiveTimeoutMs: 3_600_000 }),
+      },
+      set: (params) => ({
+        ok: true,
+        data: timeoutData({
+          timeoutMs: params.timeoutMs,
+          effectiveTimeoutMs: params.timeoutMs,
+        }),
+      }),
+    });
+    await activateWith(gateway);
+    expect(container.querySelector(".subagents-timeout-input").value).toBe("60");
+    expect(container.querySelector(".subagents-timeout-status").textContent).toContain(
+      "60 min (3600000 ms)",
+    );
+    expect(container.querySelector(".subagents-timeout-reset").disabled).toBe(false);
+    for (const bad of ["0", "-5", "1.5", "abc", "35792", "99999999999999999999"]) {
+      const input = container.querySelector(".subagents-timeout-input");
+      input.value = bad;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      container.querySelector(".subagents-timeout-save").click();
+      await flush();
+      expect(setCalls(gateway), bad).toEqual([]);
+      expect(container.querySelector(".subagents-timeout-feedback").textContent, bad).toContain(
+        "whole number",
+      );
+    }
+    const input = container.querySelector(".subagents-timeout-input");
+    input.value = "35791";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    container.querySelector(".subagents-timeout-save").click();
+    await flush();
+    await flush();
+    expect(setCalls(gateway)).toEqual([["subagents.timeout.set", { timeoutMs: 2_147_460_000 }]]);
+  });
+
+  it("resets by sending null and shows the default state", async () => {
+    const gateway = makeGateway({
+      get: {
+        ok: true,
+        data: timeoutData({ timeoutMs: 3_600_000, effectiveTimeoutMs: 3_600_000 }),
+      },
+    });
+    await activateWith(gateway);
+    container.querySelector(".subagents-timeout-reset").click();
+    await flush();
+    await flush();
+    expect(setCalls(gateway)).toEqual([["subagents.timeout.set", { timeoutMs: null }]]);
+    expect(container.querySelector(".subagents-timeout-input").value).toBe("");
+    expect(container.querySelector(".subagents-timeout-status").textContent).toContain("Not set");
+    expect(container.querySelector(".subagents-timeout-feedback").textContent).toContain(
+      "Removed timeout",
+    );
+  });
+
+  it("calls out an invalid stored value and allows overwriting it", async () => {
+    const gateway = makeGateway({
+      get: { ok: true, data: timeoutData({ invalid: true }) },
+    });
+    await activateWith(gateway);
+    expect(container.querySelector(".subagents-timeout-status").textContent).toContain(
+      "Invalid timeout value",
+    );
+    expect(container.querySelector(".subagents-timeout-reset").disabled).toBe(false);
+    const input = container.querySelector(".subagents-timeout-input");
+    expect(input.disabled).toBe(false);
+    input.value = "5";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    container.querySelector(".subagents-timeout-save").click();
+    await flush();
+    await flush();
+    expect(setCalls(gateway)).toEqual([["subagents.timeout.set", { timeoutMs: 300_000 }]]);
+  });
+
+  it("displays a load error and disables controls when config cannot be read", async () => {
+    const gateway = makeGateway({ get: { ok: false, error: "bad json" } });
+    await activateWith(gateway);
+    const error = container.querySelector(".subagents-timeout-error");
+    expect(error.textContent).toContain("bad json");
+    expect(error.getAttribute("role")).toBe("alert");
+    expect(container.querySelector(".subagents-timeout-input").disabled).toBe(true);
+    expect(container.querySelector(".subagents-timeout-save").disabled).toBe(true);
+    expect(container.querySelector(".subagents-timeout-reset").disabled).toBe(true);
+  });
+
+  it("shows a save failure without dropping the typed value", async () => {
+    const gateway = makeGateway({ set: { ok: false, error: "disk full" } });
+    await activateWith(gateway);
+    const input = container.querySelector(".subagents-timeout-input");
+    input.value = "5";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    container.querySelector(".subagents-timeout-save").click();
+    await flush();
+    await flush();
+    expect(container.querySelector(".subagents-timeout-feedback").textContent).toContain(
+      "disk full",
+    );
+    expect(container.querySelector(".subagents-timeout-input").value).toBe("5");
+    expect(container.querySelector(".subagents-timeout-status").textContent).toContain("Not set");
+  });
+
+  it("hides on the project scope and without a config gateway", async () => {
+    const transport = makeTransport();
+    transport.listSubagents.mockResolvedValue(inventory([]));
+    const { page } = setup(transport, {});
+    await page.activate();
+    await flush();
+    expect(container.querySelector(".subagents-timeout")).toBeNull();
+
+    await activateWith(makeGateway());
+    expect(container.querySelector(".subagents-timeout")).not.toBeNull();
+    container.querySelector('[data-subagents-scope="project"]').click();
+    await flush();
+    await flush();
+    expect(container.querySelector(".subagents-timeout")).toBeNull();
+  });
+});
+
+describe("subagents detail read-only timeout", () => {
+  const timeoutRow = () =>
+    [...container.querySelectorAll(".subagents-detail .pkg-manager-status-row")].find(
+      (row) => row.querySelector("span:first-child").textContent.trim() === "Timeout:",
+    );
+
+  it("displays frontmatter timeout read-only and never sends it with override writes", async () => {
+    const transport = makeTransport();
+    const timed = candidate({
+      writeQualified: true,
+      writeDiagnostic: null,
+      savedOverride: { model: null, thinking: null, advertise: null, disabled: null },
+      timeoutMs: 3_600_000,
+    });
+    transport.listSubagents.mockResolvedValue(inventory([timed]));
+    transport.getSubagentDetail.mockResolvedValue({ candidateId: timed.id, rawDefinition: "x" });
+    transport.setSubagentOverride.mockResolvedValue({ inventory: inventory([timed]) });
+    const { page } = setup(transport);
+    await page.activate();
+    container.querySelector(".subagents-row").click();
+    await flush();
+    const row = timeoutRow();
+    expect(row).toBeTruthy();
+    expect(row.textContent).toContain("60 min (3600000 ms)");
+    expect(row.querySelector("input, select, button")).toBeNull();
+    expect(container.querySelector('.subagents-detail [aria-label="Timeout"]')).toBeNull();
+
+    const model = container.querySelector('[aria-label="Model"]');
+    model.value = "openai/gpt-5";
+    model.dispatchEvent(new Event("input", { bubbles: true }));
+    container.querySelector(".subagents-save").click();
+    await flush();
+    expect(transport.setSubagentOverride).toHaveBeenCalledTimes(1);
+    const payload = transport.setSubagentOverride.mock.calls[0][0];
+    expect(payload).not.toHaveProperty("timeoutMs");
+    expect(payload.model).toEqual({ op: "set", value: "openai/gpt-5" });
+  });
+
+  it("shows unset when frontmatter declares no timeout or an unusable value", async () => {
+    const transport = makeTransport();
+    const entries = [
+      candidate({ id: "c-unset", runtimeName: "unset" }),
+      candidate({ id: "c-invalid", runtimeName: "invalid", timeoutMs: "never" }),
+    ];
+    transport.listSubagents.mockResolvedValue(inventory(entries));
+    transport.getSubagentDetail.mockResolvedValue({ candidateId: "c-unset", rawDefinition: "x" });
+    const { page } = setup(transport);
+    await page.activate();
+    for (const row of container.querySelectorAll(".subagents-row")) {
+      row.click();
+      await flush();
+      const field = timeoutRow();
+      expect(field).toBeTruthy();
+      expect(field.textContent).toContain("Not set (uses global default)");
+      expect(field.querySelector("input, select, button")).toBeNull();
+    }
   });
 });

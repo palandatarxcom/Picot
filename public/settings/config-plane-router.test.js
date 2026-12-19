@@ -83,6 +83,8 @@ test("quota and subagents configuration works without an active session", async 
     "codex_reset_credits_consume",
     "subagents.config.get",
     "subagents.config.set",
+    "subagents.timeout.get",
+    "subagents.timeout.set",
   ];
   for (const op of ops) {
     await expect(router.call(op, {}, {})).resolves.toBe("on-demand");

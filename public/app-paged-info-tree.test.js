@@ -616,7 +616,7 @@ test("a failed Info locate stops immediately with the branch notice and no retry
   expect(pageRequests().length).toBe(2);
 });
 
-test("a locate success without a rendered anchor stops without retrying", async () => {
+test("a locate reply missing its target keeps the existing page and stops without retrying", async () => {
   FakeWebSocket.treeMetaData = locateTreeMeta();
   const ws = await boot("paged-info-locate-no-anchor");
   const pageRequests = () =>
@@ -645,8 +645,10 @@ test("a locate success without a rendered anchor stops without retrying", async 
     turns: [{ start: 0, end: 2 }],
   });
   const messages = document.getElementById("messages");
-  await waitFor(() => messages.textContent.includes("unexpected prompt"));
+  await waitFor(() => messages.textContent.includes("History failed to load"));
+  expect(messages.textContent).toContain("newer prompt");
+  expect(messages.textContent).not.toContain("unexpected prompt");
   await new Promise((resolve) => setTimeout(resolve, 60));
   expect(pageRequests().filter((frame) => frame.entryId === "u0")).toHaveLength(1);
-  expect(console.warn).toHaveBeenCalledWith("[InfoPanel] no transcript anchor for entry", "u0");
+  expect(pageRequests()).toHaveLength(2);
 });

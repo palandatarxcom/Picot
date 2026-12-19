@@ -402,15 +402,16 @@ pub struct PageOutcome {
     pub stats: PageStats,
 }
 
-/// One-shot lightweight Info tree request. The leaf is resolved host-side
-/// through the same [`LeafResolver`] as paging; no cursor is minted because
-/// the whole tree is returned in one bounded response.
+/// Lightweight Info tree or navigation slice. Both use the same host-side
+/// leaf resolver and validated file handle as message paging.
 #[derive(Debug, Clone)]
 pub struct TreeCall {
     pub principal: PagePrincipal,
     pub session_id: String,
     pub session_file_hint: Option<String>,
     pub max_bytes: Option<usize>,
+    /// Navigation slice and its previously observed revision, if continuing.
+    pub navigation: Option<(usize, Option<String>)>,
     pub request_id: String,
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -423,6 +424,17 @@ pub struct TreeOutcome {
 }
 
 const TREE_OPERATION: &str = "read_session_tree_meta";
+pub const NAVIGATION_OPERATION: &str = "read_session_navigation";
+
+impl TreeCall {
+    pub fn operation(&self) -> &'static str {
+        if self.navigation.is_some() {
+            NAVIGATION_OPERATION
+        } else {
+            TREE_OPERATION
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PageServiceConfig {
@@ -624,15 +636,45 @@ impl SessionPageService {
             LeafSnapshot::Null => LeafSelection::Null,
             LeafSnapshot::Unknown => unreachable!("checked above"),
         };
-        // Exclude the fixed envelope from the entries budget up front so a
-        // large file at the budget edge is scanned once.
-        let probe_tree = json!({
-            "entries": [],
-            "leafId": null,
-            "leafState": resolution.leaf.state_str(),
-            "truncated": true,
-            "damage": null,
+        // Each slice is authorized independently. The revision only prevents
+        // the caller mixing slices from different files, writes or branches.
+        let revision = call.navigation.as_ref().map(|_| {
+            json!([
+                call.principal.workspace_id,
+                call.session_id,
+                version.dev,
+                version.ino,
+                version.len,
+                version.modified_nanos.to_string(),
+                resolution.runtime_instance,
+                resolution.branch_generation,
+                resolution.leaf.id(),
+            ])
+            .to_string()
         });
+        if let Some((offset, expected)) = &call.navigation {
+            if *offset > 0 && expected.is_none() {
+                return Err(PageServiceError::new(
+                    "invalid_page_request",
+                    "A navigation continuation requires its version".into(),
+                ));
+            }
+            if expected.is_some() && expected != &revision {
+                return Err(PageServiceError::new(
+                    "session_file_changed",
+                    "Navigation index version changed".into(),
+                ));
+            }
+        }
+        // Exclude the fixed envelope from the entries budget up front.
+        let probe_tree = if let Some(version) = &revision {
+            json!({ "turns": [], "version": version, "nextOffset": null, "damage": null })
+        } else {
+            json!({
+                "entries": [], "leafId": null, "leafState": resolution.leaf.state_str(),
+                "truncated": true, "damage": null,
+            })
+        };
         let probe_total = self.host_tree_total_len(call, &probe_tree);
         let slack = if clamped_bytes > 4096 { 512 } else { 0 };
         let mut reader_budget = clamped_bytes
@@ -652,6 +694,7 @@ impl SessionPageService {
                     &TreeMetaRequest {
                         leaf: leaf_selection.clone(),
                         max_bytes: reader_budget,
+                        navigation_offset: call.navigation.as_ref().map(|(offset, _)| *offset),
                         cancel: call.cancel.clone(),
                     },
                 )
@@ -662,18 +705,20 @@ impl SessionPageService {
                 leaf_id,
                 leaf_state,
                 truncated,
+                next_offset,
                 tail_damaged_offset,
                 stats,
             } = result;
             let damage = tail_damaged_offset
                 .map(|offset| json!({"kind": "truncated_tail", "offset": offset}));
-            let tree = json!({
-                "entries": entries,
-                "leafId": leaf_id,
-                "leafState": leaf_state,
-                "truncated": truncated,
-                "damage": damage,
-            });
+            let tree = if let Some(version) = &revision {
+                json!({ "turns": entries, "version": version, "nextOffset": next_offset, "damage": damage })
+            } else {
+                json!({
+                    "entries": entries, "leafId": leaf_id, "leafState": leaf_state,
+                    "truncated": truncated, "damage": damage,
+                })
+            };
             let total = self.host_tree_total_len(call, &tree);
             if total <= clamped_bytes {
                 if !principal_check(&call.principal) {
@@ -681,6 +726,24 @@ impl SessionPageService {
                         "unauthorized_target",
                         "Authority changed during the session tree read".to_string(),
                     ));
+                }
+                if revision.is_some() && resolution.runtime_instance.is_some() {
+                    let mut guard = handle.lock().expect("session handle lock poisoned");
+                    let current = resolver.resolve(&mut LeafResolveCtx {
+                        workspace_id: &call.principal.workspace_id,
+                        session_id: &call.session_id,
+                        canonical_path: &canonical,
+                        file: &mut guard,
+                    });
+                    if current.leaf != resolution.leaf
+                        || current.branch_generation != resolution.branch_generation
+                        || current.runtime_instance != resolution.runtime_instance
+                    {
+                        return Err(PageServiceError::new(
+                            "session_file_changed",
+                            "Navigation branch changed".into(),
+                        ));
+                    }
                 }
                 self.verify_file_pinned(&canonical, &handle, &identity, &version)?;
                 return Ok(TreeOutcome {
@@ -1304,7 +1367,7 @@ impl SessionPageService {
         value_serialized_len(&json!({
             "type": "data_response",
             "requestId": call.request_id,
-            "operation": TREE_OPERATION,
+            "operation": call.operation(),
             "workspaceId": call.principal.workspace_id,
             "sessionId": call.session_id,
             "tree": tree,
@@ -1533,6 +1596,7 @@ mod tests {
             session_id: session_id.to_string(),
             session_file_hint: None,
             max_bytes: None,
+            navigation: None,
             request_id: "tree-req-1".to_string(),
             cancel: None,
         }

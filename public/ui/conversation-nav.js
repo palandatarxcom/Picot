@@ -99,6 +99,7 @@ export function createConversationNav({
   window: win = globalThis.window,
 } = {}) {
   let activeIndex = -1;
+  let jumpSeq = 0;
   let hoverIndex = -1;
   let windowRange = { start: 0, end: 0 };
   let offsetsDirty = true;
@@ -349,12 +350,14 @@ export function createConversationNav({
   function jumpTo(index, { smooth = true } = {}) {
     const turn = ticks()[index];
     if (!turn) return Promise.resolve();
+    const seq = ++jumpSeq;
     activeIndex = index;
     renderTicks();
     return Promise.resolve(ensureTurnMounted ? ensureTurnMounted(turn.id) : turn.mountedElement)
       .catch(() => null)
       .then((element) => {
-        const el = element?.isConnected ? element : turn.mountedElement;
+        if (seq !== jumpSeq || destroyed) return;
+        const el = element;
         if (!el?.isConnected) return;
         const containerRect = container.getBoundingClientRect();
         const headerBottom = headerEl?.getBoundingClientRect?.().bottom || 0;
@@ -507,6 +510,12 @@ export function createConversationNav({
     getActiveIndex: () => activeIndex,
     jumpTo,
     refresh: markOffsetsDirty,
+    reset() {
+      jumpSeq += 1;
+      activeIndex = hoverIndex = focusIndex = -1;
+      hideTooltipNow();
+      markOffsetsDirty();
+    },
     destroy() {
       if (destroyed) return;
       destroyed = true;

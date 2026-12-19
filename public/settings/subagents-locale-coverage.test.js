@@ -442,11 +442,111 @@ async function renderLandingScope() {
   await page.activate();
 }
 
+// Global timeout control: walk every status and feedback branch so its copy
+// stays reachable from the render path.
+async function renderTimeoutStates() {
+  const timeoutData = (overrides = {}) => ({
+    timeoutMs: null,
+    effectiveTimeoutMs: 1_800_000,
+    defaultTimeoutMs: 1_800_000,
+    invalid: false,
+    path: "/home/u/.pi/agent/extensions/subagent/config.json",
+    ...overrides,
+  });
+  const gateway = ({ get, set }) => ({
+    call: async (op, params) => {
+      if (op === "subagents.timeout.get") return get;
+      if (op === "subagents.timeout.set") return typeof set === "function" ? set(params) : set;
+      if (op === "subagents.config.get")
+        return { ok: true, data: { value: null, effective: false } };
+      return { ok: true, data: {} };
+    },
+  });
+  const activate = async (configGateway) => {
+    container = document.createElement("div");
+    const transport = makeTransport();
+    transport.listSubagents.mockResolvedValue(inventory([]));
+    const page = setup(transport, { configGateway });
+    await page.activate();
+    await flush();
+    await flush();
+    return page;
+  };
+
+  await activate(
+    gateway({
+      get: {
+        ok: true,
+        data: timeoutData({ timeoutMs: 3_600_000, effectiveTimeoutMs: 3_600_000 }),
+      },
+      set: { ok: true, data: timeoutData() },
+    }),
+  );
+  await activate(
+    gateway({
+      get: { ok: true, data: timeoutData({ invalid: true }) },
+      set: null,
+    }),
+  );
+  await activate(
+    gateway({
+      get: { ok: false, error: "bad json" },
+      set: null,
+    }),
+  );
+  await activate(
+    gateway({
+      get: { ok: true, data: timeoutData() },
+      set: (params) => ({
+        ok: true,
+        data: timeoutData({
+          timeoutMs: params.timeoutMs,
+          effectiveTimeoutMs: params.timeoutMs ?? 1_800_000,
+        }),
+      }),
+    }),
+  );
+  let input = container.querySelector(".subagents-timeout-input");
+  input.value = "bad";
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  container.querySelector(".subagents-timeout-save").click();
+  await flush();
+  input = container.querySelector(".subagents-timeout-input");
+  input.value = "5";
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  container.querySelector(".subagents-timeout-save").click();
+  await flush();
+  await flush();
+
+  await activate(
+    gateway({
+      get: {
+        ok: true,
+        data: timeoutData({ timeoutMs: 3_600_000, effectiveTimeoutMs: 3_600_000 }),
+      },
+      set: (params) =>
+        params.timeoutMs === null
+          ? { ok: true, data: timeoutData() }
+          : { ok: false, error: "disk full" },
+    }),
+  );
+  container.querySelector(".subagents-timeout-reset").click();
+  await flush();
+  await flush();
+  input = container.querySelector(".subagents-timeout-input");
+  input.value = "5";
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  container.querySelector(".subagents-timeout-save").click();
+  await flush();
+  await flush();
+}
+
 describe("subagents locale coverage", () => {
   beforeAll(async () => {
     await renderAllBranches();
     await renderLandingScope();
     await renderDiscardConfirm();
+    await renderTimeoutStates();
   });
 
   it("walks the whole namespace from the render path", () => {

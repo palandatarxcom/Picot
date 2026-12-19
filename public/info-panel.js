@@ -243,6 +243,7 @@ export class InfoPanel {
    * repoint the file bar — synchronously, before any new data arrives.
    */
   resetTreeForNewSession(sessionFile) {
+    this._scrollLocateSeq = (this._scrollLocateSeq ?? 0) + 1;
     this.entries = [];
     this.leafId = null;
     this.treeTruncated = false;
@@ -554,7 +555,7 @@ export class InfoPanel {
     row.scrollIntoView({ behavior: "smooth", block: "center" });
   }
 
-  _scrollToMessage(entryId) {
+  async _scrollToMessage(entryId) {
     this.selectEntry(entryId);
     // One locate attempt per click: a newer click supersedes an older one.
     this._scrollLocateSeq = (this._scrollLocateSeq ?? 0) + 1;
@@ -563,9 +564,7 @@ export class InfoPanel {
     // for any id without depending on CSS.escape availability).
     const findAnchor = (id) => {
       const safeId = escapeAttribute(id);
-      return [...document.querySelectorAll(`[data-entry-id="${safeId}"]`)].find(
-        (candidate) => !this.panel.contains(candidate),
-      );
+      return document.getElementById("messages")?.querySelector(`[data-entry-id="${safeId}"]`);
     };
     const locateAnchor = () => {
       let target = findAnchor(entryId);
@@ -595,42 +594,21 @@ export class InfoPanel {
         once: true,
       });
     };
-    const target = locateAnchor();
-    if (target) {
-      reveal(target, false);
-      return;
-    }
     if (typeof this.ensureEntryMounted !== "function") {
-      // Diagnostic: distinguishes "no anchor anywhere in transcript" from
-      // "found but scroll failed" in one console paste.
-      console.warn("[InfoPanel] no transcript anchor for entry", entryId);
+      const target = locateAnchor();
+      if (target) reveal(target, false);
       return;
     }
-    // The history fold gate / paged history may hold this entry unmounted;
-    // reveal it once through the app seam, then locate the anchor it mounted.
-    // No recursion: a miss or failure stops here (no microtask retry loop).
-    Promise.resolve()
-      .then(() => this.ensureEntryMounted(entryId))
-      .catch(() => null)
-      .then((mounted) => {
-        if (locateSeq !== this._scrollLocateSeq) return;
-        const mountedElement =
-          mounted && mounted.nodeType === 1
-            ? mounted
-            : mounted?.element?.nodeType === 1
-              ? mounted.element
-              : null;
-        // A seam that already scrolled (paged locate) reports `scrolled`;
-        // avoid a duplicate scrollIntoView on the same anchor.
-        const alreadyScrolled = Boolean(mounted && mounted !== mountedElement && mounted.scrolled);
-        let resolved = locateAnchor();
-        if (!resolved && mountedElement?.isConnected) resolved = mountedElement;
-        if (!resolved) {
-          console.warn("[InfoPanel] no transcript anchor for entry", entryId);
-          return;
-        }
-        reveal(resolved, alreadyScrolled);
-      });
+    // The app owns both lookup and mounting, including synchronous hits.
+    // Never reinterpret its result against the full tree of Info rows.
+    try {
+      const mounted = await this.ensureEntryMounted(entryId);
+      if (locateSeq !== this._scrollLocateSeq) return;
+      const target = mounted?.element ?? mounted;
+      if (target?.isConnected) reveal(target, mounted?.scrolled);
+    } catch (error) {
+      if (locateSeq === this._scrollLocateSeq) console.warn("[InfoPanel] locate failed:", error);
+    }
   }
 }
 

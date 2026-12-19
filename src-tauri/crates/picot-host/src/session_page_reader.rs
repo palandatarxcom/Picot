@@ -2402,6 +2402,7 @@ pub fn locate_page_start<R: Read + Seek>(
 pub struct TreeMetaRequest {
     pub leaf: LeafSelection,
     pub max_bytes: usize,
+    pub navigation_offset: Option<usize>,
     pub cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -2413,6 +2414,7 @@ pub struct TreeMetaResult {
     pub leaf_id: Option<String>,
     pub leaf_state: &'static str,
     pub truncated: bool,
+    pub next_offset: Option<usize>,
     pub tail_damaged_offset: Option<u64>,
     pub stats: PageStats,
 }
@@ -2617,6 +2619,69 @@ pub fn read_session_tree_meta<R: Read + Seek>(
                 (Some(id.clone()), "known", chain)
             }
         };
+    if let Some(offset) = request.navigation_offset {
+        let mut turns = Vec::new();
+        let mut answer = "";
+        for &index in &active_chain {
+            if request
+                .cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                return Err(PageError::Cancelled);
+            }
+            let meta = &metas[index];
+            if meta.type_name.as_deref() != Some("message") {
+                continue;
+            }
+            match meta.role.as_deref() {
+                Some("user") => {
+                    turns.push((meta, answer));
+                    answer = "";
+                }
+                Some("assistant") if answer.is_empty() && meta.has_text => {
+                    answer = &meta.text_preview;
+                }
+                _ => {}
+            }
+        }
+        if offset > turns.len() {
+            return Err(PageError::InvalidRequest(
+                "offset is outside the navigation index".into(),
+            ));
+        }
+        let mut entries = Vec::new();
+        let mut bytes = 2; // Array delimiters.
+        for (user, answer) in turns.iter().rev().skip(offset) {
+            let turn = json!({
+                "entryId": user.id,
+                "promptPreview": user.text_preview,
+                "answerPreview": answer,
+            });
+            let next_bytes = bytes + value_serialized_len(&turn) + usize::from(!entries.is_empty());
+            if next_bytes > request.max_bytes {
+                if entries.is_empty() {
+                    return Err(PageError::BudgetTooSmall);
+                }
+                break;
+            }
+            bytes = next_bytes;
+            entries.push(turn);
+        }
+        let end = offset + entries.len();
+        stats.bytes_read = counted.bytes_read;
+        stats.materialized_bytes = bytes;
+        stats.lines_scanned = metas.len();
+        return Ok(TreeMetaResult {
+            entries,
+            leaf_id,
+            leaf_state,
+            truncated: tail_damaged_offset.is_some(),
+            next_offset: (end < turns.len()).then_some(end),
+            tail_damaged_offset,
+            stats,
+        });
+    }
     let sizes: Vec<usize> = metas
         .iter()
         .map(|meta| value_serialized_len(&tree_entry_value(meta)))
@@ -2689,6 +2754,7 @@ pub fn read_session_tree_meta<R: Read + Seek>(
         leaf_id,
         leaf_state,
         truncated,
+        next_offset: None,
         tail_damaged_offset,
         stats,
     })
@@ -3664,6 +3730,7 @@ mod tests {
         TreeMetaRequest {
             leaf,
             max_bytes,
+            navigation_offset: None,
             cancel: None,
         }
     }

@@ -233,7 +233,7 @@ test("Settings takes the window from Quick Chat without dropping the chat", asyn
   expect(socket.sent.some((frame) => frame.operation === "ephemeral_close")).toBe(false);
 });
 
-test("switches the shared right sidebar between Info, Files, and Git tabs", async () => {
+test("right sidebar hides Info until a session exists and keeps Files and Git available", async () => {
   await import("./app.js?git-sidebar-tabs");
 
   const infoTab = document.getElementById("file-sidebar-info-tab");
@@ -249,11 +249,14 @@ test("switches the shared right sidebar between Info, Files, and Git tabs", asyn
   expect(infoPanel).not.toBeNull();
   expect(infoTab.compareDocumentPosition(filesTab) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(filesTab.compareDocumentPosition(gitTab) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(infoTab.classList.contains("hidden")).toBe(true);
+  expect(gitTab.classList.contains("hidden")).toBe(false);
   expect(filesTab.getAttribute("aria-selected")).toBe("true");
 
   infoTab.click();
-  expect(infoTab.getAttribute("aria-selected")).toBe("true");
-  expect(infoPanel.classList.contains("hidden")).toBe(false);
+  expect(infoTab.getAttribute("aria-selected")).toBe("false");
+  expect(filesTab.getAttribute("aria-selected")).toBe("true");
+  expect(infoPanel.classList.contains("hidden")).toBe(true);
   expect(filesTab.classList.contains("hidden")).toBe(false);
 
   gitTab.click();

@@ -307,12 +307,15 @@ const HOME_DIR = resolveHomeDir();
 const PI_AGENT_ROOT = resolvePiAgentRoot();
 const MODELS_PREFS_PATH = path.join(PI_AGENT_ROOT, "picot-models.json");
 const AGENT_CONFIG_PATH = path.join(PI_AGENT_ROOT, "settings.json");
+const SUBAGENT_CONFIG_PATH = path.join(PI_AGENT_ROOT, "extensions", "subagent", "config.json");
 const AGENTS_MD_PATH = path.join(PI_AGENT_ROOT, "AGENTS.md");
 const APPEND_SYSTEM_MD_PATH = path.join(PI_AGENT_ROOT, "APPEND_SYSTEM.md");
 const MODELS_CONFIG_PATH = path.join(PI_AGENT_ROOT, "models.json");
 const CHAT_CONFIG_PATH = path.join(PI_AGENT_ROOT, "chat", "config.json");
 const AUTH_CONFIG_PATH = path.join(PI_AGENT_ROOT, "auth.json");
 const PROJECT_CONFIG_DIR_NAME = ".pi";
+const DEFAULT_SUBAGENT_TIMEOUT_MS = 1_800_000;
+const MAX_SUBAGENT_TIMEOUT_MS = 2_147_483_647;
 const THINKING_LEVELS = new Set<ThinkingLevel>([
   "off",
   "minimal",
@@ -1141,6 +1144,61 @@ async function setSubagentsInheritGlobalContext(enabled: unknown) {
   return getSubagentsInheritGlobalContext();
 }
 
+function isSubagentTimeoutMs(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value > 0 &&
+    value <= MAX_SUBAGENT_TIMEOUT_MS
+  );
+}
+
+function readSubagentConfigObject(): Record<string, unknown> {
+  if (!fs.existsSync(SUBAGENT_CONFIG_PATH)) return {};
+  const content = fs.readFileSync(SUBAGENT_CONFIG_PATH, "utf8");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch (error) {
+    throw new Error(
+      `Subagent config at ${SUBAGENT_CONFIG_PATH} must be valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Subagent config at ${SUBAGENT_CONFIG_PATH} must be a JSON object`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function getSubagentsTimeout() {
+  const config = readSubagentConfigObject();
+  const hasKey = Object.hasOwn(config, "timeoutMs");
+  const raw = config.timeoutMs;
+  const timeoutMs = isSubagentTimeoutMs(raw) ? raw : null;
+  return {
+    timeoutMs,
+    effectiveTimeoutMs: timeoutMs ?? DEFAULT_SUBAGENT_TIMEOUT_MS,
+    defaultTimeoutMs: DEFAULT_SUBAGENT_TIMEOUT_MS,
+    invalid: hasKey && timeoutMs === null,
+    path: SUBAGENT_CONFIG_PATH,
+  };
+}
+
+async function setSubagentsTimeout(timeoutMs: unknown) {
+  if (timeoutMs !== null && !isSubagentTimeoutMs(timeoutMs)) {
+    throw new Error(
+      `timeoutMs must be a positive integer no larger than ${MAX_SUBAGENT_TIMEOUT_MS} or null`,
+    );
+  }
+  await withSettingsLock(SUBAGENT_CONFIG_PATH, () => {
+    const config = readSubagentConfigObject();
+    if (timeoutMs === null) delete config.timeoutMs;
+    else config.timeoutMs = timeoutMs;
+    writeSettingsObject(SUBAGENT_CONFIG_PATH, config);
+  });
+  return getSubagentsTimeout();
+}
+
 function asString(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
@@ -1758,6 +1816,9 @@ export async function handlePicotConfig(
       case "subagents.config.get":
         return { ok: true, data: getSubagentsInheritGlobalContext() };
 
+      case "subagents.timeout.get":
+        return { ok: true, data: getSubagentsTimeout() };
+
       case "mcp_list_servers":
         return { ok: true, data: listMcpServers(mcpContext(ctx)) };
 
@@ -1821,6 +1882,9 @@ export async function handlePicotConfig(
 
       case "subagents.config.set":
         return { ok: true, data: await setSubagentsInheritGlobalContext(params.enabled) };
+
+      case "subagents.timeout.set":
+        return { ok: true, data: await setSubagentsTimeout(params.timeoutMs) };
 
       case "write_models_config": {
         const content = params.content;

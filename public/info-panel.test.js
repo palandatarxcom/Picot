@@ -231,7 +231,12 @@ describe("InfoPanel session history", () => {
     const anchor = document.createElement("div");
     anchor.dataset.entryId = "turn-user";
     anchor.scrollIntoView = scrollIntoView;
-    document.body.append(anchor);
+    const transcript = document.createElement("div");
+    transcript.id = "messages";
+    transcript.append(anchor);
+    const searchHit = anchor.cloneNode();
+    searchHit.scrollIntoView = vi.fn();
+    document.body.append(searchHit, transcript);
     try {
       const info = makePanel().info;
       info.updateTree({
@@ -265,7 +270,9 @@ describe("InfoPanel session history", () => {
       expect(scrollIntoView).toHaveBeenCalledWith({ behavior: "smooth", block: "center" });
       expect(anchor.classList.contains("info-panel-flash")).toBe(true);
     } finally {
-      anchor.remove();
+      expect(searchHit.scrollIntoView).not.toHaveBeenCalled();
+      transcript.remove();
+      searchHit.remove();
     }
   });
 
@@ -274,7 +281,10 @@ describe("InfoPanel session history", () => {
     const target = document.createElement("div");
     target.dataset.entryId = "jwt";
     target.scrollIntoView = scrollIntoView;
-    document.body.append(target);
+    const transcript = document.createElement("div");
+    transcript.id = "messages";
+    transcript.append(target);
+    document.body.append(transcript);
     try {
       const info = new InfoPanel({
         panel: document.createElement("aside"),
@@ -295,7 +305,7 @@ describe("InfoPanel session history", () => {
       expect(row.classList.contains("selected")).toBe(true);
       expect(scrollIntoView).toHaveBeenCalledWith({ behavior: "smooth", block: "center" });
     } finally {
-      target.remove();
+      transcript.remove();
     }
   });
 
@@ -394,7 +404,10 @@ describe("InfoPanel session history", () => {
     const target = document.createElement("div");
     target.dataset.entryId = "jwt";
     target.scrollIntoView = scrollIntoView;
-    document.body.append(target);
+    const transcript = document.createElement("div");
+    transcript.id = "messages";
+    transcript.append(target);
+    document.body.append(transcript);
     try {
       const { info, panel } = makePanel();
       info.updateTree({ entries, leafId: "jwtA", truncated: true });
@@ -404,7 +417,7 @@ describe("InfoPanel session history", () => {
       row.click();
       expect(scrollIntoView).toHaveBeenCalledWith({ behavior: "smooth", block: "center" });
     } finally {
-      target.remove();
+      transcript.remove();
     }
   });
 

@@ -18,6 +18,7 @@ const TARGET2 = { workspaceId: W1_ID, sessionId: "s2", instanceId: "inst-two" };
 const wsInstances = [];
 const pageRequests = [];
 const treeRequests = [];
+const navigationRequests = [];
 const snapshotRequests = [];
 const fullRequests = [];
 const runtimeRequests = [];
@@ -104,6 +105,10 @@ class FakeWebSocket extends EventTarget {
       const operation = envelope.operation;
       if (operation === "read_session_messages_page") {
         pageRequests.push(envelope);
+        return;
+      }
+      if (operation === "read_session_navigation") {
+        navigationRequests.push(envelope);
         return;
       }
       if (operation === "read_session_tree_meta") {
@@ -282,6 +287,7 @@ beforeEach(async () => {
   wsInstances.length = 0;
   pageRequests.length = 0;
   treeRequests.length = 0;
+  navigationRequests.length = 0;
   snapshotRequests.length = 0;
   fullRequests.length = 0;
   runtimeRequests.length = 0;
@@ -620,6 +626,30 @@ test("same-project tab switch refreshes Info with the adopted session identity, 
   openInfoTab();
   await waitFor(() => infoPanel().textContent.includes("Info s1"));
 
+  await waitFor(() => pagesFor("s1").length >= 1);
+  answerPage(ws, pagesFor("s1")[0], { entries: entriesFor("s1") });
+  await waitFor(() => navigationRequests.some((request) => request.sessionId === "s1"));
+  const oldIndex = navigationRequests.find((request) => request.sessionId === "s1");
+  const railLabels = () =>
+    [...document.querySelectorAll("#conv-nav-track [role=option]")].map(
+      (option) => option.ariaLabel,
+    );
+  const answerIndex = (request, sessionId) =>
+    ws.reply({
+      type: "data_response",
+      operation: request.operation,
+      requestId: request.requestId,
+      tree: {
+        version: sessionId,
+        nextOffset: null,
+        damage: null,
+        turns: [0, 1].map((i) => ({
+          entryId: `u-${sessionId}-${i}`,
+          promptPreview: `rail ${sessionId} ${i}`,
+        })),
+      },
+    });
+
   const treeBefore = treeRequests.length;
   clickTab("s2");
   await waitFor(() => pagesFor("s2").length >= 1);
@@ -636,6 +666,14 @@ test("same-project tab switch refreshes Info with the adopted session identity, 
 
   await waitFor(() => document.getElementById("messages").textContent.includes("prompt s2"));
   await waitFor(() => infoPanel().textContent.includes("Info s2"));
+  await waitFor(() => navigationRequests.some((request) => request.sessionId === "s2"));
+  const adoptedIndex = navigationRequests.find((request) => request.sessionId === "s2");
+  expect(adoptedIndex.sessionFile).toBe(S2);
+  answerIndex(adoptedIndex, "s2");
+  await waitFor(() => railLabels().includes("rail s2 0"));
+  answerIndex(oldIndex, "s1");
+  await idle();
+  expect(railLabels()).toEqual(["rail s2 0", "rail s2 1"]);
   const failedNotice = infoPanel().querySelector(".info-panel-tree-failed");
   expect(failedNotice === null || failedNotice.hidden).toBe(true);
   expect(infoPanel().textContent).not.toContain("History failed to load");
@@ -645,9 +683,8 @@ test("opening a history session from the sidebar shows history on first open and
   harness.tabsDoc = { revision: 1, tabs: [], activeSessionId: null };
   const ws = await boot("paged-tabs-open-leaf-unknown", { answerBootSnapshot: false });
   await waitFor(() => document.getElementById("tabs-empty-state")?.hidden === false);
-
-  openInfoTab();
-  await idle(20);
+  const infoTab = document.getElementById("file-sidebar-info-tab");
+  expect(infoTab.classList.contains("hidden")).toBe(true);
   expect(treeRequests).toHaveLength(0);
 
   const fullBefore = fullRequests.length;
@@ -660,6 +697,9 @@ test("opening a history session from the sidebar shows history on first open and
   await waitFor(() => pagesFor("s2").length >= 1);
   const firstPage = pagesFor("s2")[0];
   expect(firstPage.sessionFile).toBe(S2);
+  await waitFor(() => expect(infoTab.classList.contains("hidden")).toBe(false));
+  openInfoTab();
+  await idle(20);
   // Info is correct at adoption (no stale Pi id yet).
   await waitFor(() => infoPanel().textContent.includes("Info s2"));
 

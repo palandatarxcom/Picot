@@ -507,6 +507,8 @@ async function importApp(query) {
     await import("./app.js?legacy-upgrade-switch-back");
   else if (query === "legacy-upgrade-meta-truncated")
     await import("./app.js?legacy-upgrade-meta-truncated");
+  else if (query === "legacy-upgrade-snapshot-only")
+    await import("./app.js?legacy-upgrade-snapshot-only");
 }
 
 async function boot(query) {
@@ -554,8 +556,14 @@ test("legacy Info tree truncated auto-upgrades to paged meta, latest page and lo
         type: "message",
         message: { role: "assistant", content: "meta full older answer" },
       },
+      {
+        id: "meta-u42",
+        parentId: "meta-a0",
+        type: "message",
+        message: { role: "user", content: "another unloaded turn" },
+      },
     ],
-    leafId: "meta-a0",
+    leafId: "meta-u42",
     leafState: "known",
     truncated: false,
     damage: null,
@@ -638,9 +646,30 @@ test("legacy Info tree truncated auto-upgrades to paged meta, latest page and lo
   expect(globalThis.__picotPagedHistory.state.atLatest).toBe(false);
   expect(messages().querySelector(".history-banner, .history-newer, .load-newer")).toBeNull();
 
+  const searchHit = document.createElement("div");
+  searchHit.dataset.entryId = "meta-u42";
+  searchHit.scrollIntoView = vi.fn();
+  document.body.prepend(searchHit);
+  const laterRow = infoPanel().querySelector('[data-entry-id="meta-u42"]');
+  laterRow.click();
+  await waitFor(() => pageRequests().length === 3);
+  expect(pageRequests()[2].entryId).toBe("meta-u42");
+  answerPage(ws, pageRequests()[2], {
+    entries: [
+      {
+        id: "meta-u42",
+        parentId: "meta-a0",
+        type: "message",
+        message: { role: "user", content: "LOCATED-42" },
+      },
+    ],
+  });
+  await waitFor(() => messages().querySelector('[data-entry-id="meta-u42"].info-panel-flash'));
+  expect(searchHit.scrollIntoView).not.toHaveBeenCalled();
+
   // The floating down arrow returns to the latest page.
   document.getElementById("scroll-bottom-btn").click();
-  await waitFor(() => pageRequests().length >= 3);
+  await waitFor(() => pageRequests().length >= 4);
   const returned = pageRequests().at(-1);
   expect(returned.entryId).toBeUndefined();
   expect(returned.before).toBeUndefined();
@@ -657,6 +686,21 @@ test("legacy Info tree truncated auto-upgrades to paged meta, latest page and lo
   });
   await waitFor(() => messages().textContent.includes("RETURNED-LATEST-S1"));
   expect(globalThis.__picotPagedHistory.state.atLatest).toBe(true);
+  laterRow.click();
+  await waitFor(() => pageRequests().length === 5);
+  expect(pageRequests()[4].entryId).toBe("meta-u42");
+  answerPage(ws, pageRequests()[4], {
+    entries: [
+      {
+        id: "meta-u42",
+        parentId: "meta-a0",
+        type: "message",
+        message: { role: "user", content: "LOCATED-42-AGAIN" },
+      },
+    ],
+  });
+  await waitFor(() => messages().textContent.includes("LOCATED-42-AGAIN"));
+  expect(searchHit.scrollIntoView).not.toHaveBeenCalled();
   expect(diskRequests()).toHaveLength(1);
 });
 
@@ -1000,4 +1044,23 @@ test("paged meta truncation still shows the partial-history notice without re-up
   expect(pageRequests()).toHaveLength(1);
   expect(metaRequests()).toHaveLength(1);
   expect(treeRequests().filter((frame) => frame.view === "info")).toHaveLength(1);
+});
+
+test("a truncated legacy snapshot alone upgrades once without painting its tail", async () => {
+  server.holdDisk = true;
+  const ws = await boot("legacy-upgrade-snapshot-only");
+  await waitFor(() => diskRequests().length === 1);
+  const runtime = { workspaceId: "w1", sessionId: "s1", instanceId: "inst-one" };
+  const snapshot = makeSnapshot(runtime, null, {
+    messages: [{ role: "user", content: "TRUNCATED-SNAPSHOT-TAIL", entryId: "truncated-u" }],
+  });
+  ws.reply({ ...snapshot, truncated: true });
+  await waitFor(() => pageRequests().length === 1);
+  expect(messages().textContent).not.toContain("TRUNCATED-SNAPSHOT-TAIL");
+  answerPage(ws, pageRequests()[0], { entries: dataForSession("s1").entries });
+  await waitFor(() => messages().textContent.includes("s1 prompt 6"));
+  ws.reply({ ...snapshot, sequence: ++sequence, truncated: true });
+  await idle();
+  expect(pageRequests()).toHaveLength(1);
+  expect(messages().textContent).not.toContain("TRUNCATED-SNAPSHOT-TAIL");
 });
