@@ -16,7 +16,14 @@ export function closeContextMenu() {
  * separator. The returned function closes the menu, and so does Escape, a click
  * anywhere outside, a scroll, or opening another menu.
  */
-export function showContextMenu({ clientX, clientY, items, label = "" }) {
+export function showContextMenu({
+  clientX,
+  clientY,
+  items,
+  label = "",
+  trigger = null,
+  onClose = null,
+}) {
   closeContextMenu();
   if (!items?.length) return () => {};
 
@@ -55,13 +62,13 @@ export function showContextMenu({ clientX, clientY, items, label = "" }) {
   menu.style.top = `${Math.max(8, Math.min(clientY, window.innerHeight - rect.height - 8))}px`;
 
   const onDocumentMouseDown = (event) => {
-    if (!menu.contains(event.target)) close();
+    if (!menu.contains(event.target) && !trigger?.contains(event.target)) close();
   };
   const onKeyDown = (event) => {
-    if (event.key === "Escape") close();
+    if (event.key === "Escape") close({ restoreFocus: true });
   };
 
-  function close() {
+  function close({ restoreFocus = false } = {}) {
     if (openMenu !== menu) return;
     openMenu = null;
     closeOpenMenu = null;
@@ -69,6 +76,8 @@ export function showContextMenu({ clientX, clientY, items, label = "" }) {
     document.removeEventListener("keydown", onKeyDown, true);
     window.removeEventListener("scroll", close, true);
     menu.remove();
+    if (restoreFocus && trigger?.isConnected) trigger.focus();
+    onClose?.();
   }
 
   openMenu = menu;

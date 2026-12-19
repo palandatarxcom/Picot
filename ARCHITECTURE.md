@@ -384,6 +384,8 @@ host 是唯一权威（WebView 只提交镜像声明供全等校验，不符即 
 
 最后活动时间取文件里最后一条 user/assistant 消息的 `timestamp`（缺失时用 `message.timestamp` 毫秒值），没有消息时间时回退 header 创建时间；两者都没有即「时间未知」，不进入时间筛选。文件 mtime 不参与。
 
+catalog 为每条 `ManagedSession` 附带 `sizeBytes`（已授权路径的 `fs::metadata` 字节数；文件消失或不可读为 `null`，页面不得显示成 `0`）。
+
 保护与执行：受保护集合 = daemon 当前所有运行中 runtime 的 session 文件（不限 owner）+ 所有窗口 owner mirror 快照里的当前 session + handoff 生成中的会话；`rename` 与 `archive` 在真正写 append / 移动之前重新计算该集合，不复用页面加载时的状态。主会话组按原子处理：任一已发现子会话受保护则整组跳过并报 `group_protected`。并发准入是双向的，不再只是「写前重检」：`rename`/`archive` 取**排他**预留（`Reservation`），`open_workspace`/`workspace_target_prepare` 在带 `sessionPath` 时取**共享**打开登记（`Admission::begin_open`，同一会话可被多个窗口同时打开），并在整个准备（spawn → runtime 注册）期间持有。检查与登记在**同一把锁**下完成（`AdmissionState`），不存在「检查后释放锁再登记」的窗口；并发回归测试用生产函数做双线程对撞。归档执行顺序固定为「先预留整组候选（请求项 + 其可信子会话）→ 再取保护快照 → 再移动」（`archive_with_admission`）：打开若在中间完成，预留会先失败并让整组跳过；改名同样是「先预留再取快照」。侧栏旧入口 `session_rename` 与 `session_delete_batch` 同样走此契约（同一把锁、同一快照函数），不再绕过准入：`rename` 在已授权路径上先预留再快照、未知或受保护即拒写；`delete_batch` 逐路径分区（预留失败或保护未知入 `errors`、快照受保护入 `running`），其余路径的 trash 删除语义不变。catalog、archive_preview 与 archive 的扫描/快照/移动在既有 `spawn_blocking` 边界执行（预约→快照→移动顺序不变），不占异步 worker；本机隔离 fixture（200 文件×21 行、debug 构建）扫描约 56 ms，仅为量级记录，非性能承诺，不据此引入缓存或索引。保护身份不可解析时**拒绝操作**而不是略过：`Protection.unresolved` 非空即返回错误并在页面提示，因为缺失记录不是安全证明（side/quick chat 与无 workspace 的 config runtime 不是 store 文件，按定义排除）。仍存在的外部未知量只有「其他 Pi 进程是否打开该文件」，页面照旧声明。
 
 归档移动是非覆盖的 `hard_link` + `remove_file` 到 `<sessions>/archive/<bucket>/<相对路径>`，保留项目与子代理层级：目标已存在（`EEXIST`）和跨设备移动都按项报错，不回退到复制后删除、不回滚已移动的文件、不改写 JSONL 伪造关联。移动后自底向上清理空目录（停在 store root）。归档目录除本页外还必须在所有常规扫描中排除：`cost_compat::scan_compat_cost_dashboard` 的递归用量扫描在 store root 层跳过 `archive/` 与 `.picot-session-trash/`，否则归档会话会继续计入用量。

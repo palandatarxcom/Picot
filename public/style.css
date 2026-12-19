@@ -13142,14 +13142,23 @@ body.chat-interface-tabs .sidebar-actions {
   align-items: center;
   flex: 0 1 auto;
   min-width: 0;
-  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  background: transparent;
   position: relative;
+  transition:
+    background var(--duration) var(--ease),
+    border-color var(--duration) var(--ease),
+    color var(--duration) var(--ease),
+    box-shadow var(--duration) var(--ease);
 }
 .chat-tab-item:hover {
   background: var(--bg-glass-hover);
+  border-color: var(--border);
 }
 .chat-tab-item.active {
   background: var(--bg-glass-active);
+  border-color: var(--border);
 }
 .chat-tab {
   display: flex;

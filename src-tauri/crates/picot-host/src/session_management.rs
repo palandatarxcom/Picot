@@ -38,6 +38,9 @@ pub enum ProjectDirStatus {
 #[serde(rename_all = "camelCase")]
 pub struct ManagedSession {
     pub path: String,
+    /// JSONL file size in bytes from metadata of the authorized path. `None`
+    /// when the file vanished or cannot be inspected, so the UI never fakes 0.
+    pub size_bytes: Option<u64>,
     /// Resolved display name, or `None` when the session has no name yet.
     pub name: Option<String>,
     pub kind: SessionKind,
@@ -276,6 +279,7 @@ fn group_by_project(found: Vec<(PathBuf, ScannedSession)>) -> Vec<ManagedProject
                 .unwrap_or_else(|_| path.clone())
                 .to_string_lossy()
                 .into_owned(),
+            size_bytes: session_file_size(&path),
             name: session.name.clone(),
             kind,
             parent_path: session.parent_path.clone(),
@@ -316,6 +320,15 @@ fn group_by_project(found: Vec<(PathBuf, ScannedSession)>) -> Vec<ManagedProject
             .then_with(|| left.path.cmp(&right.path))
     });
     projects
+}
+
+/// Size of an already-authorized session path; `None` when metadata is
+/// unavailable so a vanished file is never reported as zero bytes.
+fn session_file_size(path: &Path) -> Option<u64> {
+    fs::metadata(path)
+        .ok()
+        .filter(|metadata| metadata.is_file())
+        .map(|metadata| metadata.len())
 }
 
 /// Project directory state, probed independently of the workspace registry: a
@@ -1393,6 +1406,102 @@ mod tests {
     }
 
     #[test]
+    fn scan_reports_session_file_sizes_from_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("sessions");
+        let project = temp.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let cwd = project.to_string_lossy().into_owned();
+        let bucket = root.join("--proj--");
+        let main_path = bucket.join("main.jsonl");
+        write_session(
+            &main_path,
+            &header("main", &cwd, None),
+            &[&message("user", "2026-01-02T00:00:00.000Z", "hello")],
+        );
+        let child_path = bucket.join("main/run-1/run-0/session.jsonl");
+        write_session(
+            &child_path,
+            &header("child", &cwd, Some(&main_path.to_string_lossy())),
+            &[],
+        );
+        let large_path = bucket.join("large.jsonl");
+        let large_text = "x".repeat(1_100_000);
+        write_session(
+            &large_path,
+            &header("large", &cwd, None),
+            &[&message("user", "2026-01-02T00:00:00.000Z", &large_text)],
+        );
+        assert!(fs::metadata(&large_path).unwrap().len() > 1024 * 1024);
+
+        let projects = scan(&root).unwrap();
+        let sessions = serde_json::to_value(&projects[0].sessions).unwrap();
+        let size_of = |name: &str| {
+            sessions
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|session| session["path"].as_str().unwrap().ends_with(name))
+                .and_then(|session| session.get("sizeBytes"))
+                .cloned()
+        };
+        assert_eq!(
+            size_of("main.jsonl"),
+            Some(serde_json::json!(fs::metadata(&main_path).unwrap().len()))
+        );
+        assert_eq!(
+            size_of("session.jsonl"),
+            Some(serde_json::json!(fs::metadata(&child_path).unwrap().len()))
+        );
+        assert_eq!(
+            size_of("large.jsonl"),
+            Some(serde_json::json!(fs::metadata(&large_path).unwrap().len()))
+        );
+    }
+
+    #[test]
+    fn group_by_project_reports_unknown_size_without_dropping_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let bucket = root.join("--proj--");
+        let real_path = bucket.join("real.jsonl");
+        let cwd = temp.path().to_string_lossy().into_owned();
+        write_session(&real_path, &header("real", &cwd, None), &[]);
+        let missing_path = bucket.join("gone.jsonl");
+        let scanned = || ScannedSession {
+            kind: Some(SessionKind::Main),
+            parent_path: None,
+            created_at: None,
+            name: None,
+            first_message: None,
+            cwd: Some(cwd.clone()),
+            parent_session: None,
+            last_activity_ms: None,
+        };
+        let projects = group_by_project(vec![
+            (real_path.clone(), scanned()),
+            (missing_path, scanned()),
+        ]);
+        let json = serde_json::to_value(&projects).unwrap();
+        let sessions = json[0]["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 2);
+        let entry = |name: &str| {
+            sessions
+                .iter()
+                .find(|session| session["path"].as_str().unwrap().ends_with(name))
+                .unwrap()
+        };
+        assert_eq!(
+            entry("real.jsonl").get("sizeBytes"),
+            Some(&serde_json::json!(fs::metadata(&real_path).unwrap().len()))
+        );
+        assert_eq!(
+            entry("gone.jsonl").get("sizeBytes"),
+            Some(&serde_json::Value::Null)
+        );
+    }
+
+    #[test]
     fn last_activity_uses_messages_and_falls_back_to_creation() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -1522,6 +1631,7 @@ mod tests {
     fn plan_cascades_verified_children_only_and_reports_unknown_paths() {
         let child = ManagedSession {
             path: "/store/--p--/p/run-1/run-0/session.jsonl".to_owned(),
+            size_bytes: None,
             name: Some("child".to_owned()),
             kind: SessionKind::Child,
             parent_path: Some("/store/--p--/p.jsonl".to_owned()),
@@ -1536,6 +1646,7 @@ mod tests {
         };
         let main = ManagedSession {
             path: "/store/--p--/p.jsonl".to_owned(),
+            size_bytes: None,
             name: Some("main".to_owned()),
             kind: SessionKind::Main,
             parent_path: None,
@@ -1583,6 +1694,7 @@ mod tests {
     fn plan_skips_a_directly_selected_protected_child() {
         let child = ManagedSession {
             path: "/store/--p--/p/run-1/run-0/session.jsonl".to_owned(),
+            size_bytes: None,
             name: None,
             kind: SessionKind::Child,
             parent_path: Some("/store/--p--/p.jsonl".to_owned()),
@@ -1604,6 +1716,7 @@ mod tests {
     fn plan_archives_a_child_without_touching_its_parent() {
         let main = ManagedSession {
             path: "/store/--p--/p.jsonl".to_owned(),
+            size_bytes: None,
             name: None,
             kind: SessionKind::Main,
             parent_path: None,
@@ -1632,6 +1745,7 @@ mod tests {
     fn plan_blocks_a_main_group_when_one_child_is_protected() {
         let main = ManagedSession {
             path: "/store/--p--/p.jsonl".to_owned(),
+            size_bytes: None,
             name: Some("main".to_owned()),
             kind: SessionKind::Main,
             parent_path: None,

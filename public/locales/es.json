@@ -876,7 +876,6 @@
       "resetFilters": "Borrar filtros",
       "searchButton": "Buscar",
       "expandAllProjects": "Expandir todo",
-      "collapseAllProjects": "Contraer todo",
       "selectedCount": "{count} seleccionadas",
       "clearSelection": "Limpiar selección",
       "archivePreview": "Previsualizar archivo",
@@ -912,6 +911,8 @@
       "loading": "Analizando sesiones…",
       "loadFailed": "Error al analizar sesiones: {reason}",
       "timeUnknown": "Hora desconocida",
+      "sizeUnknown": "Tamaño desconocido",
+      "rowActions": "Acciones para {name}",
       "detail": {
         "kind": "Tipo",
         "project": "Proyecto",

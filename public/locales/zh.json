@@ -876,7 +876,6 @@
       "resetFilters": "清除筛选",
       "searchButton": "搜索",
       "expandAllProjects": "全部展开",
-      "collapseAllProjects": "全部折叠",
       "selectedCount": "已选择 {count} 项",
       "clearSelection": "清空选择",
       "archivePreview": "预览归档",
@@ -912,6 +911,8 @@
       "loading": "正在扫描会话…",
       "loadFailed": "会话扫描失败：{reason}",
       "timeUnknown": "时间未知",
+      "sizeUnknown": "大小未知",
+      "rowActions": "{name} 的操作",
       "detail": {
         "kind": "类型",
         "project": "项目",

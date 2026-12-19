@@ -34,23 +34,26 @@ const session = (overrides) => ({
   createdAt: "2026-01-01T00:00:00.000Z",
   lastActivityMs: now - 3 * DAY,
   firstMessagePreview: "first message",
+  sizeBytes: 2048,
   ...overrides,
 });
 
-const mainSession = session({ name: "main" });
+const mainSession = session({ name: "main", sizeBytes: 2 * 1024 * 1024 });
 const childSession = session({
   name: "child",
   kind: "child",
   path: "/store/--proj--/main/run-1/run-0/session.jsonl",
   parentPath: "/store/--proj--/main.jsonl",
+  sizeBytes: 1536,
 });
-const oldSession = session({ name: "old", lastActivityMs: now - 400 * DAY });
-const unknownTime = session({ name: "unknown", lastActivityMs: null });
+const oldSession = session({ name: "old", lastActivityMs: now - 400 * DAY, sizeBytes: 0 });
+const unknownTime = session({ name: "unknown", lastActivityMs: null, sizeBytes: null });
 const orphan = session({
   name: "unrelated",
   kind: "orphan",
   path: "/store/--proj--/other/run-1/run-0/session.jsonl",
   parentPath: "/store/--proj--/missing.jsonl",
+  sizeBytes: 512,
 });
 
 const catalog = () =>
@@ -132,6 +135,31 @@ const expandMain = (container, name) => {
 const projectToggle = (container, path) =>
   [...container.querySelectorAll("[data-project]")].find((node) => node.dataset.project === path);
 
+const openMenu = (container, name) => {
+  const trigger = rowFor(container, name)?.querySelector("[data-menu]");
+  if (!trigger) throw new Error(`no menu trigger on ${name}`);
+  trigger.click();
+  const menu = document.querySelector(".sidebar-context-menu");
+  if (!menu) throw new Error(`no menu opened for ${name}`);
+  return menu;
+};
+
+const menuItems = (menu) =>
+  [...menu.querySelectorAll(".context-menu-item")].map((item) => ({
+    label: item.textContent,
+    disabled: item.disabled,
+  }));
+
+const clickMenuAction = (container, name, label) => {
+  const menu = openMenu(container, name);
+  const item = [...menu.querySelectorAll(".context-menu-item")].find(
+    (candidate) => candidate.textContent === label,
+  );
+  if (!item) throw new Error(`no ${label} action for ${name}`);
+  if (item.disabled) throw new Error(`${label} action disabled for ${name}`);
+  item.click();
+};
+
 beforeEach(() => {
   // jsdom has no dialog implementation.
   HTMLDialogElement.prototype.showModal = function showModal() {
@@ -169,6 +197,42 @@ describe("session management page", () => {
     const alert = container.querySelector(".sm-alert");
     expect(alert.hidden).toBe(true);
     expect(alert.textContent).toBe("");
+  });
+
+  it("shows each session's JSONL file size and distinguishes zero from unknown", async () => {
+    const { container } = await mount();
+    expandMain(container, "main");
+    const sizeOf = (name) => rowFor(container, name)?.querySelector(".sm-size")?.textContent;
+    expect(sizeOf("main")).toBe("2.0 MB");
+    expect(sizeOf("child")).toBe("1.5 KB");
+    expect(sizeOf("old")).toBe("0 B");
+    expect(sizeOf("unknown")).toBe("Size unknown");
+    expect(sizeOf("unrelated")).toBe("512 B");
+  });
+
+  it("keeps rendering a row whose file size is missing next to sized rows", async () => {
+    const vanished = session({
+      name: "vanished",
+      path: "/store/--p--/vanished.jsonl",
+      sizeBytes: null,
+    });
+    const sized = session({
+      name: "sized",
+      path: "/store/--p--/sized.jsonl",
+      sizeBytes: 4096,
+    });
+    const transport = makeTransport({
+      sessionManagementCatalog: vi.fn(async () => ({
+        projects: [{ path: "/p", dirStatus: "available", sessions: [vanished, sized] }],
+        protectedPaths: [],
+      })),
+    });
+    const { container } = await mount(transport);
+    expect(rows(container)).toHaveLength(2);
+    expect(rowFor(container, "vanished").querySelector(".sm-size").textContent).toBe(
+      "Size unknown",
+    );
+    expect(rowFor(container, "sized").querySelector(".sm-size").textContent).toBe("4.0 KB");
   });
 
   // jsdom has no layout engine and never loads the page stylesheet, so the
@@ -215,6 +279,99 @@ describe("session management page", () => {
     expect(rowFor(container, "main")).toBeDefined();
   });
 
+  it("opens one row menu per session and exposes only allowed actions", async () => {
+    const { container } = await mount();
+    const pressEscape = () =>
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+
+    expect(menuItems(openMenu(container, "old"))).toEqual([
+      { label: "View", disabled: false },
+      { label: "Rename", disabled: false },
+      { label: "Hand off", disabled: false },
+    ]);
+    pressEscape();
+    expect(document.querySelector(".sidebar-context-menu")).toBeNull();
+
+    expect(menuItems(openMenu(container, "main"))).toEqual([
+      { label: "View", disabled: false },
+      { label: "Rename", disabled: true },
+      { label: "Hand off", disabled: true },
+    ]);
+    pressEscape();
+
+    expandMain(container, "main");
+    expect(menuItems(openMenu(container, "child"))).toEqual([
+      { label: "View", disabled: false },
+      { label: "Rename", disabled: true },
+    ]);
+    pressEscape();
+
+    expect(menuItems(openMenu(container, "unrelated"))).toEqual([
+      { label: "View", disabled: false },
+      { label: "Rename", disabled: false },
+    ]);
+  });
+
+  it("closes the row menu with Escape, outside click, trigger toggle and re-render", async () => {
+    const { container } = await mount();
+    const trigger = rowFor(container, "old").querySelector("[data-menu]");
+    trigger.click();
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    expect(document.querySelector(".sidebar-context-menu")).not.toBeNull();
+    expect(document.activeElement?.textContent).toBe("View");
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(document.querySelector(".sidebar-context-menu")).toBeNull();
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(trigger);
+
+    trigger.click();
+    trigger.click();
+    expect(document.querySelector(".sidebar-context-menu")).toBeNull();
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+
+    trigger.click();
+    container
+      .querySelector('[data-role="summary"]')
+      .dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    expect(document.querySelector(".sidebar-context-menu")).toBeNull();
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+
+    trigger.click();
+    const search = container.querySelector('[data-role="search"]');
+    search.value = "old";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(document.querySelector(".sidebar-context-menu")).toBeNull();
+  });
+
+  it("keeps the row menu inside the viewport near the edge", async () => {
+    const { container } = await mount();
+    const original = Element.prototype.getBoundingClientRect;
+    const box = (left, top, width, height) => ({
+      left,
+      top,
+      right: left + width,
+      bottom: top + height,
+      width,
+      height,
+    });
+    Element.prototype.getBoundingClientRect = function getBoundingClientRect() {
+      if (this.classList?.contains("sidebar-context-menu")) return box(0, 0, 180, 120);
+      if (this.matches?.("[data-menu]")) {
+        return box(window.innerWidth - 4, window.innerHeight - 4, 4, 4);
+      }
+      return original.call(this);
+    };
+    try {
+      const menu = openMenu(container, "old");
+      expect(menu.style.left).toBe(`${window.innerWidth - 180 - 8}px`);
+      expect(menu.style.top).toBe(`${window.innerHeight - 120 - 8}px`);
+    } finally {
+      Element.prototype.getBoundingClientRect = original;
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    }
+  });
+
   it("uses the settings button and dialog conventions", async () => {
     const { container } = await mount();
     // Page-level actions are the compact secondary tier of the button spec.
@@ -224,14 +381,17 @@ describe("session management page", () => {
       expect(button.classList.contains("ui-button--secondary")).toBe(true);
       expect(button.classList.contains("ui-button--sm")).toBe(true);
     }
-    const rowActions = [
-      ...container.querySelectorAll("[data-view], [data-rename], [data-handoff]"),
-    ];
+    const rowActions = [...container.querySelectorAll("[data-menu]")];
     expect(rowActions.length).toBeGreaterThan(0);
     for (const button of rowActions) {
+      expect(button.tagName).toBe("BUTTON");
       expect(button.className).toContain("ui-button--secondary");
       expect(button.className).not.toContain("button-primary");
+      expect(button.getAttribute("aria-haspopup")).toBe("menu");
+      expect(button.getAttribute("aria-expanded")).toBe("false");
+      expect(button.textContent.trim()).toBe("…");
     }
+    expect(container.querySelector("[data-view], [data-rename], [data-handoff]")).toBeNull();
     // Dialogs reuse the settings card and pill actions; no ad-hoc button classes.
     for (const role of ["archive-dialog", "handoff-dialog", "detail-dialog"]) {
       const dialog = container.querySelector(`[data-role="${role}"]`);
@@ -270,7 +430,7 @@ describe("session management page", () => {
       }),
     });
     const { container } = await mount(transport);
-    rowFor(container, "old").querySelector("[data-handoff]").click();
+    clickMenuAction(container, "old", "Hand off");
     const context = container.querySelector('[data-role="handoff-context"]');
     expect(context.disabled).toBe(false);
     container.querySelector('[data-role="handoff-generate"]').click();
@@ -717,7 +877,7 @@ describe("session management page", () => {
   it("renames a session through the host", async () => {
     const transport = makeTransport();
     const { container } = await mount(transport);
-    rowFor(container, "old").querySelector("[data-rename]").click();
+    clickMenuAction(container, "old", "Rename");
     const input = container.querySelector('[data-role="rename-input"]');
     input.value = "Renamed";
     input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
@@ -729,7 +889,7 @@ describe("session management page", () => {
   it("shows a session's metadata and transcript in the detail dialog", async () => {
     const transport = makeTransport();
     const { container } = await mount(transport);
-    rowFor(container, "old").querySelector("[data-view]").click();
+    clickMenuAction(container, "old", "View");
     await vi.waitFor(() =>
       expect(container.querySelector('[data-role="detail-content"]').textContent).toContain(
         "reply",
@@ -749,13 +909,13 @@ describe("session management page", () => {
   it("generates a handoff for a main session and saves the edited context", async () => {
     const transport = makeTransport();
     const { container } = await mount(transport);
-    // Children start collapsed; once expanded, none of them offers handoff.
+    // Children start collapsed; once expanded, their menu has no handoff action.
     expandMain(container, "main");
-    // `querySelector` on the expanded child row returns null: children never
-    // render a handoff action.
-    expect(rowFor(container, "child").querySelector("[data-handoff]")).toBeNull();
-    rowFor(container, "old").querySelector("[data-handoff]").click();
-    rowFor(container, "old").querySelector("[data-handoff]").click();
+    const childMenu = openMenu(container, "child");
+    expect(menuItems(childMenu).map((item) => item.label)).toEqual(["View", "Rename"]);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    clickMenuAction(container, "old", "Hand off");
+    clickMenuAction(container, "old", "Hand off");
     const generate = container.querySelector('[data-role="handoff-generate"]');
     generate.click();
     await vi.waitFor(() => expect(transport.sessionHandoffGenerate).toHaveBeenCalled());
@@ -790,7 +950,7 @@ describe("session management page", () => {
       }),
     });
     const { container, page } = await mount(transport);
-    rowFor(container, "old").querySelector("[data-handoff]").click();
+    clickMenuAction(container, "old", "Hand off");
     const dialog = container.querySelector('[data-role="handoff-dialog"]');
     expect(dialog.open).toBe(true);
     container.querySelector('[data-role="handoff-generate"]').click();
@@ -821,7 +981,7 @@ describe("session management page", () => {
   it("creates a new project session with the edited context", async () => {
     const transport = makeTransport();
     const { container } = await mount(transport);
-    rowFor(container, "old").querySelector("[data-handoff]").click();
+    clickMenuAction(container, "old", "Hand off");
     container.querySelector('[data-role="handoff-generate"]').click();
     await vi.waitFor(() =>
       expect(container.querySelector('[data-role="handoff-context"]').value).toContain("finish it"),
@@ -854,7 +1014,7 @@ describe("session management page", () => {
       })),
     });
     const { container } = await mount(transport);
-    rowFor(container, "old").querySelector("[data-handoff]").click();
+    clickMenuAction(container, "old", "Hand off");
     container.querySelector('[data-role="handoff-generate"]').click();
     await vi.waitFor(() =>
       expect(container.querySelector('[data-role="handoff-context"]').value).toContain("finish it"),
@@ -882,7 +1042,7 @@ describe("session management page", () => {
       })),
     });
     const { container } = await mount(transport);
-    rowFor(container, "gone-main").querySelector("[data-handoff]").click();
+    clickMenuAction(container, "gone-main", "Hand off");
     expect(container.querySelector('[data-role="handoff-unavailable"]').hidden).toBe(false);
     expect(container.querySelector('[data-role="handoff-target-new"]').disabled).toBe(true);
   });
@@ -894,7 +1054,7 @@ describe("session management page", () => {
       }),
     });
     const { container } = await mount(transport);
-    rowFor(container, "old").querySelector("[data-handoff]").click();
+    clickMenuAction(container, "old", "Hand off");
     container.querySelector('[data-role="handoff-generate"]').click();
     await vi.waitFor(() =>
       expect(container.querySelector('[data-role="feedback"]').textContent).toContain(
@@ -926,7 +1086,7 @@ describe("session management page improvements", () => {
 
   it("guards the rename input against WKWebView arrow-key control chars", async () => {
     const { container } = await mount();
-    rowFor(container, "old").querySelector("[data-rename]").click();
+    clickMenuAction(container, "old", "Rename");
     const input = container.querySelector('[data-role="rename-input"]');
     expect(input).toBeTruthy();
     // AppKit delivers an unconsumed arrow keyDown back as insertText with
@@ -989,19 +1149,31 @@ describe("session management page improvements", () => {
     expect(rowFor(container, "main")).toBeDefined();
   });
 
-  it("expands and collapses every project without touching child expand state", async () => {
+  it("toggles every project with one switch without touching child expand state", async () => {
     const { container } = await mount();
     const projectToggleFor = (path) =>
       [...container.querySelectorAll("[data-project]")].find((t) => t.dataset.project === path);
+    const toggle = container.querySelector('[data-role="expand-all-projects"]');
+    expect(toggle.tagName).toBe("INPUT");
+    expect(toggle.type).toBe("checkbox");
+    expect(toggle.classList.contains("skills-switch")).toBe(true);
+    expect(toggle.closest("label")?.textContent).toContain("Expand all");
+    expect(container.querySelector('[data-role="collapse-all-projects"]')).toBeNull();
     // Expand the child list of "main" first: project-level actions must keep it.
     expandMain(container, "main");
     expect(rowFor(container, "child")).toBeDefined();
-    container.querySelector('[data-role="collapse-all-projects"]').click();
+    expect(toggle.checked).toBe(true);
+    expect(toggle.disabled).toBe(false);
+    toggle.checked = false;
+    toggle.dispatchEvent(new Event("change", { bubbles: true }));
     expect(projectToggleFor("/Users/demo/project").getAttribute("aria-expanded")).toBe("false");
     expect(projectToggleFor("/Volumes/gone").getAttribute("aria-expanded")).toBe("false");
     expect(rowFor(container, "child")).toBeUndefined();
-    container.querySelector('[data-role="expand-all-projects"]').click();
+    expect(toggle.checked).toBe(false);
+    toggle.checked = true;
+    toggle.dispatchEvent(new Event("change", { bubbles: true }));
     expect(projectToggleFor("/Users/demo/project").getAttribute("aria-expanded")).toBe("true");
+    expect(projectToggleFor("/Volumes/gone").getAttribute("aria-expanded")).toBe("true");
     // The child's own expand state survived both project-level actions.
     expect(rowFor(container, "child")).toBeDefined();
     expect(
@@ -1009,12 +1181,99 @@ describe("session management page improvements", () => {
     ).toBe("true");
   });
 
+  it("shows off on a partial expansion and expands every project when switched on", async () => {
+    const { container } = await mount();
+    const toggle = container.querySelector('[data-role="expand-all-projects"]');
+    toggle.checked = false;
+    toggle.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(projectToggle(container, "/Users/demo/project").getAttribute("aria-expanded")).toBe(
+      "false",
+    );
+    expect(projectToggle(container, "/Volumes/gone").getAttribute("aria-expanded")).toBe("false");
+    // Manually expand one project: the master switch stays off.
+    projectToggle(container, "/Users/demo/project").click();
+    expect(projectToggle(container, "/Users/demo/project").getAttribute("aria-expanded")).toBe(
+      "true",
+    );
+    expect(projectToggle(container, "/Volumes/gone").getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.checked).toBe(false);
+    // Switching on expands all projects again.
+    toggle.checked = true;
+    toggle.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(projectToggle(container, "/Users/demo/project").getAttribute("aria-expanded")).toBe(
+      "true",
+    );
+    expect(projectToggle(container, "/Volumes/gone").getAttribute("aria-expanded")).toBe("true");
+    expect(toggle.checked).toBe(true);
+  });
+
+  it("applies the switch to every loaded project regardless of the active filter", async () => {
+    const { container } = await mount();
+    const toggle = container.querySelector('[data-role="expand-all-projects"]');
+    const search = container.querySelector('[data-role="search"]');
+    search.value = "main";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(rows(container)).toHaveLength(1);
+    expect(projectToggle(container, "/Volumes/gone")).toBeUndefined();
+    expect(toggle.checked).toBe(true);
+
+    // Toggling off while filtered collapses both loaded projects, not just the visible one.
+    toggle.checked = false;
+    toggle.dispatchEvent(new Event("change", { bubbles: true }));
+    search.value = "";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(projectToggle(container, "/Users/demo/project").getAttribute("aria-expanded")).toBe(
+      "false",
+    );
+    expect(projectToggle(container, "/Volumes/gone").getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.checked).toBe(false);
+
+    // Toggling on while filtered expands both loaded projects too.
+    search.value = "main";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    toggle.checked = true;
+    toggle.dispatchEvent(new Event("change", { bubbles: true }));
+    search.value = "";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(projectToggle(container, "/Users/demo/project").getAttribute("aria-expanded")).toBe(
+      "true",
+    );
+    expect(projectToggle(container, "/Volumes/gone").getAttribute("aria-expanded")).toBe("true");
+    expect(toggle.checked).toBe(true);
+
+    // The switch state uses all loaded projects, not only the filtered-in project.
+    projectToggle(container, "/Volumes/gone").click();
+    expect(toggle.checked).toBe(false);
+    search.value = "main";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(rows(container)).toHaveLength(1);
+    expect(toggle.checked).toBe(false);
+
+    // Filtering to zero visible rows does not change the switch scope or state.
+    search.value = "zzz-no-match";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(rows(container)).toHaveLength(0);
+    expect(toggle.disabled).toBe(false);
+    expect(toggle.checked).toBe(false);
+  });
+
+  it("disables the switch when no projects are loaded", async () => {
+    const transport = makeTransport({
+      sessionManagementCatalog: vi.fn(async () => ({ projects: [], protectedPaths: [] })),
+    });
+    const { container } = await mount(transport);
+    const toggle = container.querySelector('[data-role="expand-all-projects"]');
+    expect(container.querySelector(".sm-empty")).not.toBeNull();
+    expect(toggle.disabled).toBe(true);
+    expect(toggle.checked).toBe(false);
+  });
+
   it("shows rename success distinctly, auto-dismisses it, and keeps failures readable", async () => {
     vi.useFakeTimers();
     try {
       const { container } = await mount();
       const feedback = container.querySelector('[data-role="feedback"]');
-      rowFor(container, "old").querySelector("[data-rename]").click();
+      clickMenuAction(container, "old", "Rename");
       const input = container.querySelector('[data-role="rename-input"]');
       input.value = "Renamed";
       input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
@@ -1022,7 +1281,7 @@ describe("session management page improvements", () => {
       expect(feedback.textContent).toContain("Renamed");
       expect(feedback.className).toContain("is-success");
       // A second success replaces the first: the first timer must not clear it.
-      rowFor(container, "Renamed").querySelector("[data-rename]").click();
+      clickMenuAction(container, "Renamed", "Rename");
       const input2 = container.querySelector('[data-role="rename-input"]');
       input2.value = "Renamed again";
       input2.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
@@ -1048,7 +1307,7 @@ describe("session management page improvements", () => {
       });
       const { container } = await mount(transport);
       const feedback = container.querySelector('[data-role="feedback"]');
-      rowFor(container, "old").querySelector("[data-rename]").click();
+      clickMenuAction(container, "old", "Rename");
       const input = container.querySelector('[data-role="rename-input"]');
       input.value = "Nope";
       input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));

@@ -876,7 +876,6 @@
       "resetFilters": "Clear filters",
       "searchButton": "Search",
       "expandAllProjects": "Expand all",
-      "collapseAllProjects": "Collapse all",
       "selectedCount": "{count} selected",
       "clearSelection": "Clear selection",
       "archivePreview": "Preview archive",
@@ -912,6 +911,8 @@
       "loading": "Scanning sessions…",
       "loadFailed": "Session scan failed: {reason}",
       "timeUnknown": "Time unknown",
+      "sizeUnknown": "Size unknown",
+      "rowActions": "Actions for {name}",
       "detail": {
         "kind": "Type",
         "project": "Project",

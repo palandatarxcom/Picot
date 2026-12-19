@@ -876,7 +876,6 @@
       "resetFilters": "フィルタを解除",
       "searchButton": "検索",
       "expandAllProjects": "すべて展開",
-      "collapseAllProjects": "すべて折りたたむ",
       "selectedCount": "{count} 件を選択",
       "clearSelection": "選択を解除",
       "archivePreview": "アーカイブを確認",
@@ -912,6 +911,8 @@
       "loading": "セッションを走査中…",
       "loadFailed": "セッションの走査に失敗しました: {reason}",
       "timeUnknown": "時刻不明",
+      "sizeUnknown": "サイズ不明",
+      "rowActions": "{name} の操作",
       "detail": {
         "kind": "種別",
         "project": "プロジェクト",

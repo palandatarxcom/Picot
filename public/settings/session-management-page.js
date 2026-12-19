@@ -3,6 +3,8 @@
 
 import { t } from "../i18n.js";
 import { guardComposerArrowInsertion } from "../ui/composer-caret-guard.js";
+import { formatFileSize } from "../ui/file-size.js";
+import { showContextMenu } from "../workspace/file-context-menu.js";
 
 const DAY_MS = 86_400_000;
 
@@ -105,8 +107,10 @@ export function setupSessionManagementPage({ container, transport }) {
         <span data-role="selection-status" aria-live="polite">${escapeHtml(t("settings.sessions.selectedCount", { count: 0 }))}</span>
         <button class="ui-button ui-button--secondary ui-button--sm" type="button" data-role="clear" disabled>${escapeHtml(t("settings.sessions.clearSelection"))}</button>
         <button class="ui-button ui-button--secondary ui-button--sm" type="button" data-role="archive" disabled>${escapeHtml(t("settings.sessions.archivePreview"))}</button>
-        <button class="ui-button ui-button--secondary ui-button--sm" type="button" data-role="expand-all-projects">${escapeHtml(t("settings.sessions.expandAllProjects"))}</button>
-        <button class="ui-button ui-button--secondary ui-button--sm" type="button" data-role="collapse-all-projects">${escapeHtml(t("settings.sessions.collapseAllProjects"))}</button>
+        <label class="sm-expand-switch">
+          <input type="checkbox" class="skills-switch" data-role="expand-all-projects">
+          <span>${escapeHtml(t("settings.sessions.expandAllProjects"))}</span>
+        </label>
       </div>
       <div class="sm-feedback" data-role="feedback" role="status" aria-live="polite"></div>
       <div class="sm-tree" data-role="tree"></div>
@@ -175,6 +179,7 @@ export function setupSessionManagementPage({ container, transport }) {
   const detailDialog = $("detail-dialog");
   const handoffDialog = $("handoff-dialog");
   const handoffContext = $("handoff-context");
+  let rowMenu = null;
 
   const allSessions = () =>
     state.projects.flatMap((project) => project.sessions.map((session) => ({ project, session })));
@@ -262,6 +267,7 @@ export function setupSessionManagementPage({ container, transport }) {
       session.kind === "child"
         ? t("settings.sessions.parentLine", { name: parentName })
         : (session.firstMessagePreview ?? "");
+    const sizeLabel = formatFileSize(session.sizeBytes) ?? t("settings.sessions.sizeUnknown");
     return `
       <div class="sm-row${nested ? " is-child" : ""}" data-path="${escapeHtml(session.path)}">
         <input type="checkbox" data-select="${escapeHtml(session.path)}" aria-label="${escapeHtml(t("settings.sessions.selectRow", { name: session.name ?? t("settings.sessions.untitled") }))}"${checked ? " checked" : ""}${archivable ? "" : " disabled"}>
@@ -271,16 +277,11 @@ export function setupSessionManagementPage({ container, transport }) {
           <span class="sm-subline">${escapeHtml(subline)}</span>
         </div>
         <span class="sm-kind">${escapeHtml(kindLabel(session.kind))}</span>
+        <span class="sm-size">${escapeHtml(sizeLabel)}</span>
         <time class="sm-time" datetime="${escapeHtml(formatDay(session.lastActivityMs))}">${escapeHtml(formatDay(session.lastActivityMs))} · ${escapeHtml(t("settings.sessions.daysAgo", { days: session.lastActivityMs == null ? "-" : daysAgo(session.lastActivityMs) }))}</time>
         <span class="sm-state">${escapeHtml(tags.join(" · "))}</span>
         <span class="sm-actions">
-          <button class="ui-button ui-button--secondary ui-button--sm" type="button" data-view="${escapeHtml(session.path)}">${escapeHtml(t("settings.sessions.view"))}</button>
-          <button class="ui-button ui-button--secondary ui-button--sm" type="button" data-rename="${escapeHtml(session.path)}"${archivable ? "" : " disabled"}>${escapeHtml(t("settings.sessions.rename"))}</button>
-          ${
-            session.kind === "main"
-              ? `<button class="ui-button ui-button--secondary ui-button--sm" type="button" data-handoff="${escapeHtml(session.path)}"${archivable ? "" : " disabled"}>${escapeHtml(t("settings.sessions.handoff.button"))}</button>`
-              : ""
-          }
+          <button class="ui-button ui-button--secondary ui-button--sm sm-menu-trigger" type="button" data-menu="${escapeHtml(session.path)}" aria-haspopup="menu" aria-expanded="false" aria-label="${escapeHtml(t("settings.sessions.rowActions", { name: session.name ?? session.firstMessagePreview ?? t("settings.sessions.untitled") }))}">…</button>
         </span>
       </div>`;
   }
@@ -351,7 +352,63 @@ export function setupSessionManagementPage({ container, transport }) {
       </section>`;
   }
 
+  function closeRowMenu() {
+    const menu = rowMenu;
+    rowMenu = null;
+    menu?.close();
+  }
+
+  function openDetail(path) {
+    // The transcript arrives asynchronously; the dialog opens on metadata.
+    void renderDetail(path);
+    if (typeof detailDialog.showModal === "function") detailDialog.showModal();
+  }
+
+  function openRowMenu(trigger, path) {
+    if (rowMenu?.path === path) {
+      rowMenu.close();
+      return;
+    }
+    const found = findSession(path);
+    if (!found) return;
+    const { session } = found;
+    const archivable = isArchivable(session);
+    const name = session.name ?? session.firstMessagePreview ?? t("settings.sessions.untitled");
+    const items = [
+      { label: t("settings.sessions.view"), onSelect: () => openDetail(path) },
+      {
+        label: t("settings.sessions.rename"),
+        disabled: !archivable,
+        onSelect: () => beginRename(path),
+      },
+    ];
+    if (session.kind === "main") {
+      items.push({
+        label: t("settings.sessions.handoff.button"),
+        disabled: !archivable,
+        onSelect: () => openHandoff(path),
+      });
+    }
+    const rect = trigger.getBoundingClientRect();
+    const entry = { path, close: null };
+    rowMenu = entry;
+    entry.close = showContextMenu({
+      clientX: rect.left,
+      clientY: rect.bottom + 4,
+      items,
+      label: t("settings.sessions.rowActions", { name }),
+      trigger,
+      onClose: () => {
+        if (rowMenu === entry) rowMenu = null;
+        trigger.setAttribute("aria-expanded", "false");
+      },
+    });
+    trigger.setAttribute("aria-expanded", "true");
+    document.querySelector(".sidebar-context-menu .context-menu-item:not(:disabled)")?.focus();
+  }
+
   function render() {
+    closeRowMenu();
     const projects = state.projects
       .map((project) => ({ project, markup: projectMarkup(project) }))
       .filter((entry) => entry.markup !== "");
@@ -386,6 +443,11 @@ export function setupSessionManagementPage({ container, transport }) {
     $("clear").disabled = state.selection.size === 0;
     $("archive").disabled = state.selection.size === 0 || state.busy || state.previewPending;
     $("reset").disabled = !filtersActive();
+    const expandAll = $("expand-all-projects");
+    expandAll.disabled = state.projects.length === 0;
+    expandAll.checked =
+      state.projects.length > 0 &&
+      state.projects.every((project) => !state.collapsedProjects.has(project.path ?? ""));
     // Picot could not identify every open/running session: the page must say so,
     // because mutations are refused while that is true.
     const unknown = $("protection-unknown");
@@ -728,22 +790,10 @@ export function setupSessionManagementPage({ container, transport }) {
       if (event.key === "Escape") render();
     });
   }
-  // Search button and project-level expand/collapse. The search button only
-  // re-runs the current filter values (typing already auto-filters via the
-  // input listener below); expand/collapse-all touch project state only, so
-  // each main session's own child expand state is preserved.
+  // The search button only re-runs the current filter values (typing already
+  // auto-filters via the input listener below).
   container.addEventListener("click", (event) => {
     if (event.target.closest('[data-role="search-run"]')) {
-      render();
-      return;
-    }
-    if (event.target.closest('[data-role="expand-all-projects"]')) {
-      state.collapsedProjects.clear();
-      render();
-      return;
-    }
-    if (event.target.closest('[data-role="collapse-all-projects"]')) {
-      for (const project of state.projects) state.collapsedProjects.add(project.path ?? "");
       render();
     }
   });
@@ -795,20 +845,8 @@ export function setupSessionManagementPage({ container, transport }) {
       render();
       return;
     }
-    const view = event.target.closest("[data-view]");
-    if (view) {
-      // The transcript arrives asynchronously; the dialog opens on metadata.
-      void renderDetail(view.dataset.view);
-      if (typeof detailDialog.showModal === "function") detailDialog.showModal();
-      return;
-    }
-    const rename = event.target.closest("[data-rename]");
-    if (rename) {
-      beginRename(rename.dataset.rename);
-      return;
-    }
-    const handoff = event.target.closest("[data-handoff]");
-    if (handoff) openHandoff(handoff.dataset.handoff);
+    const menu = event.target.closest("[data-menu]");
+    if (menu) openRowMenu(menu, menu.dataset.menu);
   });
 
   function openHandoff(path) {
@@ -964,6 +1002,14 @@ export function setupSessionManagementPage({ container, transport }) {
     event.target.checked = false;
     render();
   });
+  $("expand-all-projects").addEventListener("change", (event) => {
+    for (const project of state.projects) {
+      const key = project.path ?? "";
+      if (event.target.checked) state.collapsedProjects.delete(key);
+      else state.collapsedProjects.add(key);
+    }
+    render();
+  });
   $("clear").addEventListener("click", () => {
     state.selection.clear();
     render();
@@ -1018,6 +1064,7 @@ export function setupSessionManagementPage({ container, transport }) {
       await load();
     },
     leave() {
+      closeRowMenu();
       for (const dialog of [archiveDialog, detailDialog]) {
         if (dialog.open) dialog.close();
       }
