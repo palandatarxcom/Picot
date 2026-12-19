@@ -20,7 +20,7 @@
 请求：
 
 - `workspaceId`、`sessionId`（Pi 持久化 session ID）
-- 首次读取可选 `sessionFile` hint；续页使用 host 签发的不透明 `before` 游标，二者互斥
+- 首次读取可选 `sessionFile` hint；更早方向续页使用 host 签发的不透明 `before` 游标，更新方向续页使用 `after` 游标；`before`/`after`/`sessionFile`/`entryId` 互相约束（不同方向游标互斥）
 - `maxTurns`（服务端夹取）与 `maxBytes`（回包预算，含信封/游标/标记）
 - 可选 `entryId` 定位模式（目标附近一页）
 - 不信任前端给出的 leaf 选择；live 模式由 host 从已授权 runtime 取得 Pi 叶
@@ -29,8 +29,8 @@
 
 - `entries`：已选祖先路径上的原始可渲染条目，按旧→新排列，保留原始 entry ID、role、toolCallId 关联
 - `turns`：turn 范围与锚点（供渲染/定位；不跨页拆普通 turn）
-- `before`：下一页游标或 `null`
-- `hasMore`：是否还有更早可分页 turn；扫描未完成用单独的进行中状态，不返回猜的总数
+- `before`/`after`：更早/更新方向的下一页游标或 `null`
+- `hasMore`/`hasNewer`：是否还有更早/更新可分页 turn；扫描未完成用单独的进行中状态，不返回猜的总数
 - `omitted`：页内内容省略/预览标记，与「还有更早历史」分开
 - 分支快照身份：runtime/file identity、live branch generation、leaf ID（明确区分未知、null、已知 ID）
 - 明确错误：不存在、版本不支持、链损坏、游标失效、取消
@@ -88,7 +88,7 @@
 ## 9. 会话阈值分流与 legacy truncated 自动升级（2026-12-18）
 
 - **阈值与宿主路由**：`SESSION_PAGING_THRESHOLD_BYTES = 16 * 1024 * 1024`（16 MiB）；规范 `.jsonl` 文件大小 `<= 16 MiB` 走 legacy，`> 16 MiB` 走 paged。本机用户会话扫描 722 个文件中 715 个 <= 16 MiB、7 个 > 16 MiB（最大 48.52 MiB，P98 10.57 MiB、P99 14.47 MiB、P99.5 27.1 MiB），故默认 99% 会话保持旧路径，仅巨型会话分页。`workspace_target_prepare` 与 `runtime_snapshot` 发布 `historyMode` 与 `sessionBytes`；legacy `runtime_snapshot` 沿用 `get_messages` 并把 `messages` 放入 `state.messages`（桥帧超限时降级有界磁盘 transcript），paged 快照只返回 lifecycle/pi 元数据、绝不调用 `get_messages`。`read_session_messages` 的 8 MiB 预算截断仍以 `truncated: true` 报告，`read_session_tree`（`view:"info"`）的 8 MiB 树预算截断以 `tree.truncated: true` 报告。
-- **前端分流**：`historyMode` 逐会话由 host prepare/snapshot 决定并写入 `historyModes`；旧 host 无 `historyPaging` 能力位仍走 legacy 旧路径（包括旧 truncated 行为）。legacy 会话保持执行原「主聊天 `fetchDiskHistory` + 本地五轮 gate + 完整导航栏 + Info `get_entries`/`read_session_tree`」；paged 会话保持最小单向分页（初始 5 turns、older 2、无 prefetch、无双向/顶部横幅、`read_session_tree_meta` 轻量树与 `entryId` locate、浮动下箭头回最新页）。
+- **前端分流**：`historyMode` 逐会话由 host prepare/snapshot 决定并写入 `historyModes`；旧 host 无 `historyPaging` 能力位仍走 legacy 旧路径（包括旧 truncated 行为）。legacy 会话保持执行原「主聊天 `fetchDiskHistory` + 本地五轮 gate + 完整导航栏 + Info `get_entries`/`read_session_tree`」；paged 会话保持最小双向滚动分页（初始 5 turns、older/newer 各 2 turns、无 prefetch cache/顶部横幅、`read_session_tree_meta` 轻量树与 `entryId` locate；定位旧页后向上滚动按 `before` 加载更早页、向下滚动按 `after` 增量追加更新页直至最新，浮动下箭头回最新页）。
 - **legacy truncated 自动升级**：现代 host 当前前台会话若为 `historyMode === "legacy"`，主聊天 `read_session_messages` 返回 `truncated: true`，或 Info `read_session_tree` 返回 `tree.truncated === true`（含旧磁盘树截断）时，自动将该会话升级为 paged：不再把 legacy 截断结果作为最终状态（不渲染截断 disk tail / 截断 Info 树、不显示「部分历史内容未加载」假提示），清 `diskHistory`，记住 paged override，调用一次 `loadPagedHistory` 初始页；Info 可见时经 `read_session_tree_meta` 重载轻量元数据树。升级后主聊天显示最新页、Info 显示完整轻量树、点击历史 `entryId` 走 paged locate、下箭头回最新页行为保留。
 - **幂等与身份隔离**：升级按冻结前台身份（workspace/session/instance/file/seq）判断；两条 truncated 来源并发（disk + Info）只升级一次并只发一个 paged 初始请求。override 以 workspace + session/persistent id + 已确认文件为键（同 session id 不同 workspace/file 不继承），在当前文档生命周期内粘性优先于后续 host prepare/snapshot 的 legacy 标注；切走再切回同一持久会话仍走 paged，不发起第二次 legacy 读取。升级后迟到的 legacy `runtime_snapshot`（仍带 `messages`）被忽略，不覆盖/重建分页历史、不重跑本地 gate；迟到/切换会话/A→B→A/文件不匹配的 truncated 不升级，失败/stale 不留下半 legacy 半 paged 状态。paged 轻量树自身的 `truncated`/`damage` 仍按现有语义显示部分历史提示，不重复升级。
 - **测试**：Rust 边界覆盖 `host_data::history_mode_tests`（16 MiB 整点 legacy、+1 paged）、`host_control_dispatch::prepare_history_mode_tests`、`host_server` 快照 legacy/paged 分流与 `read_session_messages` 截断响应；jsdom 覆盖 `public/app-legacy-history-mode.test.js`（小 legacy 全路径不升级）与 `public/app-legacy-history-upgrade.test.js`（Info/disk 截断升级、并发去重、切换与 A→B→A stale 丢弃、文件身份隔离、切走再切回粘性、迟到 legacy 快照忽略、paged meta 截断保留提示）。

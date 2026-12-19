@@ -79,6 +79,8 @@ export class HistoryPageState {
     this.turns = [];
     this.before = null;
     this.hasMore = false;
+    this.after = null;
+    this.hasNewer = false;
     this.atLatest = true;
     this.status = "idle";
     this.loading = false;
@@ -133,6 +135,8 @@ export class HistoryPageState {
     this.turns = [];
     this.before = null;
     this.hasMore = false;
+    this.after = null;
+    this.hasNewer = false;
     this.atLatest = true;
     this.status = "idle";
     this.loading = false;
@@ -207,10 +211,14 @@ export class HistoryPageState {
     if (this.loading) return null;
     if (!this.identity.sessionId) return null;
     let before = null;
+    let after = null;
     if (mode === "older") {
       if (!this.before) return null;
       if (!this.hasMore) return null;
       before = this.before;
+    } else if (mode === "newer") {
+      if (!this.after || this.hasNewer !== true) return null;
+      after = this.after;
     } else if (mode !== "initial" && mode !== "locate") {
       return null;
     }
@@ -221,10 +229,13 @@ export class HistoryPageState {
       mode,
       uiGeneration: this.identity.uiGeneration,
       identity: { ...this.identity },
-      sessionFile: mode === "older" ? null : this.identity.sessionFile,
+      sessionFile: mode === "older" || mode === "newer" ? null : this.identity.sessionFile,
       before,
+      after,
       entryId: mode === "locate" ? normalizeId(options.entryId) : null,
-      maxTurns: options.maxTurns ?? (mode === "older" ? SCROLL_PAGE_TURNS : INITIAL_PAGE_TURNS),
+      maxTurns:
+        options.maxTurns ??
+        (mode === "older" || mode === "newer" ? SCROLL_PAGE_TURNS : INITIAL_PAGE_TURNS),
       ...(Number.isFinite(options.maxBytes) ? { maxBytes: options.maxBytes } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
     };
@@ -247,9 +258,11 @@ export class HistoryPageState {
       identity: { ...this.identity },
       sessionFile: null,
       before: this.continuation.before,
+      after: null,
       entryId: null,
       locateEntryId: this.continuation.locateEntryId,
-      maxTurns: retryMode === "older" ? SCROLL_PAGE_TURNS : INITIAL_PAGE_TURNS,
+      maxTurns:
+        retryMode === "older" || retryMode === "newer" ? SCROLL_PAGE_TURNS : INITIAL_PAGE_TURNS,
     };
     this.loading = true;
     this.pending = request;
@@ -275,6 +288,7 @@ export class HistoryPageState {
       identity: { ...this.identity },
       sessionFile: this.identity.sessionFile,
       before: null,
+      after: null,
       entryId: null,
       maxTurns: INITIAL_PAGE_TURNS,
     };
@@ -342,6 +356,8 @@ export class HistoryPageState {
         locateEntryId: request.locateEntryId ?? request.entryId,
       };
       this.hasMore = null;
+      this.after = null;
+      this.hasNewer = null;
       this.retryMode = request.mode;
       return {
         accepted: true,
@@ -367,6 +383,9 @@ export class HistoryPageState {
       return { accepted: false, reason: "invalid" };
     }
     const pageTurns = Array.isArray(payload.turns) ? payload.turns : [];
+    const payloadBefore = normalizeId(payload.before);
+    const payloadAfter = normalizeId(payload.after);
+    const payloadHasNewer = typeof payload.hasNewer === "boolean" ? payload.hasNewer : null;
     let addedEntries;
     let emptyProgress = false;
     let replaced = false;
@@ -394,13 +413,15 @@ export class HistoryPageState {
       this.atLatest = true;
       this.cursorInvalidated = false;
       this.turns = turnsFromEntries(this.entries);
+      this.after = payloadAfter;
+      this.hasNewer = payloadHasNewer === true;
       if (!keepPrefix) {
-        this.before = normalizeId(payload.before);
+        this.before = payloadBefore;
         this.hasMore = payload.hasMore === true;
         this.stalled = false;
       }
       this.omitted = (keepPrefix && this.omitted) || payload.omitted === true;
-      if (!this.hasMore) this.stalled = false;
+      if (this.hasMore !== true) this.stalled = false;
       return {
         accepted: true,
         status: "complete",
@@ -409,10 +430,12 @@ export class HistoryPageState {
         resync: true,
         tailEntries: deduped,
         hasMore: this.hasMore,
+        hasNewer: this.hasNewer,
         atLatest: this.atLatest,
         emptyProgress: false,
         omitted: payload.omitted === true,
         before: this.before,
+        after: this.after,
       };
     }
     // Any accepted cursor/initial/locate page re-arms cursor invalidation
@@ -454,6 +477,34 @@ export class HistoryPageState {
       ];
       this.stalled = emptyProgress;
       this.omitted ||= payload.omitted === true;
+    } else if (request.mode === "newer") {
+      const existingIds = new Set(
+        this.entries.map(stableEntryId).filter((id) => typeof id === "string" && id),
+      );
+      addedEntries = [];
+      for (const entry of pageEntries) {
+        const id = stableEntryId(entry);
+        if (id && existingIds.has(id)) continue;
+        if (id) existingIds.add(id);
+        addedEntries.push(entry);
+      }
+      const existingLength = this.entries.length;
+      this.entries = [...this.entries, ...addedEntries];
+      if (pageEntries.length === addedEntries.length && pageEntries.length > 0) {
+        this.turns = [
+          ...this.turns,
+          ...pageTurns.map((turn) => ({
+            ...turn,
+            start: Number.isFinite(turn.start) ? turn.start + existingLength : turn.start,
+            end: Number.isFinite(turn.end) ? turn.end + existingLength : turn.end,
+          })),
+        ];
+      } else if (addedEntries.length > 0) {
+        this.turns = turnsFromEntries(this.entries);
+      }
+      emptyProgress = addedEntries.length === 0 && payloadHasNewer === true;
+      this.stalled = emptyProgress;
+      this.omitted ||= payload.omitted === true;
     } else {
       const deduped = dedupeEntriesByStableId(pageEntries);
       addedEntries = deduped;
@@ -468,8 +519,30 @@ export class HistoryPageState {
     this.loading = false;
     this.lastError = null;
     this.status = "complete";
-    this.before = typeof payload.before === "string" && payload.before ? payload.before : null;
-    this.hasMore = payload.hasMore === true;
+    if (request.mode === "newer") {
+      this.before = payloadBefore;
+      this.hasMore = payload.hasMore === true;
+      this.after = payloadAfter;
+      this.hasNewer = payloadHasNewer === true;
+      this.atLatest = this.hasNewer !== true;
+      if (this.hasNewer !== true) this.stalled = false;
+    } else {
+      this.before = payloadBefore;
+      this.hasMore = payload.hasMore === true;
+      if (request.mode === "older") {
+        if (Object.hasOwn(payload, "after")) this.after = payloadAfter;
+        if (payloadHasNewer !== null) {
+          this.hasNewer = payloadHasNewer;
+          this.atLatest = !this.hasNewer;
+        }
+      } else {
+        this.after = payloadAfter;
+        this.hasNewer = payloadHasNewer === true;
+        this.atLatest =
+          request.mode === "locate" && payloadHasNewer !== false ? false : this.hasNewer !== true;
+      }
+      if (this.hasMore !== true && this.hasNewer !== true) this.stalled = false;
+    }
     this.retryMode = null;
     this.continuation = null;
     if (!this.hasMore) this.stalled = false;
@@ -479,10 +552,13 @@ export class HistoryPageState {
       addedEntries,
       replaced,
       hasMore: this.hasMore,
+      hasNewer: this.hasNewer,
       atLatest: this.atLatest,
       emptyProgress,
       omitted: payload.omitted === true,
       before: this.before,
+      after: this.after,
+      reachedLatest: request.mode === "newer" && this.hasNewer !== true,
     };
   }
 
@@ -577,7 +653,9 @@ export class HistoryPageState {
     this.cursorRecoveryUsed = true;
     this.cursorInvalidated = true;
     this.before = null;
+    this.after = null;
     this.hasMore = false;
+    this.hasNewer = false;
     this.status = "idle";
     this.stalled = false;
     this.retryMode = null;

@@ -22,6 +22,8 @@ const pagePayload = ({
   ids,
   before = null,
   hasMore = false,
+  after,
+  hasNewer,
   status = "complete",
   branchGeneration = 0,
   omitted = false,
@@ -31,6 +33,8 @@ const pagePayload = ({
   turns: ids.map((_, index) => ({ start: index, end: index + 1, userEntryId: ids[index] })),
   before,
   hasMore,
+  ...(after !== undefined ? { after } : {}),
+  ...(hasNewer !== undefined ? { hasNewer } : {}),
   omitted,
   branch: {
     leafState: "known",
@@ -534,4 +538,96 @@ test("dropInvalidatedCursor clears the consumed cursor and recovers once until a
   expect(older).not.toBeNull();
   state.acceptPage(older, pagePayload({ ids: ["u0", "a0"], before: null, hasMore: false }));
   expect(state.cursorRecoveryUsed).toBe(false);
+});
+
+describe("HistoryPageState newer-direction pagination", () => {
+  test("locates an older window then appends newer pages through the after cursor", () => {
+    const state = startState();
+    const initial = state.buildRequest("initial");
+    state.acceptPage(
+      initial,
+      pagePayload({ ids: ["u8", "a8"], before: "b0", hasMore: true, after: null, hasNewer: false }),
+    );
+    expect(state.atLatest).toBe(true);
+    expect(state.hasNewer).toBe(false);
+
+    const locate = state.buildRequest("locate", { entryId: "u2" });
+    state.acceptPage(
+      locate,
+      pagePayload({
+        ids: ["u2", "a2", "u3", "a3"],
+        before: "b1",
+        hasMore: true,
+        after: "n1",
+        hasNewer: true,
+      }),
+    );
+    expect(state.atLatest).toBe(false);
+    expect(state.hasNewer).toBe(true);
+    expect(state.after).toBe("n1");
+
+    const newer = state.buildRequest("newer");
+    expect(newer.mode).toBe("newer");
+    expect(newer.after).toBe("n1");
+    expect(newer.before).toBeNull();
+    expect(newer.maxTurns).toBe(SCROLL_PAGE_TURNS);
+    expect(newer.sessionFile).toBeNull();
+    const appended = state.acceptPage(
+      newer,
+      pagePayload({
+        ids: ["u2", "a2", "u4", "a4"],
+        before: "b1",
+        hasMore: true,
+        after: "n2",
+        hasNewer: true,
+      }),
+    );
+    expect(appended.accepted).toBe(true);
+    expect(appended.addedEntries.map((item) => item.id)).toEqual(["u4", "a4"]);
+    expect(state.entries.map((item) => item.id)).toEqual(["u2", "a2", "u3", "a3", "u4", "a4"]);
+    expect(state.after).toBe("n2");
+    expect(state.hasNewer).toBe(true);
+    expect(state.atLatest).toBe(false);
+
+    const last = state.buildRequest("newer");
+    const reached = state.acceptPage(
+      last,
+      pagePayload({
+        ids: ["u6", "a6", "u8", "a8"],
+        before: "b1",
+        hasMore: true,
+        after: null,
+        hasNewer: false,
+      }),
+    );
+    expect(reached.reachedLatest).toBe(true);
+    expect(state.atLatest).toBe(true);
+    expect(state.after).toBeNull();
+    expect(state.hasNewer).toBe(false);
+    expect(state.entries.map((item) => item.id).at(-1)).toBe("a8");
+    expect(state.buildRequest("newer")).toBeNull();
+  });
+
+  test("newer in-progress continuation keeps the after intent until complete", () => {
+    const state = startState();
+    const initial = state.buildRequest("initial");
+    state.acceptPage(
+      initial,
+      pagePayload({ ids: ["u8", "a8"], before: "b0", hasMore: true, after: "n1", hasNewer: true }),
+    );
+    const newer = state.buildRequest("newer");
+    const progress = state.acceptPage(newer, { status: "in_progress", before: "scan-newer" });
+    expect(progress.status).toBe("in_progress");
+    expect(state.hasNewer).toBeNull();
+    const retry = state.buildRetryRequest();
+    expect(retry.mode).toBe("newer");
+    expect(retry.before).toBe("scan-newer");
+    state.acceptPage(
+      retry,
+      pagePayload({ ids: ["u9", "a9"], before: "b0", hasMore: true, after: null, hasNewer: false }),
+    );
+    expect(state.hasNewer).toBe(false);
+    expect(state.atLatest).toBe(true);
+    expect(state.entries.map((item) => item.id)).toEqual(["u8", "a8", "u9", "a9"]);
+  });
 });

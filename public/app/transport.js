@@ -517,6 +517,7 @@ export class WsTransport {
       sessionId,
       sessionFile = null,
       before = null,
+      after = null,
       entryId = null,
       maxTurns = null,
       maxBytes = null,
@@ -524,10 +525,11 @@ export class WsTransport {
     options = {},
   ) {
     const payload = { workspaceId, sessionId };
-    if (typeof sessionFile === "string" && sessionFile && !before) {
+    if (typeof sessionFile === "string" && sessionFile && !before && !after) {
       payload.sessionFile = sessionFile;
     }
     if (typeof before === "string" && before) payload.before = before;
+    if (typeof after === "string" && after) payload.after = after;
     if (typeof entryId === "string" && entryId) payload.entryId = entryId;
     if (Number.isFinite(maxTurns)) payload.maxTurns = maxTurns;
     if (Number.isFinite(maxBytes)) payload.maxBytes = maxBytes;

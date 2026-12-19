@@ -3964,6 +3964,7 @@ async fn handle_session_page(
     let max_turns = parse_page_limit(frame, "maxTurns")?;
     let max_bytes = parse_page_limit(frame, "maxBytes")?;
     let before = optional_page_string(frame, "before")?;
+    let after = optional_page_string(frame, "after")?;
     let entry_id = optional_page_string(frame, "entryId")?;
     let session_file = optional_page_string(frame, "sessionFile")?.filter(|hint| !hint.is_empty());
     if before.is_some() && session_file.is_some() {
@@ -3978,9 +3979,31 @@ async fn handle_session_page(
             "before and entryId are mutually exclusive".into(),
         ));
     }
-    let mode = match before {
-        Some(token) => PageCallMode::Before { token },
-        None => match entry_id {
+    if after.is_some() && before.is_some() {
+        return Err((
+            "invalid_page_request",
+            "before and after are mutually exclusive".into(),
+        ));
+    }
+    if after.is_some() && session_file.is_some() {
+        return Err((
+            "invalid_page_request",
+            "after and sessionFile are mutually exclusive".into(),
+        ));
+    }
+    if after.is_some() && entry_id.is_some() {
+        return Err((
+            "invalid_page_request",
+            "after and entryId are mutually exclusive".into(),
+        ));
+    }
+    if after.as_deref() == Some("") {
+        return Err(("invalid_page_request", "after must not be empty".into()));
+    }
+    let mode = match (before, after) {
+        (Some(token), None) => PageCallMode::Before { token },
+        (None, Some(token)) => PageCallMode::After { token },
+        (None, None) => match entry_id {
             Some(entry_id) if entry_id.is_empty() => {
                 return Err(("invalid_page_request", "entryId must not be empty".into()));
             }
@@ -3992,6 +4015,7 @@ async fn handle_session_page(
                 session_file_hint: session_file,
             },
         },
+        (Some(_), Some(_)) => unreachable!("checked above"),
     };
     // Re-check current authority before queueing for a blocking permit.
     let authority = derive_page_authority(state, context, &workspace_id, &session_id)?;
@@ -7751,6 +7775,58 @@ mod tests {
             before_locate["error"]["code"], "invalid_page_request",
             "{before_locate}"
         );
+        let both_directions = send_page_request(
+            &mut harness,
+            "mode-1c",
+            json!({
+                "sessionId": "sess-mode",
+                "before": "0".repeat(64),
+                "after": "0".repeat(64)
+            }),
+        )
+        .await;
+        assert_eq!(
+            both_directions["error"]["code"], "invalid_page_request",
+            "{both_directions}"
+        );
+        let after_file = send_page_request(
+            &mut harness,
+            "mode-1d",
+            json!({
+                "sessionId": "sess-mode",
+                "after": "0".repeat(64),
+                "sessionFile": path.to_string_lossy()
+            }),
+        )
+        .await;
+        assert_eq!(
+            after_file["error"]["code"], "invalid_page_request",
+            "{after_file}"
+        );
+        let after_entry = send_page_request(
+            &mut harness,
+            "mode-1e",
+            json!({
+                "sessionId": "sess-mode",
+                "after": "0".repeat(64),
+                "entryId": "u0"
+            }),
+        )
+        .await;
+        assert_eq!(
+            after_entry["error"]["code"], "invalid_page_request",
+            "{after_entry}"
+        );
+        let empty_after = send_page_request(
+            &mut harness,
+            "mode-1f",
+            json!({ "sessionId": "sess-mode", "after": "" }),
+        )
+        .await;
+        assert_eq!(
+            empty_after["error"]["code"], "invalid_page_request",
+            "{empty_after}"
+        );
 
         // A verified hint pins that file and serves the page.
         let hinted = send_page_request(
@@ -7808,6 +7884,90 @@ mod tests {
         )
         .await;
         assert_eq!(ghost["error"]["code"], "entry_not_found", "{ghost}");
+
+        let _ = harness.socket.close(None).await;
+        host.stop();
+        let _ = fs::remove_dir_all(page_root);
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[tokio::test]
+    async fn read_session_messages_page_op_after_cursor_bi_pages() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let page_root = std::env::temp_dir().join(format!("picot-page-bi-{nonce}"));
+        let session_root = page_root.join("sessions");
+        let (host, mut harness, temp) = desktop_harness("page-bi", Some(session_root)).await;
+        let workspace = temp.join("workspace");
+        staged_page_session(
+            &host,
+            &harness.workspace_id,
+            &workspace,
+            "sess-bi",
+            12,
+            "--page-bi-bucket--",
+        );
+
+        let located = send_page_request(
+            &mut harness,
+            "bi-1",
+            json!({ "sessionId": "sess-bi", "entryId": "u2" }),
+        )
+        .await;
+        assert_eq!(located["type"], "data_response", "{located}");
+        assert_eq!(
+            session_page_ids(&located),
+            vec!["u2", "a2", "u3", "a3", "u4", "a4", "u5", "a5", "u6", "a6"]
+        );
+        assert_eq!(located["hasMore"], true);
+        assert_eq!(located["hasNewer"], true);
+        let mut after = located["after"].as_str().expect("after cursor").to_string();
+        assert_eq!(after.len(), 64);
+
+        let mut expected_chunks = vec![
+            vec!["u7", "a7", "u8", "a8"],
+            vec!["u9", "a9", "u10", "a10"],
+            vec!["u11", "a11"],
+        ];
+        let mut final_before = None;
+        for (index, expected) in expected_chunks.drain(..).enumerate() {
+            let newer = send_page_request(
+                &mut harness,
+                &format!("bi-{}", index + 2),
+                json!({ "sessionId": "sess-bi", "after": after, "maxTurns": 99 }),
+            )
+            .await;
+            assert_eq!(newer["type"], "data_response", "{newer}");
+            assert_eq!(session_page_ids(&newer), expected);
+            assert_eq!(newer["hasMore"], true);
+            let is_last = index == 2;
+            assert_eq!(newer["hasNewer"], !is_last);
+            if is_last {
+                assert!(newer["after"].is_null());
+                final_before = newer["before"].as_str().map(str::to_string);
+            } else {
+                after = newer["after"]
+                    .as_str()
+                    .expect("next after cursor")
+                    .to_string();
+            }
+        }
+        // The sibling older cursor from the combined window still reaches root.
+        let before = final_before.expect("older cursor");
+        let older = send_page_request(
+            &mut harness,
+            "bi-older",
+            json!({ "sessionId": "sess-bi", "before": before, "maxTurns": 99 }),
+        )
+        .await;
+        assert_eq!(older["type"], "data_response", "{older}");
+        assert_eq!(session_page_ids(&older), vec!["u0", "a0", "u1", "a1"]);
+        assert_eq!(older["hasMore"], false);
+        assert_eq!(older["hasNewer"], false);
+        assert!(older["before"].is_null());
+        assert!(older["after"].is_null());
 
         let _ = harness.socket.close(None).await;
         host.stop();

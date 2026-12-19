@@ -136,7 +136,14 @@ function turnEntries(indices) {
   return entries;
 }
 
-function pagePayload({ indices, before = null, hasMore = false, branchGeneration = 0 }) {
+function pagePayload({
+  indices,
+  before = null,
+  hasMore = false,
+  after,
+  hasNewer,
+  branchGeneration = 0,
+}) {
   const entries = turnEntries(indices);
   return {
     type: "data_response",
@@ -146,6 +153,8 @@ function pagePayload({ indices, before = null, hasMore = false, branchGeneration
     turns: indices.map((_, index) => ({ start: index * 2, end: index * 2 + 2 })),
     before,
     hasMore,
+    ...(after !== undefined ? { after } : {}),
+    ...(hasNewer !== undefined ? { hasNewer } : {}),
     omitted: false,
     branch: {
       leafState: "known",
@@ -936,4 +945,108 @@ test("returning to latest cancels a paused locate and a switch discards a later 
   expect(
     [...document.querySelectorAll("#messages [data-turn-id]")].map((el) => el.dataset.turnId),
   ).toEqual(["u99"]);
+});
+
+test("scrolling down after an older locate loads newer pages until latest", async () => {
+  await import("./app.js?paged-history-bi-scroll");
+  const ws = wsInstances.at(-1);
+  await waitFor(() => globalThis.__picotPagedHistory && ws.readyState === FakeWebSocket.OPEN);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const pages = () =>
+    dataRequests.filter((frame) => frame.operation === "read_session_messages_page");
+  const history = globalThis.__picotPagedHistory;
+  const initial = history.load(target, sessionFile);
+  await waitFor(() => pages().length >= 1);
+  answerPage(
+    ws,
+    pages()[0],
+    pagePayload({ indices: [8, 9], before: "b0", hasMore: true, after: null, hasNewer: false }),
+  );
+  await initial;
+
+  const locate = history.locate("u2");
+  await waitFor(() => pages().length >= 2);
+  expect(pages()[1].entryId).toBe("u2");
+  answerPage(
+    ws,
+    pages()[1],
+    pagePayload({
+      indices: [2, 3],
+      before: "b1",
+      hasMore: true,
+      after: "n1",
+      hasNewer: true,
+    }),
+  );
+  expect((await locate)?.dataset.entryId).toBe("u2");
+  const messages = document.getElementById("messages");
+  await waitFor(() => messages.textContent.includes("prompt 2"));
+  expect(history.state.atLatest).toBe(false);
+  expect(history.state.hasNewer).toBe(true);
+  const oldTurnNode = messages.querySelector("[data-turn-id]");
+  Object.defineProperty(messages, "scrollHeight", { configurable: true, value: 3000 });
+  Object.defineProperty(messages, "clientHeight", { configurable: true, value: 800 });
+
+  messages.scrollTop = 500;
+  messages.dispatchEvent(new Event("scroll"));
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  expect(pages().length).toBe(2);
+
+  messages.scrollTop = 2100;
+  messages.dispatchEvent(new Event("scroll"));
+  await waitFor(() => pages().length >= 3);
+  const newer = pages()[2];
+  expect(newer.after).toBe("n1");
+  expect(newer.before).toBeUndefined();
+  expect(newer.maxTurns).toBe(2);
+  expect(newer.sessionFile).toBeUndefined();
+  answerPage(
+    ws,
+    newer,
+    pagePayload({
+      indices: [4, 5],
+      before: "b1",
+      hasMore: true,
+      after: "n2",
+      hasNewer: true,
+    }),
+  );
+  await waitFor(() => messages.textContent.includes("prompt 4"));
+  expect(oldTurnNode.isConnected).toBe(true);
+  expect(messages.textContent).not.toContain("prompt 6");
+  expect(history.state.entries.map((item) => item.id)).toEqual([
+    "u2",
+    "a2",
+    "u3",
+    "a3",
+    "u4",
+    "a4",
+    "u5",
+    "a5",
+  ]);
+
+  messages.scrollTop = 2150;
+  messages.dispatchEvent(new Event("scroll"));
+  await waitFor(() => pages().length >= 4);
+  const latest = pages()[3];
+  expect(latest.after).toBe("n2");
+  answerPage(
+    ws,
+    latest,
+    pagePayload({
+      indices: [6, 7],
+      before: "b1",
+      hasMore: true,
+      after: null,
+      hasNewer: false,
+    }),
+  );
+  await waitFor(() => messages.textContent.includes("prompt 6"));
+  expect(history.state.hasNewer).toBe(false);
+  expect(history.state.atLatest).toBe(true);
+  expect(history.state.after).toBeNull();
+  messages.scrollTop = 2190;
+  messages.dispatchEvent(new Event("scroll"));
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  expect(pages().length).toBe(4);
 });

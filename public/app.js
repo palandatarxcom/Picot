@@ -8352,7 +8352,30 @@ let pendingSearchLocateSeq = 0;
 const PAGED_HISTORY_ANCHOR_TIMEOUT_MS = 15_000;
 let pagedHistoryWaitingLeaf = false;
 let pagedHistoryAnchorTimer = null;
+let pagedNewerScrollBound = false;
+const PAGED_NEWER_LOAD_DISTANCE_PX = 200;
 let deferredExtensionNotifies = [];
+
+function ensurePagedNewerScrollListener() {
+  if (pagedNewerScrollBound) return;
+  pagedNewerScrollBound = true;
+  messagesElement.addEventListener(
+    "scroll",
+    () => {
+      if (!pageHistoryActiveForForeground() || pageHistory.loading) return;
+      if (pageHistory.loadAllActive || pageHistory.stalled) return;
+      if (messagesScrollOwner.lastScrollWasProgrammatic()) return;
+      if (pageHistory.status === "in_progress" && pageHistory.retryMode !== "newer") {
+        return;
+      }
+      if (pageHistory.hasNewer !== true || !pageHistory.after) return;
+      const distance =
+        messagesElement.scrollHeight - messagesElement.scrollTop - messagesElement.clientHeight;
+      if (distance <= PAGED_NEWER_LOAD_DISTANCE_PX) void loadPagedNewerPage();
+    },
+    { passive: true },
+  );
+}
 
 function pageHistoryActiveForForeground() {
   return pageHistoryActive && isPagedHistoryForeground();
@@ -8485,6 +8508,7 @@ async function performPagedRequestInner(request, intent, depth) {
       sessionId: request.identity.sessionId,
       sessionFile: request.sessionFile,
       before: request.before,
+      after: request.after,
       entryId: request.entryId,
       maxTurns: request.maxTurns,
       maxBytes: request.maxBytes ?? null,
@@ -8656,6 +8680,7 @@ function renderPagedHistory({
   flushNotifies = true,
   preserveScrollTarget = false,
 } = {}) {
+  ensurePagedNewerScrollListener();
   clearPagedHistoryAnchorWait();
   compactCoordinator.reset();
   clearConversationRenderers();
@@ -8972,6 +8997,66 @@ async function loadPagedOlderPage() {
   flushDeferredExtensionNotifies();
 }
 
+function appendPagedNewerEntries(entries, { reachedLatest = false } = {}) {
+  if (!Array.isArray(entries) || entries.length === 0) {
+    updatePagedGateControl();
+    flushDeferredExtensionNotifies();
+    return;
+  }
+  const wasAtBottom =
+    messagesElement.scrollHeight - messagesElement.scrollTop - messagesElement.clientHeight <= 2;
+  const previousTop = messagesElement.scrollTop;
+  const fragment = document.createDocumentFragment();
+  renderSessionHistory(entries, {
+    incrementalNewer: true,
+    incrementalTail: reachedLatest,
+    targetRoot: fragment,
+    paged: pageHistoryGateContext(),
+  });
+  messagesElement.appendChild(fragment);
+  updatePagedGateControl();
+  const maxTop = Math.max(0, messagesElement.scrollHeight - messagesElement.clientHeight);
+  if (wasAtBottom) {
+    messagesScrollOwner.noteProgrammatic(maxTop);
+    messagesElement.scrollTop = maxTop;
+  } else {
+    messagesScrollOwner.noteProgrammatic(previousTop);
+    messagesElement.scrollTop = previousTop;
+  }
+  if (searchQueryActive()) messageRenderer.highlightSearchQuery(sidebar.searchQuery);
+  flushDeferredExtensionNotifies();
+}
+
+async function loadPagedNewerPage() {
+  if (!pageHistoryActiveForForeground() || pageHistory.loading) return;
+  let request = null;
+  if (pageHistory.status === "in_progress") {
+    if (pageHistory.retryMode !== "newer") return;
+    request = pageHistory.buildRetryRequest();
+  } else if (pageHistory.hasNewer === true && pageHistory.after && !pageHistory.stalled) {
+    request = pageHistory.buildRequest("newer");
+  }
+  if (!request) return;
+  updatePagedGateControl();
+  const result = await performPagedRequest(request);
+  if (!pageHistoryActive) return;
+  if (result?.accepted && result.status === "complete") {
+    if (result.replaced) renderPagedHistory();
+    else
+      appendPagedNewerEntries(result.addedEntries, {
+        reachedLatest: result.reachedLatest === true,
+      });
+    consumePendingPagedResync();
+  } else if (isPagedCursorInvalidated(result)) {
+    await recoverInvalidatedPagedCursor();
+  } else if (result?.reason === "error") {
+    updatePagedGateControl();
+  } else {
+    updatePagedGateControl();
+  }
+  flushDeferredExtensionNotifies();
+}
+
 async function loadPagedAllPages() {
   if (!pageHistoryActiveForForeground() || pageHistory.loading) return;
   const loadToken = pageHistoryLoadToken;
@@ -9225,6 +9310,7 @@ globalThis.__picotPagedHistory = {
   },
   setMode: (mode, target = wsClient.getRuntimeTarget()) => rememberHistoryMode(target, mode),
   older: () => loadPagedOlderPage(),
+  newer: () => loadPagedNewerPage(),
   all: () => loadPagedAllPages(),
   returnToLatest: () => returnToPagedLatest(),
   leaf: (event) => handlePagedLeafEvent(event),
@@ -9588,6 +9674,7 @@ function renderSessionHistory(
     preserveScrollTarget = false,
     incrementalOlder = false,
     incrementalTail = false,
+    incrementalNewer = false,
     targetRoot = null,
   } = {},
 ) {
@@ -9595,11 +9682,12 @@ function renderSessionHistory(
   console.log(`[History] Rendering ${entries.length} entries`);
   // P5.1: the rail's turn source is this registry, rebuilt per render. A
   // session switch therefore resets it with the transcript.
-  if (!incrementalOlder && !incrementalTail) {
+  if (!incrementalOlder && !incrementalTail && !incrementalNewer) {
     turnRegistry.clear();
     turnAnchors.clear();
   }
-  const existingTurnIds = incrementalOlder ? new Set(turnRegistry.keys()) : null;
+  const existingTurnIds =
+    incrementalOlder || incrementalNewer ? new Set(turnRegistry.keys()) : null;
   let userCount = 0,
     assistantCount = 0,
     toolCardCount = 0,
@@ -9659,7 +9747,7 @@ function renderSessionHistory(
   // arriving blocking request can rebuild its card from the log alone. Keyed by
   // the identity dialogs use, and only the newest turn counts: an unanswered
   // call in an older turn is history, not someone waiting on an answer.
-  if (!incrementalOlder) {
+  if (!incrementalOlder && (!incrementalNewer || incrementalTail)) {
     const pendingQuestion = findPendingQuestionnaire(
       messages,
       toolResults,
@@ -9725,7 +9813,8 @@ function renderSessionHistory(
     // signal can be momentarily wrong exactly when the model is blocked, and a
     // folded question reads as "still working" when it is actually waiting.
     const newestTurn =
-      (!incrementalOlder || incrementalTail) && start === turns[turns.length - 1]?.[0];
+      (!(incrementalOlder || incrementalNewer) || incrementalTail) &&
+      start === turns[turns.length - 1]?.[0];
     let bodyStart = start;
     let turnUserEl = null;
     const turnId = messageEntryIds[start] ?? `hist-${start}`;
@@ -9901,7 +9990,7 @@ function renderSessionHistory(
       mountedElement: null,
     });
   }
-  if (incrementalOlder || incrementalTail) {
+  if (incrementalOlder || incrementalTail || incrementalNewer) {
     const root = targetRoot || document.createDocumentFragment();
     const pageTurnIds = [];
     for (const [start, end] of turns) {

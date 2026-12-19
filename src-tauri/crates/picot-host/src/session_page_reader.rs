@@ -71,6 +71,19 @@ pub struct TurnRange {
     pub user_entry_id: Option<String>,
 }
 
+/// Per-turn chain anchor kept by the host window so a newer page can be
+/// reverse-read from its own turn boundary instead of rescanning from EOF.
+/// `newest_scan_offset` is the exclusive upper byte bound that finds
+/// `newest_id`; `oldest_parent_id` is the stable entry id just before the
+/// turn for window-continuity validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnAnchor {
+    pub newest_id: String,
+    pub newest_scan_offset: u64,
+    pub oldest_start: u64,
+    pub oldest_parent_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PageStats {
     pub bytes_read: u64,
@@ -83,6 +96,8 @@ pub struct PageStats {
 pub struct PageResult {
     pub entries: Vec<Value>,
     pub turns: Vec<TurnRange>,
+    /// Turn anchors of this page's own turns, oldest first.
+    pub anchors: Vec<TurnAnchor>,
     pub next: Option<ScanState>,
     pub has_more: bool,
     pub omitted: bool,
@@ -1615,6 +1630,8 @@ struct MetaPage {
     /// Selected turns, newest first; each turn's metas are newest first.
     turns: Vec<Vec<Meta>>,
     oversized: Option<Vec<Meta>>,
+    /// Anchors of the selected turns (or the oversized turn), newest first.
+    anchors_newest_first: Vec<TurnAnchor>,
     next: Option<ScanState>,
     has_more: bool,
 }
@@ -1685,6 +1702,7 @@ fn scan_meta_page<R: Read + Seek>(
             return Ok(MetaPage {
                 turns: Vec::new(),
                 oversized: None,
+                anchors_newest_first: Vec::new(),
                 next: None,
                 has_more: false,
             })
@@ -1716,6 +1734,7 @@ fn scan_meta_page<R: Read + Seek>(
     let mut chain_seen: HashSet<String> = HashSet::new();
     let mut turns: Vec<Vec<Meta>> = Vec::new();
     let mut oversized: Option<Vec<Meta>> = None;
+    let mut anchors_newest_first: Vec<TurnAnchor> = Vec::new();
     let mut first_collect = true;
     while turns.len() < max_turns {
         if cancel
@@ -1727,6 +1746,8 @@ fn scan_meta_page<R: Read + Seek>(
         if !turns.is_empty() && deadline.is_some_and(|limit| Instant::now() >= limit) {
             break;
         }
+        let turn_newest_id = expected.clone();
+        let turn_scan_offset = bound;
         let metas = collect_turn(
             counted,
             expected.clone(),
@@ -1744,6 +1765,15 @@ fn scan_meta_page<R: Read + Seek>(
         )?;
         first_collect = false;
         let turn_oldest = metas.last().expect("non-empty turn").clone();
+        let turn_anchor = TurnAnchor {
+            newest_id: turn_newest_id,
+            newest_scan_offset: turn_scan_offset,
+            oldest_start: turn_oldest.start,
+            oldest_parent_id: match &turn_oldest.parent {
+                ParentState::Some(parent) => Some(parent.clone()),
+                _ => None,
+            },
+        };
         let (candidate_next, candidate_has_more) = next_state_from(&turn_oldest);
         let total = page_total_len(
             &turns,
@@ -1755,6 +1785,7 @@ fn scan_meta_page<R: Read + Seek>(
         if total <= max_bytes {
             let reached_root = !candidate_has_more;
             turns.push(metas);
+            anchors_newest_first.push(turn_anchor);
             if reached_root {
                 break;
             }
@@ -1774,6 +1805,7 @@ fn scan_meta_page<R: Read + Seek>(
         }
         // Single oversized turn: handled as a bounded preview by the caller.
         oversized = Some(metas);
+        anchors_newest_first.push(turn_anchor);
         break;
     }
     let (next, has_more) = match oversized.as_ref() {
@@ -1786,6 +1818,7 @@ fn scan_meta_page<R: Read + Seek>(
     Ok(MetaPage {
         turns,
         oversized,
+        anchors_newest_first,
         next,
         has_more,
     })
@@ -2130,6 +2163,7 @@ pub fn read_session_page<R: Read + Seek>(
         return Ok(PageResult {
             entries: Vec::new(),
             turns: Vec::new(),
+            anchors: Vec::new(),
             next: None,
             has_more: false,
             omitted: false,
@@ -2150,22 +2184,35 @@ pub fn read_session_page<R: Read + Seek>(
         None,
         &mut probe_seen,
     )?;
+    let MetaPage {
+        turns: page_turns,
+        oversized,
+        mut anchors_newest_first,
+        next,
+        has_more,
+    } = meta_page;
+    let anchors = if oversized.is_some() {
+        anchors_newest_first
+    } else {
+        anchors_newest_first.reverse();
+        anchors_newest_first
+    };
     let mut selected: Vec<SelectedTurn> = Vec::new();
     let mut omitted = false;
-    if let Some(metas) = meta_page.oversized {
+    if let Some(metas) = oversized {
         let preview = preview_turn(
             &mut counted,
             &metas,
             request.max_bytes,
-            &meta_page.next,
-            meta_page.has_more,
+            &next,
+            has_more,
             file_len,
             file_ends_lf,
         )?;
         selected.push(preview);
         omitted = true;
     } else {
-        for metas in meta_page.turns {
+        for metas in page_turns {
             selected.push(SelectedTurn::Raw {
                 metas_newest_first: metas,
             });
@@ -2202,7 +2249,6 @@ pub fn read_session_page<R: Read + Seek>(
             user_entry_id: turn.user_entry_id(),
         });
     }
-    let (next, has_more) = (meta_page.next, meta_page.has_more);
     // The continuation must point at the parent of the oldest included
     // node; when the page stopped because a turn did not fit, that is
     // still the oldest selected node's parent (the unfitted turn's
@@ -2213,6 +2259,7 @@ pub fn read_session_page<R: Read + Seek>(
     let result = PageResult {
         entries,
         turns,
+        anchors,
         next,
         has_more,
         omitted,
@@ -2245,8 +2292,13 @@ fn file_ends_with_lf<R: Read + Seek>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocateOutcome {
     /// Materializing one page from `start` yields the page containing the
-    /// target entry.
-    Found { start: PageStart, stats: PageStats },
+    /// target entry. `newer_turns` are the turn anchors strictly newer than
+    /// the target page, oldest first, reused for downward navigation.
+    Found {
+        start: PageStart,
+        stats: PageStats,
+        newer_turns: Vec<TurnAnchor>,
+    },
     /// The entry exists in the file but not on the active chain.
     NotActive { stats: PageStats },
     /// No entry with this id exists in the file.
@@ -2289,6 +2341,34 @@ pub fn locate_page_start<R: Read + Seek>(
     max_bytes: usize,
     deadline: Option<Instant>,
     cancel: Option<Arc<AtomicBool>>,
+) -> Result<LocateOutcome, PageError> {
+    let mut newer_turns_rev = Vec::new();
+    locate_page_start_with_progress(
+        reader,
+        start,
+        entry_id,
+        max_turns,
+        max_bytes,
+        deadline,
+        cancel,
+        &mut newer_turns_rev,
+    )
+}
+
+/// Like [`locate_page_start`], but keeps traversed turn anchors in
+/// `newer_turns_rev` (newest-first reversed order) so a deadline-timeout
+/// locate continuation can resume without re-walking from EOF. On `Found`
+/// the anchors are returned oldest-first in `newer_turns`.
+#[allow(clippy::too_many_arguments)]
+pub fn locate_page_start_with_progress<R: Read + Seek>(
+    reader: &mut R,
+    start: PageStart,
+    entry_id: &str,
+    max_turns: usize,
+    max_bytes: usize,
+    deadline: Option<Instant>,
+    cancel: Option<Arc<AtomicBool>>,
+    newer_turns_rev: &mut Vec<TurnAnchor>,
 ) -> Result<LocateOutcome, PageError> {
     if max_turns == 0 {
         return Err(PageError::InvalidRequest(
@@ -2347,9 +2427,12 @@ pub fn locate_page_start<R: Read + Seek>(
             }
             if metas.iter().any(|meta| meta.id == entry_id) {
                 stats.bytes_read = counted.bytes_read;
+                let mut newer_turns = std::mem::take(newer_turns_rev);
+                newer_turns.reverse();
                 return Ok(LocateOutcome::Found {
                     start: current,
                     stats,
+                    newer_turns,
                 });
             }
         } else {
@@ -2362,12 +2445,16 @@ pub fn locate_page_start<R: Read + Seek>(
                 .any(|turn| turn.iter().any(|meta| meta.id == entry_id))
             {
                 stats.bytes_read = counted.bytes_read;
+                let mut newer_turns = std::mem::take(newer_turns_rev);
+                newer_turns.reverse();
                 return Ok(LocateOutcome::Found {
                     start: current,
                     stats,
+                    newer_turns,
                 });
             }
         }
+        newer_turns_rev.extend(meta_page.anchors_newest_first.iter().cloned());
         if !meta_page.has_more {
             break;
         }
@@ -4089,7 +4176,7 @@ mod tests {
                 let expected = oracle_locate(&path, "a3", target, max_turns, max_bytes);
                 let actual = walk_locate(&path, "a3", target, max_turns, max_bytes);
                 match (expected, actual) {
-                    (Ok(expected_start), Ok(LocateOutcome::Found { start, stats })) => {
+                    (Ok(expected_start), Ok(LocateOutcome::Found { start, stats, .. })) => {
                         assert_eq!(
                             start, expected_start,
                             "turn/bytes {max_turns}/{max_bytes} {target}"
@@ -4290,7 +4377,7 @@ mod tests {
         }
         let found = walk_locate(&path, "a59", "u0", 5, 1 << 20).unwrap();
         match found {
-            LocateOutcome::Found { start, stats } => {
+            LocateOutcome::Found { start, stats, .. } => {
                 assert_eq!(stats.materialized_bytes, 0);
                 assert!(
                     old_materialized > 0 && stats.materialized_bytes < old_materialized,

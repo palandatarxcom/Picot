@@ -5,13 +5,14 @@
 
 use crate::host_data::{HostDataPlane, SessionLookupError};
 use crate::session_page_reader::{
-    cold_leaf, locate_page_start, read_session_page, read_session_tree_meta, value_serialized_len,
-    LeafSelection, LocateOutcome, PageError, PageRequest, PageStart, PageStats, ScanState,
-    TreeMetaRequest,
+    cold_leaf, locate_page_start_with_progress, read_session_page, read_session_tree_meta,
+    value_serialized_len, LeafSelection, LocateOutcome, PageError, PageRequest, PageStart,
+    PageStats, ScanState, TreeMetaRequest, TurnAnchor,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::File;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -22,6 +23,8 @@ pub const MAX_PAGE_TURNS_SCROLL: usize = 2;
 pub const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
 const TOKEN_BYTES: usize = 32;
 const TOKEN_PLACEHOLDER_LEN: usize = 64;
+/// Hard bound on turn anchors kept per window for newer navigation.
+const MAX_WINDOW_NEWER_TURNS: usize = 4096;
 
 /// Who a cursor is bound to. Compared in full on every resume: owner,
 /// workspace, generation, device identity, and mirror instance must all
@@ -242,14 +245,59 @@ fn version_of(metadata: &std::fs::Metadata) -> FileVersion {
     }
 }
 
+#[derive(Clone)]
+struct WindowEdges {
+    /// Scan position for the next older page before the window's oldest entry.
+    older_next: Option<ScanState>,
+    /// Newest active entry id in the window; None for an empty/null-leaf window.
+    newest_id: Option<String>,
+    /// Turns strictly newer than the window's newest entry, oldest first.
+    /// `newer_all` is shared across navigation; `newer_index` advances as
+    /// newer pages are appended (no suffix copying).
+    newer_all: Arc<Vec<TurnAnchor>>,
+    newer_index: usize,
+}
+
+impl WindowEdges {
+    fn empty() -> Self {
+        Self {
+            older_next: None,
+            newest_id: None,
+            newer_all: Arc::new(Vec::new()),
+            newer_index: 0,
+        }
+    }
+
+    fn has_newer(&self) -> bool {
+        self.newer_index < self.newer_all.len()
+    }
+
+    fn newer_remaining(&self) -> &[TurnAnchor] {
+        &self.newer_all[self.newer_index..]
+    }
+}
+
 #[derive(Debug, Clone)]
-enum CursorContinuation {
-    /// Ordinary older-page resume.
-    Page(ScanState),
-    /// A scan that outlived its deadline resumes the same search.
-    Scan(ScanState),
-    /// A locate walk in progress: resume the walk from `start`.
-    Locate { entry_id: String, start: PageStart },
+enum CursorAction {
+    /// Read the older page described by the recorded window's `older_next`.
+    Older,
+    /// Resume an older-page scan that outlived its deadline.
+    OlderScan(ScanState),
+    /// Read the next newer chunk from the recorded window's newer turns.
+    Newer { resume: Option<(ScanState, usize)> },
+    /// Resume an initial/locate page materialization scan; the result
+    /// becomes the window and carries the locate anchors (empty for initial).
+    ScanPage {
+        scan: ScanState,
+        newer_all: Arc<Vec<TurnAnchor>>,
+    },
+    /// A locate walk in progress: resume from `start`, keeping the newer
+    /// turn anchors already traversed (newest-first reversed order).
+    Locate {
+        entry_id: String,
+        start: PageStart,
+        newer_turns_rev: Arc<Vec<TurnAnchor>>,
+    },
 }
 
 #[derive(Clone)]
@@ -264,10 +312,8 @@ struct CursorRecord {
     branch_generation: u64,
     runtime_instance: Option<String>,
     committed_eof: u64,
-    continuation: CursorContinuation,
-    /// Whether the cursor belongs to an unfinished initial/locate page
-    /// (clamped to the initial 5-turn target) rather than a scroll page.
-    initial_mode: bool,
+    window: WindowEdges,
+    action: CursorAction,
     expires_at: Instant,
 }
 
@@ -352,6 +398,13 @@ fn invalid_cursor() -> PageServiceError {
     )
 }
 
+fn window_too_large() -> PageServiceError {
+    PageServiceError::new(
+        "history_window_too_large",
+        "The history window exceeds the bounded bidirectional anchor budget".to_string(),
+    )
+}
+
 fn file_changed() -> PageServiceError {
     PageServiceError::new(
         "cursor_file_changed",
@@ -365,6 +418,9 @@ pub enum PageCallMode {
         session_file_hint: Option<String>,
     },
     Before {
+        token: String,
+    },
+    After {
         token: String,
     },
     Locate {
@@ -485,6 +541,35 @@ struct MintContext {
     committed_eof: u64,
 }
 
+enum PageSeed {
+    Initial { newer_all: Arc<Vec<TurnAnchor>> },
+    Older { window: WindowEdges },
+}
+
+enum PagePlacement {
+    Initial {
+        newer_all: Arc<Vec<TurnAnchor>>,
+    },
+    Older {
+        window: WindowEdges,
+    },
+    Newer {
+        window: WindowEdges,
+        consumed: usize,
+    },
+}
+
+struct NewerRead {
+    page: crate::session_page_reader::PageResult,
+    consumed: usize,
+}
+
+enum NewerReadError {
+    InProgress(ScanState, usize),
+    Reader(PageError),
+    Service(PageServiceError),
+}
+
 impl SessionPageService {
     pub fn new(data: HostDataPlane, config: PageServiceConfig) -> Self {
         let registry = Arc::new(PageCursorRegistry::new(
@@ -554,6 +639,9 @@ impl SessionPageService {
         match mode {
             PageCallMode::Before { token } => {
                 self.execute_before(call, token, resolver, principal_check)
+            }
+            PageCallMode::After { token } => {
+                self.execute_after(call, token, resolver, principal_check)
             }
             PageCallMode::Initial { session_file_hint } => self.execute_initial(
                 call,
@@ -820,6 +908,8 @@ impl SessionPageService {
                     &[],
                     &[],
                     None,
+                    None,
+                    Some(false),
                     Some(false),
                     false,
                     PageStatus::Complete,
@@ -846,24 +936,40 @@ impl SessionPageService {
                 })
             }
             LeafSnapshot::Known(leaf_id) => {
-                let (start, stats) = match locate_entry_id {
+                let (start, stats, newer_all) = match locate_entry_id {
                     None => (
                         PageStart::Leaf(LeafSelection::Known(leaf_id.clone())),
                         PageStats::default(),
+                        Arc::new(Vec::new()),
                     ),
                     Some(entry_id) => {
-                        match self.locate_walk(&mint, leaf_id, entry_id, call, max_turns, None) {
-                            Ok((start, stats)) => (start, stats),
+                        let mut newer_rev = Vec::new();
+                        match self.locate_walk(
+                            &mint,
+                            leaf_id,
+                            entry_id,
+                            call,
+                            max_turns,
+                            None,
+                            &mut newer_rev,
+                        ) {
+                            Ok((start, stats, newer_turns)) => {
+                                (start, stats, Arc::new(newer_turns))
+                            }
                             Err(FlowError::Scan(scan)) => {
+                                if newer_rev.len() > MAX_WINDOW_NEWER_TURNS {
+                                    return Err(window_too_large());
+                                }
                                 return self.in_progress_outcome(
                                     call,
                                     &mint,
-                                    CursorContinuation::Locate {
+                                    WindowEdges::empty(),
+                                    CursorAction::Locate {
                                         entry_id: entry_id.to_string(),
                                         start: PageStart::Resume(scan),
+                                        newer_turns_rev: Arc::new(newer_rev),
                                     },
                                     clamped_bytes,
-                                    true,
                                     principal_check,
                                 );
                             }
@@ -877,13 +983,27 @@ impl SessionPageService {
                     start,
                     max_turns,
                     clamped_bytes,
-                    true,
+                    PageSeed::Initial { newer_all },
                     stats,
                     principal_check,
                 )
             }
             LeafSnapshot::Unknown => unreachable!("checked above"),
         }
+    }
+
+    fn execute_after(
+        &self,
+        call: &PageCall,
+        token: &str,
+        resolver: &dyn LeafResolver,
+        principal_check: &dyn Fn(&PagePrincipal) -> bool,
+    ) -> Result<PageOutcome, PageServiceError> {
+        let record = self.take_cursor_record(call, token)?;
+        if !matches!(record.action, CursorAction::Newer { .. }) {
+            return Err(invalid_cursor());
+        }
+        self.execute_cursor(call, record, resolver, principal_check)
     }
 
     fn execute_before(
@@ -893,8 +1013,17 @@ impl SessionPageService {
         resolver: &dyn LeafResolver,
         principal_check: &dyn Fn(&PagePrincipal) -> bool,
     ) -> Result<PageOutcome, PageServiceError> {
-        // Single-use: the token is consumed before any other work, so a
-        // rejected or failed resume can never be replayed.
+        let record = self.take_cursor_record(call, token)?;
+        self.execute_cursor(call, record, resolver, principal_check)
+    }
+
+    /// Single-use token consumption plus principal/session binding. A taken
+    /// token can never be replayed, whatever the request outcome.
+    fn take_cursor_record(
+        &self,
+        call: &PageCall,
+        token: &str,
+    ) -> Result<CursorRecord, PageServiceError> {
         let record = self.registry.take(token).ok_or_else(invalid_cursor)?;
         if !cursor_principal_matches(
             &record.principal,
@@ -904,15 +1033,24 @@ impl SessionPageService {
         {
             return Err(invalid_cursor());
         }
-        // Unfinished initial/locate pages keep their 5-turn target; only an
-        // ordinary older-page request uses the 2-turn scroll clamp.
-        let initial_mode = match &record.continuation {
-            CursorContinuation::Locate { .. } => true,
-            CursorContinuation::Scan(_) => record.initial_mode,
-            CursorContinuation::Page(_) => false,
+        Ok(record)
+    }
+
+    fn execute_cursor(
+        &self,
+        call: &PageCall,
+        record: CursorRecord,
+        resolver: &dyn LeafResolver,
+        principal_check: &dyn Fn(&PagePrincipal) -> bool,
+    ) -> Result<PageOutcome, PageServiceError> {
+        // Unfinished initial/locate pages keep their 5-turn target; ordinary
+        // older/newer pages use the 2-turn scroll clamp.
+        let mode_is_scroll = match &record.action {
+            CursorAction::Older | CursorAction::OlderScan(_) | CursorAction::Newer { .. } => true,
+            CursorAction::ScanPage { .. } | CursorAction::Locate { .. } => false,
         };
         let (max_turns, clamped_bytes) =
-            self.clamp_limits(!initial_mode, call.max_turns, call.max_bytes)?;
+            self.clamp_limits(mode_is_scroll, call.max_turns, call.max_bytes)?;
         let mint = MintContext {
             principal: call.principal.clone(),
             session_id: record.session_id.clone(),
@@ -952,40 +1090,85 @@ impl SessionPageService {
                 "Session branch changed since the cursor was issued".to_string(),
             ));
         }
-        match record.continuation {
-            CursorContinuation::Page(scan) | CursorContinuation::Scan(scan) => self.run_page(
+        match record.action {
+            CursorAction::Older => {
+                let window = record.window;
+                let scan = window.older_next.clone().ok_or_else(invalid_cursor)?;
+                self.run_page(
+                    call,
+                    &mint,
+                    PageStart::Resume(scan),
+                    max_turns,
+                    clamped_bytes,
+                    PageSeed::Older { window },
+                    PageStats::default(),
+                    principal_check,
+                )
+            }
+            CursorAction::OlderScan(scan) => {
+                let window = record.window;
+                self.run_page(
+                    call,
+                    &mint,
+                    PageStart::Resume(scan),
+                    max_turns,
+                    clamped_bytes,
+                    PageSeed::Older { window },
+                    PageStats::default(),
+                    principal_check,
+                )
+            }
+            CursorAction::Newer { resume } => self.execute_newer(
+                call,
+                &mint,
+                record.window,
+                max_turns,
+                clamped_bytes,
+                resume,
+                PageStats::default(),
+                principal_check,
+            ),
+            CursorAction::ScanPage { scan, newer_all } => self.run_page(
                 call,
                 &mint,
                 PageStart::Resume(scan),
                 max_turns,
                 clamped_bytes,
-                initial_mode,
+                PageSeed::Initial { newer_all },
                 PageStats::default(),
                 principal_check,
             ),
-            CursorContinuation::Locate { entry_id, start } => {
-                // The entry id of a locate continuation is the target the
-                // walk was heading for; the resolved leaf is its anchor.
+            CursorAction::Locate {
+                entry_id,
+                start,
+                newer_turns_rev,
+            } => {
                 let leaf_id = mint.leaf.id().unwrap_or_default().to_string();
-                let (located_start, stats) = match self.locate_walk(
+                let mut newer_rev = (*newer_turns_rev).clone();
+                let (located_start, stats, newer_turns) = match self.locate_walk(
                     &mint,
                     &leaf_id,
                     &entry_id,
                     call,
                     max_turns,
                     Some(start),
+                    &mut newer_rev,
                 ) {
-                    Ok((start, stats)) => (start, stats),
+                    Ok(found) => found,
                     Err(FlowError::Scan(scan)) => {
+                        if newer_rev.len() > MAX_WINDOW_NEWER_TURNS {
+                            return Err(window_too_large());
+                        }
                         return self.in_progress_outcome(
                             call,
                             &mint,
-                            CursorContinuation::Locate {
+                            WindowEdges::empty(),
+                            CursorAction::Locate {
                                 entry_id,
                                 start: PageStart::Resume(scan),
+                                newer_turns_rev: Arc::new(newer_rev),
                             },
                             clamped_bytes,
-                            true,
                             principal_check,
                         );
                     }
@@ -997,14 +1180,15 @@ impl SessionPageService {
                     located_start,
                     max_turns,
                     clamped_bytes,
-                    true,
+                    PageSeed::Initial {
+                        newer_all: Arc::new(newer_turns),
+                    },
                     stats,
                     principal_check,
                 )
             }
         }
     }
-
     fn resolve_session_path(
         &self,
         call: &PageCall,
@@ -1095,8 +1279,10 @@ impl SessionPageService {
 
     /// Find the page containing `entry_id` by a metadata-only walk from the
     /// leaf (same page boundaries/errors as `read_session_page`, nothing
-    /// materialized). The returned start is materialized exactly once by
-    /// `run_page`; inactive-vs-absent is decided from the walk itself.
+    /// materialized). `newer_turns_rev` carries/fills the reversed-order
+    /// anchors of traversed newer pages so a locate continuation never
+    /// re-walks from EOF.
+    #[allow(clippy::too_many_arguments)]
     fn locate_walk(
         &self,
         mint: &MintContext,
@@ -1105,12 +1291,13 @@ impl SessionPageService {
         call: &PageCall,
         max_turns: usize,
         resume_start: Option<PageStart>,
-    ) -> Result<(PageStart, PageStats), FlowError> {
+        newer_turns_rev: &mut Vec<TurnAnchor>,
+    ) -> Result<(PageStart, PageStats, Vec<TurnAnchor>), FlowError> {
         let start = resume_start
             .unwrap_or_else(|| PageStart::Leaf(LeafSelection::Known(leaf_id.to_string())));
         let outcome = {
             let mut guard = mint.handle.lock().expect("session handle lock poisoned");
-            locate_page_start(
+            locate_page_start_with_progress(
                 &mut *guard,
                 start,
                 entry_id,
@@ -1118,11 +1305,21 @@ impl SessionPageService {
                 self.config.max_bytes,
                 call.deadline,
                 call.cancel.clone(),
+                newer_turns_rev,
             )
         }
         .map_err(|error| self.map_reader_error(error))?;
         match outcome {
-            LocateOutcome::Found { start, stats } => Ok((start, stats)),
+            LocateOutcome::Found {
+                start,
+                stats,
+                newer_turns,
+            } => {
+                if newer_turns.len() > MAX_WINDOW_NEWER_TURNS {
+                    return Err(FlowError::Service(window_too_large()));
+                }
+                Ok((start, stats, newer_turns))
+            }
             LocateOutcome::NotActive { .. } => Err(PageServiceError::new(
                 "entry_not_active",
                 "Entry is not on the active branch".to_string(),
@@ -1136,6 +1333,225 @@ impl SessionPageService {
         }
     }
 
+    /// Reverse-read the next newer chunk adjacent to `window`. The candidate
+    /// turns come from the window's retained turn anchors (already walked by
+    /// locate or collected from previous pages) so no EOF rescan happens.
+    /// When the newest-side atomic fit drops older turns, retry with only the
+    /// single turn adjacent to the window to keep continuity.
+    #[allow(clippy::too_many_arguments)]
+    fn read_newer_chunk<R: Read + Seek>(
+        reader: &mut R,
+        window: &WindowEdges,
+        max_turns: usize,
+        max_bytes: usize,
+        deadline: Option<Instant>,
+        cancel: Option<Arc<AtomicBool>>,
+        resume: Option<(ScanState, usize)>,
+    ) -> Result<NewerRead, NewerReadError> {
+        let remaining = window.newer_remaining();
+        if remaining.is_empty() || window.newest_id.is_none() {
+            return Err(NewerReadError::Service(invalid_cursor()));
+        }
+        if remaining[0].oldest_parent_id.as_deref() != window.newest_id.as_deref() {
+            return Err(NewerReadError::Service(PageServiceError::new(
+                "invalid_cursor",
+                "Session window boundary does not match the active chain".to_string(),
+            )));
+        }
+        let (requested_k, start) = match resume {
+            Some((scan, k)) => {
+                if k == 0 || k > remaining.len() || remaining[k - 1].newest_id != scan.expected_id {
+                    return Err(NewerReadError::Service(invalid_cursor()));
+                }
+                (k, PageStart::Resume(scan))
+            }
+            None => {
+                let k = max_turns.min(remaining.len()).max(1);
+                let anchor = &remaining[k - 1];
+                (
+                    k,
+                    PageStart::Resume(ScanState {
+                        expected_id: anchor.newest_id.clone(),
+                        scan_offset: anchor.newest_scan_offset,
+                    }),
+                )
+            }
+        };
+        let request = PageRequest {
+            start,
+            max_turns: requested_k,
+            max_bytes,
+            deadline,
+            cancel: cancel.clone(),
+        };
+        let mut page = match read_session_page(reader, &request) {
+            Ok(page) => page,
+            Err(PageError::ScanInProgress {
+                expected_id,
+                scan_offset,
+            }) => {
+                return Err(NewerReadError::InProgress(
+                    ScanState {
+                        expected_id,
+                        scan_offset,
+                    },
+                    requested_k,
+                ));
+            }
+            Err(error) => return Err(NewerReadError::Reader(error)),
+        };
+        if page.turns.len() < requested_k {
+            if requested_k == 1 {
+                return Err(NewerReadError::Service(invalid_cursor()));
+            }
+            let anchor = &remaining[0];
+            let request = PageRequest {
+                start: PageStart::Resume(ScanState {
+                    expected_id: anchor.newest_id.clone(),
+                    scan_offset: anchor.newest_scan_offset,
+                }),
+                max_turns: 1,
+                max_bytes,
+                deadline,
+                cancel,
+            };
+            page = match read_session_page(reader, &request) {
+                Ok(page) => page,
+                Err(PageError::ScanInProgress {
+                    expected_id,
+                    scan_offset,
+                }) => {
+                    return Err(NewerReadError::InProgress(
+                        ScanState {
+                            expected_id,
+                            scan_offset,
+                        },
+                        1,
+                    ));
+                }
+                Err(error) => return Err(NewerReadError::Reader(error)),
+            };
+            if page.turns.len() != 1 {
+                return Err(NewerReadError::Service(invalid_cursor()));
+            }
+        }
+        let consumed = page.turns.len();
+        if consumed == 0 || consumed > remaining.len() || page.anchors.len() != consumed {
+            return Err(NewerReadError::Service(invalid_cursor()));
+        }
+        for (expected, actual) in remaining[..consumed].iter().zip(page.anchors.iter()) {
+            if expected.newest_id != actual.newest_id
+                || expected.oldest_parent_id != actual.oldest_parent_id
+            {
+                return Err(NewerReadError::Service(invalid_cursor()));
+            }
+        }
+        if page.anchors[0].oldest_parent_id.as_deref() != window.newest_id.as_deref() {
+            return Err(NewerReadError::Service(invalid_cursor()));
+        }
+        Ok(NewerRead { page, consumed })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_newer(
+        &self,
+        call: &PageCall,
+        mint: &MintContext,
+        window: WindowEdges,
+        max_turns: usize,
+        clamped_bytes: usize,
+        resume: Option<(ScanState, usize)>,
+        mut stats: PageStats,
+        principal_check: &dyn Fn(&PagePrincipal) -> bool,
+    ) -> Result<PageOutcome, PageServiceError> {
+        if !window.has_newer() {
+            return Err(invalid_cursor());
+        }
+        stats.max_buffered = stats
+            .max_buffered
+            .max(crate::session_page_reader::REVERSE_BLOCK_SIZE);
+        let mut reader_budget = clamped_bytes;
+        for _ in 0..5 {
+            let read = {
+                let mut guard = mint.handle.lock().expect("session handle lock poisoned");
+                Self::read_newer_chunk(
+                    &mut *guard,
+                    &window,
+                    max_turns,
+                    reader_budget,
+                    call.deadline,
+                    call.cancel.clone(),
+                    resume.clone(),
+                )
+            };
+            let read = match read {
+                Ok(read) => read,
+                Err(NewerReadError::InProgress(scan, k)) => {
+                    return self.in_progress_outcome(
+                        call,
+                        mint,
+                        window.clone(),
+                        CursorAction::Newer {
+                            resume: Some((scan, k)),
+                        },
+                        clamped_bytes,
+                        principal_check,
+                    );
+                }
+                Err(NewerReadError::Reader(error)) => {
+                    return Err(self.map_reader_error(error).into_service());
+                }
+                Err(NewerReadError::Service(error)) => return Err(error),
+            };
+            stats.bytes_read += read.page.stats.bytes_read;
+            stats.lines_scanned += read.page.stats.lines_scanned;
+            stats.materialized_bytes += read.page.stats.materialized_bytes;
+            let placement = PagePlacement::Newer {
+                window: window.clone(),
+                consumed: read.consumed,
+            };
+            let (mut payload, window_after, total) =
+                self.complete_payload(call, mint, &read.page, &placement)?;
+            if total <= clamped_bytes {
+                if !principal_check(&call.principal) {
+                    return Err(PageServiceError::new(
+                        "unauthorized_target",
+                        "Authority changed during the page read".to_string(),
+                    ));
+                }
+                self.verify_pinned(mint)?;
+                let (before, after) = self.mint_window_tokens(mint, &window_after);
+                let object = payload.as_object_mut().expect("payload object");
+                object.insert(
+                    "before".to_string(),
+                    before.as_ref().map_or(Value::Null, |token| json!(token)),
+                );
+                object.insert(
+                    "after".to_string(),
+                    after.as_ref().map_or(Value::Null, |token| json!(token)),
+                );
+                return Ok(PageOutcome {
+                    payload,
+                    minted_token: before,
+                    status: PageStatus::Complete,
+                    stats,
+                });
+            }
+            let excess = total - clamped_bytes;
+            if reader_budget <= excess {
+                return Err(PageServiceError::new(
+                    "budget_too_small",
+                    "Byte budget cannot hold the page envelope".to_string(),
+                ));
+            }
+            reader_budget -= excess;
+        }
+        Err(PageServiceError::new(
+            "budget_too_small",
+            "Byte budget cannot hold the page envelope".to_string(),
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_page(
         &self,
@@ -1144,7 +1560,7 @@ impl SessionPageService {
         start: PageStart,
         max_turns: usize,
         clamped_bytes: usize,
-        initial_mode: bool,
+        seed: PageSeed,
         mut stats: PageStats,
         principal_check: &dyn Fn(&PagePrincipal) -> bool,
     ) -> Result<PageOutcome, PageServiceError> {
@@ -1176,12 +1592,24 @@ impl SessionPageService {
                         expected_id,
                         scan_offset,
                     };
+                    let (window, action) = match &seed {
+                        PageSeed::Initial { newer_all } => (
+                            WindowEdges::empty(),
+                            CursorAction::ScanPage {
+                                scan,
+                                newer_all: Arc::clone(newer_all),
+                            },
+                        ),
+                        PageSeed::Older { window } => {
+                            (window.clone(), CursorAction::OlderScan(scan))
+                        }
+                    };
                     return self.in_progress_outcome(
                         call,
                         mint,
-                        CursorContinuation::Scan(scan),
+                        window,
+                        action,
                         clamped_bytes,
-                        initial_mode,
                         principal_check,
                     );
                 }
@@ -1190,21 +1618,16 @@ impl SessionPageService {
             stats.bytes_read += page.stats.bytes_read;
             stats.lines_scanned += page.stats.lines_scanned;
             stats.materialized_bytes += page.stats.materialized_bytes;
-            let placeholder = if page.has_more {
-                Some("0".repeat(TOKEN_PLACEHOLDER_LEN))
-            } else {
-                None
+            let placement = match &seed {
+                PageSeed::Initial { newer_all } => PagePlacement::Initial {
+                    newer_all: Arc::clone(newer_all),
+                },
+                PageSeed::Older { window } => PagePlacement::Older {
+                    window: window.clone(),
+                },
             };
-            let payload = self.make_payload(
-                &page.entries,
-                &page.turns,
-                placeholder.as_deref(),
-                Some(page.has_more),
-                page.omitted,
-                PageStatus::Complete,
-                mint,
-            );
-            let total = self.host_total_len(call, &payload);
+            let (mut payload, window_after, total) =
+                self.complete_payload(call, mint, &page, &placement)?;
             if total <= clamped_bytes {
                 if !principal_check(&call.principal) {
                     return Err(PageServiceError::new(
@@ -1213,20 +1636,19 @@ impl SessionPageService {
                     ));
                 }
                 self.verify_pinned(mint)?;
-                let minted = if page.has_more {
-                    let scan = page.next.clone().expect("has_more implies a continuation");
-                    Some(self.mint(mint, CursorContinuation::Page(scan), initial_mode))
-                } else {
-                    None
-                };
-                let mut payload = payload;
-                payload.as_object_mut().expect("payload object").insert(
+                let (before, after) = self.mint_window_tokens(mint, &window_after);
+                let object = payload.as_object_mut().expect("payload object");
+                object.insert(
                     "before".to_string(),
-                    minted.as_ref().map_or(Value::Null, |t| json!(t)),
+                    before.as_ref().map_or(Value::Null, |token| json!(token)),
+                );
+                object.insert(
+                    "after".to_string(),
+                    after.as_ref().map_or(Value::Null, |token| json!(token)),
                 );
                 return Ok(PageOutcome {
                     payload,
-                    minted_token: minted,
+                    minted_token: before,
                     status: PageStatus::Complete,
                     stats,
                 });
@@ -1246,13 +1668,100 @@ impl SessionPageService {
         ))
     }
 
+    fn complete_payload(
+        &self,
+        call: &PageCall,
+        mint: &MintContext,
+        page: &crate::session_page_reader::PageResult,
+        placement: &PagePlacement,
+    ) -> Result<(Value, WindowEdges, usize), PageServiceError> {
+        let window = match placement {
+            PagePlacement::Initial { newer_all } => WindowEdges {
+                older_next: if page.has_more {
+                    page.next.clone()
+                } else {
+                    None
+                },
+                newest_id: page
+                    .entries
+                    .last()
+                    .and_then(|entry| entry.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| page.anchors.last().map(|anchor| anchor.newest_id.clone())),
+                newer_all: Arc::clone(newer_all),
+                newer_index: 0,
+            },
+            PagePlacement::Older { window: current } => WindowEdges {
+                older_next: if page.has_more {
+                    page.next.clone()
+                } else {
+                    None
+                },
+                newest_id: current.newest_id.clone(),
+                newer_all: Arc::clone(&current.newer_all),
+                newer_index: current.newer_index,
+            },
+            PagePlacement::Newer {
+                window: current,
+                consumed,
+            } => {
+                let index = current.newer_index + *consumed;
+                if *consumed == 0 || index > current.newer_all.len() {
+                    return Err(invalid_cursor());
+                }
+                WindowEdges {
+                    older_next: current.older_next.clone(),
+                    newest_id: Some(current.newer_all[index - 1].newest_id.clone()),
+                    newer_all: Arc::clone(&current.newer_all),
+                    newer_index: index,
+                }
+            }
+        };
+        let has_more = window.older_next.is_some();
+        let has_newer = window.has_newer();
+        let before_placeholder = has_more.then(|| "0".repeat(TOKEN_PLACEHOLDER_LEN));
+        let after_placeholder = has_newer.then(|| "0".repeat(TOKEN_PLACEHOLDER_LEN));
+        let payload = self.make_payload(
+            &page.entries,
+            &page.turns,
+            before_placeholder.as_deref(),
+            after_placeholder.as_deref(),
+            Some(has_more),
+            Some(has_newer),
+            page.omitted,
+            PageStatus::Complete,
+            mint,
+        );
+        let total = self.host_total_len(call, &payload);
+        Ok((payload, window, total))
+    }
+
+    fn mint_window_tokens(
+        &self,
+        mint: &MintContext,
+        window: &WindowEdges,
+    ) -> (Option<String>, Option<String>) {
+        let before = if window.older_next.is_some() {
+            Some(self.mint(mint, window.clone(), CursorAction::Older))
+        } else {
+            None
+        };
+        let after = if window.has_newer() {
+            Some(self.mint(mint, window.clone(), CursorAction::Newer { resume: None }))
+        } else {
+            None
+        };
+        (before, after)
+    }
+
     fn in_progress_outcome(
         &self,
         call: &PageCall,
         mint: &MintContext,
-        continuation: CursorContinuation,
+        window: WindowEdges,
+        action: CursorAction,
         clamped_bytes: usize,
-        initial_mode: bool,
         principal_check: &dyn Fn(&PagePrincipal) -> bool,
     ) -> Result<PageOutcome, PageServiceError> {
         if !principal_check(&call.principal) {
@@ -1268,6 +1777,8 @@ impl SessionPageService {
             &[],
             Some(&placeholder),
             None,
+            None,
+            None,
             false,
             PageStatus::InProgress,
             mint,
@@ -1278,7 +1789,7 @@ impl SessionPageService {
                 "Byte budget cannot hold the page envelope".to_string(),
             ));
         }
-        let token = self.mint(mint, continuation, initial_mode);
+        let token = self.mint(mint, window, action);
         payload
             .as_object_mut()
             .expect("payload object")
@@ -1291,12 +1802,7 @@ impl SessionPageService {
         })
     }
 
-    fn mint(
-        &self,
-        mint: &MintContext,
-        continuation: CursorContinuation,
-        initial_mode: bool,
-    ) -> String {
+    fn mint(&self, mint: &MintContext, window: WindowEdges, action: CursorAction) -> String {
         self.registry.mint(CursorRecord {
             principal: mint.principal.clone(),
             session_id: mint.session_id.clone(),
@@ -1308,8 +1814,8 @@ impl SessionPageService {
             branch_generation: mint.branch_generation,
             runtime_instance: mint.runtime_instance.clone(),
             committed_eof: mint.committed_eof,
-            continuation,
-            initial_mode,
+            window,
+            action,
             expires_at: Instant::now(),
         })
     }
@@ -1320,7 +1826,9 @@ impl SessionPageService {
         entries: &[Value],
         turns: &[crate::session_page_reader::TurnRange],
         before: Option<&str>,
+        after: Option<&str>,
         has_more: Option<bool>,
+        has_newer: Option<bool>,
         omitted: bool,
         status: PageStatus,
         mint: &MintContext,
@@ -1331,6 +1839,8 @@ impl SessionPageService {
             "turns": turns_value,
             "before": before,
             "hasMore": has_more,
+            "after": after,
+            "hasNewer": has_newer,
             "omitted": omitted,
             "status": if status == PageStatus::InProgress { "in_progress" } else { "complete" },
             "branch": {
@@ -2488,11 +2998,8 @@ mod tests {
             branch_generation: 0,
             runtime_instance: None,
             committed_eof: metadata.len(),
-            continuation: CursorContinuation::Page(ScanState {
-                expected_id: "a0".to_string(),
-                scan_offset: 0,
-            }),
-            initial_mode: false,
+            window: WindowEdges::empty(),
+            action: CursorAction::Older,
             expires_at: expires,
         };
         let registry = PageCursorRegistry::new(2, Duration::from_secs(60));
@@ -2511,6 +3018,437 @@ mod tests {
             expiring.take(&token).is_none(),
             "zero TTL expires immediately"
         );
+        let _ = std::fs::remove_dir_all(&fixture.dir);
+    }
+
+    #[test]
+    fn page_service_bidirectional_window_pages_without_dups_or_gaps() {
+        let fixture = fixture();
+        write_session(&fixture, "sess-1", &turns_lines(12), None);
+        let service = SessionPageService::new(fixture.data.clone(), PageServiceConfig::default());
+        let locate = service
+            .execute(
+                &call(&fixture),
+                &PageCallMode::Locate {
+                    entry_id: "u2".to_string(),
+                    session_file_hint: None,
+                },
+                &cold(),
+                &always_true,
+            )
+            .unwrap();
+        assert_eq!(
+            ids(&locate.payload),
+            vec!["u2", "a2", "u3", "a3", "u4", "a4", "u5", "a5", "u6", "a6"]
+        );
+        assert_eq!(locate.payload["hasNewer"], true);
+        assert!(locate.payload["after"].is_string());
+        assert_eq!(locate.payload["hasMore"], true);
+        let before = locate.payload["before"].as_str().unwrap().to_string();
+
+        // Older page from the located window keeps the newer edge/cursor.
+        let older = service
+            .execute(
+                &call(&fixture),
+                &PageCallMode::Before {
+                    token: before.clone(),
+                },
+                &cold(),
+                &always_true,
+            )
+            .unwrap();
+        assert_eq!(ids(&older.payload), vec!["u0", "a0", "u1", "a1"]);
+        assert_eq!(older.payload["hasMore"], false);
+        assert_eq!(older.payload["hasNewer"], true);
+        let mut after = older.payload["after"].as_str().unwrap().to_string();
+
+        // Walk newer two turns at a time; chunks are adjacent to the window
+        // newest edge, no duplicates or gaps, until hasNewer=false.
+        let mut collected: Vec<String> = Vec::new();
+        let mut has_more = true;
+        let mut guard = 0;
+        while has_more {
+            let page = service
+                .execute(
+                    &call(&fixture),
+                    &PageCallMode::After { token: after },
+                    &cold(),
+                    &always_true,
+                )
+                .unwrap();
+            assert_eq!(page.status, PageStatus::Complete);
+            collected.extend(ids(&page.payload));
+            has_more = page.payload["hasNewer"] == true;
+            // The located window was already extended to root by the older
+            // page above, so the combined window has no older history left.
+            assert_eq!(page.payload["hasMore"], false);
+            after = page.payload["after"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_default();
+            if has_more {
+                assert!(!after.is_empty());
+            } else {
+                assert!(page.payload["after"].is_null());
+            }
+            guard += 1;
+            assert!(guard <= 10, "newer pagination did not terminate");
+        }
+        let expected_newer: Vec<String> = (7..12)
+            .flat_map(|i| [format!("u{i}"), format!("a{i}")])
+            .collect();
+        assert_eq!(collected, expected_newer);
+
+        // The sibling older cursor survives newer navigation and still
+        // completes the combined window from the located page down to root.
+        let final_before = service
+            .execute(
+                &call(&fixture),
+                &PageCallMode::Locate {
+                    entry_id: "u2".to_string(),
+                    session_file_hint: None,
+                },
+                &cold(),
+                &always_true,
+            )
+            .unwrap();
+        let token = final_before.payload["before"].as_str().unwrap().to_string();
+        let page = service
+            .execute(
+                &call(&fixture),
+                &PageCallMode::Before { token },
+                &cold(),
+                &always_true,
+            )
+            .unwrap();
+        assert_eq!(ids(&page.payload), vec!["u0", "a0", "u1", "a1"]);
+        assert_eq!(page.payload["hasMore"], false);
+        assert_eq!(page.payload["hasNewer"], true);
+        let _ = final_before;
+        let _ = std::fs::remove_dir_all(&fixture.dir);
+    }
+
+    #[test]
+    fn page_service_after_cursor_invalidated_by_file_branch_and_principal() {
+        for mutation in ["append", "truncate", "replace", "rewrite"] {
+            let fixture = fixture();
+            let path = write_session(&fixture, "sess-1", &turns_lines(6), None);
+            let service =
+                SessionPageService::new(fixture.data.clone(), PageServiceConfig::default());
+            let locate = service
+                .execute(
+                    &call(&fixture),
+                    &PageCallMode::Locate {
+                        entry_id: "u0".to_string(),
+                        session_file_hint: None,
+                    },
+                    &cold(),
+                    &always_true,
+                )
+                .unwrap();
+            let token = locate.payload["after"].as_str().unwrap().to_string();
+            match mutation {
+                "append" => {
+                    use std::io::Write as _;
+                    let mut file = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&path)
+                        .unwrap();
+                    writeln!(file, "{}", msg("u9", Some("a5"), "user", j!("later"))).unwrap();
+                }
+                "truncate" => {
+                    let len = std::fs::metadata(&path).unwrap().len();
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .unwrap()
+                        .set_len(len - 8)
+                        .unwrap();
+                }
+                "rewrite" => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    let original = std::fs::read_to_string(&path).unwrap();
+                    let rewritten = original.replacen("answer 0", "answer X", 1);
+                    assert_ne!(original, rewritten);
+                    std::fs::write(&path, rewritten).unwrap();
+                }
+                _ => {
+                    let replacement = fixture.dir.join("replacement.jsonl");
+                    std::fs::copy(&path, &replacement).unwrap();
+                    std::fs::rename(&replacement, &path).unwrap();
+                }
+            }
+            let err = service
+                .execute(
+                    &call(&fixture),
+                    &PageCallMode::After { token },
+                    &cold(),
+                    &always_true,
+                )
+                .unwrap_err();
+            assert_eq!(err.code, "cursor_file_changed", "mutation {mutation}");
+            let _ = std::fs::remove_dir_all(&fixture.dir);
+        }
+
+        // Branch generation change invalidates the newer cursor.
+        let branch_fixture = fixture();
+        write_session(&branch_fixture, "sess-1", &turns_lines(6), None);
+        let service =
+            SessionPageService::new(branch_fixture.data.clone(), PageServiceConfig::default());
+        let leaf = FixedLeaf(LeafSnapshot::Known("a5".to_string()));
+        let locate = service
+            .execute(
+                &call(&branch_fixture),
+                &PageCallMode::Locate {
+                    entry_id: "u0".to_string(),
+                    session_file_hint: None,
+                },
+                &leaf,
+                &always_true,
+            )
+            .unwrap();
+        let token = locate.payload["after"].as_str().unwrap().to_string();
+        struct BranchTwo;
+        impl LeafResolver for BranchTwo {
+            fn resolve(&self, _ctx: &mut LeafResolveCtx<'_>) -> LeafResolution {
+                LeafResolution {
+                    leaf: LeafSnapshot::Known("a5".to_string()),
+                    branch_generation: 2,
+                    runtime_instance: Some("inst-fixed".to_string()),
+                }
+            }
+        }
+        let err = service
+            .execute(
+                &call(&branch_fixture),
+                &PageCallMode::After { token },
+                &BranchTwo,
+                &always_true,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_cursor");
+
+        // Wrong principal/generation is rejected and consumes the cursor.
+        let fixture2 = fixture();
+        write_session(&fixture2, "sess-1", &turns_lines(6), None);
+        let service2 = SessionPageService::new(fixture2.data.clone(), PageServiceConfig::default());
+        let locate2 = service2
+            .execute(
+                &call(&fixture2),
+                &PageCallMode::Locate {
+                    entry_id: "u0".to_string(),
+                    session_file_hint: None,
+                },
+                &cold(),
+                &always_true,
+            )
+            .unwrap();
+        let token2 = locate2.payload["after"].as_str().unwrap().to_string();
+        let mut stale = call(&fixture2);
+        stale.principal.generation = 8;
+        let err = service2
+            .execute(
+                &stale,
+                &PageCallMode::After {
+                    token: token2.clone(),
+                },
+                &cold(),
+                &always_true,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_cursor");
+        let err = service2
+            .execute(
+                &call(&fixture2),
+                &PageCallMode::After { token: token2 },
+                &cold(),
+                &always_true,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_cursor");
+        let _ = std::fs::remove_dir_all(&branch_fixture.dir);
+        let _ = std::fs::remove_dir_all(&fixture2.dir);
+    }
+
+    #[test]
+    fn page_service_after_cursor_in_progress_cancel_and_direction() {
+        let fixture = fixture();
+        write_session(&fixture, "sess-1", &turns_lines(6), None);
+        let service = SessionPageService::new(fixture.data.clone(), PageServiceConfig::default());
+        let locate = service
+            .execute(
+                &call(&fixture),
+                &PageCallMode::Locate {
+                    entry_id: "u0".to_string(),
+                    session_file_hint: None,
+                },
+                &cold(),
+                &always_true,
+            )
+            .unwrap();
+        let token = locate.payload["after"].as_str().unwrap().to_string();
+
+        // An expired deadline returns an in-progress continuation in the
+        // before field; resuming through Before keeps the newer direction.
+        let mut timed = call(&fixture);
+        timed.deadline = Some(Instant::now());
+        let progress = service
+            .execute(
+                &timed,
+                &PageCallMode::After {
+                    token: token.clone(),
+                },
+                &cold(),
+                &always_true,
+            )
+            .unwrap();
+        assert_eq!(progress.status, PageStatus::InProgress);
+        assert_eq!(progress.payload["status"], "in_progress");
+        assert!(progress.payload["hasMore"].is_null());
+        assert!(progress.payload["hasNewer"].is_null());
+        assert!(progress.payload["after"].is_null());
+        let resume_token = progress.minted_token.clone().expect("resume token");
+        let mut resumed = call(&fixture);
+        resumed.max_turns = Some(2);
+        let done = service
+            .execute(
+                &resumed,
+                &PageCallMode::Before {
+                    token: resume_token,
+                },
+                &cold(),
+                &always_true,
+            )
+            .unwrap();
+        assert_eq!(done.status, PageStatus::Complete);
+        assert_eq!(ids(&done.payload), vec!["u1", "a1", "u2", "a2"]);
+        assert_eq!(done.payload["hasNewer"], true);
+
+        // Cancel stops the newer read and consumes the cursor.
+        let fresh_locate = service
+            .execute(
+                &call(&fixture),
+                &PageCallMode::Locate {
+                    entry_id: "u0".to_string(),
+                    session_file_hint: None,
+                },
+                &cold(),
+                &always_true,
+            )
+            .unwrap();
+        let cancel_token = fresh_locate.payload["after"].as_str().unwrap().to_string();
+        let mut cancelled = call(&fixture);
+        cancelled.cancel = Some(Arc::new(AB::new(true)));
+        let err = service
+            .execute(
+                &cancelled,
+                &PageCallMode::After {
+                    token: cancel_token,
+                },
+                &cold(),
+                &always_true,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "cancelled");
+
+        // An older-direction cursor is rejected in the after slot.
+        let mut initial = call(&fixture);
+        initial.max_turns = Some(1);
+        let first = service
+            .execute(
+                &initial,
+                &PageCallMode::Initial {
+                    session_file_hint: None,
+                },
+                &cold(),
+                &always_true,
+            )
+            .unwrap();
+        let before_token = first.payload["before"].as_str().unwrap().to_string();
+        let err = service
+            .execute(
+                &call(&fixture),
+                &PageCallMode::After {
+                    token: before_token,
+                },
+                &cold(),
+                &always_true,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_cursor");
+        let _ = std::fs::remove_dir_all(&fixture.dir);
+    }
+
+    #[test]
+    fn page_service_newer_page_falls_back_to_adjacent_turn_on_tight_budget() {
+        let fixture = fixture();
+        write_session(&fixture, "sess-1", &turns_lines(6), None);
+        let service = SessionPageService::new(fixture.data.clone(), PageServiceConfig::default());
+        let locate = || {
+            service
+                .execute(
+                    &call(&fixture),
+                    &PageCallMode::Locate {
+                        entry_id: "u0".to_string(),
+                        session_file_hint: None,
+                    },
+                    &cold(),
+                    &always_true,
+                )
+                .unwrap()
+        };
+        // Measure the exact host frame budget that holds one newer turn.
+        let one_locate = locate();
+        let mut one = call(&fixture);
+        one.max_turns = Some(1);
+        let one_page = service
+            .execute(
+                &one,
+                &PageCallMode::After {
+                    token: one_locate.payload["after"].as_str().unwrap().to_string(),
+                },
+                &cold(),
+                &always_true,
+            )
+            .unwrap();
+        assert_eq!(ids(&one_page.payload), vec!["u1", "a1"]);
+        let one_turn_budget = service.host_total_len(&one, &one_page.payload);
+
+        // Requesting two turns with only one turn's budget must yield the
+        // single turn adjacent to the window (turn 1), never skip to turn 2.
+        let two_locate = locate();
+        let mut two = call(&fixture);
+        two.max_turns = Some(2);
+        two.max_bytes = Some(one_turn_budget);
+        let adjacent = service
+            .execute(
+                &two,
+                &PageCallMode::After {
+                    token: two_locate.payload["after"].as_str().unwrap().to_string(),
+                },
+                &cold(),
+                &always_true,
+            )
+            .unwrap();
+        assert_eq!(ids(&adjacent.payload), vec!["u1", "a1"]);
+        assert_eq!(adjacent.payload["hasNewer"], true);
+        assert_eq!(
+            adjacent.payload["after"].as_str().map(|s| s.len()),
+            Some(64)
+        );
+
+        // The following newer page resumes at turn 2 with no gap.
+        let next = service
+            .execute(
+                &call(&fixture),
+                &PageCallMode::After {
+                    token: adjacent.payload["after"].as_str().unwrap().to_string(),
+                },
+                &cold(),
+                &always_true,
+            )
+            .unwrap();
+        assert_eq!(ids(&next.payload), vec!["u2", "a2", "u3", "a3"]);
         let _ = std::fs::remove_dir_all(&fixture.dir);
     }
 
