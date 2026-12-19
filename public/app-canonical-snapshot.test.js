@@ -1337,8 +1337,11 @@ test("tree navigation flips the Info panel's active branch to pi's live leaf", a
     document.getElementById("file-sidebar-info-tab").click();
     await vi.waitFor(() => {
       const current = document.querySelector("#info-panel .info-panel-row.current-leaf");
-      expect(current?.dataset.entryId).toBe("a1"); // live leaf before navigation
+      expect(current?.dataset.entryId).toBe("u1");
+      expect(current?.textContent).toContain("abandoned branch answer");
     });
+
+    expect(document.querySelector("#info-panel .info-panel-branch")?.dataset.branchId).toBe("b1");
 
     // pi navigated to b1: its live leaf flips.
     FakeWebSocket.getEntriesData = { entries: [u1, b1, a1], leafId: "b1" };
@@ -1348,10 +1351,12 @@ test("tree navigation flips the Info panel's active branch to pi's live leaf", a
 
     await vi.waitFor(() => {
       const current = document.querySelector("#info-panel .info-panel-row.current-leaf");
-      expect(current?.dataset.entryId).toBe("b1"); // pi's live leaf after navigation
+      expect(current?.dataset.entryId).toBe("u1");
+      expect(current?.textContent).toContain("resumed branch answer");
     });
     const current = document.querySelector("#info-panel .info-panel-row.current-leaf");
-    expect(current?.dataset.entryId).not.toBe("a1");
+    expect(current?.dataset.entryId).toBe("u1");
+    expect(document.querySelector("#info-panel .info-panel-branch")?.dataset.branchId).toBe("a1");
   } finally {
     FakeWebSocket.treeData = null;
     FakeWebSocket.getEntriesData = null;

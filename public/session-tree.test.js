@@ -28,15 +28,31 @@ const ids = (rows) =>
 const branchIds = (rows) => rows.filter((r) => r.kind === "branch").map((r) => r.entryId);
 
 describe("buildSessionTree", () => {
-  test("linear session renders one flat active path without branch indentation", () => {
+  test("linear session projects one flat active row per turn", () => {
     const { rows, activePathIds } = buildSessionTree({
       entries: [u("u1", null, "First"), a("a1", "u1", "Answer one"), u("u2", "a1", "Second")],
       leafId: "u2",
     });
-    expect(ids(rows)).toEqual(["u1*", "a1*", "u2*!"]);
-    expect(rows.map((r) => r.depth)).toEqual([0, 0, 0]);
+    expect(ids(rows)).toEqual(["u1*", "u2*!"]);
+    expect(rows.map((r) => r.depth)).toEqual([0, 0]);
+    expect(rows[0].previewText).toBe("First");
+    expect(rows[0].answerPreview).toBe("Answer one");
+    expect(rows[0].turn).toBe(true);
+    expect(rows[1].answerPreview).toBe("");
     expect(activePathIds.has("a1")).toBe(true);
     expect(branchIds(rows)).toEqual([]);
+  });
+
+  test("the current-leaf marker sits on the turn containing the leaf", () => {
+    const entries = [u("u1", null, "First"), a("a1", "u1", "Answer one"), u("u2", "a1", "Second")];
+    const assistantLeaf = buildSessionTree({ entries, leafId: "a1" });
+    expect(ids(assistantLeaf.rows)).toEqual(["u1*!"]);
+    expect(branchIds(assistantLeaf.rows)).toEqual(["u2"]);
+    const hiddenLeaf = buildSessionTree({
+      entries: [u("u1", null, "First"), a("a1", "u1", "Answer one")],
+      leafId: "a1",
+    });
+    expect(ids(hiddenLeaf.rows)).toEqual(["u1*!"]);
   });
 
   test("sibling branch collapses into an inactive summary with turn count", () => {
@@ -51,12 +67,15 @@ describe("buildSessionTree", () => {
       a("csrfA", "csrf", "CSRF done"),
     ];
     const { rows } = buildSessionTree({ entries, leafId: "jwtA" });
-    expect(ids(rows)).toEqual(["u1*", "a1*", "jwt*", "jwtA*!"]);
+    expect(ids(rows)).toEqual(["u1*", "jwt*!"]);
+    expect(rows[0].answerPreview).toBe("Recommendation");
+    expect(rows[1].answerPreview).toBe("JWT done");
     expect(branchIds(rows)).toEqual(["cookie"]);
     const branch = rows.find((r) => r.kind === "branch");
     expect(branch.turnCount).toBe(2); // "Implement cookie" + "Add CSRF"
-    expect(branch.rows.map((r) => r.isActive)).toEqual([false, false, false, false]);
-    expect(branch.rows.map((r) => r.entryId)).toEqual(["cookie", "cookieA", "csrf", "csrfA"]);
+    expect(branch.rows.every((r) => r.isActive === false)).toBe(true);
+    expect(branch.rows.map((r) => r.entryId)).toEqual(["cookie", "csrf"]);
+    expect(branchLeafIds(branch)).toEqual(["csrfA"]);
   });
 
   test("hidden entries are bridged, not rendered", () => {
@@ -72,25 +91,60 @@ describe("buildSessionTree", () => {
       a("a1", "mc1", "Answer"),
     ];
     const { rows } = buildSessionTree({ entries, leafId: "a1" });
-    expect(ids(rows)).toEqual(["u1*", "a1*!"]); // a1 stays depth 1 despite hidden chain
-    expect(rows[1].depth).toBe(0);
+    expect(ids(rows)).toEqual(["u1*!"]); // one turn row despite the hidden chain
+    expect(rows[0].depth).toBe(0);
+    expect(rows[0].answerPreview).toBe("Answer");
   });
 
-  test("pure-tool assistant hides; error and aborted assistants render as status nodes", () => {
-    const entries = [
+  test("pure-tool assistant hides; turn status follows the last assistant", () => {
+    const recovered = [
       u("u1", null, "Run tests"),
       a("tools", "u1", "", "stop"), // tool-only, no text → hidden
       a("boom", "tools", "", "error"),
       a("cut", "boom", "", "aborted"),
       a("ok", "cut", "Recovered"),
     ];
-    const { rows } = buildSessionTree({ entries, leafId: "ok" });
-    const nodes = rows.filter((r) => r.kind === "node");
-    expect(nodes.map((r) => r.entryId)).toEqual(["u1", "boom", "cut", "ok"]);
-    const boom = nodes.find((r) => r.entryId === "boom");
-    expect(boom.statusOnly).toBe(true);
-    expect(boom.stopReason).toBe("error");
-    expect(boom.previewText).toBe("");
+    const { rows } = buildSessionTree({ entries: recovered, leafId: "ok" });
+    expect(ids(rows)).toEqual(["u1*!"]);
+    expect(rows[0].answerPreview).toBe("Recovered");
+    expect(rows[0].status).toBeNull();
+    expect(rows.some((r) => r.entryId === "boom" || r.entryId === "cut")).toBe(false);
+
+    const errored = buildSessionTree({
+      entries: [u("u1", null, "Run tests"), a("boom", "u1", "", "error")],
+      leafId: "boom",
+    });
+    expect(ids(errored.rows)).toEqual(["u1*!"]);
+    expect(errored.rows[0].status).toBe("error");
+    expect(errored.rows[0].previewText).toBe("Run tests");
+    expect(errored.rows[0].answerPreview).toBe("");
+
+    const aborted = buildSessionTree({
+      entries: [u("u1", null, "Combine"), a("cut", "u1", "", "aborted")],
+      leafId: "cut",
+    });
+    expect(aborted.rows[0].status).toBe("aborted");
+  });
+
+  test("a turn's final failed assistant still surfaces earlier answer text and caps error text", () => {
+    const entries = [
+      u("u1", null, "Run"),
+      a("partial", "u1", "partial answer"),
+      a("failed", "partial", "", "error"),
+    ];
+    const { rows } = buildSessionTree({ entries, leafId: "failed" });
+    expect(rows).toHaveLength(1);
+    expect(rows[0].answerPreview).toBe("partial answer");
+    expect(rows[0].status).toBe("error");
+
+    const longError = `error: ${"x".repeat(400)}`;
+    const failedWithText = buildSessionTree({
+      entries: [u("u1", null, "Run"), a("boom", "u1", longError, "error")],
+      leafId: "boom",
+    });
+    expect(failedWithText.rows[0].status).toBe("error");
+    expect(failedWithText.rows[0].answerPreview.length).toBe(200);
+    expect(failedWithText.rows[0].answerPreview.startsWith("error:")).toBe(true);
   });
 
   test("hides intermediate assistant process messages while keeping final answer", () => {
@@ -106,14 +160,14 @@ describe("buildSessionTree", () => {
       a("answer", "tool", "Migration completed."),
     ];
     const { rows } = buildSessionTree({ entries, leafId: "answer" });
-    expect(ids(rows)).toEqual(["u1*", "answer*!"]);
+    expect(ids(rows)).toEqual(["u1*!"]);
+    expect(rows[0].answerPreview).toBe("Migration completed.");
   });
 
   test("fork user child between intermediate and final text assistants hides the intermediate", () => {
     // Regression: a visible user child used to `break` the sibling scan, so
     // child order decided whether aMid leaked into the tree as a final
-    // assistant. Both orders must render u1*, aFinal* with the fork branch
-    // collapsed and no aMid row.
+    // assistant. Both orders must render the active turn and its fork branch.
     for (const entries of [
       [
         u("u1", null, "Q"),
@@ -129,7 +183,8 @@ describe("buildSessionTree", () => {
       ],
     ]) {
       const { rows } = buildSessionTree({ entries, leafId: "aFinal" });
-      expect(ids(rows)).toEqual(["u1*", "aFinal*!"]);
+      expect(ids(rows)).toEqual(["u1*!"]);
+      expect(rows[0].answerPreview).toBe("Final");
       expect(branchIds(rows)).toEqual(["uFork"]);
       expect(rows.some((r) => r.entryId === "aMid")).toBe(false);
     }
@@ -148,9 +203,10 @@ describe("buildSessionTree", () => {
     const { rows } = buildSessionTree({ entries, leafId: "a1" });
     expect(rows[0].hasImages).toBe(true);
     expect(rows[0].previewText).toBe("");
+    expect(rows[0].answerPreview).toBe("Seen");
   });
 
-  test("preview uses first non-empty line and caps length", () => {
+  test("previews use the first non-empty line and cap length", () => {
     const long = "x".repeat(300);
     const entries = [
       u("u1", null, `\n\n  hello world  \nsecond line ${long}`),
@@ -159,10 +215,11 @@ describe("buildSessionTree", () => {
     const { rows } = buildSessionTree({ entries, leafId: "a1" });
     expect(rows[0].previewText).toBe("hello world");
     const capped = buildSessionTree({
-      entries: [u("u1", null, long), a("a1", "u1", "x")],
+      entries: [u("u1", null, long), a("a1", "u1", long)],
       leafId: "a1",
     });
     expect(capped.rows[0].previewText.length).toBe(200);
+    expect(capped.rows[0].answerPreview.length).toBe(200);
   });
 
   test("orphaned entries render as top-level branches", () => {
@@ -172,8 +229,20 @@ describe("buildSessionTree", () => {
       u("ghost", "missing", "Orphan"),
     ];
     const { rows } = buildSessionTree({ entries, leafId: "a1" });
-    expect(ids(rows)).toEqual(["u1*", "a1*!"]);
+    expect(ids(rows)).toEqual(["u1*!"]);
     expect(branchIds(rows)).toEqual(["ghost"]);
+  });
+
+  test("leading assistant rows without a user keep the fallback node row", () => {
+    const entries = [a("a0", null, "leading answer", "error"), u("u1", "a0", "Question")];
+    const { rows } = buildSessionTree({ entries, leafId: "u1" });
+    expect(rows[0].kind).toBe("node");
+    expect(rows[0].entryId).toBe("a0");
+    expect(rows[0].role).toBe("assistant");
+    expect(rows[0].statusOnly).toBe(false);
+    expect(rows[0].status).toBe("error");
+    expect(rows[1].entryId).toBe("u1");
+    expect(rows[1].isCurrentLeaf).toBe(true);
   });
 
   test("null or unknown leafId leaves everything inactive but resumable", () => {
@@ -182,6 +251,7 @@ describe("buildSessionTree", () => {
       const { rows } = buildSessionTree({ entries, leafId });
       expect(rows.every((r) => !r.isActive)).toBe(true);
       expect(rows[0].kind).toBe("branch");
+      expect(branchLeafIds(rows[0])).toEqual(["a1"]);
     }
   });
 
@@ -203,7 +273,13 @@ describe("buildSessionTree", () => {
     const { rows } = buildSessionTree({ entries, leafId: "main" });
     const branch = rows.find((r) => r.kind === "branch");
     expect(branch.depth).toBe(0);
-    expect(branch.rows.map((r) => r.depth)).toEqual([1, 1, 1, 1, 1, 1]);
+    expect(branch.rows.map((r) => r.entryId)).toEqual(["b1", "b2", "b3"]);
+    expect(branch.rows.map((r) => r.depth)).toEqual([1, 1, 1]);
+    expect(branch.rows.map((r) => r.answerPreview)).toEqual([
+      "Branch answer 1",
+      "Branch answer 2",
+      "Branch answer 3",
+    ]);
   });
 
   test("branch forking deep in the active path still anchors at depth 0", () => {
@@ -222,10 +298,12 @@ describe("buildSessionTree", () => {
       a("b1a", "b1", "br"),
     ];
     const { rows } = buildSessionTree({ entries, leafId: "a4" });
+    expect(ids(rows)).toEqual(["u1*", "u2*", "u3*", "u4*!"]);
     const branch = rows.find((r) => r.kind === "branch");
     expect(branch.entryId).toBe("b1");
     expect(branch.depth).toBe(0);
-    expect(branch.rows.map((r) => r.depth)).toEqual([1, 1]);
+    expect(branch.rows.map((r) => r.entryId)).toEqual(["b1"]);
+    expect(branch.rows.map((r) => r.depth)).toEqual([1]);
   });
 
   test("nested fork inside a branch adds exactly one more nesting level", () => {
@@ -246,7 +324,6 @@ describe("buildSessionTree", () => {
     expect(branch.depth).toBe(0);
     expect(branch.rows.map((r) => `${r.kind}:${r.entryId}`)).toEqual([
       "node:b1",
-      "node:b1a",
       "branch:b2",
       "branch:n1",
     ]);
@@ -269,13 +346,13 @@ describe("buildSessionTree", () => {
     const { rows } = buildSessionTree({ entries, leafId: "main" });
     expect(branchIds(rows)).toEqual(["alt"]);
     const alt = rows.find((r) => r.kind === "branch");
-    // alt subtree: head "alt", then nested branch (altSub…) then leaf "altA"
-    expect(alt.rows.map((r) => `${r.kind}:${r.entryId}`)).toEqual([
-      "node:alt",
-      "branch:altSub",
-      "node:altA",
-    ]);
+    // alt turn absorbs its answer (altA); the sibling user path stays a nested branch.
+    expect(alt.rows.map((r) => `${r.kind}:${r.entryId}`)).toEqual(["node:alt", "branch:altSub"]);
+    expect(alt.rows[0].answerPreview).toBe("Alt answer");
     expect(alt.turnCount).toBe(2);
+    const nested = alt.rows[1];
+    expect(nested.rows.map((r) => r.entryId)).toEqual(["altSub"]);
+    expect(nested.rows[0].answerPreview).toBe("Sub answer");
   });
 
   test("cycle in parentId chain does not hang", () => {
@@ -303,7 +380,8 @@ describe("buildSessionTree", () => {
       a("a1", "x1", "A"),
     ];
     const { rows } = buildSessionTree({ entries, leafId: "a1" });
-    expect(ids(rows)).toEqual(["u1*", "a1*!"]);
+    expect(ids(rows)).toEqual(["u1*!"]);
+    expect(rows[0].answerPreview).toBe("A");
   });
 });
 
@@ -320,7 +398,7 @@ describe("branchLeafIds", () => {
     ];
     const { rows } = buildSessionTree({ entries, leafId: "main" });
     const alt = rows.find((r) => r.kind === "branch");
-    expect(branchLeafIds(alt)).toEqual(["altSubA", "altA"]);
+    expect(branchLeafIds(alt)).toEqual(["altA", "altSubA"]);
   });
 
   test("returns [] for node rows and malformed input", () => {
@@ -352,8 +430,9 @@ describe("buildSessionTree deep and malformed trees (F4)", () => {
       entries.push(i % 2 === 0 ? u(id, parentId, `q${i}`) : a(id, parentId, `ans${i}`));
     }
     const { rows } = buildSessionTree({ entries, leafId: `e${N - 1}` });
-    expect(rows.length).toBe(N);
-    expect(rows.at(-1).entryId).toBe(`e${N - 1}`);
+    expect(rows.length).toBe(N / 2);
+    expect(rows.at(-1).entryId).toBe(`e${N - 2}`);
+    expect(rows.at(-1).answerPreview).toBe(`ans${N - 1}`);
     expect(rows.at(-1).isCurrentLeaf).toBe(true);
   });
 
@@ -372,7 +451,8 @@ describe("buildSessionTree deep and malformed trees (F4)", () => {
     }
     entries.push(a("a1", parent, "after hidden"));
     const { rows } = buildSessionTree({ entries, leafId: "a1" });
-    expect(ids(rows)).toEqual(["u1*", "a1*!"]);
+    expect(ids(rows)).toEqual(["u1*!"]);
+    expect(rows[0].answerPreview).toBe("after hidden");
   });
 
   test("deeply nested inactive forks project without recursion limits", () => {

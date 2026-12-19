@@ -364,23 +364,53 @@ test("search hit keeps entryId through async open and locates the unloaded turn 
   expect(locate.before).toBeUndefined();
   expect(document.getElementById("messages").textContent).toContain("newer prompt");
 
-  answerPage(
-    ws,
-    locate,
-    pagePayload({
-      entries: [
-        { ...entry("u0", "user", "older prompt"), parentId: null },
-        { ...entry("a0", "assistant", "older answer"), parentId: "u0" },
-      ],
-      turns: [{ start: 0, end: 2 }],
-      leafId: "a0",
-    }),
-  );
-  await waitFor(() => document.getElementById("messages").textContent.includes("older answer"));
-  expect(document.getElementById("messages").textContent).toContain("older prompt");
+  const messages = document.getElementById("messages");
+  messages.scrollTop = 100;
+  Object.defineProperty(messages, "scrollHeight", { configurable: true, value: 2000 });
+  Object.defineProperty(messages, "clientHeight", { configurable: true, value: 500 });
+  messages.scrollTo = vi.fn(({ top: targetTop } = {}) => {
+    if (typeof targetTop === "number") messages.scrollTop = targetTop;
+  });
+  const originalRect = Element.prototype.getBoundingClientRect;
+  Element.prototype.getBoundingClientRect = function () {
+    if (this.dataset?.entryId === "u0") {
+      const viewportTop = 450 - messages.scrollTop;
+      return {
+        top: viewportTop,
+        bottom: viewportTop + 100,
+        left: 0,
+        right: 0,
+        width: 0,
+        height: 100,
+      };
+    }
+    if (this.id === "messages") {
+      return { top: 0, bottom: 500, left: 0, right: 0, width: 0, height: 500 };
+    }
+    return originalRect.call(this);
+  };
+  try {
+    answerPage(
+      ws,
+      locate,
+      pagePayload({
+        entries: [
+          { ...entry("u0", "user", "older prompt"), parentId: null },
+          { ...entry("a0", "assistant", "older answer"), parentId: "u0" },
+        ],
+        turns: [{ start: 0, end: 2 }],
+        leafId: "a0",
+      }),
+    );
+    await waitFor(() => messages.textContent.includes("older answer"));
+  } finally {
+    Element.prototype.getBoundingClientRect = originalRect;
+  }
+  expect(messages.textContent).toContain("older prompt");
   const target = [...document.querySelectorAll("[data-entry-id='u0']")].at(-1);
   expect(target).toBeTruthy();
-  expect(target.scrollIntoView).toHaveBeenCalled();
+  expect(messages.scrollTo).toHaveBeenCalledWith({ top: 450, behavior: "smooth" });
+  expect(messages.scrollTop).toBe(450);
   assertNoFullTranscriptPaths();
 });
 

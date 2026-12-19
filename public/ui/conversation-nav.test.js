@@ -311,10 +311,21 @@ describe("controller on a synthetic 60-turn fixture", () => {
     await nav.jumpTo(5);
     await flushFrames();
     expect(ensureMounted).toHaveBeenCalledWith("t5");
+    // Turn 5 sits at 500px with the container at scrollTop 0 → aligned to the visible top.
+    expect(container.scrollTo).toHaveBeenCalledWith({ top: 500, behavior: "smooth" });
+    expect(container.scrollTop).toBe(500);
     // onSelectTick fires; tooltip content comes from the registry previews.
     // (Tooltip shows on hover/keyboard; the registry read is what P5.1 fixes.)
     const turn = turns[5];
     expect(turn.answerPreview).toBe("answer 5");
+  });
+
+  test("jump clamps at the bottom scroll boundary", async () => {
+    await nav.jumpTo(59);
+    await flushFrames();
+    // maxScrollTop = 6000 - 500 = 5500, below turn 59's raw delta of 5900.
+    expect(container.scrollTo).toHaveBeenCalledWith({ top: 5500, behavior: "smooth" });
+    expect(container.scrollTop).toBe(5500);
   });
 
   test("keyboard: arrows move focus within the window; Enter jumps", async () => {

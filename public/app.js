@@ -212,6 +212,7 @@ import { summarizeProcessGroup } from "./ui/process-group.js";
 import { QuestionnaireCard } from "./ui/questionnaire-card.js";
 import { isRpivTodoCommandNotify, RpivTodoMirrorPanel } from "./ui/rpiv-todo-mirror.js";
 import { SafetyGuardDialog } from "./ui/safety-guard-dialog.js";
+import { scrollElementToVisibleTop } from "./ui/scroll-to-visible-top.js";
 import { setupScrollbarAutoHide } from "./ui/scrollbar-auto-hide.js";
 import { insertSelectionAtCaret, setupSelectionActions } from "./ui/selection-actions.js";
 import { setupSessionSearchDialog } from "./ui/session-search-dialog.js";
@@ -3355,6 +3356,9 @@ if (infoPanelEl) {
     isStreaming: () => state.isStreaming,
     // P2: a gate-folded turn reveals before the Info row locates its anchor.
     ensureEntryMounted: (entryId) => ensureEntryMounted(entryId),
+    scrollContainer: messagesContainer,
+    scrollHeaderEl: headerEl,
+    scrollOwner: messagesScrollOwner,
     taskAnalysis,
   });
 }
@@ -9188,7 +9192,13 @@ function findPagedEntryAnchor(entryId) {
 function scrollToPagedEntry(entryId) {
   const target = findPagedEntryAnchor(entryId);
   if (!target) return null;
-  target.scrollIntoView?.({ block: "center" });
+  scrollElementToVisibleTop({
+    container: messagesContainer,
+    headerEl,
+    scrollOwner: messagesScrollOwner,
+    element: target,
+    smooth: true,
+  });
   return target;
 }
 

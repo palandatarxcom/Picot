@@ -55,6 +55,28 @@ function makePanel(overrides = {}) {
   const info = new InfoPanel(options);
   return { info, panel };
 }
+function setRect(el, top, height = 100) {
+  el.getBoundingClientRect = () => ({
+    top,
+    bottom: top + height,
+    left: 0,
+    right: 0,
+    width: 0,
+    height,
+  });
+}
+function makeTranscript({ top = 0, scrollTop = 0, scrollHeight = 2000, clientHeight = 500 } = {}) {
+  const transcript = document.createElement("div");
+  transcript.id = "messages";
+  transcript.scrollTop = scrollTop;
+  Object.defineProperty(transcript, "scrollHeight", { value: scrollHeight, configurable: true });
+  Object.defineProperty(transcript, "clientHeight", { value: clientHeight, configurable: true });
+  setRect(transcript, top, clientHeight);
+  transcript.scrollTo = vi.fn(({ top: target } = {}) => {
+    if (typeof target === "number") transcript.scrollTop = target;
+  });
+  return transcript;
+}
 
 function stubClipboard(writeText = async () => {}) {
   const spy = vi.fn(writeText);
@@ -146,8 +168,12 @@ describe("InfoPanel session history", () => {
     info.updateTree({ entries, leafId: "jwtA" });
 
     const activeRows = [...panel.querySelectorAll(".info-panel-row.active")];
-    expect(activeRows.map((r) => r.dataset.entryId)).toEqual(["u1", "a1", "jwt", "jwtA"]);
+    expect(activeRows.map((r) => r.dataset.entryId)).toEqual(["u1", "jwt"]);
     expect(activeRows.every((r) => r.tagName === "BUTTON")).toBe(true);
+    expect(activeRows[0].querySelector(".info-panel-preview").textContent).toBe("JWT or cookie?");
+    expect(activeRows[0].querySelector(".info-panel-answer-preview").textContent).toBe(
+      "Recommendation",
+    );
     // Every row under the role=tree container carries treeitem semantics.
     expect(activeRows.every((r) => r.getAttribute("role") === "treeitem")).toBe(true);
 
@@ -176,7 +202,8 @@ describe("InfoPanel session history", () => {
     const summary = panel.querySelector(".info-panel-branch-summary");
     expect(summary.getAttribute("aria-expanded")).toBe("true");
     const inactive = [...panel.querySelectorAll(".info-panel-row.inactive")];
-    expect(inactive.map((r) => r.dataset.entryId)).toEqual(["cookie", "cookieA"]);
+    expect(inactive.map((r) => r.dataset.entryId)).toEqual(["cookie"]);
+    expect(inactive[0].querySelector(".info-panel-answer-preview").textContent).toBe("Cookie done");
     // Inactive rows are divs (not focusable fake buttons) and aria-disabled.
     expect(inactive.every((r) => r.tagName === "DIV")).toBe(true);
     expect(inactive.every((r) => r.getAttribute("aria-disabled") === "true")).toBe(true);
@@ -195,7 +222,7 @@ describe("InfoPanel session history", () => {
     info.panel.querySelector(".info-panel-branch-summary").click();
 
     const resumes = [...info.panel.querySelectorAll(".info-panel-resume")];
-    expect(resumes.map((r) => r.closest(".info-panel-row").dataset.entryId)).toEqual(["cookieA"]);
+    expect(resumes.map((r) => r.closest(".info-panel-row").dataset.entryId)).toEqual(["cookie"]);
     resumes[0].click();
     expect(onNavigateLeaf).toHaveBeenCalledWith("cookieA");
   });
@@ -222,17 +249,13 @@ describe("InfoPanel session history", () => {
     expect(info.panel.querySelector(".info-panel-resume").disabled).toBe(false);
   });
 
-  test("clicking a folded row locates its nearest anchored ancestor", () => {
-    // Error-retry assistants and inactive-branch entries render as Info rows
-    // but the transcript folds them into turn groups without individual
-    // anchors. Clicking such a row must locate the turn that contains it
-    // (nearest ancestor with a transcript anchor), never silently no-op.
-    const scrollIntoView = vi.fn();
+  test("clicking a leading assistant row locates its nearest anchored ancestor", async () => {
+    // A pre-user assistant has no turn row of its own to anchor on; clicking
+    // a row without an exact transcript anchor still locates via its nearest
+    // rendered ancestor, never silently no-op.
     const anchor = document.createElement("div");
-    anchor.dataset.entryId = "turn-user";
-    anchor.scrollIntoView = scrollIntoView;
-    const transcript = document.createElement("div");
-    transcript.id = "messages";
+    anchor.dataset.entryId = "lead-1";
+    const transcript = makeTranscript();
     transcript.append(anchor);
     const searchHit = anchor.cloneNode();
     searchHit.scrollIntoView = vi.fn();
@@ -243,31 +266,26 @@ describe("InfoPanel session history", () => {
         entries: [
           {
             type: "message",
-            id: "turn-user",
+            id: "lead-1",
             parentId: null,
-            message: { role: "user", content: [{ type: "text", text: "q" }] },
-          },
-          {
-            type: "message",
-            id: "retry-1",
-            parentId: "turn-user",
             message: { role: "assistant", content: [], stopReason: "error" },
           },
           {
             type: "message",
-            id: "retry-2",
-            parentId: "retry-1",
+            id: "lead-2",
+            parentId: "lead-1",
             message: { role: "assistant", content: [], stopReason: "error" },
           },
         ],
-        leafId: "retry-2",
+        leafId: "lead-2",
       });
       const row = [...info.panel.querySelectorAll(".info-panel-row")].find(
-        (r) => r.dataset.entryId === "retry-1",
+        (r) => r.dataset.entryId === "lead-2",
       );
       expect(row).not.toBeNull();
       row.click();
-      expect(scrollIntoView).toHaveBeenCalledWith({ behavior: "smooth", block: "center" });
+      await Promise.resolve();
+      expect(transcript.scrollTo).toHaveBeenCalledWith({ top: 0, behavior: "smooth" });
       expect(anchor.classList.contains("info-panel-flash")).toBe(true);
     } finally {
       expect(searchHit.scrollIntoView).not.toHaveBeenCalled();
@@ -276,13 +294,11 @@ describe("InfoPanel session history", () => {
     }
   });
 
-  test("clicking an active node selects the Info row and scrolls the anchored message", () => {
-    const scrollIntoView = vi.fn();
+  test("clicking an active turn row selects it and aligns its message to the visible top", async () => {
     const target = document.createElement("div");
     target.dataset.entryId = "jwt";
-    target.scrollIntoView = scrollIntoView;
-    const transcript = document.createElement("div");
-    transcript.id = "messages";
+    setRect(target, 420);
+    const transcript = makeTranscript({ top: 0, scrollTop: 100 });
     transcript.append(target);
     document.body.append(transcript);
     try {
@@ -302,11 +318,150 @@ describe("InfoPanel session history", () => {
         (r) => r.dataset.entryId === "jwt",
       );
       row.click();
+      await Promise.resolve();
       expect(row.classList.contains("selected")).toBe(true);
-      expect(scrollIntoView).toHaveBeenCalledWith({ behavior: "smooth", block: "center" });
+      // delta = 420 - 0; target = 100 + 420 = 520, below maxScrollTop (1500).
+      expect(transcript.scrollTo).toHaveBeenCalledWith({ top: 520, behavior: "smooth" });
+      expect(target.classList.contains("info-panel-flash")).toBe(true);
     } finally {
       transcript.remove();
     }
+  });
+
+  test("InfoPanel aligns below a floating header and clamps at the bottom", async () => {
+    const target = document.createElement("div");
+    target.dataset.entryId = "jwt";
+    setRect(target, 1200);
+    const transcript = makeTranscript({
+      top: 0,
+      scrollTop: 50,
+      scrollHeight: 1200,
+      clientHeight: 500,
+    });
+    transcript.append(target);
+    const headerEl = document.createElement("header");
+    headerEl.getBoundingClientRect = () => ({ top: 0, bottom: 48 });
+    document.body.append(transcript);
+    try {
+      const info = new InfoPanel({
+        panel: document.createElement("aside"),
+        t,
+        onNavigateLeaf: () => {},
+        isStreaming: () => false,
+        scrollContainer: transcript,
+        scrollHeaderEl: headerEl,
+      });
+      info.updateTree({ entries, leafId: "jwtA" });
+      const row = info.panel.querySelector('.info-panel-row[data-entry-id="jwt"]');
+      row.click();
+      await Promise.resolve();
+      // maxScrollTop = 1200 - 500 = 700; raw target = 50 + (1200 - 48) = 1202.
+      expect(transcript.scrollTo).toHaveBeenCalledWith({ top: 700, behavior: "smooth" });
+    } finally {
+      transcript.remove();
+    }
+  });
+
+  test("InfoPanel delegates the top-aligned scroll to a provided scrollOwner", async () => {
+    const target = document.createElement("div");
+    target.dataset.entryId = "jwt";
+    setRect(target, 420);
+    const transcript = makeTranscript({ top: 0, scrollTop: 100 });
+    transcript.append(target);
+    const scrollOwner = { scrollTo: vi.fn() };
+    document.body.append(transcript);
+    try {
+      const info = new InfoPanel({
+        panel: document.createElement("aside"),
+        t,
+        onNavigateLeaf: () => {},
+        isStreaming: () => false,
+        scrollContainer: transcript,
+        scrollOwner,
+      });
+      info.updateTree({ entries, leafId: "jwtA" });
+      info.panel.querySelector('.info-panel-row[data-entry-id="jwt"]').click();
+      await Promise.resolve();
+      expect(scrollOwner.scrollTo).toHaveBeenCalledWith(520, { smooth: true });
+      expect(target.classList.contains("info-panel-flash")).toBe(true);
+    } finally {
+      transcript.remove();
+    }
+  });
+
+  test("InfoPanel skips the scroll when the transcript container has no layout", async () => {
+    const target = document.createElement("div");
+    target.dataset.entryId = "jwt";
+    setRect(target, 420);
+    const transcript = makeTranscript({ scrollHeight: 0, clientHeight: 0 });
+    transcript.append(target);
+    const scrollOwner = { scrollTo: vi.fn() };
+    target.scrollIntoView = vi.fn();
+    document.body.append(transcript);
+    try {
+      const info = new InfoPanel({
+        panel: document.createElement("aside"),
+        t,
+        onNavigateLeaf: () => {},
+        isStreaming: () => false,
+        scrollContainer: transcript,
+        scrollOwner,
+      });
+      info.updateTree({ entries, leafId: "jwtA" });
+      info.panel.querySelector('.info-panel-row[data-entry-id="jwt"]').click();
+      await Promise.resolve();
+      expect(scrollOwner.scrollTo).not.toHaveBeenCalled();
+      expect(target.scrollIntoView).not.toHaveBeenCalled();
+    } finally {
+      transcript.remove();
+    }
+  });
+
+  test("turn row shows error/aborted status as a badge, not a separate row", () => {
+    const { info, panel } = makePanel();
+    info.updateTree({
+      entries: [
+        u("u1", null, "Run tests"),
+        {
+          type: "message",
+          id: "boom",
+          parentId: "u1",
+          message: { role: "assistant", content: [], stopReason: "error" },
+        },
+      ],
+      leafId: "boom",
+    });
+    const rows = [...panel.querySelectorAll(".info-panel-row")];
+    expect(rows.map((r) => r.dataset.entryId)).toEqual(["u1"]);
+    expect(rows[0].classList.contains("status-error")).toBe(true);
+    const badge = rows[0].querySelector(".info-panel-status-badge");
+    expect(badge.textContent).toBe("Error");
+    expect(rows[0].querySelector(".info-panel-answer-preview")).toBeNull();
+    expect(rows[0].getAttribute("aria-label")).toContain("Error");
+  });
+
+  test("turn row shows answer preview and aborted badge from the last assistant", () => {
+    const { info, panel } = makePanel();
+    info.updateTree({
+      entries: [
+        u("u1", null, "Combine"),
+        a("a1", "u1", "partial answer"),
+        {
+          type: "message",
+          id: "cut",
+          parentId: "a1",
+          message: { role: "assistant", content: [], stopReason: "aborted" },
+        },
+      ],
+      leafId: "cut",
+    });
+    const row = panel.querySelector(".info-panel-row");
+    expect(row.dataset.entryId).toBe("u1");
+    expect(row.querySelector(".info-panel-answer-preview").textContent).toBe("partial answer");
+    expect(row.querySelector(".info-panel-status-badge").textContent).toBe("Aborted");
+    expect(row.classList.contains("status-aborted")).toBe(true);
+    expect(row.getAttribute("aria-label")).toContain("partial answer");
+    expect(row.getAttribute("aria-label")).toContain("Aborted");
   });
 
   test("empty tree renders the empty state", () => {
@@ -359,7 +514,7 @@ describe("InfoPanel session history", () => {
     });
     info.updateTree({ entries, leafId: "jwtA" });
     const current = info.panel.querySelector(".info-panel-row.current-leaf");
-    expect(current.dataset.entryId).toBe("jwtA");
+    expect(current.dataset.entryId).toBe("jwt");
     // The current-leaf state must reach assistive technology, not just CSS.
     expect(current.getAttribute("aria-current")).toBe("true");
     // Exactly one row is marked current.
@@ -385,7 +540,7 @@ describe("InfoPanel session history", () => {
     info.updateTree({ entries, leafId: "jwtA", truncated: true });
     panel.querySelector(".info-panel-branch-summary").click();
     const inactive = [...panel.querySelectorAll(".info-panel-row.inactive")];
-    expect(inactive.map((r) => r.dataset.entryId)).toEqual(["cookie", "cookieA"]);
+    expect(inactive.map((r) => r.dataset.entryId)).toEqual(["cookie"]);
     expect(panel.querySelector(".info-panel-resume")).toBeNull();
   });
 
@@ -399,13 +554,11 @@ describe("InfoPanel session history", () => {
     expect(panel.querySelector(".info-panel-resume")).not.toBeNull();
   });
 
-  test("a truncated snapshot's active rows still locate by entryId", () => {
-    const scrollIntoView = vi.fn();
+  test("a truncated snapshot's active rows still locate by entryId", async () => {
     const target = document.createElement("div");
     target.dataset.entryId = "jwt";
-    target.scrollIntoView = scrollIntoView;
-    const transcript = document.createElement("div");
-    transcript.id = "messages";
+    setRect(target, 300);
+    const transcript = makeTranscript();
     transcript.append(target);
     document.body.append(transcript);
     try {
@@ -415,7 +568,8 @@ describe("InfoPanel session history", () => {
         (r) => r.dataset.entryId === "jwt",
       );
       row.click();
-      expect(scrollIntoView).toHaveBeenCalledWith({ behavior: "smooth", block: "center" });
+      await Promise.resolve();
+      expect(transcript.scrollTo).toHaveBeenCalledWith({ top: 300, behavior: "smooth" });
     } finally {
       transcript.remove();
     }
@@ -447,10 +601,10 @@ describe("InfoPanel session history", () => {
     info.updateTree({ entries, leafId: "jwtA" });
     info.setTreeLoading(true);
     expect(panel.querySelector(".info-panel-loading-notice").hidden).toBe(false);
-    expect(panel.querySelectorAll(".info-panel-row.active").length).toBe(4);
+    expect(panel.querySelectorAll(".info-panel-row.active").length).toBe(2);
     info.setTreeLoading(false);
     expect(panel.querySelector(".info-panel-loading-notice").hidden).toBe(true);
-    expect(panel.querySelectorAll(".info-panel-row.active").length).toBe(4);
+    expect(panel.querySelectorAll(".info-panel-row.active").length).toBe(2);
   });
 
   test("the truncated notice survives a loading cycle", () => {
@@ -541,14 +695,14 @@ describe("InfoPanel selection", () => {
     const { info, panel } = makeSelectionPanel();
     info.updateTree({ entries, leafId: "jwtA" });
     const treeScroll = panel.querySelector(".info-panel-tree-scroll");
-    expect(rowEl(panel, "jwtA").classList.contains("current-leaf")).toBe(true);
+    expect(rowEl(panel, "jwt").classList.contains("current-leaf")).toBe(true);
     expect(treeScroll.classList.contains("has-selection")).toBe(false);
 
     info.selectEntry("u1");
     expect(treeScroll.classList.contains("has-selection")).toBe(true);
 
-    // Selecting the current leaf itself keeps its (selected) highlight.
-    info.selectEntry("jwtA");
+    // Selecting the current leaf's turn itself keeps its (selected) highlight.
+    info.selectEntry("jwt");
     expect(treeScroll.classList.contains("has-selection")).toBe(true);
 
     info.selectEntry(null);
@@ -651,7 +805,7 @@ describe("InfoPanel focus retention and truncated counts (F3/F5)", () => {
     document.body.append(panel);
     try {
       info.updateTree({ entries: threeEntries(), leafId: "u2" });
-      const row = panel.querySelector('[data-entry-id="a1"]');
+      const row = panel.querySelector('[data-entry-id="u1"]');
       expect(row.tagName).toBe("BUTTON");
       row.focus();
       expect(document.activeElement).toBe(row);

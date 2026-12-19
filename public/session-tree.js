@@ -12,9 +12,13 @@
  *
  * Visibility rules (design: 2026-08-21 Info panel):
  * - Only `message` entries with role `user` or `assistant` render.
- * - Assistant nodes render when they have displayable text, or when
- *   `stopReason` is `error`/`aborted` (compact status node — failed history
- *   stays visible).
+ * - Info shows one row per TURN (the same granularity as the conversation
+ *   navigation rail): a user entry absorbs its visible assistant chain, so
+ *   the row carries the user prompt preview, the answer preview, and a status
+ *   derived from the last assistant in the turn (error/aborted renders as a
+ *   badge on the turn row, never as a separate row).
+ * - Assistant entries with no user ancestor keep their original fallback node
+ *   rows (failed status nodes stay visible via their own label).
  * - Hidden entries (tool results, thinking, model changes, compaction,
  *   branch summaries, labels, …) are skipped visually only: parent/child
  *   links are computed over the FULL tree so visible nodes stay connected
@@ -78,15 +82,20 @@ function classifyEntry(entry) {
   return { role, previewText: firstLine(text), hasImages: !text && images > 0 };
 }
 
+function normalizeStatus(stopReason) {
+  return stopReason === "error" || stopReason === "aborted" ? stopReason : null;
+}
+
 /**
  * Build the render model.
  *
  * @param {{ entries?: Array<object>, leafId?: string | null }} input — Pi's
  *   authoritative entry list and active leaf id.
  * @returns {{ activePathIds: Set<string>, rows: Array<object> }} ordered
- *   top-level rows: `node` rows (active path, in order) interleaved with
- *   `branch` summary rows for inactive subtrees. Each branch row carries its
- *   full subtree rows so the view expands/collapses without rebuilding.
+ *   top-level rows: `node` rows (turn rows on the active path, or leading
+ *   assistant fallback rows) interleaved with `branch` summary rows for
+ *   inactive subtrees. Each branch row carries its full subtree rows so the
+ *   view expands/collapses without rebuilding.
  */
 export function buildSessionTree({ entries, leafId } = {}) {
   const list = Array.isArray(entries) ? entries : [];
@@ -202,7 +211,7 @@ export function buildSessionTree({ entries, leafId } = {}) {
     }
   }
 
-  // Visible children, bridging through hidden entries. Iterative DFS
+  // Visible entries, bridging through hidden entries. Iterative DFS
   // pre-order (an explicit stack keeps deep chains off the call stack);
   // memoized per buildSessionTree call.
   const visibleCache = new Map();
@@ -237,63 +246,245 @@ export function buildSessionTree({ entries, leafId } = {}) {
     return out;
   };
 
-  // Hidden process entries do not make a visible message non-terminal. A
-  // final answer followed only by tool bookkeeping is still a resumable leaf;
-  // a later visible user/assistant node keeps it on the branch spine.
-  const hasVisibleChildren = (entryId) => visibleChildren(entryId).length > 0;
+  // ── Turn units ────────────────────────────────────────────────────────
+  // Collapse each visible user + its primary assistant chain into one turn
+  // unit. The primary chain follows the active path when the turn is active
+  // and the first visible assistant otherwise; fork siblings stay as branch
+  // children. Leading or alternate assistants keep fallback rows. The unit
+  // tree is built iteratively and later walked with the same branch rules as
+  // the old node tree.
+  const unitByEntry = new Map();
+  const rootUnits = [];
+  const pending = [];
+  const rootVisible = visibleChildren(null);
+  for (let i = rootVisible.length - 1; i >= 0; i--) {
+    pending.push({
+      entry: rootVisible[i].entry,
+      cls: rootVisible[i].cls,
+      fork: false,
+      parent: null,
+    });
+  }
 
-  const nodeRow = (entry, cls, depth, isActive) => ({
+  const buildAssistantUnit = (entry, cls) => {
+    const kids = visibleChildren(entry.id);
+    const childSpecs = kids.map(({ entry: kid, cls: kidCls }) => ({
+      entry: kid,
+      cls: kidCls,
+      fork: false,
+    }));
+    const isFullLeaf = kids.length === 0;
+    const stopReason = cls.stopReason ?? null;
+    const unit = {
+      kind: "assistant",
+      isTurn: false,
+      entryId: entry.id,
+      role: "assistant",
+      previewText: cls.previewText,
+      answerPreview: "",
+      status: normalizeStatus(stopReason),
+      stopReason,
+      statusOnly: Boolean(cls.statusOnly),
+      hasImages: false,
+      isActive: activePathIds.has(entry.id),
+      isCurrentLeaf: false,
+      isFullLeaf,
+      leafEntryId: isFullLeaf ? entry.id : null,
+      body: [],
+      children: [],
+    };
+    unitByEntry.set(entry.id, unit);
+    return { unit, childSpecs };
+  };
+
+  const buildTurnUnit = (entry, cls) => {
+    const body = [];
+    const levels = [];
+    let current = entry;
+    for (;;) {
+      const kids = visibleChildren(current.id);
+      const assistantKids = kids.filter(({ entry: kid }) => kid?.message?.role === "assistant");
+      let primary = null;
+      if (assistantKids.length > 0) {
+        if (activePathIds.has(current.id)) {
+          primary = assistantKids.find(({ entry: kid }) => activePathIds.has(kid.id)) ?? null;
+        } else {
+          primary = assistantKids[0];
+        }
+      }
+      if (!primary) {
+        let childSpecs = kids.map(({ entry: kid, cls: kidCls }) => ({
+          entry: kid,
+          cls: kidCls,
+          fork: false,
+        }));
+        if (levels.length > 0) {
+          const ordered = [];
+          for (const level of levels) {
+            for (const spec of level.before) ordered.push(spec);
+          }
+          for (const spec of childSpecs) ordered.push(spec);
+          for (let i = levels.length - 1; i >= 0; i -= 1) {
+            for (const spec of levels[i].after) ordered.push(spec);
+          }
+          childSpecs = ordered;
+        }
+        const lastAssistant = body.length > 0 ? body[body.length - 1] : null;
+        const terminalEntry = lastAssistant ? lastAssistant.entry : entry;
+        let answerPreview = "";
+        for (let i = body.length - 1; i >= 0; i -= 1) {
+          if (body[i].cls.previewText) {
+            answerPreview = body[i].cls.previewText;
+            break;
+          }
+        }
+        const stopReason = lastAssistant ? (lastAssistant.cls.stopReason ?? null) : null;
+        const terminalKids = visibleChildren(terminalEntry.id);
+        const isFullLeaf = terminalKids.length === 0;
+        const unit = {
+          kind: "turn",
+          isTurn: true,
+          entryId: entry.id,
+          role: "user",
+          previewText: cls.previewText,
+          answerPreview,
+          status: normalizeStatus(stopReason),
+          stopReason,
+          statusOnly: false,
+          hasImages: Boolean(cls.hasImages),
+          isActive: activePathIds.has(entry.id),
+          isCurrentLeaf: false,
+          isFullLeaf,
+          leafEntryId: isFullLeaf ? terminalEntry.id : null,
+          body,
+          children: [],
+        };
+        unitByEntry.set(entry.id, unit);
+        for (const { entry: bodyEntry } of body) unitByEntry.set(bodyEntry.id, unit);
+        return { unit, childSpecs };
+      }
+      const idx = kids.findIndex(({ entry: kid }) => kid.id === primary.entry.id);
+      levels.push({
+        before: kids.slice(0, idx).map(({ entry: kid, cls: kidCls }) => ({
+          entry: kid,
+          cls: kidCls,
+          fork: true,
+        })),
+        after: kids.slice(idx + 1).map(({ entry: kid, cls: kidCls }) => ({
+          entry: kid,
+          cls: kidCls,
+          fork: true,
+        })),
+      });
+      body.push(primary);
+      current = primary.entry;
+    }
+  };
+
+  while (pending.length > 0) {
+    const spec = pending.pop();
+    const built =
+      spec.cls.role === "user"
+        ? buildTurnUnit(spec.entry, spec.cls)
+        : buildAssistantUnit(spec.entry, spec.cls);
+    const { unit, childSpecs } = built;
+    if (spec.parent) spec.parent.push({ unit, fork: spec.fork });
+    else rootUnits.push(unit);
+    for (let i = childSpecs.length - 1; i >= 0; i -= 1) {
+      const child = childSpecs[i];
+      pending.push({ ...child, parent: unit.children });
+    }
+  }
+
+  // Resolve the leaf's row after all units exist: a hidden leaf walks up to
+  // its nearest represented turn/fallback row so the marker never vanishes.
+  let leafUnit = null;
+  if (typeof leafId === "string" && byId.has(leafId)) {
+    const seen = new Set();
+    let cursor = leafId;
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor);
+      const direct = unitByEntry.get(cursor);
+      if (direct) {
+        leafUnit = direct;
+        break;
+      }
+      const entry = byId.get(cursor);
+      cursor = typeof entry?.parentId === "string" ? entry.parentId : null;
+    }
+  }
+  if (leafUnit) leafUnit.isCurrentLeaf = true;
+
+  const unitNodeRow = (unit, depth, isActive) => ({
     kind: "node",
-    entryId: entry.id,
-    role: cls.role,
-    previewText: cls.previewText,
-    statusOnly: Boolean(cls.statusOnly),
-    stopReason: cls.stopReason,
-    hasImages: Boolean(cls.hasImages),
+    entryId: unit.entryId,
+    role: unit.role,
+    previewText: unit.previewText,
+    answerPreview: unit.answerPreview,
+    status: unit.status,
+    stopReason: unit.stopReason,
+    statusOnly: unit.statusOnly,
+    hasImages: unit.hasImages,
+    turn: unit.isTurn,
     // Linear paths are flat in the UI. Branch containers provide the only
     // visual nesting; parentId remains authoritative data, not indentation.
     depth: isActive ? 0 : depth,
     isActive,
-    isCurrentLeaf: entry.id === leafId,
-    isFullLeaf: !hasVisibleChildren(entry.id),
+    isCurrentLeaf: unit.isCurrentLeaf,
+    isFullLeaf: unit.isFullLeaf,
+    leafEntryId: unit.leafEntryId,
+  });
+
+  const hasUnitDescendants = (unit) => unit.body.length > 0 || unit.children.length > 0;
+
+  const makeBranchRow = (unit, depth) => ({
+    kind: "branch",
+    entryId: unit.entryId, // fork head — the summary row anchors here
+    previewText: unit.previewText,
+    depth,
+    turnCount: subtreeUserCount.get(unit.entryId) ?? 0,
+    rows: [unitNodeRow(unit, depth + 1, false)],
   });
 
   // Branch rows are created as placeholders and filled by an explicit
   // worklist: deep fork nesting stays off the call stack while row order
   // (position in the parent's rows) is fixed at creation time.
   const branchWorklist = [];
-  const makeBranchRow = (head, headCls, depth) => ({
-    kind: "branch",
-    entryId: head.id, // fork head — the summary row anchors here
-    previewText: headCls.previewText,
-    depth,
-    turnCount: subtreeUserCount.get(head.id) ?? 0,
-    rows: [nodeRow(head, headCls, depth + 1, false)],
-  });
   const fillBranchRow = (row, head, depth) => {
     // The branch group container is the ONLY visual nesting level: the head
     // and its linear spine render flat at depth + 1 (mirroring the active
     // path's flat depth 0); each nested fork adds exactly one more level.
-    const seen = new Set([head.id]);
+    const seen = new Set([head.entryId]);
     let current = head;
     const d = depth + 1;
     for (;;) {
-      const kids = visibleChildren(current.id).filter(({ entry }) => !seen.has(entry.id));
-      if (kids.length === 0) break;
-      for (const { entry } of kids) seen.add(entry.id);
-      if (kids.length === 1) {
-        const { entry: kid, cls } = kids[0];
-        row.rows.push(nodeRow(kid, cls, d, false));
-        current = kid;
+      const edges = current.children.filter(({ unit }) => !seen.has(unit.entryId));
+      if (edges.length === 0) break;
+      if (edges.length === 1 && !edges[0].fork) {
+        const child = edges[0].unit;
+        seen.add(child.entryId);
+        row.rows.push(unitNodeRow(child, d, false));
+        current = child;
         continue;
       }
-      for (const { entry: kid, cls } of kids) {
-        if (hasVisibleChildren(kid.id)) {
-          const childRow = makeBranchRow(kid, cls, d);
+      if (edges.length === 1) {
+        const child = edges[0].unit;
+        if (hasUnitDescendants(child)) {
+          const childRow = makeBranchRow(child, d);
           row.rows.push(childRow);
-          branchWorklist.push({ row: childRow, head: kid, depth: d });
+          branchWorklist.push({ row: childRow, head: child, depth: d });
         } else {
-          row.rows.push(nodeRow(kid, cls, d, false));
+          row.rows.push(unitNodeRow(child, d, false));
+        }
+        break;
+      }
+      for (const { unit: child } of edges) {
+        if (hasUnitDescendants(child)) {
+          const childRow = makeBranchRow(child, d);
+          row.rows.push(childRow);
+          branchWorklist.push({ row: childRow, head: child, depth: d });
+        } else {
+          row.rows.push(unitNodeRow(child, d, false));
         }
       }
       break;
@@ -305,22 +496,21 @@ export function buildSessionTree({ entries, leafId } = {}) {
   // expanded branch groups, never from the fork point's position along the
   // active path. Explicit iterator stack keeps deep chains iterative.
   const rows = [];
-  const walkStack = [{ entryId: null, kids: null, index: 0 }];
+  const walkStack = [{ list: rootUnits, index: 0 }];
   while (walkStack.length > 0) {
     const frame = walkStack[walkStack.length - 1];
-    if (!frame.kids) frame.kids = visibleChildren(frame.entryId);
-    if (frame.index >= frame.kids.length) {
+    if (frame.index >= frame.list.length) {
       walkStack.pop();
       continue;
     }
-    const { entry, cls } = frame.kids[frame.index++];
-    if (activePathIds.has(entry.id)) {
-      rows.push(nodeRow(entry, cls, 0, true));
-      walkStack.push({ entryId: entry.id, kids: null, index: 0 });
+    const unit = frame.list[frame.index++];
+    if (unit.isActive) {
+      rows.push(unitNodeRow(unit, 0, true));
+      walkStack.push({ list: unit.children.map(({ unit: child }) => child), index: 0 });
     } else {
-      const branch = makeBranchRow(entry, cls, 0);
+      const branch = makeBranchRow(unit, 0);
       rows.push(branch);
-      branchWorklist.push({ row: branch, head: entry, depth: 0 });
+      branchWorklist.push({ row: branch, head: unit, depth: 0 });
     }
   }
   while (branchWorklist.length > 0) {
@@ -343,7 +533,7 @@ export function branchLeafIds(branchRowData) {
   while (stack.length > 0) {
     const row = stack.pop();
     if (row.kind === "node") {
-      if (row.isFullLeaf) out.push(row.entryId);
+      if (row.isFullLeaf) out.push(row.leafEntryId ?? row.entryId);
     } else if (row.kind === "branch") {
       const kids = row.rows ?? [];
       for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);

@@ -143,8 +143,9 @@
 }
 
 .info-panel-row.selected {
+  /* Highlight by tint only: Dr. Lin's UX call — no border ring on the
+     selected row, so the accent wash reads as one flat highlight. */
   background: color-mix(in srgb, var(--accent) 24%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 64%, transparent);
 }
 
 .info-panel-role {
@@ -172,6 +173,42 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.info-panel-row-text {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+}
+
+.info-panel-row-text .info-panel-preview {
+  flex: 0 1 auto;
+}
+
+.info-panel-answer-preview {
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.info-panel-status-badge {
+  flex: 0 0 auto;
+  padding: 0 var(--space-1);
+  border: 1px solid currentColor;
+  border-radius: var(--radius-sm);
+  font-size: var(--font-size-sm);
+  line-height: 1.4;
+}
+
+.info-panel-row.status-error .info-panel-status-badge {
+  color: var(--error);
+}
+
+.info-panel-row.status-aborted .info-panel-status-badge {
+  color: var(--warning);
 }
 
 /* Inactive branch: collapsed summary toggle. */

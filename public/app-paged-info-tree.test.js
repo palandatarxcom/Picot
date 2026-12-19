@@ -262,8 +262,8 @@ test("historyPaging Info open uses the lightweight meta op and never fetches ful
   const rows = [...infoPanel().querySelectorAll(".info-panel-row")].map(
     (row) => row.dataset.entryId,
   );
-  expect(rows).toEqual(["u1", "a1"]);
-  const leaf = infoPanel().querySelector('[data-entry-id="a1"]');
+  expect(rows).toEqual(["u1"]);
+  const leaf = infoPanel().querySelector('[data-entry-id="u1"]');
   expect(leaf.classList.contains("current-leaf")).toBe(true);
 
   // Hiding Info then refreshing from the hidden state does not request.
@@ -505,35 +505,59 @@ test("Info click during an in-flight page waits, locates once and scrolls once",
   });
   await load;
   const messages = document.getElementById("messages");
-  Object.defineProperty(messages, "scrollHeight", { configurable: true, value: 800 });
-  Element.prototype.scrollIntoView.mockImplementation(function () {
-    if (this.dataset?.entryId === "u0") messages.scrollTop = 123;
+  messages.scrollTop = 100;
+  Object.defineProperty(messages, "scrollHeight", { configurable: true, value: 2000 });
+  Object.defineProperty(messages, "clientHeight", { configurable: true, value: 500 });
+  messages.scrollTo = vi.fn(({ top: target } = {}) => {
+    if (typeof target === "number") messages.scrollTop = target;
   });
+  const originalRect = Element.prototype.getBoundingClientRect;
+  Element.prototype.getBoundingClientRect = function () {
+    if (this.dataset?.entryId === "u0") {
+      const viewportTop = 450 - messages.scrollTop;
+      return {
+        top: viewportTop,
+        bottom: viewportTop + 100,
+        left: 0,
+        right: 0,
+        width: 0,
+        height: 100,
+      };
+    }
+    if (this.id === "messages") {
+      return { top: 0, bottom: 500, left: 0, right: 0, width: 0, height: 500 };
+    }
+    return originalRect.call(this);
+  };
   await waitFor(() => pageRequests().length >= 2);
   const locate = pageRequests().at(-1);
   expect(locate.entryId).toBe("u0");
   expect(locate.sessionFile).toBe("/sessions/s1.jsonl");
   expect(locate.maxTurns).toBe(5);
-  pageResponse(ws, locate, {
-    entries: [
-      pageEntry("u0", "user", "older prompt"),
-      pageEntry("a0", "assistant", "older answer", "u0"),
-    ],
-    turns: [{ start: 0, end: 2 }],
-    leafId: "a1",
-  });
-  await waitFor(() => messages.textContent.includes("older prompt"));
-  const targetAnchor = [...document.querySelectorAll("[data-entry-id='u0']")].at(-1);
-  expect(targetAnchor).toBeTruthy();
-  const scrolls = Element.prototype.scrollIntoView.mock.instances.filter(
-    (element) => element?.dataset?.entryId === "u0",
-  );
-  expect(scrolls).toHaveLength(1);
-  // The locate render's delayed bottom-anchor passes must not override the
-  // target position after scrollToPagedEntry centered the entry.
-  await new Promise((resolve) => setTimeout(resolve, 220));
-  expect(messages.scrollTop).toBe(123);
-  expect(pageRequests().filter((frame) => frame.entryId === "u0")).toHaveLength(1);
+  try {
+    pageResponse(ws, locate, {
+      entries: [
+        pageEntry("u0", "user", "older prompt"),
+        pageEntry("a0", "assistant", "older answer", "u0"),
+      ],
+      turns: [{ start: 0, end: 2 }],
+      leafId: "a1",
+    });
+    await waitFor(() => messages.textContent.includes("older prompt"));
+    const targetAnchor = [...document.querySelectorAll("[data-entry-id='u0']")].at(-1);
+    expect(targetAnchor).toBeTruthy();
+    expect(messages.scrollTo).toHaveBeenCalledWith({ top: 450, behavior: "smooth" });
+    const locateScrolls = messages.scrollTo.mock.calls.filter(([opts]) => opts?.top === 450);
+    expect(locateScrolls).toHaveLength(1);
+    // The locate render's delayed bottom-anchor passes must not override the
+    // target position after scrollToPagedEntry aligned the entry to the top.
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    expect(messages.scrollTop).toBe(450);
+    expect(messages.scrollTo.mock.calls.filter(([opts]) => opts?.top === 450)).toHaveLength(1);
+    expect(pageRequests().filter((frame) => frame.entryId === "u0")).toHaveLength(1);
+  } finally {
+    Element.prototype.getBoundingClientRect = originalRect;
+  }
 });
 
 test("a queued Info locate is discarded when the session switches before it runs", async () => {

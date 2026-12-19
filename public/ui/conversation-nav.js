@@ -1,5 +1,6 @@
 // ABOUTME: Conversation navigator rail — registry-sourced tick window with one
 // ABOUTME: hit surface, coalesced scroll spy, and column docking (spec P5).
+import { scrollElementToVisibleTop } from "./scroll-to-visible-top.js";
 
 export const NAV_PITCH = 18; // constant tick pitch (px) — never a transform
 export const NAV_MAX_TICKS = 30; // at most this many ticks in the DOM
@@ -359,17 +360,7 @@ export function createConversationNav({
         if (seq !== jumpSeq || destroyed) return;
         const el = element;
         if (!el?.isConnected) return;
-        const containerRect = container.getBoundingClientRect();
-        const headerBottom = headerEl?.getBoundingClientRect?.().bottom || 0;
-        const visibleTop = Math.max(containerRect.top, headerBottom);
-        const delta = el.getBoundingClientRect().top - visibleTop;
-        const maxScrollTop = container.scrollHeight - container.clientHeight;
-        const target = Math.max(0, Math.min(container.scrollTop + delta, maxScrollTop));
-        if (scrollOwner) {
-          scrollOwner.scrollTo(target, { smooth });
-        } else {
-          container.scrollTo({ top: target, behavior: smooth ? "smooth" : "auto" });
-        }
+        scrollElementToVisibleTop({ container, headerEl, scrollOwner, element: el, smooth });
         onSelectTurn(turn, index);
       });
   }

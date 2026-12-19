@@ -21,6 +21,7 @@
 
 import { createIcon } from "./icons.js";
 import { buildSessionTree } from "./session-tree.js";
+import { scrollElementToVisibleTop } from "./ui/scroll-to-visible-top.js";
 import { displayLocalPath, displayNativePath } from "./workspace/path-utils.js";
 
 // Live appends keep the panel's cache current turn to turn, but entries can
@@ -44,6 +45,9 @@ export class InfoPanel {
     isStreaming,
     ensureEntryMounted = null,
     taskAnalysis = null,
+    scrollContainer = null,
+    scrollHeaderEl = null,
+    scrollOwner = null,
   }) {
     this.panel = panel;
     this.t = t;
@@ -53,6 +57,11 @@ export class InfoPanel {
     this.taskAnalysis = taskAnalysis;
     // P2 seam: reveals a gate-folded turn before anchor lookup (app.js).
     this.ensureEntryMounted = ensureEntryMounted;
+    // Shared transcript scroll seam: Info locate aligns the turn to the
+    // visible top exactly like the conversation rail.
+    this.scrollContainer = scrollContainer;
+    this.scrollHeaderEl = scrollHeaderEl;
+    this.scrollOwner = scrollOwner;
     this.sessionFile = "";
     this.expandedBranches = new Set();
     this.tree = null;
@@ -405,10 +414,7 @@ export class InfoPanel {
       // container identifies as a treeitem; the aria-label carries role +
       // preview text.
       el.setAttribute("role", "treeitem");
-      el.setAttribute(
-        "aria-label",
-        `${roleName(t, row)}: ${row.previewText || previewFallback(t, row)}`,
-      );
+      el.setAttribute("aria-label", rowLabel(t, row));
       el.addEventListener("click", (event) => {
         if (event.target.closest(".info-panel-resume")) return;
         this._scrollToMessage(row.entryId);
@@ -418,6 +424,7 @@ export class InfoPanel {
       el.setAttribute("role", "treeitem");
       el.setAttribute("aria-disabled", "true");
     }
+    if (row.turn && row.status) el.classList.add(`status-${row.status}`);
     if (this.selectedEntryId === row.entryId) el.classList.add("selected");
     if (row.isCurrentLeaf) {
       el.classList.add("current-leaf");
@@ -435,7 +442,23 @@ export class InfoPanel {
     preview.className = "info-panel-preview";
     preview.textContent = row.previewText || previewFallback(t, row);
 
-    el.append(role, preview);
+    if (row.turn && row.answerPreview) {
+      const text = document.createElement("span");
+      text.className = "info-panel-row-text";
+      const answer = document.createElement("span");
+      answer.className = "info-panel-answer-preview";
+      answer.textContent = row.answerPreview;
+      text.append(preview, answer);
+      el.append(role, text);
+    } else {
+      el.append(role, preview);
+    }
+    if (row.turn && row.status) {
+      const badge = document.createElement("span");
+      badge.className = "info-panel-status-badge";
+      badge.textContent = statusLabel(t, row);
+      el.append(badge);
+    }
 
     // Resume affordance: only on full-tree leaves of an inactive branch,
     // and never on a truncated snapshot (its leaves may be cut, not real).
@@ -454,7 +477,7 @@ export class InfoPanel {
       }
       resume.addEventListener("click", (event) => {
         event.stopPropagation();
-        if (!resume.disabled) this.onNavigateLeaf(row.entryId);
+        if (!resume.disabled) this.onNavigateLeaf(row.leafEntryId ?? row.entryId);
       });
       el.append(resume);
     }
@@ -555,6 +578,12 @@ export class InfoPanel {
     row.scrollIntoView({ behavior: "smooth", block: "center" });
   }
 
+  _resolveScrollContainer(target = null) {
+    if (this.scrollContainer) return this.scrollContainer;
+    const doc = target?.ownerDocument ?? this.panel?.ownerDocument ?? globalThis.document;
+    return doc?.getElementById("messages") ?? null;
+  }
+
   async _scrollToMessage(entryId) {
     this.selectEntry(entryId);
     // One locate attempt per click: a newer click supersedes an older one.
@@ -564,7 +593,7 @@ export class InfoPanel {
     // for any id without depending on CSS.escape availability).
     const findAnchor = (id) => {
       const safeId = escapeAttribute(id);
-      return document.getElementById("messages")?.querySelector(`[data-entry-id="${safeId}"]`);
+      return this._resolveScrollContainer()?.querySelector(`[data-entry-id="${safeId}"]`);
     };
     const locateAnchor = () => {
       let target = findAnchor(entryId);
@@ -588,7 +617,20 @@ export class InfoPanel {
       return target;
     };
     const reveal = (target, scrolled) => {
-      if (!scrolled) target.scrollIntoView?.({ behavior: "smooth", block: "center" });
+      if (!scrolled) {
+        const container = this._resolveScrollContainer(target);
+        if (container) {
+          scrollElementToVisibleTop({
+            container,
+            headerEl: this.scrollHeaderEl,
+            scrollOwner: this.scrollOwner,
+            element: target,
+            smooth: true,
+          });
+        } else {
+          target.scrollIntoView?.({ behavior: "smooth", block: "start" });
+        }
+      }
       target.classList.add("info-panel-flash");
       target.addEventListener("animationend", () => target.classList.remove("info-panel-flash"), {
         once: true,
@@ -616,6 +658,21 @@ export class InfoPanel {
 
 function roleName(t, row) {
   return row.role === "user" ? t("infoPanel.roleUser") : t("infoPanel.roleAssistant");
+}
+
+function statusLabel(t, row) {
+  if (row.status === "aborted") return t("infoPanel.statusAborted");
+  if (row.status === "error") return t("infoPanel.statusError");
+  return "";
+}
+
+function rowLabel(t, row) {
+  const parts = [`${roleName(t, row)}: ${row.previewText || previewFallback(t, row)}`];
+  if (row.turn) {
+    if (row.answerPreview) parts.push(row.answerPreview);
+    if (row.status) parts.push(statusLabel(t, row));
+  }
+  return parts.join(" — ");
 }
 
 function escapeAttribute(value) {
