@@ -12040,10 +12040,6 @@ async function initSessionTabs() {
     t,
     canManage: canManage(),
     listSessions: (workspaceId) => transport.workspaceSessions(workspaceId),
-    // Management face: only the native shell may run (and record) the full
-    // history scan. A paired device keeps reading what is registered and is
-    // told the answer may be incomplete instead.
-    discoverHistory: canManage() ? (workspaceId) => transport.historyDiscover(workspaceId) : null,
     renameSession: (filePath, name) => transport.sessionRename(filePath, name),
     deleteSession: (filePaths) => transport.sessionDeletePermanent(filePaths),
     onOpen: (session) => {

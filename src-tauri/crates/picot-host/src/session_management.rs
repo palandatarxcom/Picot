@@ -535,6 +535,25 @@ fn message_text(entry: &Value) -> Option<String> {
 }
 
 const FIRST_MESSAGE_PREVIEW_CAP: usize = 200;
+const SIDEBAR_FIRST_MESSAGE_PREVIEW_CAP: usize = 120;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviewFlavor {
+    /// Settings catalog: every text block joined with newlines, capped at 200.
+    Catalog,
+    /// Sidebar visibility scan: first text block only, capped at 120, and an
+    /// empty string stays `Some("")` (matching the historical `Value` path).
+    Sidebar,
+}
+
+impl PreviewFlavor {
+    fn cap(self) -> usize {
+        match self {
+            PreviewFlavor::Catalog => FIRST_MESSAGE_PREVIEW_CAP,
+            PreviewFlavor::Sidebar => SIDEBAR_FIRST_MESSAGE_PREVIEW_CAP,
+        }
+    }
+}
 
 // Narrow projection parser: each line is still validated strictly like the
 // `Value` path (recursion limit, escapes/surrogates, number ranges), but only
@@ -887,7 +906,9 @@ fn preview_from_string(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| capped_prefix(text, FIRST_MESSAGE_PREVIEW_CAP))
 }
 
-struct ContentSeed;
+struct ContentSeed {
+    flavor: PreviewFlavor,
+}
 
 impl<'de> DeserializeSeed<'de> for ContentSeed {
     type Value = Option<String>;
@@ -896,11 +917,15 @@ impl<'de> DeserializeSeed<'de> for ContentSeed {
         self,
         deserializer: D,
     ) -> Result<Option<String>, D::Error> {
-        deserializer.deserialize_any(ContentProj)
+        deserializer.deserialize_any(ContentProj {
+            flavor: self.flavor,
+        })
     }
 }
 
-struct ContentProj;
+struct ContentProj {
+    flavor: PreviewFlavor,
+}
 
 impl<'de> Visitor<'de> for ContentProj {
     type Value = Option<String>;
@@ -910,25 +935,56 @@ impl<'de> Visitor<'de> for ContentProj {
     }
 
     fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<Option<String>, E> {
-        Ok(preview_from_string(value))
+        Ok(match self.flavor {
+            PreviewFlavor::Catalog => preview_from_string(value),
+            PreviewFlavor::Sidebar => Some(capped_prefix(value, self.flavor.cap())),
+        })
     }
 
     fn visit_str<E: de::Error>(self, value: &str) -> Result<Option<String>, E> {
-        Ok(preview_from_string(value))
+        Ok(match self.flavor {
+            PreviewFlavor::Catalog => preview_from_string(value),
+            PreviewFlavor::Sidebar => Some(capped_prefix(value, self.flavor.cap())),
+        })
     }
 
     fn visit_string<E: de::Error>(self, value: String) -> Result<Option<String>, E> {
-        Ok(preview_from_string(&value))
+        Ok(match self.flavor {
+            PreviewFlavor::Catalog => preview_from_string(&value),
+            PreviewFlavor::Sidebar => Some(capped_prefix(&value, self.flavor.cap())),
+        })
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Option<String>, A::Error> {
-        let mut acc = PreviewAcc::new();
-        while let Some(part) = seq.next_element_seed(BlockSeed)? {
-            if let Some(part) = part {
-                acc.add(&part);
+        match self.flavor {
+            PreviewFlavor::Catalog => {
+                let mut acc = PreviewAcc::new();
+                while let Some(block) = seq.next_element_seed(BlockSeed {
+                    flavor: self.flavor,
+                })? {
+                    if block.is_text {
+                        if let Some(part) = block.text {
+                            acc.add(&part);
+                        }
+                    }
+                }
+                Ok(acc.finish())
+            }
+            PreviewFlavor::Sidebar => {
+                // The historical sidebar scan took only the FIRST text block's
+                // text, even when that text was absent/non-string (it did not
+                // fall through to later text blocks).
+                let mut first_text: Option<Option<String>> = None;
+                while let Some(block) = seq.next_element_seed(BlockSeed {
+                    flavor: self.flavor,
+                })? {
+                    if first_text.is_none() && block.is_text {
+                        first_text = Some(block.text);
+                    }
+                }
+                Ok(first_text.flatten())
             }
         }
-        Ok(acc.finish())
     }
 
     fn visit_bool<E: de::Error>(self, _: bool) -> Result<Option<String>, E> {
@@ -1003,29 +1059,40 @@ fn block_key(value: &str) -> BlockKey {
     }
 }
 
-struct BlockSeed;
+struct ProjectedBlock {
+    is_text: bool,
+    text: Option<String>,
+}
+
+struct BlockSeed {
+    flavor: PreviewFlavor,
+}
 
 impl<'de> DeserializeSeed<'de> for BlockSeed {
-    type Value = Option<String>;
+    type Value = ProjectedBlock;
 
     fn deserialize<D: Deserializer<'de>>(
         self,
         deserializer: D,
-    ) -> Result<Option<String>, D::Error> {
-        deserializer.deserialize_any(BlockProj)
+    ) -> Result<ProjectedBlock, D::Error> {
+        deserializer.deserialize_any(BlockProj {
+            flavor: self.flavor,
+        })
     }
 }
 
-struct BlockProj;
+struct BlockProj {
+    flavor: PreviewFlavor,
+}
 
 impl<'de> Visitor<'de> for BlockProj {
-    type Value = Option<String>;
+    type Value = ProjectedBlock;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         formatter.write_str("any valid JSON value")
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Option<String>, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ProjectedBlock, A::Error> {
         let mut kind: Option<Cow<'de, str>> = None;
         let mut text: Option<String> = None;
         while let Some(key) = map.next_key_seed(BlockKeySeed)? {
@@ -1033,61 +1100,88 @@ impl<'de> Visitor<'de> for BlockProj {
                 BlockKey::Type => kind = map.next_value_seed(CowStrOptSeed)?,
                 BlockKey::Text => {
                     text = map.next_value_seed(CappedStrOptSeed {
-                        cap: FIRST_MESSAGE_PREVIEW_CAP,
+                        cap: self.flavor.cap(),
                     })?;
                 }
                 BlockKey::Other => map.next_value_seed(StrictSkipSeed)?,
             }
         }
-        if kind.as_deref() == Some("text") {
-            Ok(text)
-        } else {
-            Ok(None)
-        }
+        let is_text = kind.as_deref() == Some("text");
+        Ok(ProjectedBlock {
+            is_text,
+            text: if is_text { text } else { None },
+        })
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Option<String>, A::Error> {
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<ProjectedBlock, A::Error> {
         skip_seq(seq)?;
-        Ok(None)
+        Ok(ProjectedBlock {
+            is_text: false,
+            text: None,
+        })
     }
 
-    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Option<String>, E> {
-        Ok(None)
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<ProjectedBlock, E> {
+        Ok(ProjectedBlock {
+            is_text: false,
+            text: None,
+        })
     }
 
-    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Option<String>, E> {
-        Ok(None)
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<ProjectedBlock, E> {
+        Ok(ProjectedBlock {
+            is_text: false,
+            text: None,
+        })
     }
 
-    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Option<String>, E> {
-        Ok(None)
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<ProjectedBlock, E> {
+        Ok(ProjectedBlock {
+            is_text: false,
+            text: None,
+        })
     }
 
-    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Option<String>, E> {
-        Ok(None)
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<ProjectedBlock, E> {
+        Ok(ProjectedBlock {
+            is_text: false,
+            text: None,
+        })
     }
 
-    fn visit_unit<E: de::Error>(self) -> Result<Option<String>, E> {
-        Ok(None)
+    fn visit_unit<E: de::Error>(self) -> Result<ProjectedBlock, E> {
+        Ok(ProjectedBlock {
+            is_text: false,
+            text: None,
+        })
     }
 
-    fn visit_str<E: de::Error>(self, _: &str) -> Result<Option<String>, E> {
-        Ok(None)
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<ProjectedBlock, E> {
+        Ok(ProjectedBlock {
+            is_text: false,
+            text: None,
+        })
     }
 
-    fn visit_borrowed_str<E: de::Error>(self, _: &'de str) -> Result<Option<String>, E> {
-        Ok(None)
+    fn visit_borrowed_str<E: de::Error>(self, _: &'de str) -> Result<ProjectedBlock, E> {
+        Ok(ProjectedBlock {
+            is_text: false,
+            text: None,
+        })
     }
 
-    fn visit_string<E: de::Error>(self, _: String) -> Result<Option<String>, E> {
-        Ok(None)
+    fn visit_string<E: de::Error>(self, _: String) -> Result<ProjectedBlock, E> {
+        Ok(ProjectedBlock {
+            is_text: false,
+            text: None,
+        })
     }
 }
 
-struct MessageProj<'de> {
-    role: Option<Cow<'de, str>>,
+pub(crate) struct MessageProj<'de> {
+    pub(crate) role: Option<Cow<'de, str>>,
     timestamp: Option<i64>,
-    preview: Option<String>,
+    pub(crate) preview: Option<String>,
 }
 
 enum MessageKey {
@@ -1140,6 +1234,7 @@ fn message_key(value: &str) -> MessageKey {
 
 struct MessageSeed {
     want_preview: bool,
+    flavor: PreviewFlavor,
 }
 
 impl<'de> DeserializeSeed<'de> for MessageSeed {
@@ -1148,12 +1243,14 @@ impl<'de> DeserializeSeed<'de> for MessageSeed {
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         deserializer.deserialize_any(MessageProjVisit {
             want_preview: self.want_preview,
+            flavor: self.flavor,
         })
     }
 }
 
 struct MessageProjVisit {
     want_preview: bool,
+    flavor: PreviewFlavor,
 }
 
 impl<'de> Visitor<'de> for MessageProjVisit {
@@ -1173,7 +1270,9 @@ impl<'de> Visitor<'de> for MessageProjVisit {
                 MessageKey::Timestamp => timestamp = map.next_value_seed(I64OptSeed)?,
                 MessageKey::Content => {
                     preview = if self.want_preview {
-                        map.next_value_seed(ContentSeed)?
+                        map.next_value_seed(ContentSeed {
+                            flavor: self.flavor,
+                        })?
                     } else {
                         map.next_value_seed(StrictSkipSeed)?;
                         None
@@ -1228,14 +1327,14 @@ impl<'de> Visitor<'de> for MessageProjVisit {
 }
 
 #[derive(Default)]
-struct LineProj<'de> {
-    kind: Option<Cow<'de, str>>,
-    id: Option<Cow<'de, str>>,
-    timestamp: Option<Cow<'de, str>>,
-    cwd: Option<Cow<'de, str>>,
-    parent_session: Option<Cow<'de, str>>,
-    name: Option<Cow<'de, str>>,
-    message: Option<MessageProj<'de>>,
+pub(crate) struct LineProj<'de> {
+    pub(crate) kind: Option<Cow<'de, str>>,
+    pub(crate) id: Option<Cow<'de, str>>,
+    pub(crate) timestamp: Option<Cow<'de, str>>,
+    pub(crate) cwd: Option<Cow<'de, str>>,
+    pub(crate) parent_session: Option<Cow<'de, str>>,
+    pub(crate) name: Option<Cow<'de, str>>,
+    pub(crate) message: Option<MessageProj<'de>>,
 }
 
 enum LineKey {
@@ -1296,6 +1395,7 @@ fn line_key(value: &str) -> LineKey {
 
 struct LineVisit {
     want_preview: bool,
+    flavor: PreviewFlavor,
 }
 
 impl<'de> Visitor<'de> for LineVisit {
@@ -1320,6 +1420,7 @@ impl<'de> Visitor<'de> for LineVisit {
                 LineKey::Message => {
                     line.message = map.next_value_seed(MessageSeed {
                         want_preview: self.want_preview,
+                        flavor: self.flavor,
                     })?;
                 }
                 LineKey::Other => map.next_value_seed(StrictSkipSeed)?,
@@ -1367,9 +1468,32 @@ impl<'de> Visitor<'de> for LineVisit {
 }
 
 fn project_line<'de>(line: &'de str, want_preview: bool) -> Option<LineProj<'de>> {
+    project_line_with(line, want_preview, PreviewFlavor::Catalog)
+}
+
+/// Sidebar visibility scan entry point: same strict validation as the catalog
+/// projection, with the sidebar's narrower preview semantics.
+pub(crate) fn project_sidebar_line<'de>(
+    line: &'de str,
+    want_preview: bool,
+) -> Option<LineProj<'de>> {
+    project_line_with(line, want_preview, PreviewFlavor::Sidebar)
+}
+
+fn project_line_with<'de>(
+    line: &'de str,
+    want_preview: bool,
+    flavor: PreviewFlavor,
+) -> Option<LineProj<'de>> {
     let mut deserializer = serde_json::Deserializer::from_str(line);
-    let projection =
-        Deserializer::deserialize_any(&mut deserializer, LineVisit { want_preview }).ok()?;
+    let projection = Deserializer::deserialize_any(
+        &mut deserializer,
+        LineVisit {
+            want_preview,
+            flavor,
+        },
+    )
+    .ok()?;
     deserializer.end().ok()?;
     Some(projection)
 }

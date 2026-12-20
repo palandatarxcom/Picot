@@ -55,7 +55,6 @@ function byLatest(left, right) {
  *   root: HTMLElement,
  *   t: (key: string, params?: object) => string,
  *   listSessions: (workspaceId: string) => Promise<{sessions?: object[], dirName?: string|null, historyIncomplete?: boolean}>,
- *   discoverHistory?: (workspaceId: string) => Promise<{complete?: boolean}>, // native only
  *   renameSession: (filePath: string, name: string) => Promise<unknown>,
  *   deleteSession: (filePaths: string[]) => Promise<object>,
  *   onOpen: (session: object) => void,
@@ -67,7 +66,6 @@ export function createOpenSessionDialog({
   root,
   t,
   listSessions,
-  discoverHistory = null,
   renameSession,
   deleteSession,
   onOpen,
@@ -634,25 +632,10 @@ export function createOpenSessionDialog({
         restoreFocusTo: () => (trigger?.isConnected ? trigger : null),
         onCancel: () => dialog.close(),
       });
-      // Native shell: one complete, user-initiated scan before listing, so a
-      // directory whose name cannot be derived from the path is still found.
-      // The remote shell has no management face: it reads what is registered
-      // and reports "possibly incomplete" instead.
-      if (typeof discoverHistory === "function") {
-        try {
-          const discovery = await discoverHistory(workspaceId);
-          if (state && state.workspaceId === workspaceId) {
-            state.incomplete = discovery?.complete === false;
-          }
-        } catch {
-          // A failed scan must not be presented as "no history".
-          if (state && state.workspaceId === workspaceId) state.incomplete = true;
-        }
-      } else if (state && state.workspaceId === workspaceId && !canManage) {
-        // A paired device has no scan face, so it cannot verify completeness:
-        // say so instead of presenting the registered set as the whole truth.
-        state.incomplete = true;
-      }
+      // The remote shell has no management face, so it cannot verify the
+      // registered set's completeness: say so instead of presenting it as the
+      // whole truth.
+      if (!canManage) state.incomplete = true;
       await dialog.reload();
     },
     async reload() {

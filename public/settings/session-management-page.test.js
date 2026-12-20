@@ -1487,30 +1487,4 @@ describe("session management page improvements", () => {
       vi.useRealTimers();
     }
   });
-
-  it("logs end-to-end load timing segments and payload size on activate", async () => {
-    const info = vi.spyOn(console, "info").mockImplementation(() => {});
-    const now = vi
-      .spyOn(performance, "now")
-      .mockReturnValueOnce(100)
-      .mockReturnValueOnce(111)
-      .mockReturnValueOnce(160)
-      .mockReturnValueOnce(185)
-      .mockReturnValueOnce(230);
-    try {
-      const payload = catalog();
-      const transport = makeTransport({
-        sessionManagementCatalog: vi.fn(async () => structuredClone(payload)),
-      });
-      await mount(transport);
-      expect(now).toHaveBeenCalledTimes(5);
-      expect(info).toHaveBeenCalledTimes(1);
-      expect(info).toHaveBeenCalledWith(
-        `[SessionMgmt] timing click_to_request_ms=11.0 request_ms=49.0 state_update_ms=25.0 render_ms=45.0 total_ms=130.0 payload_chars=${JSON.stringify(payload).length}`,
-      );
-    } finally {
-      info.mockRestore();
-      now.mockRestore();
-    }
-  });
 });

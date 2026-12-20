@@ -279,22 +279,6 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                             record_detected_session_bucket(&metadata, &host_events, workspace_id);
                         }
                     }
-                    if command == "workspace.history_discover" {
-                        // Open-time, user-initiated, native-only: it writes the
-                        // verified directory set, which the remote/relay face
-                        // must not be able to change.
-                        let workspace_id = args
-                            .get("workspaceId")
-                            .and_then(Value::as_str)
-                            .ok_or("workspaceId is required")?;
-                        let result =
-                            dispatch_history_discover(metadata.clone(), workspace_id).await?;
-                        host_events.broadcast_native_event(serde_json::json!({
-                            "type": "registry_changed",
-                            "reason": "session_bucket_recorded",
-                        }));
-                        return Ok(result);
-                    }
                     return Ok(result);
                 }
 
@@ -1197,24 +1181,13 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         // protection snapshot) is blocking filesystem work:
                         // keep it off the async worker.
                         let (projects, protection) = tokio::task::spawn_blocking(move || {
-                            let scan_started = std::time::Instant::now();
                             let projects = session_management::scan_scope(&scope)
                                 .map_err(|error| format!("Session scan failed: {error}"))?;
-                            let scan_ms = scan_started.elapsed().as_secs_f64() * 1000.0;
-                            let protection_started = std::time::Instant::now();
                             let protection = session_protection(
                                 &runtimes,
                                 &owner_registry,
                                 &metadata,
                                 scope.root(),
-                            );
-                            let protection_ms =
-                                protection_started.elapsed().as_secs_f64() * 1000.0;
-                            log::info!(
-                                "[picot-native] session_management_catalog: scan_ms={scan_ms:.1} protection_ms={protection_ms:.1} projects={} protected={} unresolved={}",
-                                projects.len(),
-                                protection.paths.len(),
-                                protection.unresolved.len(),
                             );
                             Ok::<_, String>((projects, protection))
                         })
@@ -2866,33 +2839,6 @@ fn record_detected_session_bucket(
             "[picot-native] Pi session directory discovery failed for workspace {workspace_id}: {error}"
         ),
     }
-}
-
-/// Open-time discovery (native owner only): the Open dialog calls this when the
-/// user asks for history, and a scan failure never becomes "no history".
-async fn dispatch_history_discover(
-    metadata: SharedMetadataStore,
-    workspace_id: &str,
-) -> Result<serde_json::Value, String> {
-    let Some(session_root) = crate::pi_launch::resolve_pi_sessions_root() else {
-        return Err("Pi session root unavailable".to_string());
-    };
-    let workspace_id = workspace_id.to_string();
-    // A complete scan reads files: it must never block the control plane.
-    let discovery = tokio::task::spawn_blocking(move || {
-        host_data::HostDataPlane::new(metadata)
-            .with_session_root(session_root)
-            .discover_workspace_session_dirs(&workspace_id)
-    })
-    .await
-    .map_err(|_| "session history scan failed".to_string())??;
-    Ok(serde_json::json!({
-        "dirs": discovery.dir_names,
-        "scannedDirs": discovery.scanned_dirs,
-        "scannedFiles": discovery.scanned_files,
-        // The UI must warn (not show "no history") when this is false.
-        "complete": discovery.complete,
-    }))
 }
 
 /// Record the session bucket for a freshly spawned runtime, host-side.

@@ -553,14 +553,6 @@ impl HostDataPlane {
                 (!incomplete).then_some(ids.len()),
             ));
         }
-        jsonl_files.retain(|path| match probe_session_header(path) {
-            HeaderProbe::Found { .. } => true,
-            HeaderProbe::Vanished | HeaderProbe::Invalid => false,
-            HeaderProbe::Unreadable => {
-                incomplete = true;
-                false
-            }
-        });
         if jsonl_files.is_empty() {
             return Ok((
                 dir_names.first().cloned(),
@@ -583,7 +575,10 @@ impl HostDataPlane {
                         chunk
                             .iter()
                             .map(|path| {
-                                (path.clone(), self.classify_sidebar_file(path, &workspace))
+                                (
+                                    path.clone(),
+                                    self.scan_workspace_bucket_file(path, &workspace),
+                                )
                             })
                             .collect::<Vec<_>>()
                     })
@@ -601,7 +596,15 @@ impl HostDataPlane {
         let mut sessions = Vec::new();
         let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         for chunk in classification_chunks {
-            for (path, classification) in chunk {
+            for (path, outcome) in chunk {
+                let classification = match outcome {
+                    BucketFileScan::Skipped => continue,
+                    BucketFileScan::Incomplete => {
+                        incomplete = true;
+                        continue;
+                    }
+                    BucketFileScan::Classified(classification) => classification,
+                };
                 let Some(classification) = classification else {
                     // Gone between listing and classification: a race that must
                     // not be presented as a partial read.
@@ -670,6 +673,19 @@ impl HostDataPlane {
             resolved: true,
             header,
         })
+    }
+    /// One worker's whole per-file step: probe the bounded first line (the
+    /// race/invalid/unreadable classification the serial pre-pass used to do)
+    /// and, only for a valid session header, run the full classification with
+    /// its before/after file-state check.
+    fn scan_workspace_bucket_file(&self, path: &Path, workspace: &Path) -> BucketFileScan {
+        match probe_session_header(path) {
+            HeaderProbe::Found { .. } => {
+                BucketFileScan::Classified(self.classify_sidebar_file(path, workspace))
+            }
+            HeaderProbe::Vanished | HeaderProbe::Invalid => BucketFileScan::Skipped,
+            HeaderProbe::Unreadable => BucketFileScan::Incomplete,
+        }
     }
 
     /// A lookup that produced no path: say whether the project owns the id
@@ -1907,6 +1923,15 @@ struct SidebarFileClassification {
     resolved: bool,
     header: Option<SessionHeader>,
 }
+enum BucketFileScan {
+    /// The first-line probe rejected the file as invalid or vanished: it is
+    /// not history and does not make the scan incomplete.
+    Skipped,
+    /// The first-line probe failed for a non-race reason (permission/I-O).
+    Incomplete,
+    /// The first line probed as a session header; the full read result.
+    Classified(Option<SidebarFileClassification>),
+}
 
 struct SidebarScan {
     header: Option<SessionHeader>,
@@ -2258,6 +2283,92 @@ fn session_summary_value(path: &Path, header: &SessionHeader) -> serde_json::Val
 }
 
 fn scan_session_sidebar_visibility(path: &Path) -> Result<SidebarScan, HostDataError> {
+    // ponytail: full linear scan per file; if sidebar refresh latency hurts
+    // on huge buckets, re-land a head+tail window (see reverted 4c73f52) —
+    // the head window must not truncate before the first user message.
+    let file = std::fs::File::open(path).map_err(|error| HostDataError::Io(error.to_string()))?;
+    let mut header: Option<(String, String, Option<String>, Option<String>)> = None;
+    let mut name: Option<String> = None;
+    let mut first_message: Option<String> = None;
+    let mut user_messages = 0usize;
+    let mut line_count = 0usize;
+    for line in BufReader::new(file).lines() {
+        // A corrupt tail (invalid UTF-8, IO error) ends the scan with the
+        // fields collected so far instead of failing the whole file.
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        line_count += 1;
+        // Same strict JSON validation as the old `Value` reader but only the
+        // sidebar's narrow fields are projected (assistant/tool payloads are
+        // walked without building containers).
+        let Some(entry) =
+            crate::session_management::project_sidebar_line(&line, first_message.is_none())
+        else {
+            continue;
+        };
+        match entry.kind.as_deref() {
+            Some("session") => {
+                header = Some((
+                    entry.id.map(|value| value.into_owned()).unwrap_or_default(),
+                    entry
+                        .timestamp
+                        .map(|value| value.into_owned())
+                        .unwrap_or_default(),
+                    entry.cwd.map(|value| value.into_owned()),
+                    entry.parent_session.map(|value| value.into_owned()),
+                ));
+                if let Some(session_name) = entry.name.as_deref().filter(|value| !value.is_empty())
+                {
+                    name = Some(session_name.to_owned());
+                }
+            }
+            Some("session_info") => {
+                // Pi naming semantics (buildSessionInfo): every session_info
+                // entry restates the name — the latest wins, empty clears.
+                // Renames append at the file tip, so a scan can never stop
+                // early on a settled name.
+                name = entry
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned);
+            }
+            Some("message") => {
+                let Some(message) = entry.message else {
+                    continue;
+                };
+                if message.role.as_deref() != Some("user") {
+                    continue;
+                }
+                user_messages += 1;
+                if first_message.is_none() {
+                    first_message = message.preview;
+                }
+            }
+            _ => {}
+        }
+    }
+    let header = header.and_then(|(id, timestamp, cwd, parent_session)| {
+        if id.is_empty() || (user_messages == 0 && line_count <= 4) {
+            return None;
+        }
+        Some(SessionHeader {
+            id,
+            timestamp,
+            name,
+            first_message,
+            cwd,
+            parent_session,
+        })
+    });
+    Ok(SidebarScan { header })
+}
+
+#[cfg(test)]
+fn scan_session_sidebar_visibility_value_oracle(path: &Path) -> Result<SidebarScan, HostDataError> {
     // ponytail: full linear scan per file; if sidebar refresh latency hurts
     // on huge buckets, re-land a head+tail window (see reverted 4c73f52) —
     // the head window must not truncate before the first user message.
@@ -7191,6 +7302,634 @@ mod tests {
                 .and_then(|header| header.name),
             None
         );
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct SidebarScanFields {
+        id: String,
+        timestamp: String,
+        name: Option<String>,
+        first_message: Option<String>,
+        cwd: Option<String>,
+        parent_session: Option<String>,
+    }
+
+    fn sidebar_scan_fields(scan: &super::SidebarScan) -> Option<SidebarScanFields> {
+        scan.header.as_ref().map(|header| SidebarScanFields {
+            id: header.id.clone(),
+            timestamp: header.timestamp.clone(),
+            name: header.name.clone(),
+            first_message: header.first_message.clone(),
+            cwd: header.cwd.clone(),
+            parent_session: header.parent_session.clone(),
+        })
+    }
+
+    /// Differential: the narrow-projection sidebar scan must match the old
+    /// full-`Value` reader field-for-field on trailing renames, cleared names,
+    /// corrupt lines and a colliding-bucket fixture (both projects fold to one
+    /// bucket name). The old reader stays in this file as the test oracle.
+    #[test]
+    fn sidebar_scan_matches_value_oracle_on_edge_fixtures() {
+        let temp = tempfile::tempdir().unwrap();
+        let outer = temp.path().canonicalize().unwrap();
+        let workspace = outer.join("collide").join("b-c");
+        let other_workspace = outer.join("collide").join("b").join("c");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&other_workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let other_workspace = other_workspace.canonicalize().unwrap();
+        let bucket_name = super::encode_session_dir_name(&workspace);
+        assert_eq!(
+            bucket_name,
+            super::encode_session_dir_name(&other_workspace),
+            "the collision fixture must fold both projects to one bucket name"
+        );
+        let sessions_root = outer.join("sessions");
+        let shared_bucket = sessions_root.join(&bucket_name);
+        let extra_bucket = sessions_root.join("--extra-owned--");
+        let scanner_only = outer.join("scanner-only");
+        fs::create_dir_all(&shared_bucket).unwrap();
+        fs::create_dir_all(&extra_bucket).unwrap();
+        fs::create_dir_all(&scanner_only).unwrap();
+
+        let cwd = workspace.to_string_lossy().into_owned();
+        let other_cwd = other_workspace.to_string_lossy().into_owned();
+        let header = |id: &str, cwd: &str, name: Option<&str>| {
+            let mut value = serde_json::json!({
+                "type": "session",
+                "id": id,
+                "timestamp": "2026-01-01T00:00:00.000Z",
+                "cwd": cwd,
+            });
+            if let Some(name) = name {
+                value["name"] = serde_json::Value::String(name.to_owned());
+            }
+            value.to_string()
+        };
+        let user_message = |text: &str| {
+            serde_json::json!({
+                "type": "message",
+                "message": { "role": "user", "content": text }
+            })
+            .to_string()
+        };
+        let write_lines = |dir: &Path, name: &str, lines: &[String]| {
+            fs::write(dir.join(name), format!("{}\n", lines.join("\n"))).unwrap();
+        };
+
+        let mut end_rename = vec![
+            header("end-rename", &cwd, None),
+            user_message("first end rename"),
+        ];
+        for index in 0..300 {
+            end_rename.push(
+                serde_json::json!({
+                    "type": "message",
+                    "message": {
+                        "role": "assistant",
+                        "content": [ { "type": "text", "text": format!("padding {index}") } ]
+                    }
+                })
+                .to_string(),
+            );
+        }
+        end_rename
+            .push(serde_json::json!({"type":"session_info","name":"  End Rename  "}).to_string());
+        write_lines(&shared_bucket, "end_rename.jsonl", &end_rename);
+
+        write_lines(
+            &shared_bucket,
+            "cleared_name.jsonl",
+            &[
+                header("cleared", &cwd, Some("  Initial Header  ")),
+                user_message("hello"),
+                serde_json::json!({"type":"session_info","name":"Mid"}).to_string(),
+                serde_json::json!({"type":"session_info","name":"   "}).to_string(),
+            ],
+        );
+        write_lines(
+            &shared_bucket,
+            "header_name_untrimmed.jsonl",
+            &[
+                header("header-name", &cwd, Some("  Spaced Header  ")),
+                user_message("hello"),
+            ],
+        );
+
+        let long_unicode: String = "é中🙂".repeat(50);
+        write_lines(
+            &shared_bucket,
+            "bad_lines.jsonl",
+            &[
+                header("bad-lines", &cwd, None),
+                "{not json".to_owned(),
+                "123".to_owned(),
+                r#""string""#.to_owned(),
+                "[1,2,3]".to_owned(),
+                "null".to_owned(),
+                r#"{"type":"session_info","name":"Trailing"} garbage"#.to_owned(),
+                serde_json::json!({
+                    "type": "message",
+                    "message": {
+                        "role": "user",
+                        "content": [
+                            { "type": "image", "data": "A".repeat(5000) },
+                            { "type": "text", "text": long_unicode },
+                            { "type": "text", "text": "second text block ignored" }
+                        ]
+                    }
+                })
+                .to_string(),
+            ],
+        );
+
+        let dup_header = format!(
+            r#"{{"type":"message","type":"session","id":"wrong","id":"dup","timestamp":"2026-01-01T00:00:00.000Z","timestamp":"2026-01-02T00:00:00.000Z","cwd":"/wrong","cwd":{},"parentSession":123,"parentSession":"/tmp/parent","name":"Header","name":"  Header Dup  "}}"#,
+            serde_json::to_string(&cwd).unwrap()
+        );
+        write_lines(
+            &shared_bucket,
+            "duplicate_keys.jsonl",
+            &[
+                dup_header,
+                r#"{"type":"message","message":{"role":"user","role":"assistant","content":"not user"}}"#.to_owned(),
+                r#"{"type":"message","message":{"role":"assistant","role":"user","content":"hello"}}"#.to_owned(),
+                r#"{"type":"session_info","name":"Mid","name":"  Trimmed Name  "}"#.to_owned(),
+            ],
+        );
+
+        let escaped_header = format!(
+            r#"{{"\u0074ype":"session","i\u0064":"escaped","timestamp":"2026-01-01T00:00:00.000Z","c\u0077d":{},"name":"  Escaped  "}}"#,
+            serde_json::to_string(&cwd).unwrap()
+        );
+        write_lines(
+            &shared_bucket,
+            "escaped_keys.jsonl",
+            &[
+                escaped_header,
+                r#"{"type":"message","\u006dessage":{"r\u006fle":"us\u0065r","content":[{"t\u0079pe":"te\u0078t","t\u0065xt":"h\u0065llo"}]}}"#.to_owned(),
+                r#"{"type":"session_info","n\u0061me":"  \u4e2d\u6587  "}"#.to_owned(),
+            ],
+        );
+
+        write_lines(
+            &shared_bucket,
+            "preview_empty_text_block.jsonl",
+            &[
+                header("empty-text", &cwd, None),
+                r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":""}]}}"#.to_owned(),
+                user_message("later"),
+            ],
+        );
+        write_lines(
+            &shared_bucket,
+            "preview_empty_string.jsonl",
+            &[
+                header("empty-string", &cwd, None),
+                user_message(""),
+                user_message("later"),
+            ],
+        );
+        write_lines(
+            &shared_bucket,
+            "preview_fallback.jsonl",
+            &[
+                header("fallback", &cwd, None),
+                r#"{"type":"message","message":{"role":"user","content":123}}"#.to_owned(),
+                r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":123},{"type":"text","text":"ignored"}]}}"#.to_owned(),
+                user_message("after"),
+            ],
+        );
+
+        let mut bad_utf8 = format!(
+            "{}\n{}\n",
+            header("bad-utf8", &cwd, None),
+            user_message("before utf8")
+        )
+        .into_bytes();
+        bad_utf8.extend_from_slice(b"{\"type\":\"session_info\",\"name\":\"Bad\xff\"}\n");
+        bad_utf8.extend_from_slice(
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session_info","name":"After bad utf8"})
+            )
+            .as_bytes(),
+        );
+        fs::write(shared_bucket.join("bad_utf8.jsonl"), bad_utf8).unwrap();
+
+        let short_hidden = vec![
+            header("short-hidden", &cwd, None),
+            serde_json::json!({"type":"message","message":{"role":"assistant","content":"only reply"}}).to_string(),
+        ];
+        write_lines(&shared_bucket, "short_hidden.jsonl", &short_hidden);
+        let short_boundary = vec![
+            header("short-boundary", &cwd, None),
+            "{}".to_owned(),
+            "{}".to_owned(),
+            "{}".to_owned(),
+            "{}".to_owned(),
+        ];
+        write_lines(&shared_bucket, "short_boundary.jsonl", &short_boundary);
+
+        write_lines(
+            &shared_bucket,
+            "foreign.jsonl",
+            &[
+                header("foreign", &other_cwd, None),
+                user_message("other project"),
+            ],
+        );
+        fs::write(shared_bucket.join("bad_first_line.jsonl"), "not json\n").unwrap();
+        write_lines(
+            &shared_bucket,
+            "wrong_types.jsonl",
+            &[
+                r#"{"type":"session","id":"wt","timestamp":123,"cwd":42,"parentSession":true,"name":"Initial"}"#.to_owned(),
+                user_message("wt"),
+                r#"{"type":"session_info","name":123}"#.to_owned(),
+            ],
+        );
+
+        let long_ascii: String = format!("{}tail", "a".repeat(130));
+        write_lines(
+            &extra_bucket,
+            "extra_long.jsonl",
+            &[header("extra-long", &cwd, None), user_message(&long_ascii)],
+        );
+        write_lines(
+            &extra_bucket,
+            "extra_rename.jsonl",
+            &[
+                header("extra-rename", &cwd, None),
+                user_message("extra"),
+                "{}".to_owned(),
+                serde_json::json!({"type":"session_info","name":"Extra Rename"}).to_string(),
+            ],
+        );
+
+        fs::write(scanner_only.join("empty.jsonl"), "").unwrap();
+        write_lines(
+            &shared_bucket,
+            "assistant_first.jsonl",
+            &[
+                header("assistant-first", &cwd, None),
+                serde_json::json!({
+                    "type": "message",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            { "type": "image", "data": "A".repeat(1000) },
+                            { "type": "text", "text": "assistant offered" },
+                            { "type": "toolCall", "id": "c1", "name": "bash", "arguments": { "command": "echo" } }
+                        ]
+                    }
+                })
+                .to_string(),
+                user_message("after assistant"),
+            ],
+        );
+        let deep_arrays = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        write_lines(
+            &scanner_only,
+            "deep_nesting.jsonl",
+            &[
+                header("deep", &cwd, None),
+                user_message("hello deep"),
+                format!(
+                    r#"{{"type":"session_info","name":"Deep OK","extra":{}}}"#,
+                    deep_arrays(126)
+                ),
+                format!(
+                    r#"{{"type":"session_info","name":"Deep Skip","extra":{}}}"#,
+                    deep_arrays(127)
+                ),
+                format!(
+                    r#"{{"type":"message","message":{{"role":"assistant","content":[{{"type":"toolCall","input":{}}}]}}}}"#,
+                    deep_arrays(200)
+                ),
+            ],
+        );
+        write_lines(
+            &scanner_only,
+            "headerless.jsonl",
+            &[user_message("no header")],
+        );
+        write_lines(
+            &scanner_only,
+            "empty_id.jsonl",
+            &[
+                r#"{"type":"session","id":"","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#
+                    .to_owned(),
+                user_message("empty id"),
+            ],
+        );
+        write_lines(
+            &scanner_only,
+            "missing_id.jsonl",
+            &[
+                r#"{"type":"session","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#
+                    .to_owned(),
+                user_message("missing id"),
+            ],
+        );
+
+        let mut fixture_files = Vec::new();
+        for dir in [&shared_bucket, &extra_bucket, &scanner_only] {
+            for entry in fs::read_dir(dir).unwrap() {
+                fixture_files.push(entry.unwrap().path());
+            }
+        }
+        fixture_files.sort();
+        assert!(
+            fixture_files.len() >= 20,
+            "fixture files: {fixture_files:?}"
+        );
+        for file in &fixture_files {
+            let narrow = super::scan_session_sidebar_visibility(file).unwrap();
+            let oracle = super::scan_session_sidebar_visibility_value_oracle(file).unwrap();
+            assert_eq!(
+                sidebar_scan_fields(&narrow),
+                sidebar_scan_fields(&oracle),
+                "narrow scan diverged from Value oracle for {}",
+                file.display()
+            );
+        }
+
+        let db = outer.join("metadata.sqlite3");
+        let metadata = Arc::new(Mutex::new(MetadataStore::open(&db).unwrap()));
+        let (row, _) = metadata.lock().unwrap().add_workspace(&workspace).unwrap();
+        let workspace_id = row.workspace_id;
+        metadata
+            .lock()
+            .unwrap()
+            .set_workspace_session_bucket_from_pi(&workspace_id, &bucket_name)
+            .unwrap();
+        metadata
+            .lock()
+            .unwrap()
+            .add_workspace_session_dir(&workspace_id, "--extra-owned--")
+            .unwrap();
+        let data = HostDataPlane::new(metadata).with_session_root(sessions_root);
+
+        let mut expected: std::collections::BTreeMap<
+            String,
+            (std::path::PathBuf, super::SessionHeader),
+        > = std::collections::BTreeMap::new();
+        let mut expected_incomplete = false;
+        for dir in [&shared_bucket, &extra_bucket] {
+            let mut paths: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("jsonl"))
+                .collect();
+            paths.sort();
+            for path in paths {
+                match super::probe_session_header(&path) {
+                    super::HeaderProbe::Found { .. } => {
+                        let oracle =
+                            super::scan_session_sidebar_visibility_value_oracle(&path).unwrap();
+                        match oracle.header {
+                            Some(header) => {
+                                if super::session_header_matches_workspace(&header, &workspace) {
+                                    assert!(
+                                        expected
+                                            .insert(header.id.clone(), (path.clone(), header))
+                                            .is_none(),
+                                        "duplicate fixture id"
+                                    );
+                                }
+                            }
+                            None => expected_incomplete = true,
+                        }
+                    }
+                    super::HeaderProbe::Invalid | super::HeaderProbe::Vanished => {}
+                    super::HeaderProbe::Unreadable => expected_incomplete = true,
+                }
+            }
+        }
+        assert!(
+            expected_incomplete,
+            "the short-session fixture must exercise the incomplete path"
+        );
+
+        let (dir_name, sessions, count) = data
+            .read_workspace_session_bucket(&workspace_id, false)
+            .unwrap();
+        assert_eq!(dir_name.as_deref(), Some(bucket_name.as_str()));
+        assert_eq!(
+            count,
+            if expected_incomplete {
+                None
+            } else {
+                Some(expected.len())
+            }
+        );
+        assert_eq!(sessions.len(), expected.len());
+        for session in &sessions {
+            let id = session["id"].as_str().unwrap();
+            let (path, header) = expected
+                .get(id)
+                .unwrap_or_else(|| panic!("unexpected {id}"));
+            assert_eq!(
+                session,
+                &super::session_summary_value(path, header),
+                "bucket summary fields diverged for {id}"
+            );
+        }
+
+        let value = |id: &str| -> &serde_json::Value {
+            sessions
+                .iter()
+                .find(|session| session["id"] == id)
+                .unwrap_or_else(|| panic!("missing session {id}"))
+        };
+        assert_eq!(value("end-rename")["name"], serde_json::json!("End Rename"));
+        assert_eq!(value("cleared")["name"], serde_json::Value::Null);
+        assert_eq!(
+            value("header-name")["name"],
+            serde_json::json!("  Spaced Header  ")
+        );
+        assert_eq!(
+            value("bad-lines")["firstMessage"],
+            serde_json::json!(long_unicode.chars().take(120).collect::<String>())
+        );
+        assert_eq!(value("bad-lines")["name"], serde_json::Value::Null);
+        assert_eq!(value("dup")["name"], serde_json::json!("Trimmed Name"));
+        assert_eq!(value("dup")["firstMessage"], serde_json::json!("hello"));
+        assert_eq!(value("escaped")["name"], serde_json::json!("中文"));
+        assert_eq!(value("escaped")["firstMessage"], serde_json::json!("hello"));
+        assert_eq!(value("empty-text")["firstMessage"], serde_json::json!(""));
+        assert_eq!(value("empty-string")["firstMessage"], serde_json::json!(""));
+        assert_eq!(
+            value("fallback")["firstMessage"],
+            serde_json::json!("after")
+        );
+        assert_eq!(
+            value("bad-utf8")["firstMessage"],
+            serde_json::json!("before utf8")
+        );
+        assert_eq!(value("bad-utf8")["name"], serde_json::Value::Null);
+        assert_eq!(
+            value("short-boundary")["firstMessage"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            value("extra-long")["firstMessage"],
+            serde_json::json!(long_ascii.chars().take(120).collect::<String>())
+        );
+        assert_eq!(
+            value("extra-rename")["name"],
+            serde_json::json!("Extra Rename")
+        );
+        assert_eq!(
+            value("assistant-first")["firstMessage"],
+            serde_json::json!("after assistant")
+        );
+        assert_eq!(value("assistant-first")["name"], serde_json::Value::Null);
+        assert!(sessions
+            .iter()
+            .all(|session| session["id"] != "foreign" && session["id"] != "short-hidden"));
+    }
+
+    /// The worker-side first-line probe keeps the old classifications: invalid
+    /// headers and vanished files skip without making the answer incomplete,
+    /// permission/I-O failures do mark it incomplete, and valid headers still
+    /// go through the before/after-metadata classification.
+    #[test]
+    fn bucket_file_scan_preserves_probe_error_classification() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = detection_fixture(temp.path());
+        let dir = temp.path().join("bucket-files");
+        fs::create_dir_all(&dir).unwrap();
+        let root_json = serde_json::to_string(&fixture.workspace.to_string_lossy()).unwrap();
+
+        let valid = dir.join("valid.jsonl");
+        fs::write(
+            &valid,
+            format!(
+                "{{\"type\":\"session\",\"id\":\"probe-valid\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":{root_json}}}\n\
+                 {{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"hello\"}}}}\n"
+            ),
+        )
+        .unwrap();
+        match fixture
+            .data
+            .scan_workspace_bucket_file(&valid, &fixture.workspace)
+        {
+            super::BucketFileScan::Classified(Some(classification)) => {
+                assert!(classification.resolved);
+                assert!(classification.is_sidebar_visible);
+                assert_eq!(
+                    classification
+                        .header
+                        .as_ref()
+                        .map(|header| header.id.as_str()),
+                    Some("probe-valid")
+                );
+            }
+            _ => panic!("a valid first-line header must reach the full classification"),
+        }
+
+        let invalid = dir.join("invalid.jsonl");
+        fs::write(&invalid, "not json\n").unwrap();
+        assert!(matches!(
+            fixture
+                .data
+                .scan_workspace_bucket_file(&invalid, &fixture.workspace),
+            super::BucketFileScan::Skipped
+        ));
+        let missing_cwd = dir.join("missing-cwd.jsonl");
+        fs::write(&missing_cwd, "{\"type\":\"session\",\"id\":\"x\"}\n").unwrap();
+        assert!(matches!(
+            fixture
+                .data
+                .scan_workspace_bucket_file(&missing_cwd, &fixture.workspace),
+            super::BucketFileScan::Skipped
+        ));
+        let vanished = dir.join("vanished.jsonl");
+        assert!(matches!(
+            fixture
+                .data
+                .scan_workspace_bucket_file(&vanished, &fixture.workspace),
+            super::BucketFileScan::Skipped
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = dir.join("locked.jsonl");
+            fs::write(
+                &locked,
+                format!("{{\"type\":\"session\",\"id\":\"probe-locked\",\"cwd\":{root_json}}}\n"),
+            )
+            .unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            let outcome = fixture
+                .data
+                .scan_workspace_bucket_file(&locked, &fixture.workspace);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                matches!(outcome, super::BucketFileScan::Incomplete),
+                "a permission failure must mark the scan incomplete"
+            );
+        }
+
+        // End-to-end bucket read: invalid first lines are skipped silently,
+        // while an unreadable file turns the count unknown without dropping
+        // the history already proven.
+        let bucket_name = super::encode_session_dir_name(&fixture.workspace);
+        let bucket = fixture.sessions.join(&bucket_name);
+        fs::create_dir_all(&bucket).unwrap();
+        fs::copy(&valid, bucket.join("valid.jsonl")).unwrap();
+        fs::write(bucket.join("bad-first.jsonl"), "not json\n").unwrap();
+        fixture
+            .data
+            .record_pi_session_bucket(
+                &fixture.workspace_id,
+                &format!("/sessions/{bucket_name}/valid.jsonl"),
+            )
+            .unwrap();
+        let (_, sessions, count) = fixture
+            .data
+            .read_workspace_session_bucket(&fixture.workspace_id, false)
+            .unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["id"], "probe-valid");
+        assert_eq!(
+            count,
+            Some(1),
+            "an invalid first line must not mark the bucket incomplete"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = bucket.join("locked.jsonl");
+            fs::write(
+                &locked,
+                format!(
+                    "{{\"type\":\"session\",\"id\":\"probe-locked\",\"cwd\":{root_json}}}\n\
+                     {{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"locked\"}}}}\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            let (_, sessions, count) = fixture
+                .data
+                .read_workspace_session_bucket(&fixture.workspace_id, false)
+                .unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                sessions.len(),
+                1,
+                "proven history survives an unreadable file"
+            );
+            assert_eq!(
+                count, None,
+                "an unreadable file makes the count unknown, never a number"
+            );
+        }
     }
 
     #[test]

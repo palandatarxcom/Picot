@@ -496,18 +496,12 @@ export function setupSessionManagementPage({ container, transport }) {
     range.hidden = activity.value !== "custom";
   }
 
-  async function load(timing = null) {
+  async function load() {
     if (state.busy) return;
     state.busy = true;
-    showFeedback(t("settings.sessions.loading"));
-    let payloadChars = 0;
+    const _payloadChars = 0;
     try {
-      if (timing) timing.t1 = performance.now();
       const result = await transport.sessionManagementCatalog();
-      if (timing) {
-        timing.t2 = performance.now();
-        payloadChars = JSON.stringify(result ?? null)?.length ?? 0;
-      }
       state.projects = Array.isArray(result?.projects) ? result.projects : [];
       state.protectedPaths = new Set(result?.protectedPaths ?? []);
       state.protectionUnknown = Number(result?.protectionUnknown ?? 0);
@@ -520,9 +514,7 @@ export function setupSessionManagementPage({ container, transport }) {
         if (!found || !isArchivable(found.session)) state.selection.delete(path);
       }
       showFeedback("");
-      if (timing) timing.t3 = performance.now();
     } catch (error) {
-      if (timing && timing.t2 === undefined) timing.t2 = performance.now();
       state.projects = [];
       invalidateSessionIndex();
       showFeedback(
@@ -531,17 +523,9 @@ export function setupSessionManagementPage({ container, transport }) {
         }),
         "error",
       );
-      if (timing) timing.t3 = performance.now();
     } finally {
       state.busy = false;
       render();
-      if (timing) {
-        timing.t4 = performance.now();
-        const span = (start, end) => (end - start).toFixed(1);
-        console.info(
-          `[SessionMgmt] timing click_to_request_ms=${span(timing.t0, timing.t1)} request_ms=${span(timing.t1, timing.t2)} state_update_ms=${span(timing.t2, timing.t3)} render_ms=${span(timing.t3, timing.t4)} total_ms=${span(timing.t0, timing.t4)} payload_chars=${payloadChars}`,
-        );
-      }
     }
   }
 
@@ -1112,11 +1096,10 @@ export function setupSessionManagementPage({ container, transport }) {
   return {
     /** Reload on every entry: protection depends on what runs right now. */
     async activate() {
-      const timing = { t0: performance.now() };
       // Every entry opens at the default all-expanded view instead of
       // inheriting the previous visit's collapse state.
       state.collapsedProjects.clear();
-      await load(timing);
+      await load();
     },
     leave() {
       closeRowMenu();

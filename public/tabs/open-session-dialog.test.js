@@ -45,11 +45,17 @@ function mountShell() {
   return document.getElementById("tabs-open-dialog");
 }
 
-function setup({ sessions = [], failLoad = false, dirName = "--bucket--", canManage = true } = {}) {
+function setup({
+  sessions = [],
+  failLoad = false,
+  dirName = "--bucket--",
+  historyIncomplete = false,
+  canManage = true,
+} = {}) {
   const root = mountShell();
   const listSessions = vi.fn(async () => {
     if (failLoad) throw new Error("bucket unreadable");
-    return { sessions, dirName };
+    return { sessions, dirName, historyIncomplete };
   });
   const renameSession = vi.fn(async () => ({ ok: true }));
   const deleteSession = vi.fn(async () => ({ deleted: 1, errors: [] }));
@@ -663,71 +669,44 @@ describe("late responses never cross projects or dialogs", () => {
   });
 });
 
-describe("history discovery and partial reads", () => {
-  function setupWithDiscovery({
-    sessions = [],
-    dirName = "--bucket--",
-    discovery = { complete: true },
-    historyIncomplete = false,
-    discover = true,
-    canManage = true,
-  } = {}) {
+describe("partial reads and remote completeness", () => {
+  test("Open lists registered buckets directly and never calls discovery", async () => {
     const root = mountShell();
     const order = [];
     const listSessions = vi.fn(async () => {
       order.push("list");
-      return { sessions, dirName, historyIncomplete };
+      return { sessions: [session(1)], dirName: "--bucket--" };
     });
-    const discoverHistory = discover
-      ? vi.fn(async () => {
-          order.push("discover");
-          return discovery;
-        })
-      : null;
+    const discoverHistory = vi.fn(async () => {
+      order.push("discover");
+      return { complete: false };
+    });
     const dialog = createOpenSessionDialog({
       root,
       t,
-      canManage,
       listSessions,
       discoverHistory,
       renameSession: vi.fn(async () => ({ ok: true })),
       deleteSession: vi.fn(async () => ({ deleted: 1, errors: [] })),
       onOpen: vi.fn(),
     });
-    return { dialog, listSessions, discoverHistory, order, root };
-  }
-
-  test("the native shell scans history before listing", async () => {
-    const { dialog, order, root } = setupWithDiscovery();
     await dialog.open({ workspaceId: "ws-a" });
-    expect(order).toEqual(["discover", "list"]);
-    expect(root.querySelector("[data-warning='incomplete']")).toBeNull();
-  });
-
-  test("an incomplete scan does not display the removed warning above rows", async () => {
-    const { dialog, root } = setupWithDiscovery({
-      sessions: [session(1, { name: "kept" })],
-      discovery: { complete: false },
-    });
-    await dialog.open({ workspaceId: "ws-a" });
+    expect(discoverHistory).not.toHaveBeenCalled();
+    expect(order).toEqual(["list"]);
     expect(rows()).toHaveLength(1);
-    expect(root.querySelector("[data-warning='incomplete']")).toBeNull();
+    expect(root.querySelector(".tabs-open-empty")).toBeNull();
   });
 
-  test("a partial empty read retains its incomplete state", async () => {
-    const { dialog, root } = setupWithDiscovery({ historyIncomplete: true });
+  test("a partial read from the session list retains its incomplete state", async () => {
+    const { dialog, root } = setup({ historyIncomplete: true });
     await dialog.open({ workspaceId: "ws-a" });
     expect(root.querySelector(".tabs-open-empty").dataset.reason).toBe("incomplete");
     expect(root.querySelector(".tabs-open-empty").textContent).toBe("");
   });
 
-  test("the remote shell never scans and never claims an empty history", async () => {
-    const { dialog, discoverHistory, root } = setupWithDiscovery({
-      discover: false,
-      canManage: false,
-    });
+  test("the remote shell never claims a complete empty history", async () => {
+    const { dialog, root } = setup({ canManage: false });
     await dialog.open({ workspaceId: "ws-a" });
-    expect(discoverHistory).toBeNull();
     const empty = root.querySelector(".tabs-open-empty");
     expect(empty.dataset.reason).toBe("incomplete");
     expect(root.querySelector("[data-warning='incomplete']")).toBeNull();
