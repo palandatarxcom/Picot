@@ -626,6 +626,43 @@ describe("session management page", () => {
     );
   });
 
+  it("omits the archivable state tag while keeping protection tags", async () => {
+    const { container } = await mount();
+    expandMain(container, "main");
+    // Archivable rows carry a usable checkbox; repeating "Archivable" as a
+    // status tag only crowds the row. Protection tags stay because those rows
+    // have no usable checkbox.
+    expect(rowFor(container, "old").querySelector(".sm-state").textContent).toBe("");
+    expect(rowFor(container, "unknown").querySelector(".sm-state").textContent).toBe("");
+    expect(rowFor(container, "child").querySelector(".sm-state").textContent).toBe("Protected");
+    expect(rowFor(container, "main").querySelector(".sm-state").textContent).toBe(
+      "A child session is protected",
+    );
+    expect(container.textContent).not.toContain("Archivable");
+  });
+
+  it("bounds the row's kind and size columns so they cannot overlap", () => {
+    // jsdom has no layout engine: guard the grid tracks and the clipping that
+    // keep the nowrap kind/size labels inside their own columns.
+    const css = readFileSync("public/settings/session-management.css", "utf8");
+    const row = css.match(/\.sm-row\s*\{([^}]*)\}/)?.[1] ?? "";
+    const columns = row.match(/grid-template-columns:\s*([^;]+);/)?.[1]?.trim() ?? "";
+    const tracks = (columns.match(/minmax\([^)]*\)|\S+/g) ?? []).map((track) =>
+      track.replace(/\s+/g, " ").replace(/\(\s+/g, "(").replace(/\s+\)/g, ")"),
+    );
+    expect(tracks).toHaveLength(8);
+    expect(tracks[2]).toBe("minmax(0, 1fr)");
+    for (const track of [tracks[3], tracks[4]]) {
+      expect(track).toMatch(/^minmax\((?!0(?:rem)?,)[^,]+,\s*max-content\)$/);
+    }
+    expect(css).toMatch(
+      /\.sm-row \.sm-kind,\s*\n\.sm-row \.sm-size,\s*\n\.sm-row \.sm-state,\s*\n\.sm-row \.sm-time \{\s*\n {2}min-width: 0;\s*\n {2}overflow: hidden;\s*\n {2}text-overflow: ellipsis;/,
+    );
+    expect(css).toMatch(
+      /@media \(max-width: 760px\) \{[\s\S]*?\.sm-row \{\s*\n {4}display: flex;\s*\n {4}flex-wrap: wrap;/,
+    );
+  });
+
   it("filters by kind, project directory and last activity", async () => {
     const { container } = await mount();
     const kind = container.querySelector('[data-role="kind"]');
@@ -1147,6 +1184,49 @@ describe("session management page improvements", () => {
     search.value = "";
     searchButton.click();
     expect(rowFor(container, "main")).toBeDefined();
+  });
+
+  it("opens with every project expanded and the expand-all switch checked", async () => {
+    const { container } = await mount();
+    const toggle = container.querySelector('[data-role="expand-all-projects"]');
+    expect(toggle.checked).toBe(true);
+    expect(toggle.indeterminate).toBe(false);
+    expect(projectToggle(container, "/Users/demo/project").getAttribute("aria-expanded")).toBe(
+      "true",
+    );
+    expect(projectToggle(container, "/Volumes/gone").getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("turns the expand-all switch off after every project is collapsed", async () => {
+    const { container } = await mount();
+    const toggle = container.querySelector('[data-role="expand-all-projects"]');
+    toggle.click();
+    expect(toggle.checked).toBe(false);
+    expect(projectToggle(container, "/Users/demo/project").getAttribute("aria-expanded")).toBe(
+      "false",
+    );
+    expect(projectToggle(container, "/Volumes/gone").getAttribute("aria-expanded")).toBe("false");
+    toggle.click();
+    expect(toggle.checked).toBe(true);
+    expect(projectToggle(container, "/Users/demo/project").getAttribute("aria-expanded")).toBe(
+      "true",
+    );
+    expect(projectToggle(container, "/Volumes/gone").getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("reopens with every project expanded and the switch checked after collapsing all", async () => {
+    const { container, page } = await mount();
+    const toggle = container.querySelector('[data-role="expand-all-projects"]');
+    toggle.click();
+    expect(toggle.checked).toBe(false);
+    page.leave();
+    await page.activate();
+    const reopened = container.querySelector('[data-role="expand-all-projects"]');
+    expect(reopened.checked).toBe(true);
+    expect(projectToggle(container, "/Users/demo/project").getAttribute("aria-expanded")).toBe(
+      "true",
+    );
+    expect(projectToggle(container, "/Volumes/gone").getAttribute("aria-expanded")).toBe("true");
   });
 
   it("toggles every project with one switch without touching child expand state", async () => {

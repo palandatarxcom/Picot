@@ -889,8 +889,7 @@
       "summary": "{projects} 个项目 · {sessions} 个会话 · {protected} 个受保护项",
       "state": {
         "protected": "受保护",
-        "groupProtected": "子会话受保护",
-        "archivable": "可归档"
+        "groupProtected": "子会话受保护"
       },
       "parentLine": "主会话：{name}",
       "orphanParent": "父会话未找到",

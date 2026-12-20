@@ -889,8 +889,7 @@
       "summary": "{projects} プロジェクト · {sessions} セッション · {protected} 件が保護中",
       "state": {
         "protected": "保護中",
-        "groupProtected": "子セッションが保護中",
-        "archivable": "アーカイブ可能"
+        "groupProtected": "子セッションが保護中"
       },
       "parentLine": "メインセッション: {name}",
       "orphanParent": "親セッションが見つかりません",

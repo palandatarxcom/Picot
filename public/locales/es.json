@@ -889,8 +889,7 @@
       "summary": "{projects} proyectos · {sessions} sesiones · {protected} protegidas",
       "state": {
         "protected": "Protegida",
-        "groupProtected": "Una sesión secundaria está protegida",
-        "archivable": "Archivable"
+        "groupProtected": "Una sesión secundaria está protegida"
       },
       "parentLine": "Sesión principal: {name}",
       "orphanParent": "Sesión principal no encontrada",

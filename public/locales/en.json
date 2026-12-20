@@ -889,8 +889,7 @@
       "summary": "{projects} projects · {sessions} sessions · {protected} protected",
       "state": {
         "protected": "Protected",
-        "groupProtected": "A child session is protected",
-        "archivable": "Archivable"
+        "groupProtected": "A child session is protected"
       },
       "parentLine": "Main session: {name}",
       "orphanParent": "Parent session not found",

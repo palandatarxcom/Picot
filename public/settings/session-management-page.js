@@ -259,7 +259,6 @@ export function setupSessionManagementPage({ container, transport }) {
     const tags = [];
     if (isGroupBlocked(session)) tags.push(t("settings.sessions.state.groupProtected"));
     else if (isProtected(session)) tags.push(t("settings.sessions.state.protected"));
-    else tags.push(t("settings.sessions.state.archivable"));
     const parentName = session.parentPath
       ? (findSession(session.parentPath)?.session.name ?? t("settings.sessions.orphanParent"))
       : "";
@@ -1061,6 +1060,9 @@ export function setupSessionManagementPage({ container, transport }) {
   return {
     /** Reload on every entry: protection depends on what runs right now. */
     async activate() {
+      // Every entry opens at the default all-expanded view instead of
+      // inheriting the previous visit's collapse state.
+      state.collapsedProjects.clear();
       await load();
     },
     leave() {
