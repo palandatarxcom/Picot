@@ -260,6 +260,93 @@ describe("session management page", () => {
     expect(rowFor(container, "child")).toBeUndefined();
   });
 
+  it("indexes parent links once instead of rescanning every session per row", async () => {
+    const reads = { parentPath: 0 };
+    const tracked = (overrides) => {
+      const entry = session(overrides);
+      Object.defineProperty(entry, "parentPath", {
+        enumerable: true,
+        get() {
+          reads.parentPath += 1;
+          return overrides.parentPath;
+        },
+      });
+      return entry;
+    };
+    const mains = [];
+    const children = [];
+    for (let index = 0; index < 40; index += 1) {
+      const mainPath = `/store/--proj--/main-${index}.jsonl`;
+      mains.push(tracked({ name: `main-${index}`, path: mainPath, parentPath: null }));
+      children.push(
+        tracked({
+          name: `child-${index}`,
+          kind: "child",
+          path: `/store/--proj--/main-${index}/run-1/run-0/session.jsonl`,
+          parentPath: mainPath,
+        }),
+      );
+    }
+    const transport = makeTransport({
+      sessionManagementCatalog: vi.fn(async () => ({
+        projects: [
+          {
+            path: "/Users/demo/project",
+            dirStatus: "available",
+            sessions: [...mains, ...children],
+          },
+        ],
+        protectedPaths: [children[0].path],
+      })),
+    });
+    const { container } = await mount(transport);
+    expect(rows(container)).toHaveLength(40);
+    expect(rowFor(container, "main-0").querySelector("[data-select]").disabled).toBe(true);
+    expect(rowFor(container, "main-0").querySelector(".sm-state").textContent).toBe(
+      "A child session is protected",
+    );
+    expect(rowFor(container, "main-1").querySelector("[data-select]").disabled).toBe(false);
+    // 80 sessions: row rendering must read parentPath O(sessions), not O(n^2).
+    expect(reads.parentPath).toBeLessThan(800);
+
+    expandMain(container, "main-1");
+    expect(rowFor(container, "child-1").querySelector(".sm-subline").textContent).toBe(
+      "Main session: main-1",
+    );
+    expect(reads.parentPath).toBeLessThan(1200);
+  });
+
+  it("keeps child grouping scoped to its own project", async () => {
+    const parent = session({
+      name: "outer-main",
+      path: "/store/--a--/outer.jsonl",
+      kind: "main",
+    });
+    const crossChild = session({
+      name: "cross-child",
+      kind: "child",
+      path: "/store/--b--/cross/run-1/run-0/session.jsonl",
+      parentPath: parent.path,
+    });
+    const transport = makeTransport({
+      sessionManagementCatalog: vi.fn(async () => ({
+        projects: [
+          { path: "/Users/demo/a", dirStatus: "available", sessions: [parent] },
+          { path: "/Users/demo/b", dirStatus: "available", sessions: [crossChild] },
+        ],
+        protectedPaths: [],
+      })),
+    });
+    const { container } = await mount(transport);
+    // The parent project has no child of its own; the child stays a loose row
+    // in its own project even though its declared parent is loaded elsewhere.
+    expect(rowFor(container, "outer-main").querySelector("[data-children]")).toBeNull();
+    expect(rowFor(container, "cross-child").className).not.toContain("is-child");
+    expect(rowFor(container, "cross-child").querySelector(".sm-subline").textContent).toBe(
+      "Main session: outer-main",
+    );
+  });
+
   it("collapses a project card while keeping its name, path and status", async () => {
     const { container } = await mount();
     const projectHeader = container.querySelector(".sm-project-head");
@@ -1398,6 +1485,32 @@ describe("session management page improvements", () => {
       expect(feedback.textContent).toContain("protected");
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("logs end-to-end load timing segments and payload size on activate", async () => {
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const now = vi
+      .spyOn(performance, "now")
+      .mockReturnValueOnce(100)
+      .mockReturnValueOnce(111)
+      .mockReturnValueOnce(160)
+      .mockReturnValueOnce(185)
+      .mockReturnValueOnce(230);
+    try {
+      const payload = catalog();
+      const transport = makeTransport({
+        sessionManagementCatalog: vi.fn(async () => structuredClone(payload)),
+      });
+      await mount(transport);
+      expect(now).toHaveBeenCalledTimes(5);
+      expect(info).toHaveBeenCalledTimes(1);
+      expect(info).toHaveBeenCalledWith(
+        `[SessionMgmt] timing click_to_request_ms=11.0 request_ms=49.0 state_update_ms=25.0 render_ms=45.0 total_ms=130.0 payload_chars=${JSON.stringify(payload).length}`,
+      );
+    } finally {
+      info.mockRestore();
+      now.mockRestore();
     }
   });
 });

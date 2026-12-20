@@ -1197,13 +1197,24 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         // protection snapshot) is blocking filesystem work:
                         // keep it off the async worker.
                         let (projects, protection) = tokio::task::spawn_blocking(move || {
+                            let scan_started = std::time::Instant::now();
                             let projects = session_management::scan_scope(&scope)
                                 .map_err(|error| format!("Session scan failed: {error}"))?;
+                            let scan_ms = scan_started.elapsed().as_secs_f64() * 1000.0;
+                            let protection_started = std::time::Instant::now();
                             let protection = session_protection(
                                 &runtimes,
                                 &owner_registry,
                                 &metadata,
                                 scope.root(),
+                            );
+                            let protection_ms =
+                                protection_started.elapsed().as_secs_f64() * 1000.0;
+                            log::info!(
+                                "[picot-native] session_management_catalog: scan_ms={scan_ms:.1} protection_ms={protection_ms:.1} projects={} protected={} unresolved={}",
+                                projects.len(),
+                                protection.paths.len(),
+                                protection.unresolved.len(),
                             );
                             Ok::<_, String>((projects, protection))
                         })

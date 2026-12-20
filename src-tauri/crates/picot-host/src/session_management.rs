@@ -1,7 +1,10 @@
 // ABOUTME: Discovers every Pi project session for the Settings session manager.
 // ABOUTME: Read-only scan plus non-overwriting archive moves; no session history is rewritten.
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Serialize;
 use serde_json::Value;
+use std::borrow::Cow;
+use std::fmt;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
@@ -72,6 +75,7 @@ pub struct ArchiveOutcome {
     pub error: Option<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct ScannedSession {
     kind: Option<SessionKind>,
     parent_path: Option<String>,
@@ -190,50 +194,144 @@ pub fn scan_with_child_roots(
     scan_inner(root, child_roots, None)
 }
 
+/// Upper bound on session-scan workers. Measured against 2/4/8 on the synthetic
+/// large store; also capped by available parallelism and the bucket count in
+/// [`map_buckets`].
+const SCAN_WORKER_LIMIT: usize = 8;
+
+fn scan_worker_limit() -> usize {
+    std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .min(SCAN_WORKER_LIMIT)
+}
+
+/// Scan one bucket's top-level files and nested `<parent>/<run>/run-0` children.
+/// Kept as a pure per-bucket unit so workers write only to their own result vec.
+fn scan_bucket(
+    bucket: &Path,
+    scope: Option<&SessionScope>,
+) -> Result<Vec<(PathBuf, ScannedSession)>, String> {
+    let mut found: Vec<(PathBuf, ScannedSession)> = Vec::new();
+    for path in read_jsonl(bucket, scope)? {
+        if let Some(session) = read_session(&path) {
+            found.push((path, session));
+        }
+    }
+    for parent_dir in read_dirs(bucket, scope)? {
+        let Some(parent_name) = parent_dir.file_name() else {
+            continue;
+        };
+        let parent_file = bucket.join(format!("{}.jsonl", parent_name.to_string_lossy()));
+        for run_dir in read_dirs(&parent_dir, scope)? {
+            let run_session_dir = run_dir.join("run-0");
+            for path in read_jsonl(&run_session_dir, scope)? {
+                let Some(mut session) = read_session(&path) else {
+                    continue;
+                };
+                let linked = session
+                    .parent_session
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .is_some_and(|declared| same_file(&declared, &parent_file));
+                if linked {
+                    session.kind = Some(SessionKind::Child);
+                    session.parent_path = Some(parent_file.to_string_lossy().into_owned());
+                } else {
+                    // Keep the record but never let an unverifiable relation
+                    // drive a cascade.
+                    session.kind = Some(SessionKind::Orphan);
+                }
+                found.push((path, session));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Run `work` over `buckets` with at most `workers` scoped threads. Each worker
+/// claims buckets from an atomic cursor and keeps its results local, so no lock
+/// spans I/O or parsing. Completion order never matters: results are restored
+/// to bucket order and the first error in bucket order wins. A panicking or
+/// unstarted worker fails the whole map instead of contributing an empty result.
+fn map_buckets<T, F>(buckets: &[PathBuf], workers: usize, work: F) -> Result<Vec<T>, String>
+where
+    T: Send,
+    F: Fn(&Path) -> Result<T, String> + Sync,
+{
+    if buckets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let workers = workers.clamp(1, buckets.len());
+    if workers == 1 {
+        return buckets.iter().map(|bucket| work(bucket)).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut per_worker: Vec<Vec<(usize, Result<T, String>)>> = Vec::with_capacity(workers);
+    let mut spawn_failed = false;
+    let mut panicked = false;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let handle = std::thread::Builder::new()
+                .name("session-scan".to_owned())
+                .spawn_scoped(scope, || {
+                    let mut results = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(bucket) = buckets.get(index) else {
+                            break;
+                        };
+                        results.push((index, work(bucket)));
+                    }
+                    results
+                });
+            match handle {
+                Ok(handle) => handles.push(handle),
+                Err(_) => {
+                    spawn_failed = true;
+                    break;
+                }
+            }
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(results) => per_worker.push(results),
+                Err(_) => panicked = true,
+            }
+        }
+    });
+    if spawn_failed {
+        return Err("session scan worker failed to start".to_owned());
+    }
+    if panicked {
+        return Err("session scan worker panicked".to_owned());
+    }
+    let mut results: Vec<(usize, Result<T, String>)> = per_worker.into_iter().flatten().collect();
+    results.sort_unstable_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
 fn scan_inner(
     root: &Path,
     child_roots: &[PathBuf],
     scope: Option<&SessionScope>,
 ) -> Result<Vec<ManagedProject>, String> {
-    let mut found: Vec<(PathBuf, ScannedSession)> = Vec::new();
+    scan_inner_with_workers(root, child_roots, scope, scan_worker_limit())
+}
+
+fn scan_inner_with_workers(
+    root: &Path,
+    child_roots: &[PathBuf],
+    scope: Option<&SessionScope>,
+    workers: usize,
+) -> Result<Vec<ManagedProject>, String> {
     let buckets = read_dirs(root, scope)?;
-    for bucket in &buckets {
-        for path in read_jsonl(bucket, scope)? {
-            if let Some(session) = read_session(&path) {
-                found.push((path, session));
-            }
-        }
-        for parent_dir in read_dirs(bucket, scope)? {
-            let Some(parent_name) = parent_dir.file_name() else {
-                continue;
-            };
-            let parent_file = bucket.join(format!("{}.jsonl", parent_name.to_string_lossy()));
-            for run_dir in read_dirs(&parent_dir, scope)? {
-                let run_session_dir = run_dir.join("run-0");
-                for path in read_jsonl(&run_session_dir, scope)? {
-                    let Some(session) = read_session(&path) else {
-                        continue;
-                    };
-                    let linked = session
-                        .parent_session
-                        .as_deref()
-                        .map(PathBuf::from)
-                        .is_some_and(|declared| same_file(&declared, &parent_file));
-                    found.push((path, session));
-                    if let Some((_, recorded)) = found.last_mut() {
-                        if !linked {
-                            // Keep the record but never let an unverifiable
-                            // relation drive a cascade.
-                            recorded.kind = Some(SessionKind::Orphan);
-                        } else {
-                            recorded.kind = Some(SessionKind::Child);
-                            recorded.parent_path = Some(parent_file.to_string_lossy().into_owned());
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let mut found: Vec<(PathBuf, ScannedSession)> =
+        map_buckets(&buckets, workers, |bucket| scan_bucket(bucket, scope))?
+            .into_iter()
+            .flatten()
+            .collect();
     for child_root in child_roots {
         let Ok(runs) = read_dirs(child_root, scope) else {
             continue;
@@ -436,10 +534,844 @@ fn message_text(entry: &Value) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// Display snippet for the list row. Only the list uses this; the transcript and
-/// the handoff use [`message_text`].
-fn message_snippet(entry: &Value, cap: usize) -> Option<String> {
-    message_text(entry).map(|text| text.chars().take(cap).collect())
+const FIRST_MESSAGE_PREVIEW_CAP: usize = 200;
+
+// Narrow projection parser: each line is still validated strictly like the
+// `Value` path (recursion limit, escapes/surrogates, number ranges), but only
+// the fields the catalog needs are copied into something owned. Unselected
+// subtrees are walked via `deserialize_any` without building containers.
+
+struct StrictSkip;
+
+impl<'de> Visitor<'de> for StrictSkip {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, _: &'de str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_string<E: de::Error>(self, _: String) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
+        skip_seq(seq)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<(), A::Error> {
+        skip_map(map)
+    }
+}
+
+fn skip_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
+    while seq.next_element_seed(StrictSkipSeed)?.is_some() {}
+    Ok(())
+}
+
+fn skip_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
+    while map.next_key_seed(StrictKeySeed)?.is_some() {
+        map.next_value_seed(StrictSkipSeed)?;
+    }
+    Ok(())
+}
+
+struct StrictSkipSeed;
+
+impl<'de> DeserializeSeed<'de> for StrictSkipSeed {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(StrictSkip)
+    }
+}
+
+struct StrictKeySeed;
+
+impl<'de> DeserializeSeed<'de> for StrictKeySeed {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_str(StrictKey)
+    }
+}
+
+struct StrictKey;
+
+impl<'de> Visitor<'de> for StrictKey {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a string key")
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, _: &'de str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_string<E: de::Error>(self, _: String) -> Result<(), E> {
+        Ok(())
+    }
+}
+
+struct CowStrOptSeed;
+
+impl<'de> DeserializeSeed<'de> for CowStrOptSeed {
+    type Value = Option<Cow<'de, str>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(CowStrOpt)
+    }
+}
+
+struct CowStrOpt;
+
+impl<'de> Visitor<'de> for CowStrOpt {
+    type Value = Option<Cow<'de, str>>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
+        Ok(Some(Cow::Borrowed(value)))
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Some(Cow::Owned(value.to_owned())))
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        Ok(Some(Cow::Owned(value)))
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        skip_seq(seq)?;
+        Ok(None)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        skip_map(map)?;
+        Ok(None)
+    }
+}
+
+struct I64OptSeed;
+
+impl<'de> DeserializeSeed<'de> for I64OptSeed {
+    type Value = Option<i64>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Option<i64>, D::Error> {
+        deserializer.deserialize_any(I64Opt)
+    }
+}
+
+struct I64Opt;
+
+impl<'de> Visitor<'de> for I64Opt {
+    type Value = Option<i64>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Option<i64>, E> {
+        Ok(Some(value))
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Option<i64>, E> {
+        Ok(i64::try_from(value).ok())
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Option<i64>, E> {
+        Ok(None)
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Option<i64>, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Option<i64>, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Option<i64>, E> {
+        Ok(None)
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, _: &'de str) -> Result<Option<i64>, E> {
+        Ok(None)
+    }
+
+    fn visit_string<E: de::Error>(self, _: String) -> Result<Option<i64>, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Option<i64>, A::Error> {
+        skip_seq(seq)?;
+        Ok(None)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Option<i64>, A::Error> {
+        skip_map(map)?;
+        Ok(None)
+    }
+}
+
+fn capped_prefix(value: &str, cap: usize) -> String {
+    value.chars().take(cap).collect()
+}
+
+struct CappedStrOptSeed {
+    cap: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for CappedStrOptSeed {
+    type Value = Option<String>;
+
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Option<String>, D::Error> {
+        deserializer.deserialize_any(CappedStrOpt { cap: self.cap })
+    }
+}
+
+struct CappedStrOpt {
+    cap: usize,
+}
+
+impl<'de> Visitor<'de> for CappedStrOpt {
+    type Value = Option<String>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<Option<String>, E> {
+        Ok(Some(capped_prefix(value, self.cap)))
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Option<String>, E> {
+        Ok(Some(capped_prefix(value, self.cap)))
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Option<String>, E> {
+        Ok(Some(capped_prefix(&value, self.cap)))
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Option<String>, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Option<String>, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Option<String>, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Option<String>, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Option<String>, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Option<String>, A::Error> {
+        skip_seq(seq)?;
+        Ok(None)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Option<String>, A::Error> {
+        skip_map(map)?;
+        Ok(None)
+    }
+}
+
+struct PreviewAcc {
+    parts: usize,
+    chars: usize,
+    out: String,
+}
+
+impl PreviewAcc {
+    fn new() -> Self {
+        Self {
+            parts: 0,
+            chars: 0,
+            out: String::new(),
+        }
+    }
+
+    fn add(&mut self, part: &str) {
+        if self.chars >= FIRST_MESSAGE_PREVIEW_CAP {
+            return;
+        }
+        if self.parts > 0 {
+            self.out.push('\n');
+            self.chars += 1;
+            if self.chars >= FIRST_MESSAGE_PREVIEW_CAP {
+                return;
+            }
+        }
+        self.parts += 1;
+        for ch in part.chars() {
+            if self.chars >= FIRST_MESSAGE_PREVIEW_CAP {
+                break;
+            }
+            self.out.push(ch);
+            self.chars += 1;
+        }
+    }
+
+    fn finish(self) -> Option<String> {
+        (!self.out.is_empty()).then_some(self.out)
+    }
+}
+
+fn preview_from_string(text: &str) -> Option<String> {
+    (!text.is_empty()).then(|| capped_prefix(text, FIRST_MESSAGE_PREVIEW_CAP))
+}
+
+struct ContentSeed;
+
+impl<'de> DeserializeSeed<'de> for ContentSeed {
+    type Value = Option<String>;
+
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Option<String>, D::Error> {
+        deserializer.deserialize_any(ContentProj)
+    }
+}
+
+struct ContentProj;
+
+impl<'de> Visitor<'de> for ContentProj {
+    type Value = Option<String>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<Option<String>, E> {
+        Ok(preview_from_string(value))
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Option<String>, E> {
+        Ok(preview_from_string(value))
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Option<String>, E> {
+        Ok(preview_from_string(&value))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Option<String>, A::Error> {
+        let mut acc = PreviewAcc::new();
+        while let Some(part) = seq.next_element_seed(BlockSeed)? {
+            if let Some(part) = part {
+                acc.add(&part);
+            }
+        }
+        Ok(acc.finish())
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Option<String>, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Option<String>, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Option<String>, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Option<String>, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Option<String>, E> {
+        Ok(None)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Option<String>, A::Error> {
+        skip_map(map)?;
+        Ok(None)
+    }
+}
+
+enum BlockKey {
+    Type,
+    Text,
+    Other,
+}
+
+struct BlockKeySeed;
+
+impl<'de> DeserializeSeed<'de> for BlockKeySeed {
+    type Value = BlockKey;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<BlockKey, D::Error> {
+        deserializer.deserialize_str(BlockKeyVisit)
+    }
+}
+
+struct BlockKeyVisit;
+
+impl<'de> Visitor<'de> for BlockKeyVisit {
+    type Value = BlockKey;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a string key")
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<BlockKey, E> {
+        Ok(block_key(value))
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<BlockKey, E> {
+        Ok(block_key(value))
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<BlockKey, E> {
+        Ok(block_key(&value))
+    }
+}
+
+fn block_key(value: &str) -> BlockKey {
+    match value {
+        "type" => BlockKey::Type,
+        "text" => BlockKey::Text,
+        _ => BlockKey::Other,
+    }
+}
+
+struct BlockSeed;
+
+impl<'de> DeserializeSeed<'de> for BlockSeed {
+    type Value = Option<String>;
+
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Option<String>, D::Error> {
+        deserializer.deserialize_any(BlockProj)
+    }
+}
+
+struct BlockProj;
+
+impl<'de> Visitor<'de> for BlockProj {
+    type Value = Option<String>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Option<String>, A::Error> {
+        let mut kind: Option<Cow<'de, str>> = None;
+        let mut text: Option<String> = None;
+        while let Some(key) = map.next_key_seed(BlockKeySeed)? {
+            match key {
+                BlockKey::Type => kind = map.next_value_seed(CowStrOptSeed)?,
+                BlockKey::Text => {
+                    text = map.next_value_seed(CappedStrOptSeed {
+                        cap: FIRST_MESSAGE_PREVIEW_CAP,
+                    })?;
+                }
+                BlockKey::Other => map.next_value_seed(StrictSkipSeed)?,
+            }
+        }
+        if kind.as_deref() == Some("text") {
+            Ok(text)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Option<String>, A::Error> {
+        skip_seq(seq)?;
+        Ok(None)
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Option<String>, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Option<String>, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Option<String>, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Option<String>, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Option<String>, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Option<String>, E> {
+        Ok(None)
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, _: &'de str) -> Result<Option<String>, E> {
+        Ok(None)
+    }
+
+    fn visit_string<E: de::Error>(self, _: String) -> Result<Option<String>, E> {
+        Ok(None)
+    }
+}
+
+struct MessageProj<'de> {
+    role: Option<Cow<'de, str>>,
+    timestamp: Option<i64>,
+    preview: Option<String>,
+}
+
+enum MessageKey {
+    Role,
+    Timestamp,
+    Content,
+    Other,
+}
+
+struct MessageKeySeed;
+
+impl<'de> DeserializeSeed<'de> for MessageKeySeed {
+    type Value = MessageKey;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<MessageKey, D::Error> {
+        deserializer.deserialize_str(MessageKeyVisit)
+    }
+}
+
+struct MessageKeyVisit;
+
+impl<'de> Visitor<'de> for MessageKeyVisit {
+    type Value = MessageKey;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a string key")
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<MessageKey, E> {
+        Ok(message_key(value))
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<MessageKey, E> {
+        Ok(message_key(value))
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<MessageKey, E> {
+        Ok(message_key(&value))
+    }
+}
+
+fn message_key(value: &str) -> MessageKey {
+    match value {
+        "role" => MessageKey::Role,
+        "timestamp" => MessageKey::Timestamp,
+        "content" => MessageKey::Content,
+        _ => MessageKey::Other,
+    }
+}
+
+struct MessageSeed {
+    want_preview: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for MessageSeed {
+    type Value = Option<MessageProj<'de>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(MessageProjVisit {
+            want_preview: self.want_preview,
+        })
+    }
+}
+
+struct MessageProjVisit {
+    want_preview: bool,
+}
+
+impl<'de> Visitor<'de> for MessageProjVisit {
+    type Value = Option<MessageProj<'de>>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut role: Option<Cow<'de, str>> = None;
+        let mut timestamp: Option<i64> = None;
+        let mut preview: Option<String> = None;
+        while let Some(key) = map.next_key_seed(MessageKeySeed)? {
+            match key {
+                MessageKey::Role => role = map.next_value_seed(CowStrOptSeed)?,
+                MessageKey::Timestamp => timestamp = map.next_value_seed(I64OptSeed)?,
+                MessageKey::Content => {
+                    preview = if self.want_preview {
+                        map.next_value_seed(ContentSeed)?
+                    } else {
+                        map.next_value_seed(StrictSkipSeed)?;
+                        None
+                    };
+                }
+                MessageKey::Other => map.next_value_seed(StrictSkipSeed)?,
+            }
+        }
+        Ok(Some(MessageProj {
+            role,
+            timestamp,
+            preview,
+        }))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        skip_seq(seq)?;
+        Ok(None)
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, _: &'de str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_string<E: de::Error>(self, _: String) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+}
+
+#[derive(Default)]
+struct LineProj<'de> {
+    kind: Option<Cow<'de, str>>,
+    id: Option<Cow<'de, str>>,
+    timestamp: Option<Cow<'de, str>>,
+    cwd: Option<Cow<'de, str>>,
+    parent_session: Option<Cow<'de, str>>,
+    name: Option<Cow<'de, str>>,
+    message: Option<MessageProj<'de>>,
+}
+
+enum LineKey {
+    Type,
+    Id,
+    Timestamp,
+    Cwd,
+    ParentSession,
+    Name,
+    Message,
+    Other,
+}
+
+struct LineKeySeed;
+
+impl<'de> DeserializeSeed<'de> for LineKeySeed {
+    type Value = LineKey;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<LineKey, D::Error> {
+        deserializer.deserialize_str(LineKeyVisit)
+    }
+}
+
+struct LineKeyVisit;
+
+impl<'de> Visitor<'de> for LineKeyVisit {
+    type Value = LineKey;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a string key")
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<LineKey, E> {
+        Ok(line_key(value))
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<LineKey, E> {
+        Ok(line_key(value))
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<LineKey, E> {
+        Ok(line_key(&value))
+    }
+}
+
+fn line_key(value: &str) -> LineKey {
+    match value {
+        "type" => LineKey::Type,
+        "id" => LineKey::Id,
+        "timestamp" => LineKey::Timestamp,
+        "cwd" => LineKey::Cwd,
+        "parentSession" => LineKey::ParentSession,
+        "name" => LineKey::Name,
+        "message" => LineKey::Message,
+        _ => LineKey::Other,
+    }
+}
+
+struct LineVisit {
+    want_preview: bool,
+}
+
+impl<'de> Visitor<'de> for LineVisit {
+    type Value = LineProj<'de>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<LineProj<'de>, A::Error> {
+        let mut line = LineProj::default();
+        while let Some(key) = map.next_key_seed(LineKeySeed)? {
+            match key {
+                LineKey::Type => line.kind = map.next_value_seed(CowStrOptSeed)?,
+                LineKey::Id => line.id = map.next_value_seed(CowStrOptSeed)?,
+                LineKey::Timestamp => line.timestamp = map.next_value_seed(CowStrOptSeed)?,
+                LineKey::Cwd => line.cwd = map.next_value_seed(CowStrOptSeed)?,
+                LineKey::ParentSession => {
+                    line.parent_session = map.next_value_seed(CowStrOptSeed)?;
+                }
+                LineKey::Name => line.name = map.next_value_seed(CowStrOptSeed)?,
+                LineKey::Message => {
+                    line.message = map.next_value_seed(MessageSeed {
+                        want_preview: self.want_preview,
+                    })?;
+                }
+                LineKey::Other => map.next_value_seed(StrictSkipSeed)?,
+            }
+        }
+        Ok(line)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<LineProj<'de>, A::Error> {
+        skip_seq(seq)?;
+        Ok(LineProj::default())
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<LineProj<'de>, E> {
+        Ok(LineProj::default())
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<LineProj<'de>, E> {
+        Ok(LineProj::default())
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<LineProj<'de>, E> {
+        Ok(LineProj::default())
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<LineProj<'de>, E> {
+        Ok(LineProj::default())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<LineProj<'de>, E> {
+        Ok(LineProj::default())
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<LineProj<'de>, E> {
+        Ok(LineProj::default())
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, _: &'de str) -> Result<LineProj<'de>, E> {
+        Ok(LineProj::default())
+    }
+
+    fn visit_string<E: de::Error>(self, _: String) -> Result<LineProj<'de>, E> {
+        Ok(LineProj::default())
+    }
+}
+
+fn project_line<'de>(line: &'de str, want_preview: bool) -> Option<LineProj<'de>> {
+    let mut deserializer = serde_json::Deserializer::from_str(line);
+    let projection =
+        Deserializer::deserialize_any(&mut deserializer, LineVisit { want_preview }).ok()?;
+    deserializer.end().ok()?;
+    Some(projection)
 }
 
 fn read_session(path: &Path) -> Option<ScannedSession> {
@@ -457,59 +1389,54 @@ fn read_session(path: &Path) -> Option<ScannedSession> {
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+        let Some(entry) = project_line(&line, first_message.is_none()) else {
             continue;
         };
-        match entry.get("type").and_then(Value::as_str) {
+        let LineProj {
+            kind,
+            id: line_id,
+            timestamp: line_timestamp,
+            cwd: line_cwd,
+            parent_session: line_parent_session,
+            name: line_name,
+            message,
+        } = entry;
+        match kind.as_deref() {
             Some("session") => {
-                id = entry
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .filter(|value| !value.is_empty());
-                created_at = entry
-                    .get("timestamp")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                cwd = entry.get("cwd").and_then(Value::as_str).map(str::to_owned);
-                parent_session = entry
-                    .get("parentSession")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                if let Some(header_name) = entry
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
+                id = line_id
+                    .filter(|value| !value.is_empty())
+                    .map(Cow::into_owned);
+                created_at = line_timestamp.map(Cow::into_owned);
+                cwd = line_cwd.map(Cow::into_owned);
+                parent_session = line_parent_session.map(Cow::into_owned);
+                if let Some(header_name) = line_name
+                    .map(|value| value.trim().to_owned())
                     .filter(|value| !value.is_empty())
                 {
-                    name = Some(header_name.to_owned());
+                    name = Some(header_name);
                 }
             }
             // Pi's naming rule: every `session_info` restates the name and the
             // latest one wins, so the whole file is scanned.
             Some("session_info") => {
-                name = entry
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_owned);
+                name = line_name
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty());
             }
             Some("message") => {
-                let role = entry.pointer("/message/role").and_then(Value::as_str);
+                let role = message.as_ref().and_then(|message| message.role.as_deref());
                 if !matches!(role, Some("user") | Some("assistant")) {
                     continue;
                 }
-                let stamp = entry
-                    .get("timestamp")
-                    .and_then(Value::as_str)
+                let stamp = line_timestamp
+                    .as_deref()
                     .and_then(iso_to_ms)
-                    .or_else(|| entry.pointer("/message/timestamp").and_then(Value::as_i64));
+                    .or_else(|| message.as_ref().and_then(|message| message.timestamp));
                 if let Some(stamp) = stamp {
                     last_activity_ms = Some(last_activity_ms.map_or(stamp, |best| best.max(stamp)));
                 }
                 if role == Some("user") && first_message.is_none() {
-                    first_message = message_snippet(&entry, 200);
+                    first_message = message.as_ref().and_then(|message| message.preview.clone());
                 }
             }
             _ => {}
@@ -1261,6 +2188,106 @@ pub fn is_managed_session_in_scope(scope: &SessionScope, file: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Test oracle: the previous `Value`-based reader kept verbatim so the
+    /// narrow-projection parser is checked against it field by field.
+    fn message_snippet(entry: &Value, cap: usize) -> Option<String> {
+        message_text(entry).map(|text| text.chars().take(cap).collect())
+    }
+
+    fn read_session_value_oracle(path: &Path) -> Option<ScannedSession> {
+        let file = fs::File::open(path).ok()?;
+        let mut id: Option<String> = None;
+        let mut created_at: Option<String> = None;
+        let mut name: Option<String> = None;
+        let mut cwd: Option<String> = None;
+        let mut parent_session: Option<String> = None;
+        let mut first_message: Option<String> = None;
+        let mut last_activity_ms: Option<i64> = None;
+        for line in BufReader::new(file).lines() {
+            // A corrupt tail must not discard the records already collected.
+            let Ok(line) = line else { break };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            match entry.get("type").and_then(Value::as_str) {
+                Some("session") => {
+                    id = entry
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .filter(|value| !value.is_empty());
+                    created_at = entry
+                        .get("timestamp")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    cwd = entry.get("cwd").and_then(Value::as_str).map(str::to_owned);
+                    parent_session = entry
+                        .get("parentSession")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    if let Some(header_name) = entry
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                    {
+                        name = Some(header_name.to_owned());
+                    }
+                }
+                // Pi's naming rule: every `session_info` restates the name and the
+                // latest one wins, so the whole file is scanned.
+                Some("session_info") => {
+                    name = entry
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned);
+                }
+                Some("message") => {
+                    let role = entry.pointer("/message/role").and_then(Value::as_str);
+                    if !matches!(role, Some("user") | Some("assistant")) {
+                        continue;
+                    }
+                    let stamp = entry
+                        .get("timestamp")
+                        .and_then(Value::as_str)
+                        .and_then(iso_to_ms)
+                        .or_else(|| entry.pointer("/message/timestamp").and_then(Value::as_i64));
+                    if let Some(stamp) = stamp {
+                        last_activity_ms =
+                            Some(last_activity_ms.map_or(stamp, |best| best.max(stamp)));
+                    }
+                    if role == Some("user") && first_message.is_none() {
+                        first_message = message_snippet(&entry, 200);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // A record without a header is not a session file.
+        id?;
+        // The spec's fallback: a session with no user/assistant message time uses
+        // its creation time, so it stays time-filterable. Only a record with
+        // neither time stays `None` ("time unknown").
+        if last_activity_ms.is_none() {
+            last_activity_ms = created_at.as_deref().and_then(iso_to_ms);
+        }
+        Some(ScannedSession {
+            kind: None,
+            parent_path: None,
+            created_at,
+            name,
+            first_message,
+            cwd,
+            parent_session,
+            last_activity_ms,
+        })
+    }
 
     fn write_session(path: &Path, header: &str, lines: &[&str]) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2368,5 +3395,1001 @@ mod tests {
             0,
             "a handoff and a mutation were admitted for the same session at the same time"
         );
+    }
+
+    #[test]
+    fn parallel_scan_matches_serial_for_corrupt_and_reordered_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("sessions");
+        let child_root = temp.path().join("subagent-sessions");
+        let project_a = temp.path().join("project-a");
+        let project_b = temp.path().join("project-b");
+        fs::create_dir_all(&project_a).unwrap();
+        fs::create_dir_all(&project_b).unwrap();
+        let cwd_a = project_a.to_string_lossy().into_owned();
+        let cwd_b = project_b.to_string_lossy().into_owned();
+        let bucket_a = root.join("--a--");
+        let bucket_b = root.join("--b--");
+        fs::create_dir_all(&bucket_a).unwrap();
+        fs::create_dir_all(&bucket_b).unwrap();
+
+        // Bucket A: out-of-order message times, a corrupt middle line, a
+        // mid-file rename, and a corrupt tail that must not erase earlier data.
+        let main_a = bucket_a.join("2026-01-01_main.jsonl");
+        let main_a_content = format!(
+            "{}\n{}\n{{not json}}\n{}\n{}\n{}\n{{bad tail",
+            header("main-a", &cwd_a, None),
+            message("user", "2026-01-05T00:00:00.000Z", "first user"),
+            message("assistant", "2026-01-03T00:00:00.000Z", "older"),
+            r#"{"type":"session_info","name":"Mid Rename"}"#,
+            message("user", "2026-01-02T00:00:00.000Z", "second")
+        );
+        fs::write(&main_a, main_a_content).unwrap();
+        let main_a_len = fs::metadata(&main_a).unwrap().len();
+
+        // Bucket B: same project cwd; a final no-newline empty session_info
+        // clears the name. The message time is later than main_a's.
+        let main_b = bucket_b.join("2026-01-04_clear.jsonl");
+        let main_b_content = format!(
+            "{}\n{}\n{}",
+            header("main-b", &cwd_a, None),
+            message("user", "2026-01-06T00:00:00.000Z", "later user"),
+            r#"{"type":"session_info","name":""}"#
+        );
+        fs::write(&main_b, main_b_content).unwrap();
+
+        // Verified nested child and nested orphan under bucket A/B parents.
+        let child_a = bucket_a.join("2026-01-01_main/run-1/run-0/session.jsonl");
+        write_session(
+            &child_a,
+            &header("child-a", &cwd_a, Some(&main_a.to_string_lossy())),
+            &[
+                &message("user", "2026-01-07T00:00:00.000Z", "child"),
+                r#"{"type":"session_info","name":"child-a"}"#,
+            ],
+        );
+        let orphan_b = bucket_b.join("2026-01-04_clear/run-9/run-0/session.jsonl");
+        write_session(
+            &orphan_b,
+            &header("orphan-b", &cwd_b, Some("/nowhere/parent.jsonl")),
+            &[
+                &message("user", "2026-01-04T00:00:00.000Z", "orphan"),
+                r#"{"type":"session_info","name":"orphan-b"}"#,
+            ],
+        );
+
+        // A file without a session header is not a session.
+        write_session(
+            &bucket_b.join("2026-01-01_headerless.jsonl"),
+            r#"{"type":"message","message":{"role":"user","content":"no header"}}"#,
+            &[],
+        );
+        // A session with no message time falls back to its header creation.
+        let no_message = bucket_b.join("2026-01-01_nomsg.jsonl");
+        write_session(&no_message, &header("nomsg", &cwd_b, None), &[]);
+
+        // Configured child root: one verified child, one orphan. These are
+        // matched after the main buckets and must keep the same kinds.
+        write_session(
+            &child_root.join("run-1/run-0/session.jsonl"),
+            &header("ext-child", &cwd_a, Some(&main_a.to_string_lossy())),
+            &[
+                &message("user", "2026-01-08T00:00:00.000Z", "external child"),
+                r#"{"type":"session_info","name":"ext-child"}"#,
+            ],
+        );
+        write_session(
+            &child_root.join("run-2/run-0/session.jsonl"),
+            &header("ext-orphan", &cwd_b, Some("/missing/parent.jsonl")),
+            &[
+                &message("user", "2026-01-09T00:00:00.000Z", "external orphan"),
+                r#"{"type":"session_info","name":"ext-orphan"}"#,
+            ],
+        );
+
+        let child_roots = std::slice::from_ref(&child_root);
+        let serial = scan_inner_with_workers(&root, child_roots, None, 1).unwrap();
+        for workers in [2, 3, 4, 8] {
+            let parallel = scan_inner_with_workers(&root, child_roots, None, workers).unwrap();
+            assert_eq!(
+                parallel, serial,
+                "worker count {workers} diverged from serial"
+            );
+        }
+        // Production entry points use the same implementation and must match.
+        assert_eq!(
+            scan_with_child_roots(&root, child_roots).unwrap(),
+            serial,
+            "public scan_with_child_roots diverged"
+        );
+        let scope = SessionScope::new(&root, std::slice::from_ref(&child_root));
+        assert_eq!(
+            scan_inner_with_workers(scope.root(), scope.child_roots(), Some(&scope), 4).unwrap(),
+            serial,
+            "scope-aware parallel scan diverged"
+        );
+
+        let project_a_sessions = &serial
+            .iter()
+            .find(|project| project.path.as_deref() == Some(cwd_a.as_str()))
+            .unwrap()
+            .sessions;
+        let names: Vec<&str> = project_a_sessions
+            .iter()
+            .map(|session| session.name.as_deref().unwrap_or(""))
+            .collect();
+        assert_eq!(names, vec!["ext-child", "child-a", "", "Mid Rename"]);
+        let main_a_entry = project_a_sessions
+            .iter()
+            .find(|session| session.path.ends_with("2026-01-01_main.jsonl"))
+            .unwrap();
+        assert_eq!(
+            main_a_entry.last_activity_ms,
+            iso_to_ms("2026-01-05T00:00:00.000Z")
+        );
+        assert_eq!(main_a_entry.name.as_deref(), Some("Mid Rename"));
+        assert_eq!(
+            main_a_entry.first_message_preview.as_deref(),
+            Some("first user")
+        );
+        assert_eq!(main_a_entry.size_bytes, Some(main_a_len));
+        assert_eq!(main_a_entry.kind, SessionKind::Main);
+        let main_b_entry = project_a_sessions
+            .iter()
+            .find(|session| session.path.ends_with("2026-01-04_clear.jsonl"))
+            .unwrap();
+        assert_eq!(main_b_entry.name, None);
+        assert_eq!(
+            main_b_entry.last_activity_ms,
+            iso_to_ms("2026-01-06T00:00:00.000Z")
+        );
+        let nested_child = project_a_sessions
+            .iter()
+            .find(|session| session.name.as_deref() == Some("child-a"))
+            .unwrap();
+        assert_eq!(nested_child.kind, SessionKind::Child);
+        assert_eq!(
+            nested_child.parent_path.as_deref(),
+            Some(main_a.to_string_lossy().as_ref())
+        );
+        let external_child = project_a_sessions
+            .iter()
+            .find(|session| session.name.as_deref() == Some("ext-child"))
+            .unwrap();
+        assert_eq!(external_child.kind, SessionKind::Child);
+        assert_eq!(
+            external_child.parent_path.as_deref(),
+            Some(main_a.to_string_lossy().as_ref())
+        );
+
+        let project_b_sessions = &serial
+            .iter()
+            .find(|project| project.path.as_deref() == Some(cwd_b.as_str()))
+            .unwrap()
+            .sessions;
+        assert_eq!(project_b_sessions.len(), 3);
+        let no_message_entry = project_b_sessions
+            .iter()
+            .find(|session| session.path.ends_with("2026-01-01_nomsg.jsonl"))
+            .unwrap();
+        assert_eq!(
+            no_message_entry.last_activity_ms,
+            iso_to_ms("2026-01-01T00:00:00.000Z")
+        );
+        let orphan_b_entry = project_b_sessions
+            .iter()
+            .find(|session| session.name.as_deref() == Some("orphan-b"))
+            .unwrap();
+        assert_eq!(orphan_b_entry.kind, SessionKind::Orphan);
+        let external_orphan = project_b_sessions
+            .iter()
+            .find(|session| session.name.as_deref() == Some("ext-orphan"))
+            .unwrap();
+        assert_eq!(external_orphan.kind, SessionKind::Orphan);
+    }
+
+    #[test]
+    fn bucket_workers_report_panics_and_deterministic_errors() {
+        let buckets: Vec<PathBuf> = (0..4)
+            .map(|index| PathBuf::from(format!("/tmp/bucket-{index}")))
+            .collect();
+        let ordered = map_buckets(&buckets, 3, |bucket| -> Result<PathBuf, String> {
+            Ok(bucket.to_path_buf())
+        })
+        .unwrap();
+        assert_eq!(ordered, buckets);
+
+        // A panicking worker must fail the scan instead of dropping its
+        // buckets and returning a short "successful" result.
+        let panicked = map_buckets(&buckets, 4, |bucket| -> Result<PathBuf, String> {
+            if bucket.ends_with("bucket-1") {
+                panic!("simulated worker crash");
+            }
+            Ok(bucket.to_path_buf())
+        });
+        assert!(
+            panicked.unwrap_err().contains("panicked"),
+            "worker panic must surface as an error"
+        );
+
+        // Worker completion order must not change which error wins: the first
+        // failing bucket in sorted order is reported.
+        let failed = map_buckets(&buckets, 4, |bucket| -> Result<PathBuf, String> {
+            if bucket.ends_with("bucket-3") || bucket.ends_with("bucket-1") {
+                Err(format!("bad {}", bucket.display()))
+            } else {
+                Ok(bucket.to_path_buf())
+            }
+        });
+        assert_eq!(failed, Err("bad /tmp/bucket-1".to_owned()));
+    }
+
+    fn deep_arrays(depth: usize) -> String {
+        format!("{}{}", "[".repeat(depth), "]".repeat(depth))
+    }
+
+    fn collect_jsonl_files(dir: &Path, files: &mut Vec<PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect_jsonl_files(&path, files);
+                } else if path.extension().is_some_and(|ext| ext == "jsonl") {
+                    files.push(path);
+                }
+            }
+        }
+        files.sort();
+    }
+
+    #[test]
+    fn narrow_projection_matches_value_oracle_on_fixture_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("sessions");
+        let bucket = root.join("--proj--");
+        let project_a = temp.path().join("project-a");
+        let project_b = temp.path().join("project-b");
+        fs::create_dir_all(&bucket).unwrap();
+        fs::create_dir_all(&project_a).unwrap();
+        fs::create_dir_all(&project_b).unwrap();
+        let cwd_a = project_a.to_string_lossy().into_owned();
+        let cwd_b = project_b.to_string_lossy().into_owned();
+
+        // Parallel-equivalence fixture shape: corrupt middle, corrupt tail,
+        // mid-file rename clearing the name, and out-of-order message times.
+        let corrupt = bucket.join("corrupt_reordered_rename.jsonl");
+        fs::write(
+            &corrupt,
+            format!(
+                "{}\n{}\n{{not json}}\n{}\n{}\n{}\n{{bad tail",
+                header("main-a", &cwd_a, None),
+                message("user", "2026-01-05T00:00:00.000Z", "first user"),
+                message("assistant", "2026-01-03T00:00:00.000Z", "older"),
+                r#"{"type":"session_info","name":"Mid Rename"}"#,
+                message("user", "2026-01-02T00:00:00.000Z", "second")
+            ),
+        )
+        .unwrap();
+
+        let clear_name = bucket.join("no_newline_clear.jsonl");
+        fs::write(
+            &clear_name,
+            format!(
+                "{}\n{}\n{}",
+                header("main-b", &cwd_a, None),
+                message("user", "2026-01-06T00:00:00.000Z", "later user"),
+                r#"{"type":"session_info","name":""}"#
+            ),
+        )
+        .unwrap();
+
+        let fork = bucket.join("fork_parent.jsonl");
+        write_session(
+            &fork,
+            &header("fork", &cwd_b, Some("/tmp/parent-session.jsonl")),
+            &[&message("assistant", "2026-01-07T00:00:00.000Z", "fork")],
+        );
+
+        // Invalid UTF-8 stops the scan, unlike valid UTF-8 bad JSON.
+        let bad_utf8 = bucket.join("bad_utf8_stops.jsonl");
+        let mut bytes = format!(
+            "{}\n{}\n",
+            header("utf8", &cwd_a, None),
+            message("user", "2026-02-01T00:00:00.000Z", "before bad utf8")
+        )
+        .into_bytes();
+        bytes.extend_from_slice(b"{\"type\":\"session_info\",\"name\":\"Bad\xff\"}\n");
+        bytes.extend_from_slice(
+            format!(
+                "{}\n{}\n",
+                r#"{"type":"session_info","name":"After bad utf8"}"#,
+                message("assistant", "2026-02-09T00:00:00.000Z", "after bad utf8")
+            )
+            .as_bytes(),
+        );
+        fs::write(&bad_utf8, bytes).unwrap();
+
+        let duplicate = bucket.join("duplicate_keys.jsonl");
+        let duplicate_lines = [
+            r#"{"type":"message","type":"session","id":"wrong","id":"dup","timestamp":"2026-03-01T00:00:00.000Z","timestamp":"2026-03-02T00:00:00.000Z","cwd":"/tmp/a","cwd":"/tmp/b","parentSession":123,"parentSession":"/tmp/parent","name":"Header","name":"  Trimmed Header  "}"#,
+            r#"{"type":"message","timestamp":"2026-03-03T00:00:00.000Z","message":{"role":"assistant","role":"user","content":"ignored","content":"hello"}}"#,
+            r#"{"type":"message","timestamp":"2026-03-04T00:00:00.000Z","message":{"role":"user","role":123,"content":"not used"}}"#,
+            r#"{"type":"session_info","name":"Mid Rename","name":"  Second Rename  "}"#,
+            r#"{"type":"session_info","name":"Second Rename","name":"   "}"#,
+            r#"{"type":"session_info","name":"Restored"}"#,
+            r#"{"type":"session_info"}"#,
+            r#"{"type":"other","type":"message","timestamp":"2026-03-05T00:00:00.000Z","message":{"role":"assistant","content":[]}}"#,
+            r#"{"type":"message","message":{"role":"user","content":"bad"},"message":{"role":"assistant","content":[]},"timestamp":"2026-03-06T00:00:00.000Z"}"#,
+            r#"{"type":"message","timestamp":"2026-03-07T00:00:00.000Z","timestamp":123,"message":{"role":"assistant","content":[]}}"#,
+        ];
+        fs::write(&duplicate, format!("{}\n", duplicate_lines.join("\n"))).unwrap();
+
+        let escaped = bucket.join("escaped_keys.jsonl");
+        let escaped_lines = [
+            r#"{"\u0074ype":"session","i\u0064":"esc","timestamp":"2026-04-01T00:00:00.000Z","c\u0077d":"/tmp/esc","name":"  Escaped  "}"#,
+            r#"{"type":"message","timestamp":"2026-04-02T00:00:00.000Z","\u006dessage":{"r\u006fle":"us\u0065r","content":[{"t\u0079pe":"te\u0078t","t\u0065xt":"h\u0065llo\nw\u00f6rld"}]}}"#,
+            r#"{"type":"session_info","n\u0061me":"  \u4e2d\u6587  "}"#,
+            r#"{"type":"message","timestamp":"2026-04-03T00:00:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":""},{"text":"no type"},{"type":"text","text":123},{"type":"text","text":"x"}]}}"#,
+        ];
+        fs::write(&escaped, format!("{}\n", escaped_lines.join("\n"))).unwrap();
+
+        let deep = bucket.join("deep_nesting.jsonl");
+        let deep_boundary_ok = format!(
+            r#"{{"type":"session_info","name":"Deep Boundary OK","extra":{}}}"#,
+            deep_arrays(126)
+        );
+        let deep_boundary_skip = format!(
+            r#"{{"type":"session_info","name":"Deep Boundary Skip","extra":{}}}"#,
+            deep_arrays(127)
+        );
+        let within = format!(
+            r#"{{"type":"session_info","name":"Deep OK","extra":{}}}"#,
+            deep_arrays(50)
+        );
+        let over = format!(
+            r#"{{"type":"session_info","name":"Should Skip","extra":{}}}"#,
+            deep_arrays(200)
+        );
+        let deep_message_over = String::from(
+            r#"{"type":"message","timestamp":"2026-05-11T00:00:00.000Z","message":{"role":"assistant","content":[{"type":"toolCall","input":"#,
+        ) + &deep_arrays(200)
+            + r#"}]}}"#;
+        let deep_message_ok = String::from(
+            r#"{"type":"message","timestamp":"2026-05-10T00:00:00.000Z","message":{"role":"assistant","content":[{"type":"toolCall","input":"#,
+        ) + &deep_arrays(50)
+            + r#"}]}}"#;
+        fs::write(
+            &deep,
+            format!(
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                header("deep", &cwd_a, None),
+                within,
+                deep_boundary_ok,
+                deep_boundary_skip,
+                over,
+                deep_message_ok,
+                deep_message_over
+            ),
+        )
+        .unwrap();
+
+        let non_object = bucket.join("non_object_lines.jsonl");
+        let non_object_lines = [
+            header("non-object", &cwd_a, None),
+            "123".to_owned(),
+            r#""just a string""#.to_owned(),
+            "true".to_owned(),
+            "null".to_owned(),
+            "[1,2,3]".to_owned(),
+            r#"{"type":"session_info","name":"After non-object lines"}"#.to_owned(),
+        ];
+        fs::write(&non_object, non_object_lines.join("\n")).unwrap();
+        // Invalid lines the `Value` baseline rejects must stay rejected even
+        // when the bad value sits inside a skipped subtree.
+        let strict_validation = bucket.join("strict_validation.jsonl");
+        let strict_lines = [
+            header("strict", &cwd_a, None),
+            r#"{"type":"session_info","name":"Valid"}"#.to_owned(),
+            r#"{"type":"session_info","name":"Lone","extra":"\ud800"}"#.to_owned(),
+            r#"{"type":"session_info","name":"Huge","extra":1e400}"#.to_owned(),
+            r#"{"type":"message","timestamp":"2026-10-01T00:00:00.000Z","message":{"role":"assistant","content":[{"type":"toolCall","input":1e400}]}}"#.to_owned(),
+            r#"{"type":"session_info","name":"Trailing"} garbage"#.to_owned(),
+        ];
+        fs::write(&strict_validation, strict_lines.join("\n")).unwrap();
+
+        let long_line = bucket.join("long_line.jsonl");
+        let long_text = format!("{}{}", "é中🙂".repeat(100), "x".repeat(300_000));
+        let expected_long_preview: String = long_text.chars().take(200).collect();
+        assert_eq!(expected_long_preview.chars().count(), 200);
+        let long_lines = [
+            header("long", &cwd_a, None),
+            serde_json::json!({
+                "type": "message",
+                "timestamp": "2026-06-01T00:00:00.000Z",
+                "message": { "role": "user", "content": long_text }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "message",
+                "timestamp": "2026-06-02T00:00:00.000Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "text", "text": "line\n\"quoted\"\\slash\t中".repeat(20_000) },
+                        { "type": "image", "data": "A".repeat(200_000) },
+                        { "type": "toolCall", "input": { "nested": [1, 2, { "k": "v" }] } }
+                    ]
+                }
+            })
+            .to_string(),
+        ];
+        fs::write(&long_line, long_lines.join("\n")).unwrap();
+
+        let preview_blocks = bucket.join("preview_blocks.jsonl");
+        let block_lines = [
+            header("blocks", &cwd_a, None),
+            serde_json::json!({
+                "type": "message",
+                "timestamp": "2026-07-01T00:00:00.000Z",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        { "type": "image", "data": "A".repeat(50_000) },
+                        { "type": "text", "text": "alpha" },
+                        { "type": "toolCall", "input": { "x": 1 } },
+                        { "type": "text", "text": "beta" }
+                    ]
+                }
+            })
+            .to_string(),
+            r#"{"type":"session_info","name":"Blocks"}"#.to_owned(),
+        ];
+        fs::write(&preview_blocks, block_lines.join("\n")).unwrap();
+
+        let fallback = bucket.join("preview_fallback.jsonl");
+        let fallback_lines = [
+            header("fallback", &cwd_a, None),
+            r#"{"type":"message","timestamp":"2026-08-01T00:00:00.000Z","message":{"role":"user","content":[{"type":"text","text":""}]}}"#.to_owned(),
+            r#"{"type":"message","timestamp":"2026-08-02T00:00:00.000Z","message":{"role":"user","content":123}}"#.to_owned(),
+            r#"{"type":"message","timestamp":"2026-08-03T00:00:00.000Z","message":{"role":"user","content":[{"type":"text","text":"second"},{"type":"text","text":""}]}}"#.to_owned(),
+        ];
+        fs::write(&fallback, fallback_lines.join("\n")).unwrap();
+
+        let newline_only = bucket.join("preview_newline_only.jsonl");
+        let newline_lines = [
+            header("newline", &cwd_a, None),
+            r#"{"type":"message","timestamp":"2026-08-05T00:00:00.000Z","message":{"role":"user","content":[{"type":"text","text":""},{"type":"text","text":""}]}}"#.to_owned(),
+        ];
+        fs::write(&newline_only, newline_lines.join("\n")).unwrap();
+
+        let timestamps = bucket.join("timestamps_and_types.jsonl");
+        let timestamp_lines = [
+            header("ts", &cwd_a, None),
+            serde_json::json!({
+                "type": "message",
+                "timestamp": 123,
+                "message": {
+                    "role": "user",
+                    "content": "first",
+                    "timestamp": 1_700_000_000_000i64
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "message",
+                "timestamp": "not-a-time",
+                "message": { "role": "assistant", "content": [], "timestamp": 1_700_000_000_500i64 }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "message",
+                "timestamp": "2026-04-01T00:00:00.000Z",
+                "message": { "role": "assistant", "content": [], "timestamp": 99_999_999_999_999i64 }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "message",
+                "message": { "role": "assistant", "content": [], "timestamp": "1700000000700" }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "message",
+                "message": { "role": "assistant", "content": [], "timestamp": 1_700_000_000_800.0 }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "message",
+                "timestamp": "2026-05-01T00:00:00.000Z",
+                "message": { "role": 7, "content": "role wrong type" }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "message",
+                "timestamp": "2026-05-02T00:00:00.000Z",
+                "message": "not an object"
+            })
+            .to_string(),
+        ];
+        fs::write(&timestamps, timestamp_lines.join("\n")).unwrap();
+
+        let negative = bucket.join("negative_nested_timestamp.jsonl");
+        let negative_lines = [
+            header("neg", &cwd_a, None),
+            serde_json::json!({
+                "type": "message",
+                "message": { "role": "user", "content": "neg", "timestamp": -5 }
+            })
+            .to_string(),
+        ];
+        fs::write(&negative, negative_lines.join("\n")).unwrap();
+
+        let wrong_types = bucket.join("wrong_types.jsonl");
+        let wrong_lines = [
+            r#"{"type":"session","id":"wt","timestamp":123,"cwd":42,"parentSession":true,"name":"Initial"}"#,
+            r#"{"type":"message","timestamp":"2026-09-02T00:00:00.000Z","message":{"role":"user","content":"hi"}}"#,
+            r#"{"type":"session_info","name":123}"#,
+            r#"{"type":"session","id":"wt2","timestamp":"2026-09-03T00:00:00.000Z","cwd":"/tmp/wt2","name":""}"#,
+        ];
+        fs::write(&wrong_types, format!("{}\n", wrong_lines.join("\n"))).unwrap();
+
+        // Headerless, empty, empty-id and missing-id files are not sessions.
+        write_session(
+            &bucket.join("headerless.jsonl"),
+            r#"{"type":"message","message":{"role":"user","content":"no header"}}"#,
+            &[],
+        );
+        fs::write(bucket.join("empty.jsonl"), "").unwrap();
+        write_session(
+            &bucket.join("empty_id.jsonl"),
+            r#"{"type":"session","id":"","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#,
+            &[],
+        );
+        write_session(
+            &bucket.join("missing_id.jsonl"),
+            r#"{"type":"session","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#,
+            &[],
+        );
+
+        let mut files = Vec::new();
+        collect_jsonl_files(temp.path(), &mut files);
+        assert!(files.len() >= 16, "fixture files: {files:?}");
+        for file in &files {
+            assert_eq!(
+                read_session(file),
+                read_session_value_oracle(file),
+                "narrow projection diverged from Value oracle for {}",
+                file.display()
+            );
+        }
+
+        let by_name = |name: &str| -> Option<ScannedSession> {
+            let file = files
+                .iter()
+                .find(|file| file.file_name().and_then(|v| v.to_str()) == Some(name))
+                .unwrap_or_else(|| panic!("missing fixture file {name}"));
+            read_session(file)
+        };
+
+        let corrupt_entry = by_name("corrupt_reordered_rename.jsonl").unwrap();
+        assert_eq!(corrupt_entry.name.as_deref(), Some("Mid Rename"));
+        assert_eq!(
+            corrupt_entry.last_activity_ms,
+            iso_to_ms("2026-01-05T00:00:00.000Z")
+        );
+        assert_eq!(corrupt_entry.first_message.as_deref(), Some("first user"));
+        assert_eq!(
+            corrupt_entry.created_at.as_deref(),
+            Some("2026-01-01T00:00:00.000Z")
+        );
+        assert_eq!(corrupt_entry.cwd.as_deref(), Some(cwd_a.as_str()));
+
+        let cleared = by_name("no_newline_clear.jsonl").unwrap();
+        assert_eq!(cleared.name, None);
+        assert_eq!(
+            cleared.last_activity_ms,
+            iso_to_ms("2026-01-06T00:00:00.000Z")
+        );
+        assert_eq!(cleared.first_message.as_deref(), Some("later user"));
+
+        let fork_entry = by_name("fork_parent.jsonl").unwrap();
+        assert_eq!(
+            fork_entry.parent_session.as_deref(),
+            Some("/tmp/parent-session.jsonl")
+        );
+
+        // Bad UTF-8 stopped the scan before the later rename and message.
+        let utf8_entry = by_name("bad_utf8_stops.jsonl").unwrap();
+        assert_eq!(utf8_entry.name, None);
+        assert_eq!(
+            utf8_entry.last_activity_ms,
+            iso_to_ms("2026-02-01T00:00:00.000Z")
+        );
+        assert_eq!(utf8_entry.first_message.as_deref(), Some("before bad utf8"));
+
+        let duplicate_entry = by_name("duplicate_keys.jsonl").unwrap();
+        assert_eq!(duplicate_entry.name, None);
+        assert_eq!(duplicate_entry.cwd.as_deref(), Some("/tmp/b"));
+        assert_eq!(
+            duplicate_entry.parent_session.as_deref(),
+            Some("/tmp/parent")
+        );
+        assert_eq!(
+            duplicate_entry.created_at.as_deref(),
+            Some("2026-03-02T00:00:00.000Z")
+        );
+        assert_eq!(duplicate_entry.first_message.as_deref(), Some("hello"));
+        assert_eq!(
+            duplicate_entry.last_activity_ms,
+            iso_to_ms("2026-03-06T00:00:00.000Z")
+        );
+
+        let escaped_entry = by_name("escaped_keys.jsonl").unwrap();
+        assert_eq!(escaped_entry.name.as_deref(), Some("中文"));
+        assert_eq!(escaped_entry.cwd.as_deref(), Some("/tmp/esc"));
+        assert_eq!(escaped_entry.first_message.as_deref(), Some("hello\nwörld"));
+        assert_eq!(
+            escaped_entry.last_activity_ms,
+            iso_to_ms("2026-04-03T00:00:00.000Z")
+        );
+
+        let deep_entry = by_name("deep_nesting.jsonl").unwrap();
+        assert_eq!(deep_entry.name.as_deref(), Some("Deep Boundary OK"));
+        assert_eq!(
+            deep_entry.last_activity_ms,
+            iso_to_ms("2026-05-10T00:00:00.000Z")
+        );
+
+        let non_object_entry = by_name("non_object_lines.jsonl").unwrap();
+        assert_eq!(
+            non_object_entry.name.as_deref(),
+            Some("After non-object lines")
+        );
+        let strict_entry = by_name("strict_validation.jsonl").unwrap();
+        assert_eq!(strict_entry.name.as_deref(), Some("Valid"));
+        assert_eq!(
+            strict_entry.last_activity_ms,
+            iso_to_ms("2026-01-01T00:00:00.000Z")
+        );
+
+        let long_entry = by_name("long_line.jsonl").unwrap();
+        assert_eq!(
+            long_entry.first_message.as_deref(),
+            Some(expected_long_preview.as_str())
+        );
+        assert_eq!(
+            long_entry.last_activity_ms,
+            iso_to_ms("2026-06-02T00:00:00.000Z")
+        );
+
+        let blocks_entry = by_name("preview_blocks.jsonl").unwrap();
+        assert_eq!(blocks_entry.first_message.as_deref(), Some("alpha\nbeta"));
+        assert_eq!(blocks_entry.name.as_deref(), Some("Blocks"));
+
+        let fallback_entry = by_name("preview_fallback.jsonl").unwrap();
+        assert_eq!(fallback_entry.first_message.as_deref(), Some("second\n"));
+        assert_eq!(
+            fallback_entry.last_activity_ms,
+            iso_to_ms("2026-08-03T00:00:00.000Z")
+        );
+
+        let newline_entry = by_name("preview_newline_only.jsonl").unwrap();
+        assert_eq!(newline_entry.first_message.as_deref(), Some("\n"));
+
+        let timestamp_entry = by_name("timestamps_and_types.jsonl").unwrap();
+        assert_eq!(timestamp_entry.first_message.as_deref(), Some("first"));
+        assert_eq!(
+            timestamp_entry.last_activity_ms,
+            iso_to_ms("2026-04-01T00:00:00.000Z")
+        );
+
+        let negative_entry = by_name("negative_nested_timestamp.jsonl").unwrap();
+        assert_eq!(negative_entry.last_activity_ms, Some(-5));
+
+        let wrong_entry = by_name("wrong_types.jsonl").unwrap();
+        assert_eq!(wrong_entry.name, None);
+        assert_eq!(wrong_entry.cwd.as_deref(), Some("/tmp/wt2"));
+        assert_eq!(wrong_entry.parent_session, None);
+        assert_eq!(
+            wrong_entry.created_at.as_deref(),
+            Some("2026-09-03T00:00:00.000Z")
+        );
+        assert_eq!(
+            wrong_entry.last_activity_ms,
+            iso_to_ms("2026-09-02T00:00:00.000Z")
+        );
+
+        for name in [
+            "headerless.jsonl",
+            "empty.jsonl",
+            "empty_id.jsonl",
+            "missing_id.jsonl",
+        ] {
+            assert_eq!(by_name(name), None, "{name} must not be a session");
+        }
+    }
+
+    fn scan_bucket_value_oracle(bucket: &Path) -> Result<Vec<(PathBuf, ScannedSession)>, String> {
+        let mut found: Vec<(PathBuf, ScannedSession)> = Vec::new();
+        for path in read_jsonl(bucket, None)? {
+            if let Some(session) = read_session_value_oracle(&path) {
+                found.push((path, session));
+            }
+        }
+        for parent_dir in read_dirs(bucket, None)? {
+            let Some(parent_name) = parent_dir.file_name() else {
+                continue;
+            };
+            let parent_file = bucket.join(format!("{}.jsonl", parent_name.to_string_lossy()));
+            for run_dir in read_dirs(&parent_dir, None)? {
+                let run_session_dir = run_dir.join("run-0");
+                for path in read_jsonl(&run_session_dir, None)? {
+                    let Some(mut session) = read_session_value_oracle(&path) else {
+                        continue;
+                    };
+                    let linked = session
+                        .parent_session
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .is_some_and(|declared| same_file(&declared, &parent_file));
+                    if linked {
+                        session.kind = Some(SessionKind::Child);
+                        session.parent_path = Some(parent_file.to_string_lossy().into_owned());
+                    } else {
+                        session.kind = Some(SessionKind::Orphan);
+                    }
+                    found.push((path, session));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn scan_value_baseline_with_workers(
+        root: &Path,
+        workers: usize,
+    ) -> Result<Vec<ManagedProject>, String> {
+        let buckets = read_dirs(root, None)?;
+        let found: Vec<(PathBuf, ScannedSession)> =
+            map_buckets(&buckets, workers, scan_bucket_value_oracle)?
+                .into_iter()
+                .flatten()
+                .collect();
+        Ok(group_by_project(found))
+    }
+
+    fn benchmark_templates() -> (String, String, String, Vec<String>) {
+        let mut nested_items = String::new();
+        for index in 0..1500 {
+            if index > 0 {
+                nested_items.push(',');
+            }
+            nested_items.push_str(&format!(
+                r#"{{"id":{index},"ok":true,"label":"nested-tool-payload","values":[1,2,3,4],"meta":{{"k":"v"}}}}"#
+            ));
+        }
+        let nested_line = String::from(
+            r#"{"type":"message","timestamp":"2026-06-01T00:00:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"running tool"},{"type":"toolCall","id":"call-1","name":"bash","arguments":{"command":"echo","payload":["#,
+        ) + &nested_items
+            + r#"]}}]}}"#;
+        assert!(
+            serde_json::from_str::<Value>(&nested_line).is_ok(),
+            "nested benchmark template must be valid JSON"
+        );
+
+        let mut escaped_body = String::new();
+        for _ in 0..9000 {
+            escaped_body.push_str(r#"line\n\"quoted\"\\slash\t\u4e2d"#);
+        }
+        let escaped_line = String::from(
+            r#"{"type":"message","timestamp":"2026-06-02T00:00:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":""#,
+        ) + &escaped_body
+            + r#""}]}}"#;
+        assert!(
+            serde_json::from_str::<Value>(&escaped_line).is_ok(),
+            "escaped benchmark template must be valid JSON"
+        );
+
+        let base64_data = "A".repeat(100_000);
+        let base64_line = String::from(
+            r#"{"type":"message","timestamp":"2026-06-03T00:00:00.000Z","message":{"role":"assistant","content":[{"type":"image","data":""#,
+        ) + &base64_data
+            + r#""},{"type":"text","text":"described"}]}}"#;
+        assert!(
+            serde_json::from_str::<Value>(&base64_line).is_ok(),
+            "base64 benchmark template must be valid JSON"
+        );
+
+        let typical_text = "session tool output text ".repeat(60);
+        let typical_lines = vec![
+            message("assistant", "2026-06-04T00:00:00.000Z", &typical_text),
+            message("user", "2026-06-04T00:00:01.000Z", &typical_text),
+            serde_json::json!({
+                "type": "message",
+                "timestamp": "2026-06-04T00:00:02.000Z",
+                "message": { "role": "toolResult", "content": [{ "type": "text", "text": typical_text }] }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "message",
+                "timestamp": "2026-06-04T00:00:03.000Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "text", "text": "short reply" },
+                        { "type": "toolCall", "id": "c2", "name": "read", "arguments": { "path": "/tmp/file.txt", "offset": 0 } }
+                    ]
+                }
+            })
+            .to_string(),
+        ];
+        (nested_line, escaped_line, base64_line, typical_lines)
+    }
+
+    fn write_benchmark_fixture(root: &Path, target_bytes: u64) -> Result<u64, String> {
+        use std::io::{BufWriter, Write};
+
+        let (nested_line, escaped_line, base64_line, typical_lines) = benchmark_templates();
+        let bucket_count = 16usize;
+        let files_per_bucket = 2usize;
+        let file_count = bucket_count * files_per_bucket;
+        let per_file_target = target_bytes / file_count as u64;
+        let avg_typical_len =
+            typical_lines.iter().map(String::len).sum::<usize>() / typical_lines.len();
+        let mut file_index = 0usize;
+        for bucket_index in 0..bucket_count {
+            let bucket = root.join(format!("--bench-{bucket_index:02}--"));
+            fs::create_dir_all(&bucket).map_err(|error| error.to_string())?;
+            for _ in 0..files_per_bucket {
+                let path = bucket.join(format!("bench-{file_index}.jsonl"));
+                let file = fs::File::create(&path).map_err(|error| error.to_string())?;
+                let mut writer = BufWriter::with_capacity(1 << 20, file);
+                let mut written = 0u64;
+                let mut write_line = |line: &str, written: &mut u64| -> Result<(), String> {
+                    writer
+                        .write_all(line.as_bytes())
+                        .map_err(|error| error.to_string())?;
+                    writer.write_all(b"\n").map_err(|error| error.to_string())?;
+                    *written += line.len() as u64 + 1;
+                    Ok(())
+                };
+                let header_line = header(
+                    &format!("bench-{file_index}"),
+                    &format!("/tmp/picot-bench-project-{}", file_index % 8),
+                    None,
+                );
+                write_line(&header_line, &mut written)?;
+                let first_user = message("user", "2026-01-01T00:00:00.000Z", "benchmark first");
+                write_line(&first_user, &mut written)?;
+
+                let remaining = per_file_target.saturating_sub(written);
+                let mut nested_left = (remaining * 45 / 100) / nested_line.len() as u64;
+                let mut escaped_left = (remaining * 25 / 100) / escaped_line.len() as u64;
+                let mut base64_left = (remaining * 15 / 100) / base64_line.len() as u64;
+                let mut typical_left = (remaining * 15 / 100) / avg_typical_len.max(1) as u64;
+                let mut typical_index = 0usize;
+                while nested_left > 0 || escaped_left > 0 || base64_left > 0 || typical_left > 0 {
+                    if nested_left > 0 {
+                        write_line(&nested_line, &mut written)?;
+                        nested_left -= 1;
+                    }
+                    if escaped_left > 0 {
+                        write_line(&escaped_line, &mut written)?;
+                        escaped_left -= 1;
+                    }
+                    if base64_left > 0 {
+                        write_line(&base64_line, &mut written)?;
+                        base64_left -= 1;
+                    }
+                    if typical_left > 0 {
+                        write_line(
+                            &typical_lines[typical_index % typical_lines.len()],
+                            &mut written,
+                        )?;
+                        typical_index += 1;
+                        typical_left -= 1;
+                    }
+                }
+                while written < per_file_target {
+                    write_line(
+                        &typical_lines[typical_index % typical_lines.len()],
+                        &mut written,
+                    )?;
+                    typical_index += 1;
+                }
+                writer.flush().map_err(|error| error.to_string())?;
+                file_index += 1;
+            }
+        }
+        let mut total_bytes = 0u64;
+        let mut files = Vec::new();
+        collect_jsonl_files(root, &mut files);
+        for file in files {
+            total_bytes += fs::metadata(&file)
+                .map_err(|error| error.to_string())?
+                .len();
+        }
+        Ok(total_bytes)
+    }
+
+    #[derive(Clone, Copy)]
+    enum BenchScanner {
+        Value,
+        Narrow,
+    }
+
+    fn run_bench_scan(scanner: BenchScanner, root: &Path, workers: usize) -> Vec<ManagedProject> {
+        match scanner {
+            BenchScanner::Value => scan_value_baseline_with_workers(root, workers).unwrap(),
+            BenchScanner::Narrow => scan_inner_with_workers(root, &[], None, workers).unwrap(),
+        }
+    }
+
+    #[test]
+    #[ignore = "writes a ~1 GiB synthetic store into the temp directory"]
+    fn benchmark_narrow_projection_against_value_scanner() {
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("sessions");
+        fs::create_dir_all(&root).unwrap();
+        let target_bytes = 1024 * 1024 * 1024u64;
+        let actual_bytes = write_benchmark_fixture(&root, target_bytes).unwrap();
+        println!(
+            "BENCH fixture bytes={} ({:.2} GiB)",
+            actual_bytes,
+            actual_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+        let workers = scan_worker_limit();
+        println!("BENCH workers={workers}");
+
+        let narrow_result = run_bench_scan(BenchScanner::Narrow, &root, workers);
+        let value_result = run_bench_scan(BenchScanner::Value, &root, workers);
+        assert_eq!(
+            narrow_result, value_result,
+            "narrow projection diverged from Value baseline on the synthetic store"
+        );
+        let session_count: usize = narrow_result.iter().map(|p| p.sessions.len()).sum();
+        println!("BENCH results_checked sessions={session_count}");
+
+        let variants = [
+            ("value_serial", BenchScanner::Value, 1usize),
+            ("narrow_serial", BenchScanner::Narrow, 1usize),
+            ("value_parallel", BenchScanner::Value, workers),
+            ("narrow_parallel", BenchScanner::Narrow, workers),
+        ];
+        let rounds = 3usize;
+        let mut samples: Vec<Vec<Duration>> = vec![Vec::new(); variants.len()];
+        for round in 0..rounds {
+            let order: Vec<usize> = if round % 2 == 0 {
+                (0..variants.len()).collect()
+            } else {
+                (0..variants.len()).rev().collect()
+            };
+            for index in order {
+                let (name, scanner, worker_count) = variants[index];
+                let start = Instant::now();
+                let result = run_bench_scan(scanner, &root, worker_count);
+                let elapsed = start.elapsed();
+                std::hint::black_box(&result);
+                println!(
+                    "BENCH sample round={round} variant={name} ms={:.1}",
+                    elapsed.as_secs_f64() * 1000.0
+                );
+                samples[index].push(elapsed);
+            }
+        }
+        let medians: Vec<f64> = samples
+            .iter_mut()
+            .map(|times| {
+                times.sort();
+                times[times.len() / 2].as_secs_f64() * 1000.0
+            })
+            .collect();
+        for (index, (name, _, _)) in variants.iter().enumerate() {
+            println!("BENCH median variant={name} ms={:.1}", medians[index]);
+        }
+        let serial_speedup = (medians[0] - medians[1]) / medians[0] * 100.0;
+        let parallel_speedup = (medians[2] - medians[3]) / medians[2] * 100.0;
+        println!("BENCH speedup serial={serial_speedup:.1}% parallel={parallel_speedup:.1}%");
     }
 }

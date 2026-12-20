@@ -181,20 +181,41 @@ export function setupSessionManagementPage({ container, transport }) {
   const handoffContext = $("handoff-context");
   let rowMenu = null;
 
-  const allSessions = () =>
-    state.projects.flatMap((project) => project.sessions.map((session) => ({ project, session })));
+  // One pass per catalog load: path -> session and parentPath -> protected
+  // parents, so row rendering and protection checks stay O(sessions) overall.
+  let sessionIndex = null;
 
-  const findSession = (path) => allSessions().find(({ session }) => session.path === path);
+  const invalidateSessionIndex = () => {
+    sessionIndex = null;
+  };
+
+  const getSessionIndex = () => {
+    if (sessionIndex) return sessionIndex;
+    const all = [];
+    const byPath = new Map();
+    const blockedParents = new Set();
+    for (const project of state.projects) {
+      for (const session of project.sessions) {
+        const entry = { project, session };
+        all.push(entry);
+        if (!byPath.has(session.path)) byPath.set(session.path, entry);
+        if (session.parentPath != null && state.protectedPaths.has(session.path)) {
+          blockedParents.add(session.parentPath);
+        }
+      }
+    }
+    sessionIndex = { all, byPath, blockedParents };
+    return sessionIndex;
+  };
+
+  const allSessions = () => getSessionIndex().all;
+
+  const findSession = (path) => getSessionIndex().byPath.get(path);
 
   const isProtected = (session) => state.protectedPaths.has(session.path);
 
-  const childrenOf = (session) =>
-    state.projects
-      .flatMap((project) => project.sessions)
-      .filter((candidate) => candidate.parentPath === session.path);
-
   const isGroupBlocked = (session) =>
-    session.kind === "main" && childrenOf(session).some(isProtected);
+    session.kind === "main" && getSessionIndex().blockedParents.has(session.path);
 
   const isArchivable = (session) => !isProtected(session) && !isGroupBlocked(session);
 
@@ -289,18 +310,32 @@ export function setupSessionManagementPage({ container, transport }) {
     const visible = project.sessions.filter((session) => matches(project, session));
     if (visible.length === 0) return "";
     const visiblePaths = new Set(visible.map((session) => session.path));
-    const mains = visible.filter((session) => session.kind === "main");
-    const orphanRows = visible.filter((session) => session.kind === "orphan");
-    const looseChildren = visible.filter(
-      (session) =>
-        session.kind === "child" && !(session.parentPath && visiblePaths.has(session.parentPath)),
-    );
+    const mains = [];
+    const orphanRows = [];
+    const looseChildren = [];
+    const visibleChildrenByParent = new Map();
+    for (const session of visible) {
+      if (session.kind === "main") {
+        mains.push(session);
+      } else if (session.kind === "orphan") {
+        orphanRows.push(session);
+      } else if (session.kind === "child") {
+        if (session.parentPath && visiblePaths.has(session.parentPath)) {
+          let siblings = visibleChildrenByParent.get(session.parentPath);
+          if (!siblings) {
+            siblings = [];
+            visibleChildrenByParent.set(session.parentPath, siblings);
+          }
+          siblings.push(session);
+        } else {
+          looseChildren.push(session);
+        }
+      }
+    }
     const projectName = project.path ?? t("settings.sessions.unknownProject");
     const projectKey = project.path ?? "";
     const collapsed = state.collapsedProjects.has(projectKey);
-    const projectArchivable = project.sessions.filter(
-      (session) => matches(project, session) && isArchivable(session),
-    );
+    const projectArchivable = visible.filter(isArchivable);
     const projectSelectable = projectArchivable.filter((session) =>
       state.selection.has(session.path),
     ).length;
@@ -312,8 +347,7 @@ export function setupSessionManagementPage({ container, transport }) {
       project.dirStatus === "available"
         ? ""
         : `<span class="sm-project-status">${escapeHtml(t(`settings.sessions.directoryStatus.${project.dirStatus}`))}</span>`;
-    const childrenFor = (main) =>
-      visible.filter((session) => session.kind === "child" && session.parentPath === main.path);
+    const childrenFor = (main) => visibleChildrenByParent.get(main.path) ?? [];
     const childList = (main) => {
       const children = childrenFor(main);
       if (children.length === 0 || !state.expandedSessions.has(main.path)) return "";
@@ -462,16 +496,23 @@ export function setupSessionManagementPage({ container, transport }) {
     range.hidden = activity.value !== "custom";
   }
 
-  async function load() {
+  async function load(timing = null) {
     if (state.busy) return;
     state.busy = true;
     showFeedback(t("settings.sessions.loading"));
+    let payloadChars = 0;
     try {
+      if (timing) timing.t1 = performance.now();
       const result = await transport.sessionManagementCatalog();
+      if (timing) {
+        timing.t2 = performance.now();
+        payloadChars = JSON.stringify(result ?? null)?.length ?? 0;
+      }
       state.projects = Array.isArray(result?.projects) ? result.projects : [];
       state.protectedPaths = new Set(result?.protectedPaths ?? []);
       state.protectionUnknown = Number(result?.protectionUnknown ?? 0);
       state.loaded = true;
+      invalidateSessionIndex();
       // Protection can change between scans: drop selections that are no longer
       // archivable instead of keeping a stale, unexecutable selection.
       for (const path of [...state.selection]) {
@@ -479,17 +520,28 @@ export function setupSessionManagementPage({ container, transport }) {
         if (!found || !isArchivable(found.session)) state.selection.delete(path);
       }
       showFeedback("");
+      if (timing) timing.t3 = performance.now();
     } catch (error) {
+      if (timing && timing.t2 === undefined) timing.t2 = performance.now();
       state.projects = [];
+      invalidateSessionIndex();
       showFeedback(
         t("settings.sessions.loadFailed", {
           reason: error?.message ?? String(error),
         }),
         "error",
       );
+      if (timing) timing.t3 = performance.now();
     } finally {
       state.busy = false;
       render();
+      if (timing) {
+        timing.t4 = performance.now();
+        const span = (start, end) => (end - start).toFixed(1);
+        console.info(
+          `[SessionMgmt] timing click_to_request_ms=${span(timing.t0, timing.t1)} request_ms=${span(timing.t1, timing.t2)} state_update_ms=${span(timing.t2, timing.t3)} render_ms=${span(timing.t3, timing.t4)} total_ms=${span(timing.t0, timing.t4)} payload_chars=${payloadChars}`,
+        );
+      }
     }
   }
 
@@ -1060,10 +1112,11 @@ export function setupSessionManagementPage({ container, transport }) {
   return {
     /** Reload on every entry: protection depends on what runs right now. */
     async activate() {
+      const timing = { t0: performance.now() };
       // Every entry opens at the default all-expanded view instead of
       // inheriting the previous visit's collapse state.
       state.collapsedProjects.clear();
-      await load();
+      await load(timing);
     },
     leave() {
       closeRowMenu();
