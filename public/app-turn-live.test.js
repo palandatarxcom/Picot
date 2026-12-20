@@ -654,3 +654,137 @@ test("a live thinking row collapses when its segment ends, and re-opens on click
   expect(rows).toHaveLength(1);
   for (const row of rows) expect(isExpanded(row)).toBe(false);
 });
+
+test("live tool cards show Bash tails, edit/write previews and turn media while rails fold", async () => {
+  await import("./app.js?turn-live-tool-previews");
+  const ws = wsInstances.at(-1);
+  let sequence = 0;
+  const target = { workspaceId: "w1", sessionId: "s1", instanceId: "primary" };
+  const send = (event) =>
+    ws.onmessage({
+      data: JSON.stringify({
+        type: "runtime_event",
+        protocolVersion: 2,
+        sequence: ++sequence,
+        target,
+        event,
+      }),
+    });
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk";
+
+  send({ type: "agent_start" });
+  send({ type: "message_start", message: { role: "assistant", content: [] } });
+  send({
+    type: "message_update",
+    message: { role: "assistant", content: [{ type: "text", text: "working" }] },
+    assistantMessageEvent: { type: "text_delta", delta: "working" },
+  });
+  send({
+    type: "message_end",
+    message: { role: "assistant", content: [{ type: "text", text: "working" }] },
+    entryId: "l1",
+  });
+
+  send({
+    type: "tool_execution_start",
+    toolCallId: "live-bash",
+    toolName: "bash",
+    args: { command: "make" },
+  });
+  send({
+    type: "tool_execution_update",
+    toolCallId: "live-bash",
+    partialResult: { content: [{ type: "text", text: "one\ntwo\nthree\nfour" }] },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const bashCard = document.querySelector('.tool-card[data-tool-call-id="live-bash"]');
+  expect(bashCard).not.toBeNull();
+  expect(bashCard.querySelectorAll(".tool-summary-line").length).toBe(3);
+  expect(bashCard.querySelector(".tool-summary").textContent).toContain("four");
+  send({
+    type: "tool_execution_end",
+    toolCallId: "live-bash",
+    result: {
+      content: [{ type: "text", text: "one\ntwo\nthree\nfour\n\nCommand exited with code 2" }],
+      isError: true,
+    },
+    isError: true,
+  });
+
+  send({
+    type: "tool_execution_start",
+    toolCallId: "live-edit",
+    toolName: "edit",
+    args: { path: "src/app.js" },
+  });
+  send({
+    type: "tool_execution_end",
+    toolCallId: "live-edit",
+    result: {
+      content: [{ type: "text", text: "Successfully replaced 1 block(s)" }],
+      details: { diff: "-1 const oldName = 1;\n+1 const newName = 1;" },
+      isError: false,
+    },
+    isError: false,
+  });
+
+  send({
+    type: "tool_execution_start",
+    toolCallId: "live-write",
+    toolName: "write",
+    args: { path: "a.txt", content: "alpha\nbeta" },
+  });
+  send({
+    type: "tool_execution_end",
+    toolCallId: "live-write",
+    result: { content: [{ type: "text", text: "Wrote file" }], isError: false },
+    isError: false,
+  });
+
+  send({
+    type: "tool_execution_start",
+    toolCallId: "live-image",
+    toolName: "read",
+    args: { path: "shot.png" },
+  });
+  send({
+    type: "tool_execution_end",
+    toolCallId: "live-image",
+    result: {
+      content: [
+        { type: "text", text: "ok" },
+        { type: "image", data: png, mimeType: "image/png" },
+      ],
+      isError: false,
+    },
+    isError: false,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+
+  const editCard = document.querySelector('.tool-card[data-tool-call-id="live-edit"]');
+  expect(editCard.querySelector(".tool-error-reason")).toBeNull();
+  expect(editCard.querySelectorAll(".tool-preview-row").length).toBe(2);
+  expect(editCard.querySelector(".tool-preview-row.diff-removed")).not.toBeNull();
+  expect(editCard.querySelector(".tool-preview-row.diff-added")).not.toBeNull();
+  const writeCard = document.querySelector('.tool-card[data-tool-call-id="live-write"]');
+  expect(writeCard.querySelectorAll(".tool-preview-row").length).toBe(2);
+  expect(writeCard.querySelector(".tool-summary").textContent).toContain("alpha");
+
+  const turn = document.querySelector("section.turn");
+  const media = turn.querySelector(".turn-media");
+  const img = media?.querySelector("img.tool-media-image");
+  expect(img).not.toBeNull();
+  expect(img.closest(".process-details-body")).toBeNull();
+  expect(img.closest(".tool-card-body")).toBeNull();
+  // Double collapse (rail + tool card) still leaves the image mounted.
+  const railToggle = turn.querySelector(".process-details-toggle");
+  if (railToggle.getAttribute("aria-expanded") === "true") railToggle.click();
+  const imageCard = document.querySelector('.tool-card[data-tool-call-id="live-image"]');
+  const header = imageCard.querySelector(".tool-card-header");
+  if (header.getAttribute("aria-expanded") === "true") header.click();
+  expect(header.getAttribute("aria-expanded")).toBe("false");
+  expect(turn.querySelector(".turn-media img.tool-media-image")).toBe(img);
+  expect(img.isConnected).toBe(true);
+  send({ type: "agent_end" });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+});

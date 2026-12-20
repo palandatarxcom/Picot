@@ -6677,6 +6677,7 @@ body.hide-thinking .thinking-block {
   overflow-x: auto;
   white-space: pre-wrap;
   border-bottom: 1px solid var(--border);
+  unicode-bidi: isolate;
 }
 
 :root[data-theme="clean"] .tool-args,
@@ -6756,6 +6757,251 @@ body.hide-thinking .thinking-block {
 :root[data-theme="sage"] .diff-added {
   background: rgba(40, 160, 90, 0.08);
   color: #1a8a5a;
+}
+
+/* ── Tool card summaries, previews and media ── */
+.tool-card-header:focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: -2px;
+}
+
+.tool-summary {
+  border-top: 1px solid var(--border);
+  padding: var(--space-1) var(--space-3);
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+
+.tool-summary[hidden] {
+  display: none;
+}
+
+.tool-summary-line,
+.tool-summary-count,
+.tool-error-reason {
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-height: 1.4em;
+}
+
+.tool-error-reason {
+  color: var(--error);
+}
+
+.tool-summary-count {
+  color: var(--text-dim);
+}
+
+.tool-hints {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-2);
+  color: var(--text-dim);
+}
+
+.tool-hints-label {
+  color: var(--text-dim);
+}
+
+.tool-hint {
+  color: var(--text-secondary);
+}
+
+.tool-preview {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  overflow: hidden;
+  border-radius: var(--radius-xs);
+}
+
+.tool-preview-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  white-space: nowrap;
+  overflow: hidden;
+  min-width: 0;
+  padding: 0 var(--space-1);
+}
+
+.tool-preview-row.diff-removed {
+  background: rgba(248, 113, 113, 0.1);
+  color: inherit;
+}
+
+.tool-preview-row.diff-added {
+  background: rgba(52, 211, 153, 0.1);
+  color: inherit;
+}
+
+.tool-preview-row.diff-context,
+.tool-preview-row.diff-gap {
+  color: var(--text-secondary);
+}
+
+:root[data-theme="clean"] .tool-preview-row.diff-removed,
+:root[data-theme="terracotta"] .tool-preview-row.diff-removed,
+:root[data-theme="sage"] .tool-preview-row.diff-removed {
+  background: rgba(220, 80, 80, 0.1);
+  color: inherit;
+}
+
+:root[data-theme="clean"] .tool-preview-row.diff-added,
+:root[data-theme="terracotta"] .tool-preview-row.diff-added,
+:root[data-theme="sage"] .tool-preview-row.diff-added {
+  background: rgba(40, 160, 90, 0.1);
+  color: inherit;
+}
+
+.tool-preview-marker {
+  flex: 0 0 auto;
+  width: 1ch;
+  color: var(--text-dim);
+}
+
+.tool-preview-row.diff-removed .tool-preview-marker {
+  color: var(--error);
+}
+
+.tool-preview-row.diff-added .tool-preview-marker {
+  color: var(--success);
+}
+
+.tool-preview-number {
+  flex: 0 0 auto;
+  min-width: 2ch;
+  text-align: right;
+  color: var(--text-dim);
+}
+
+.tool-preview-code {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+
+.tool-preview-word {
+  background: rgba(248, 113, 113, 0.36);
+  border-radius: var(--radius-xs);
+}
+
+.tool-preview-row.diff-added .tool-preview-word {
+  background: rgba(52, 211, 153, 0.34);
+}
+
+:root[data-theme="clean"] .tool-preview-row.diff-removed .tool-preview-word,
+:root[data-theme="terracotta"] .tool-preview-row.diff-removed .tool-preview-word,
+:root[data-theme="sage"] .tool-preview-row.diff-removed .tool-preview-word {
+  background: rgba(200, 50, 50, 0.34);
+}
+
+:root[data-theme="clean"] .tool-preview-row.diff-added .tool-preview-word,
+:root[data-theme="terracotta"] .tool-preview-row.diff-added .tool-preview-word,
+:root[data-theme="sage"] .tool-preview-row.diff-added .tool-preview-word {
+  background: rgba(30, 140, 75, 0.32);
+}
+
+.tool-preview-more,
+.tool-preview-empty {
+  color: var(--text-dim);
+  padding-top: var(--space-0-5);
+}
+
+.tool-diff-raw {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--border);
+  background: rgba(0, 0, 0, 0.08);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: var(--font-size-sm);
+  white-space: pre;
+  overflow: auto;
+  max-height: 260px;
+  overscroll-behavior: contain;
+  unicode-bidi: isolate;
+}
+
+/* The expanded diff keeps Pi's original text, one inline line per newline;
+   only the sign colours the line. */
+.tool-diff-line.tool-diff-added {
+  background: rgba(52, 211, 153, 0.1);
+}
+
+.tool-diff-line.tool-diff-removed {
+  background: rgba(248, 113, 113, 0.1);
+}
+
+:root[data-theme="clean"] .tool-diff-line.tool-diff-removed,
+:root[data-theme="terracotta"] .tool-diff-line.tool-diff-removed,
+:root[data-theme="sage"] .tool-diff-line.tool-diff-removed {
+  background: rgba(220, 80, 80, 0.1);
+}
+
+:root[data-theme="clean"] .tool-diff-line.tool-diff-added,
+:root[data-theme="terracotta"] .tool-diff-line.tool-diff-added,
+:root[data-theme="sage"] .tool-diff-line.tool-diff-added {
+  background: rgba(40, 160, 90, 0.1);
+}
+/* The sign keeps its colour from the collapsed preview's marker palette. */
+.tool-diff-line.tool-diff-removed .tool-diff-sign {
+  color: var(--error);
+}
+
+.tool-diff-line.tool-diff-added .tool-diff-sign {
+  color: var(--success);
+}
+
+.tool-output {
+  unicode-bidi: isolate;
+}
+
+.turn-media,
+.tool-media {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: flex-start;
+  margin: var(--space-1) 0;
+}
+
+.turn-media:empty,
+.tool-media:empty,
+.tool-media-group:empty {
+  display: none;
+}
+
+.tool-media-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: flex-start;
+  max-width: 100%;
+}
+
+.tool-media-image {
+  display: block;
+  max-width: min(100%, 280px);
+  max-height: 200px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-glass);
+}
+
+.tool-media-placeholder {
+  color: var(--text-dim);
+  font-size: var(--font-size-sm);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  padding: var(--space-1) var(--space-2);
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 /* ═══════════════════════════════════════════════════════

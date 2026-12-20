@@ -24,6 +24,114 @@ function makeSession(prefix, count) {
     const userId = `${prefix}-u${i}`;
     const answerId = `${prefix}-a${i}`;
     const parentAnswer = i === 0 ? null : `${prefix}-a${i - 1}`;
+    if (i === count - 1) {
+      const callsId = `${prefix}-calls`;
+      const tools = [
+        {
+          type: "toolCall",
+          id: `${prefix}-call-write`,
+          name: "write",
+          arguments: { path: `src/${prefix}.js`, content: "const a = 1;\nconst b = 2;" },
+        },
+        {
+          type: "toolCall",
+          id: `${prefix}-call-edit`,
+          name: "edit",
+          arguments: { path: `src/${prefix}-legacy.js` },
+        },
+        {
+          type: "toolCall",
+          id: `${prefix}-call-read`,
+          name: "read",
+          arguments: { path: "shot.png" },
+        },
+        {
+          type: "toolCall",
+          id: `${prefix}-call-orphan`,
+          name: "edit",
+          arguments: { path: "src/orphan.js" },
+        },
+      ];
+      const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk";
+      const results = [
+        {
+          id: `${prefix}-tr-write`,
+          message: {
+            role: "toolResult",
+            toolCallId: `${prefix}-call-write`,
+            content: [{ type: "text", text: "Wrote file" }],
+            isError: false,
+          },
+        },
+        {
+          id: `${prefix}-tr-edit`,
+          message: {
+            role: "toolResult",
+            toolCallId: `${prefix}-call-edit`,
+            content: [{ type: "text", text: "ok" }],
+            details: { diff: "-1 old value\n+1 new value" },
+          },
+        },
+        {
+          id: `${prefix}-tr-read`,
+          message: {
+            role: "toolResult",
+            toolCallId: `${prefix}-call-read`,
+            content: [
+              { type: "text", text: "ok" },
+              { type: "image", data: png, mimeType: "image/png" },
+            ],
+            isError: false,
+          },
+        },
+      ];
+      entries.push(
+        {
+          id: userId,
+          parentId: parentAnswer,
+          type: "message",
+          message: { role: "user", content: `${prefix} prompt ${i}` },
+        },
+        {
+          id: callsId,
+          parentId: userId,
+          type: "message",
+          message: { role: "assistant", content: tools },
+        },
+        ...results.map((result, index) => ({
+          id: result.id,
+          parentId: index === 0 ? callsId : results[index - 1].id,
+          type: "message",
+          message: result.message,
+        })),
+        {
+          id: answerId,
+          parentId: results.at(-1).id,
+          type: "message",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: `${prefix} answer ${i}` }],
+          },
+        },
+      );
+      snapshotMessages.push(
+        { role: "user", content: `${prefix} prompt ${i}` },
+        { role: "assistant", content: tools },
+        ...results.map((result) => result.message),
+        { role: "assistant", content: [{ type: "text", text: `${prefix} answer ${i}` }] },
+      );
+      diskMessages.push(
+        { role: "user", content: `${prefix} prompt ${i}`, entryId: userId },
+        { role: "assistant", content: tools, entryId: callsId },
+        ...results.map((result) => ({ ...result.message, entryId: result.id })),
+        {
+          role: "assistant",
+          content: [{ type: "text", text: `${prefix} answer ${i}` }],
+          entryId: answerId,
+        },
+      );
+      continue;
+    }
     entries.push(
       {
         id: userId,
@@ -415,3 +523,49 @@ test("legacy historyMode keeps full history, local gate, local Info locate and n
 function infoPanelText() {
   return document.getElementById("info-panel").textContent;
 }
+
+test("legacy history renders matched tool previews/media and degrades missing metadata", async () => {
+  await import("./app.js?legacy-tool-previews");
+  const ws = wsInstances.at(-1);
+  await waitFor(() => ws.readyState === FakeWebSocket.OPEN);
+  await globalThis.__picotPagedHistory;
+  await waitFor(() => document.getElementById("messages").textContent.includes("s1 prompt 6"));
+  await waitFor(() => document.querySelector('#messages [data-entry-id="s1-u6"]') !== null);
+
+  const messages = document.getElementById("messages");
+  const writeCard = messages.querySelector('.tool-card[data-tool-call-id="s1-call-write"]');
+  expect(writeCard).not.toBeNull();
+  expect(writeCard.querySelectorAll(".tool-preview-row").length).toBe(2);
+  expect(writeCard.querySelector(".tool-summary").textContent).toContain("const a = 1;");
+  expect(writeCard.querySelector(".tool-card-body").classList.contains("expanded")).toBe(false);
+
+  // History success requires an explicit isError === false; missing metadata
+  // and unmatched calls never produce red/green diffs.
+  const editCard = messages.querySelector('.tool-card[data-tool-call-id="s1-call-edit"]');
+  expect(editCard).not.toBeNull();
+  expect(editCard.querySelector(".tool-preview")).toBeNull();
+  const orphanCard = messages.querySelector('.tool-card[data-tool-call-id="s1-call-orphan"]');
+  expect(orphanCard).not.toBeNull();
+  expect(orphanCard.querySelector(".tool-preview")).toBeNull();
+
+  const readCard = messages.querySelector('.tool-card[data-tool-call-id="s1-call-read"]');
+  expect(readCard).not.toBeNull();
+  const img = readCard.closest(".tool-card").querySelector("img.tool-media-image");
+  expect(img).toBeNull();
+  const turn = messages.querySelector("section.turn:last-of-type");
+  const railImg = turn.querySelector(".turn-media img.tool-media-image");
+  expect(railImg).not.toBeNull();
+  expect(railImg.closest(".process-details-body")).toBeNull();
+  expect(railImg.closest(".tool-card-body")).toBeNull();
+
+  // Expanding the card keeps the image mounted once; folding the rail keeps it visible.
+  readCard.querySelector(".tool-card-header").click();
+  expect(turn.querySelectorAll(".turn-media img.tool-media-image").length).toBe(1);
+  const railToggle = turn.querySelector(".process-details-toggle");
+  if (railToggle.getAttribute("aria-expanded") === "true") railToggle.click();
+  expect(turn.querySelector(".turn-media img.tool-media-image")).toBe(railImg);
+
+  writeCard.querySelector(".tool-card-header").click();
+  expect(writeCard.querySelector(".tool-args").textContent).toContain("const a = 1;");
+  expect(writeCard.querySelector(".tool-output").textContent).toContain("Wrote file");
+});

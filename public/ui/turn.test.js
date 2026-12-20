@@ -171,4 +171,15 @@ describe("createTurnSection", () => {
       "Process details · 2 steps",
     );
   });
+
+  test("each turn exposes a media slot outside the collapsible rail body", () => {
+    for (const withStatus of [true, false]) {
+      const turn = createTurnSection({ turnId: `media-${withStatus}`, withStatus });
+      const mediaHost = turn.media?.host;
+      expect(mediaHost).toBeTruthy();
+      expect(turn.rail.host.contains(mediaHost)).toBe(false);
+      expect(mediaHost.closest(".process-details-body")).toBeNull();
+      expect(mediaHost.parentElement).toBe(turn.rail.wrapper);
+    }
+  });
 });

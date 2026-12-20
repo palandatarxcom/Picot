@@ -5189,7 +5189,9 @@ function handleToolExecutionStart(event) {
     demoteAnswerSegmentIntoRail();
     turnRailSteps += 1;
     turnRailToolCalls += 1;
-    toolCardRenderer.createToolCard(state.getToolExecution(toolCallId), activeTurn.rail.host);
+    toolCardRenderer.createToolCard(state.getToolExecution(toolCallId), activeTurn.rail.host, {
+      mediaHost: activeTurn.media?.host ?? null,
+    });
   } else {
     toolCardRenderer.createToolCard(state.getToolExecution(toolCallId));
   }
@@ -5198,11 +5200,10 @@ function handleToolExecutionStart(event) {
 
 function handleToolExecutionUpdate(event) {
   const { toolCallId, partialResult } = event;
-  const output = formatToolOutput(partialResult);
 
   state.updateToolExecution(toolCallId, {
     status: "streaming",
-    output,
+    partialResult,
   });
 
   toolCardRenderer.updateToolCard(state.getToolExecution(toolCallId));
@@ -5217,11 +5218,10 @@ function handleToolExecutionEnd(event) {
   if (pendingQuestionsBySession.get(pendingKey)?.toolCallId === toolCallId) {
     pendingQuestionsBySession.delete(pendingKey);
   }
-  const output = formatToolOutput(result);
 
   state.updateToolExecution(toolCallId, {
     status: isError ? "error" : "complete",
-    output,
+    result,
     isError,
   });
 
@@ -5325,21 +5325,6 @@ function handleExtensionUIRequest(
     default:
       console.warn("[App] Unknown extension UI method:", event.method);
   }
-}
-
-function formatToolOutput(result) {
-  if (!result) return "";
-
-  if (result.content && Array.isArray(result.content)) {
-    return result.content
-      .map((block) => {
-        if (block.type === "text") return block.text;
-        return JSON.stringify(block);
-      })
-      .join("\n");
-  }
-
-  return JSON.stringify(result, null, 2);
 }
 
 // ═══════════════════════════════════════
@@ -9242,6 +9227,7 @@ function applyPagedTailResync(tailEntries) {
       turnRegistry.delete(id);
       turnAnchors.delete(id);
     }
+    toolCardRenderer.forgetCardsIn(section);
     section.remove();
   }
   for (const id of tailIds) {
@@ -9559,7 +9545,7 @@ function renderHistoryThinkingBlocks(blocks, targetContainer, keyPrefix) {
   return count;
 }
 
-function renderHistoryToolCallBlocks(blocks, toolResults, targetContainer) {
+function renderHistoryToolCallBlocks(blocks, toolResults, targetContainer, mediaHost = null) {
   let count = 0;
   for (const block of blocks) {
     if (block?.type !== "toolCall") continue;
@@ -9567,6 +9553,7 @@ function renderHistoryToolCallBlocks(blocks, toolResults, targetContainer) {
     const card = toolCardRenderer.createHistoryCard(
       { toolCallId: block.id, toolName: block.name, args: block.arguments ?? {} },
       targetContainer,
+      mediaHost ? { mediaHost } : undefined,
     );
     const result = toolResults.get(block.id);
     if (result) toolCardRenderer.addHistoryResult(block.id, result, result.isError);
@@ -9889,6 +9876,7 @@ function renderSessionHistory(
             processBlocks,
             toolResults,
             ensureGroup().host,
+            turnSection.media?.host ?? null,
           );
         }
         if (answerBlocks.length > 0) {
@@ -9944,7 +9932,12 @@ function renderSessionHistory(
           );
           if (el) stepCount += 1;
         }
-        toolCallCount += renderHistoryToolCallBlocks(blocks ?? [], toolResults, railHost);
+        toolCallCount += renderHistoryToolCallBlocks(
+          blocks ?? [],
+          toolResults,
+          railHost,
+          turnSection.media?.host ?? null,
+        );
       }
     }
 
