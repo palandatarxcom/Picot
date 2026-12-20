@@ -6949,6 +6949,36 @@ body.hide-thinking .thinking-block {
   unicode-bidi: isolate;
 }
 
+/* The expanded diff keeps Pi's original text, one inline line per newline;
+   only the sign colours the line. */
+.tool-diff-line.tool-diff-added {
+  background: rgba(52, 211, 153, 0.1);
+}
+
+.tool-diff-line.tool-diff-removed {
+  background: rgba(248, 113, 113, 0.1);
+}
+
+:root[data-theme="clean"] .tool-diff-line.tool-diff-removed,
+:root[data-theme="terracotta"] .tool-diff-line.tool-diff-removed,
+:root[data-theme="sage"] .tool-diff-line.tool-diff-removed {
+  background: rgba(220, 80, 80, 0.1);
+}
+
+:root[data-theme="clean"] .tool-diff-line.tool-diff-added,
+:root[data-theme="terracotta"] .tool-diff-line.tool-diff-added,
+:root[data-theme="sage"] .tool-diff-line.tool-diff-added {
+  background: rgba(40, 160, 90, 0.1);
+}
+/* The sign keeps its colour from the collapsed preview's marker palette. */
+.tool-diff-line.tool-diff-removed .tool-diff-sign {
+  color: var(--error);
+}
+
+.tool-diff-line.tool-diff-added .tool-diff-sign {
+  color: var(--success);
+}
+
 .tool-output {
   unicode-bidi: isolate;
 }

@@ -7,9 +7,11 @@ import { setButtonIcon } from "../icons.js";
 import { createScrollOwner } from "../session/scroll-ownership.js";
 import { showContextMenu } from "../workspace/file-context-menu.js";
 import {
+  classifyDiffLines,
   clipDisplayText,
   extractFullText,
   formatArgsJson,
+  isProjectionTruncated,
   PREVIEW_LIMITS,
   projectToolView,
 } from "./tool-preview.js";
@@ -440,6 +442,9 @@ export class ToolCardRenderer {
     if (state.toolName !== "edit" || state.isError || !state.finalSuccess) return null;
     const result = state.rawResult;
     if (!result || typeof result !== "object") return null;
+    // A projection-truncated page may hold only part of the diff; tinting a
+    // partial diff would invent a change set, so keep it plain.
+    if (isProjectionTruncated(state.args, result, result.details)) return null;
     const diff = result.details?.diff;
     return typeof diff === "string" ? diff : null;
   }
@@ -459,7 +464,42 @@ export class ToolCardRenderer {
       rawEl.className = "tool-diff-raw";
       body.appendChild(rawEl);
     }
-    if (rawEl.textContent !== diff) rawEl.textContent = diff;
+    if (rawEl.dataset.diffRendered === diff) return;
+    rawEl.replaceChildren(...this._renderDiffLines(diff));
+    rawEl.dataset.diffRendered = diff;
+  }
+
+  /**
+   * Render the raw diff as tinted inline lines. Each line keeps its text and
+   * a real newline, so the element's textContent stays the diff verbatim;
+   * only the sign decides the colour, and a diff Pi did not produce stays
+   * plain.
+   */
+  _renderDiffLines(diff) {
+    const classified = classifyDiffLines(diff);
+    if (!classified) {
+      const plain = document.createElement("span");
+      plain.textContent = diff;
+      return [plain];
+    }
+    const endsWithNewline = diff.endsWith("\n");
+    return classified.map((line, index) => {
+      const el = document.createElement("span");
+      el.className = `tool-diff-line tool-diff-${line.kind}`;
+      if (line.kind === "added" || line.kind === "removed") {
+        const sign = document.createElement("span");
+        sign.className = "tool-diff-sign";
+        sign.textContent = line.text.charAt(0);
+        el.append(sign, line.text.slice(1));
+      } else {
+        el.textContent = line.text;
+      }
+      // The newline between lines is real text, so the element's textContent
+      // stays the diff verbatim; a diff without a trailing newline must not
+      // grow one.
+      if (index < classified.length - 1 || endsWithNewline) el.append("\n");
+      return el;
+    });
   }
 
   _activePayload(state) {

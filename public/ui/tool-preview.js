@@ -3,6 +3,7 @@
 
 export const PREVIEW_LIMITS = Object.freeze({
   maxPreviewLines: 16,
+  maxTintedDiffLines: 2000,
   maxMediaImages: 4,
   maxMediaBase64Bytes: 4 * 1024 * 1024,
   maxMediaTotalBase64Bytes: 8 * 1024 * 1024,
@@ -21,6 +22,10 @@ export const PREVIEW_LIMITS = Object.freeze({
   maxWordBudgetMs: 4,
 });
 
+// Pi's display diff rows: a sign, optional padding, the line number, a space
+// and the code. Shared by the preview parser and the expanded-card tint so
+// both read the same shape.
+const DIFF_ROW_PATTERN = /^([ +-])( *)([0-9]+) (.*)$/;
 const TRUNCATED_MARKER = "...[preview truncated]";
 const PREVIEW_TOO_LARGE_MARKER = "[preview: message too large to send in full]";
 const INLINE_CONTROLS =
@@ -393,7 +398,7 @@ function isNonNegativeSafeInteger(value) {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-function isProjectionTruncated(...objects) {
+export function isProjectionTruncated(...objects) {
   for (const object of objects) {
     if (!object || typeof object !== "object") continue;
     if (object.previewTruncated === true) return true;
@@ -414,7 +419,15 @@ export function extractPathFromArgs(args) {
   return "";
 }
 
-export function parseEditDiff(source) {
+/**
+ * Strictly validate a raw Pi display diff and classify every line. The single
+ * acceptance gate for both the collapsed preview (parseEditDiff) and the
+ * expanded tint (classifyDiffLines), so the two can never disagree about
+ * whether a diff is Pi's own: same CRLF handling, number checks, budget and
+ * projection-marker rejection. Gap rows keep their original text; the preview
+ * renders "…" for them.
+ */
+function validateDiffRows(source) {
   if (typeof source !== "string" || source.length === 0) return { ok: false, reason: "missing" };
   if (source.endsWith(TRUNCATED_MARKER) || isPreviewTooLargeString(source)) {
     return { ok: false, reason: "truncated" };
@@ -425,43 +438,61 @@ export function parseEditDiff(source) {
   if (normalized.length === 0) return { ok: false, reason: "empty" };
   const lines = normalized.split("\n");
   const rows = [];
-  let totalRows = 0;
   let hasChange = false;
   for (const line of lines) {
     if (line.length === 0) return { ok: false, reason: "blank" };
     if (/^ +\.\.\.$/.test(line)) {
-      totalRows += 1;
-      if (rows.length < PREVIEW_LIMITS.maxPreviewLines) {
-        rows.push({ kind: "gap", number: "", text: "…" });
-      }
+      rows.push({ rawLine: line, kind: "gap", number: "", text: line });
       continue;
     }
-    const match = /^([ +-])( *)([0-9]+) (.*)$/.exec(line);
+    const match = DIFF_ROW_PATTERN.exec(line);
     if (!match) return { ok: false, reason: "format" };
     const marker = match[1];
     const digits = match[3];
     if (!/^[1-9][0-9]*$/.test(digits)) return { ok: false, reason: "number" };
-    const number = Number(digits);
-    if (!Number.isSafeInteger(number) || number <= 0) return { ok: false, reason: "number" };
+    if (!Number.isSafeInteger(Number(digits))) return { ok: false, reason: "number" };
     if (marker === "+" || marker === "-") hasChange = true;
-    totalRows += 1;
-    if (rows.length < PREVIEW_LIMITS.maxPreviewLines) {
-      const displayText = stripInlineControls(match[4]);
-      rows.push({
-        kind: marker,
-        number: digits,
-        text: displayText.length > 4096 ? displayText.slice(0, 4097) : displayText,
-        textLength: displayText.length,
-      });
-    }
+    const displayText = stripInlineControls(match[4]);
+    rows.push({
+      rawLine: line,
+      kind: marker,
+      number: digits,
+      text: displayText.length > 4096 ? displayText.slice(0, 4097) : displayText,
+      textLength: displayText.length,
+    });
   }
-  if (!hasChange || totalRows === 0) return { ok: false, reason: "no-change" };
+  if (!hasChange || rows.length === 0) return { ok: false, reason: "no-change" };
+  return { ok: true, rows };
+}
+
+export function parseEditDiff(source) {
+  const validated = validateDiffRows(source);
+  if (!validated.ok) return validated;
+  const rows = validated.rows
+    .slice(0, PREVIEW_LIMITS.maxPreviewLines)
+    .map((row) => (row.kind === "gap" ? { ...row, text: "…" } : row));
   return {
     ok: true,
     rows,
-    totalRows,
-    hiddenCount: Math.max(0, totalRows - rows.length),
+    totalRows: validated.rows.length,
+    hiddenCount: Math.max(0, validated.rows.length - rows.length),
   };
+}
+
+/**
+ * Classify each line of a raw Pi diff so the expanded card can tint it.
+ * Uses the same strict gate as parseEditDiff; anything Pi's diff format
+ * would reject returns null and the caller keeps the plain text. Text is
+ * CRLF-normalised, matching the accepted source of truth.
+ */
+export function classifyDiffLines(source) {
+  const validated = validateDiffRows(source);
+  if (!validated.ok) return null;
+  if (validated.rows.length > PREVIEW_LIMITS.maxTintedDiffLines) return null;
+  return validated.rows.map((row) => ({
+    kind: row.kind === "+" ? "added" : row.kind === "-" ? "removed" : "neutral",
+    text: row.rawLine,
+  }));
 }
 
 export function parseWriteContent(content) {

@@ -1,6 +1,7 @@
 // ABOUTME: Pure tests for tool result projections: Bash/search summaries, edit/write previews, media and word diffs.
 import { describe, expect, it } from "vitest";
 import {
+  classifyDiffLines,
   extractFullText,
   formatDisplayLine,
   PREVIEW_LIMITS,
@@ -383,6 +384,38 @@ describe("edit diff parsing", () => {
     expect(parseEditDiff(`+1 ${"x".repeat(PREVIEW_LIMITS.maxEditScanUnits)}`).reason).toBe(
       "budget",
     );
+  });
+  it("rejects projection markers and oversized input without partial previews", () => {
+    expect(parseEditDiff(`${piDiff}...[preview truncated]`).ok).toBe(false);
+    expect(parseEditDiff(`+1 ${"x".repeat(PREVIEW_LIMITS.maxEditScanUnits)}`).reason).toBe(
+      "budget",
+    );
+  });
+
+  it("classifies Pi diff lines with the same strictness as the preview parser", () => {
+    expect(classifyDiffLines("-1 old\n+1 new\n 2 ctx\n    ...")).toEqual([
+      { kind: "removed", text: "-1 old" },
+      { kind: "added", text: "+1 new" },
+      { kind: "neutral", text: " 2 ctx" },
+      { kind: "neutral", text: "    ..." },
+    ]);
+    // CRLF classifies like the strict parser instead of falling to neutral.
+    expect(classifyDiffLines("-1 old\r\n+1 new\r\n")).toEqual([
+      { kind: "removed", text: "-1 old" },
+      { kind: "added", text: "+1 new" },
+    ]);
+    // Anything the strict parser rejects stays untinted: bad numbers, lone CR,
+    // truncation markers, over-budget input and over-limit line counts.
+    expect(classifyDiffLines("-0 old\n+0 new")).toBeNull();
+    expect(classifyDiffLines("-1 old\r+1 new")).toBeNull();
+    expect(classifyDiffLines(`${piDiff}...[preview truncated]`)).toBeNull();
+    expect(classifyDiffLines(`+1 ${"x".repeat(PREVIEW_LIMITS.maxEditScanUnits)}`)).toBeNull();
+    expect(classifyDiffLines(" 1 only context")).toBeNull();
+    const tooManyLines = Array.from(
+      { length: PREVIEW_LIMITS.maxTintedDiffLines + 1 },
+      (_, i) => `${i % 2 === 0 ? "-" : "+"}${i + 1} l`,
+    ).join("\n");
+    expect(classifyDiffLines(tooManyLines)).toBeNull();
   });
 
   it("keeps empty code, indentation and punctuation after the single separator", () => {

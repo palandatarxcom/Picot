@@ -207,6 +207,89 @@ describe("ToolCardRenderer previews", () => {
     expect(card.querySelector(".tool-diff-raw").textContent).toContain("-2 const oldName");
   });
 
+  it("tints the expanded raw diff lines by their +/- marker", () => {
+    const diff = [
+      " 1 const context = 1;",
+      '-2 const oldName = computeValue("x");',
+      '+2 const newName = computeValue("x");',
+      " 3 end",
+    ].join("\n");
+    const card = renderer.createToolCard({
+      toolCallId: "edit-raw-tint",
+      toolName: "edit",
+      args: { path: "src/app.js" },
+      status: "streaming",
+    });
+    renderer.finalizeToolCard(
+      "edit-raw-tint",
+      {
+        content: [{ type: "text", text: "Successfully replaced" }],
+        details: { diff },
+        isError: false,
+      },
+      false,
+    );
+    clickHeader(card);
+
+    const rows = [...card.querySelectorAll(".tool-diff-raw .tool-diff-line")];
+    expect(rows.length).toBe(4);
+    expect(rows[0].classList.contains("tool-diff-removed")).toBe(false);
+    expect(rows[1].classList.contains("tool-diff-removed")).toBe(true);
+    expect(rows[1].querySelector(".tool-diff-sign").textContent).toBe("-");
+    expect(rows[2].classList.contains("tool-diff-added")).toBe(true);
+    expect(rows[2].querySelector(".tool-diff-sign").textContent).toBe("+");
+    // The rendered text is the diff verbatim, newlines included.
+    expect(card.querySelector(".tool-diff-raw").textContent).toBe(diff);
+  });
+
+  it("keeps line breaks in the expanded diff and refuses non-Pi diffs to plain text", () => {
+    const finalize = (id, result) => {
+      const card = renderer.createToolCard({
+        toolCallId: id,
+        toolName: "edit",
+        args: { path: "a.js" },
+        status: "streaming",
+      });
+      renderer.finalizeToolCard(id, result, false);
+      clickHeader(card);
+      return card;
+    };
+    const editResult = (diff, extra) => ({
+      content: [{ type: "text", text: "ok" }],
+      details: { diff },
+      isError: false,
+      ...extra,
+    });
+
+    // Trailing newline and CRLF survive as real characters in the text.
+    const trailing = finalize("edit-trailing", editResult("-1 old\n+1 new\n"));
+    expect(trailing.querySelector(".tool-diff-raw").textContent).toBe("-1 old\n+1 new\n");
+    const crlf = finalize("edit-crlf", editResult("-1 old\r\n+1 new\r\n"));
+    expect(crlf.querySelector(".tool-diff-raw").textContent).toBe("-1 old\n+1 new\n");
+    expect(crlf.querySelector(".tool-diff-line.tool-diff-removed")).not.toBeNull();
+
+    // Invalid or non-Pi diffs stay plain text, with no invented tint.
+    const zeroNumber = finalize("edit-zero", editResult("-0 old\n+0 new"));
+    expect(zeroNumber.querySelector(".tool-diff-line")).toBeNull();
+    expect(zeroNumber.querySelector(".tool-diff-raw").textContent).toBe("-0 old\n+0 new");
+    const truncated = finalize("edit-marked", editResult("-1 old\n+1 new...[preview truncated]"));
+    expect(truncated.querySelector(".tool-diff-line")).toBeNull();
+    const projected = finalize(
+      "edit-projected",
+      editResult("-1 old\n+1 new", {
+        previewTruncated: true,
+      }),
+    );
+    expect(projected.querySelector(".tool-diff-line")).toBeNull();
+    const overLimit = finalize(
+      "edit-over",
+      editResult(
+        Array.from({ length: 2001 }, (_, i) => `${i % 2 === 0 ? "-" : "+"}${i + 1} l`).join("\n"),
+      ),
+    );
+    expect(overLimit.querySelector(".tool-diff-line")).toBeNull();
+  });
+
   it("renders failed or legacy edit results without inventing red/green diff rows", () => {
     const failed = renderer.createToolCard({
       toolCallId: "edit-fail",
