@@ -1050,3 +1050,168 @@ test("scrolling down after an older locate loads newer pages until latest", asyn
   await new Promise((resolve) => setTimeout(resolve, 40));
   expect(pages().length).toBe(4);
 });
+
+test("paged history renders tool previews/media and older pages preserve them", async () => {
+  await import("./app.js?paged-tool-previews");
+  const ws = wsInstances.at(-1);
+  await waitFor(() => globalThis.__picotPagedHistory && ws.readyState === FakeWebSocket.OPEN);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk";
+  const loadPromise = globalThis.__picotPagedHistory.load(target, sessionFile);
+  await waitFor(() =>
+    dataRequests.some((frame) => frame.operation === "read_session_messages_page"),
+  );
+  const initial = dataRequests.at(-1);
+  const entries = [
+    {
+      id: "pu1",
+      parentId: null,
+      type: "message",
+      message: { role: "user", content: "paged tool prompt" },
+    },
+    {
+      id: "pc1",
+      parentId: "pu1",
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "p-write",
+            name: "write",
+            arguments: { path: "src/a.js", content: "const x = 1;\nconst y = 2;" },
+          },
+          {
+            type: "toolCall",
+            id: "p-edit",
+            name: "edit",
+            arguments: { path: "src/b.js" },
+          },
+          {
+            type: "toolCall",
+            id: "p-read",
+            name: "read",
+            arguments: { path: "shot.png" },
+          },
+        ],
+      },
+    },
+    {
+      id: "pr1",
+      parentId: "pc1",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "p-write",
+        content: [{ type: "text", text: "Wrote file" }],
+        isError: false,
+      },
+    },
+    {
+      id: "pr2",
+      parentId: "pr1",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "p-edit",
+        content: [{ type: "text", text: "ok" }],
+        details: { diff: "-1 const old = 1;\n+1 const next = 1;" },
+        isError: false,
+      },
+    },
+    {
+      id: "pr3",
+      parentId: "pr2",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "p-read",
+        content: [
+          { type: "text", text: "ok" },
+          { type: "image", data: png, mimeType: "image/png" },
+        ],
+        isError: false,
+      },
+    },
+    {
+      id: "pa1",
+      parentId: "pr3",
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "paged answer" }] },
+    },
+  ];
+  answerPage(ws, initial, {
+    ...pagePayload({ indices: [], before: "cursor-1", hasMore: true }),
+    entries,
+    turns: [{ start: 0, end: entries.length }],
+  });
+  await loadPromise;
+  await waitFor(() => document.getElementById("messages").textContent.includes("paged answer"));
+
+  const messages = document.getElementById("messages");
+  const writeCard = messages.querySelector('.tool-card[data-tool-call-id="p-write"]');
+  expect(writeCard.querySelectorAll(".tool-preview-row").length).toBe(2);
+  expect(writeCard.querySelector(".tool-summary").textContent).toContain("const x = 1;");
+  const editCard = messages.querySelector('.tool-card[data-tool-call-id="p-edit"]');
+  expect(editCard.querySelectorAll(".tool-preview-row").length).toBe(2);
+  expect(editCard.querySelector(".tool-preview-row.diff-removed")).not.toBeNull();
+  const turnNode = messages.querySelector("[data-turn-id]");
+  const img = turnNode.querySelector(".turn-media img.tool-media-image");
+  expect(img).not.toBeNull();
+  expect(img.closest(".process-details-body")).toBeNull();
+
+  // Gate click prepends an older page; the mounted turn/media stay intact.
+  const gate = messages.querySelector(".history-gate");
+  expect(gate).not.toBeNull();
+  gate.querySelector(".history-gate-btn").click();
+  await waitFor(
+    () => dataRequests.filter((f) => f.operation === "read_session_messages_page").length === 2,
+  );
+  const older = dataRequests.at(-1);
+  const olderEntries = [
+    {
+      id: "ou1",
+      parentId: null,
+      type: "message",
+      message: { role: "user", content: "older prompt" },
+    },
+    {
+      id: "oa1",
+      parentId: "ou1",
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "o-bash", name: "bash", arguments: { command: "seq" } }],
+      },
+    },
+    {
+      id: "or1",
+      parentId: "oa1",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "o-bash",
+        content: [{ type: "text", text: "one\ntwo\nthree\nfour" }],
+        isError: false,
+      },
+    },
+    {
+      id: "oa2",
+      parentId: "or1",
+      type: "message",
+      message: { role: "assistant", content: [{ type: "text", text: "older answer" }] },
+    },
+  ];
+  answerPage(ws, older, {
+    ...pagePayload({ indices: [], before: null, hasMore: false }),
+    entries: olderEntries,
+    turns: [{ start: 0, end: olderEntries.length }],
+  });
+  await waitFor(() => messages.textContent.includes("older answer"));
+  expect(turnNode.isConnected).toBe(true);
+  expect(turnNode.querySelector(".turn-media img.tool-media-image")).toBe(img);
+  const bashCard = messages.querySelector('.tool-card[data-tool-call-id="o-bash"]');
+  expect(bashCard.querySelectorAll(".tool-summary-line").length).toBe(3);
+  expect(bashCard.querySelector(".tool-summary").textContent).toContain("four");
+});

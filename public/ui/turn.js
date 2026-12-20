@@ -64,6 +64,11 @@ export function createTurnSection({
   group.wrapper.classList.add("turn-rail");
   group.wrapper.classList.add("expanded");
   group.wrapper.querySelector(".process-details-toggle")?.setAttribute("aria-expanded", "true");
+  // Media lives beside the collapsible process body so images stay visible
+  // while both the rail and any tool card are folded.
+  const media = document.createElement("div");
+  media.className = "turn-media tool-media";
+  group.wrapper.appendChild(media);
 
   const answer = document.createElement("div");
   answer.className = "turn-answer";
@@ -176,6 +181,9 @@ export function createTurnSection({
       setDisclosure(expanded) {
         group.setDisclosure(expanded);
       },
+    },
+    media: {
+      host: media,
     },
     answer: {
       host: answer,

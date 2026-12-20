@@ -826,6 +826,16 @@ composer 工具箱「导出 HTML」的数据流：
 - 令牌受 generation 失效约束（见安全边界第 4 条）。
 - 写入路径由用户在原生对话框中选定，不受注册根约束（见安全边界第 3 条的例外）。
 
+## 聊天工具卡结果投影与媒体（2026-12-19）
+
+主聊天工具卡在 `public/ui/tool-card.js` 统一实时与历史两条装配路径，只读消费 Pi 已有的 `tool_execution_start/update/end` 与 JSONL 中的 `toolCall`/`toolResult` 结构，不修改 Pi 事件、JSONL、历史 reader/游标、上传/导出或模型可见内容。实时事件按 `toolCallId` 传递原始 `partialResult`/`result` 引用（摘要投影在 `public/ui/tool-preview.js` 的纯函数中完成）；历史路径按 `toolCall` 的 block ID 查找对应 `toolResult`，不按名称、参数或时间戳拼接，也不读取会话文件。卡片各自保存状态、手动披露选择与最终版本；终态不被迟到 update 覆盖，详情与语法高亮按需创建，复制取原文本投影（不含图片/摘要/预览标记）。失败、缺结果、未知成功状态与宿主投影截断（`...[preview truncated]` / `previewTruncated` / 最简条目）只降级展示，不合成 diff、命中数或来源；基线没有经认证的工具来源，搜索类工具一律使用通用摘要，不标称 built-in 或 FFF。
+
+编辑/写入预览：仅明确最终成功（实时 `isError === false`，历史匹配结果的 `isError === false`）使用 Pi 提供的真实 `details.diff` 或 `write` 的 `args.content`；diff 严格整段解析（不先剥离控制字符、不猜第二套行号、第 16 行之后的坏行同样拒绝），超过 16 行显示隐藏行数，输入预算超限时 edit 不显示部分 diff、write 只保留可验证行并报告还有内容。语法高亮只在按需加载的 `public/ui/tool-preview-highlight.js` 中用只读 `EditorState`/Lezer 生成，按 gap 分段并把 old（上下文+删除）与 new（上下文+新增）分别解析；词级差异只在相邻删/加块内有界配对。高亮排队每帧最多处理一张卡，捕获卡片版本、主题与 renderer 生命周期，过期结果丢弃；主题变化通过 `picot-preview-editor-theme-change` 重算装饰而不重算行配对，合并后的语法与词差异片段及逐行渲染长度均有硬上限。
+
+媒体：只消费既有 `type: "image"` 块的内联 base64（PNG/JPEG/GIF/WebP，兼容与声明 MIME 一致且规范的 data URL 前缀），在创建 `img` 前校验 MIME、编码与容量；外部/文件/blob URL、SVG、未知 MIME、无效 base64 与超限只显示本地化占位，不写日志、文本或剪贴板。每调用至多 4 张、单张 base64 上限 4 MiB、编码总量 8 MiB（以当前版本替换计算，同一版本不重复计数）。图片按调用/块顺序挂在 `turn.js` 的媒体槽（与 `.process-details-body` 同级且位于折叠正文之外）；非 turn 单卡路径挂在卡片正文外的 `.tool-media`。折叠卡片与过程详情不会隐藏或重复图片；清卡、历史替换与会话切换一起移除。Pi 既有图片落盘、RPC/WS 及历史 8 MiB 预算不变；不需要新的宿主命令、网络路径、权限或移动端协议。
+
+历史 legacy 快照/磁盘回退、paged 初始页/增量 prepend/append/locate/尾页重同步与所有 `ToolCardRenderer` 调用者共享同一 UI；远端宿主 WebView 与配对 relay 沿用既有同源 v2/只读 mirror 管线，不新增读取、预取或跨会话回退。独立 ephemeral 聊天的字符串 `output` 适配只作为通用文本处理，不改变其 Rust/运行时快照契约。
+
 ## 兼容路由（P8 删除候选）
 
 `/api/*` compatibility routes maintain existing shell behavior on host origin. Each route uses owner capability authorization. Runtime traffic must use `/v2/*` and `/v2/ws`; retained HTTP routes are explicit compatibility or retirement responses, never Pi-origin forwarding.
