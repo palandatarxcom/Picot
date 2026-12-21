@@ -22,12 +22,6 @@ function fakeBuilder() {
     item.dataset.filePath = opts.session.filePath;
     if (opts.isActive) item.classList.add("active");
     item.addEventListener("click", () => opts.onSelect?.(opts.session, opts.project));
-    if (opts.showDeleteButton) {
-      const del = document.createElement("button");
-      del.className = "session-delete-btn";
-      del.addEventListener("click", () => opts.onDelete?.(opts.session.filePath));
-      item.appendChild(del);
-    }
     return item;
   });
 }
@@ -78,7 +72,6 @@ function makeSidebar(overrides = {}) {
     onBack: overrides.onBack,
     onNewTask: overrides.onNewTask,
     onSessionSelect: overrides.onSessionSelect,
-    onDelete: overrides.onDelete,
     onRename: overrides.onRename,
     createIcon: overrides.createIcon,
   });
@@ -103,6 +96,14 @@ describe("WorkspaceFocusSidebar", () => {
     expect(card.querySelector(".wqi-path").textContent).toBe("/work/alpha");
     expect(card.querySelector(".wqi-count").textContent).toBe("3");
     expect(card.querySelector(".wqi-pin-btn")).toBeNull();
+  });
+
+  test("the card project name carries the history count suffix", () => {
+    const sidebar = makeSidebar({ sessions: makeSessions(3) });
+    sidebar.cardInfo = { folder: "alpha", path: "/work/alpha", count: 3, historyCount: 9 };
+    sidebar.render();
+    const card = sidebar.container.querySelector(".workspace-focus-card");
+    expect(card.querySelector(".wqi-folder-name").textContent).toBe("alpha (9)");
   });
 
   test("workspace info card shows git repository when provided", () => {
@@ -146,14 +147,13 @@ describe("WorkspaceFocusSidebar", () => {
     expect(onSessionSelect).toHaveBeenCalledWith(sessions[0], expect.anything());
   });
 
-  test("rows are read-only (no pin) but expose delete", () => {
+  test("rows are read-only (no pin)", () => {
     const builder = fakeBuilder();
     const sidebar = makeSidebar({ sessions: makeSessions(1), activeSessionFile: "/s/0.jsonl" });
     sidebar.buildSessionItem = builder;
     sidebar.render();
     const opts = builder.mock.calls[0][0];
     expect(opts.showPinButton).toBe(false);
-    expect(opts.showDeleteButton).toBe(true);
     expect(opts.isActive).toBe(true);
   });
 
@@ -283,7 +283,7 @@ describe("WorkspaceFocusSidebar", () => {
     const actionSlot = item.querySelector(".session-action-slot");
     expect(renameButton).toBeTruthy();
     expect(renameButton.querySelector("svg")).toBeTruthy();
-    expect(actionSlot.lastElementChild).toBe(renameButton.nextElementSibling);
+    expect(actionSlot.lastElementChild).toBe(renameButton);
     renameButton.click();
     const input = item.querySelector(".session-rename-input");
     input.value = "Focus renamed";
@@ -296,28 +296,17 @@ describe("WorkspaceFocusSidebar", () => {
     expect(item.querySelector(".session-title").textContent).toBe("Focus renamed");
   });
 
-  test("renders rename and delete controls in one non-overlapping action slot", () => {
+  test("renders only the rename control in the action slot", () => {
     const sidebar = makeSidebar({ sessions: makeSessions(1), buildSessionItem });
     sidebar.render();
     const item = sidebar.container.querySelector(".session-item");
     const actionSlot = item.querySelector(".session-action-slot");
     const rename = actionSlot.querySelector(".session-rename-btn");
-    const del = actionSlot.querySelector(".session-delete-btn");
 
     expect(rename).toBeTruthy();
-    expect(del).toBeTruthy();
     expect(rename.parentElement).toBe(actionSlot);
-    expect(del.parentElement).toBe(actionSlot);
     expect(actionSlot.children).toContain(rename);
-    expect(actionSlot.children).toContain(del);
-  });
-
-  test("delete button fires onDelete with the filePath", () => {
-    const onDelete = vi.fn();
-    const sidebar = makeSidebar({ sessions: makeSessions(1), onDelete });
-    sidebar.render();
-    sidebar.container.querySelector(".session-delete-btn").click();
-    expect(onDelete).toHaveBeenCalledWith("/s/0.jsonl");
+    expect(actionSlot.querySelectorAll("button")).toHaveLength(1);
   });
 
   test("fully expands by default and supports collapse/expand toggle", () => {

@@ -41,7 +41,6 @@ export class WorkspaceFocusSidebar {
     this.buildSessionItem = options.buildSessionItem || null;
     // Same read-only row projection the normal sidebar rows consume.
     this.rowProjectionFor = options.rowProjectionFor || null;
-    this.deletionBlockedReason = options.deletionBlockedReason || null;
     this.renameBlockedReason = options.renameBlockedReason || null;
     this.createIcon = options.createIcon || createIcon;
     this.cardInfo = options.cardInfo || null;
@@ -49,8 +48,9 @@ export class WorkspaceFocusSidebar {
     this.onNewTask = options.onNewTask || null;
     this.onSessionSelect = options.onSessionSelect || null;
     this.onContextMenu = options.onContextMenu || null;
-    this.onDelete = options.onDelete || null;
     this.onRename = options.onRename || null;
+    this.canCloseSession = options.canCloseSession || null;
+    this.onCloseSession = options.onCloseSession || null;
     this.registerStatusItem = options.registerStatusItem || null;
     this.initialLimit = INITIAL_LIMIT;
     this.step = STEP;
@@ -180,27 +180,41 @@ export class WorkspaceFocusSidebar {
       treeAncestorChain: row.ancestorChain,
       formattedTime: formatSessionTime(session.mtime ?? session.timestamp),
       showPinButton: false,
-      showDeleteButton: true,
-      deletionBlockedReason: this.deletionBlockedReason?.(session.filePath) ?? null,
       renameBlockedReason: this.renameBlockedReason?.(session.filePath) ?? null,
       onSelect: (s, p) => this.onSessionSelect?.(s, p),
       onContextMenu: this.onContextMenu
         ? (event, item, session) => this.onContextMenu(event, item, session)
         : null,
-      onDelete: (filePath) => this.onDelete?.(filePath),
       onRename: (filePath, targetSession, targetItem) =>
         this.onRename?.(filePath, targetSession, targetItem),
+      onClose: this.closeEligible(session, rowProjection)
+        ? (targetSession, targetProject) => this.onCloseSession(targetSession, targetProject)
+        : null,
       createIcon: this.createIcon,
     });
     this.registerStatusItem?.(session.filePath, item);
     return item;
   }
 
+  /** Open row + exact-stop capability: same rule as the normal sidebar rows. */
+  closeEligible(session, projection = this.rowProjectionFor?.(session, this.project) ?? null) {
+    return Boolean(
+      projection?.open &&
+        typeof this.onCloseSession === "function" &&
+        (typeof this.canCloseSession !== "function" || this.canCloseSession(session, this.project)),
+    );
+  }
+
   /** Cache-key fields of one row's projection. */
   rowProjectionKey(session) {
     const projection = this.rowProjectionFor?.(session, this.project) ?? null;
     return projection
-      ? [projection.open === true, projection.current === true, projection.state ?? null]
+      ? [
+          projection.open === true,
+          projection.current === true,
+          projection.state ?? null,
+          this.closeEligible(session, projection),
+        ]
       : null;
   }
 
@@ -256,7 +270,9 @@ export class WorkspaceFocusSidebar {
     folderIcon.setAttribute("aria-hidden", "true");
     const folderEl = document.createElement("span");
     folderEl.className = "wqi-folder-name";
-    folderEl.textContent = info.folder || folderNameOf(this.project);
+    const folderName = info.folder || folderNameOf(this.project);
+    folderEl.textContent =
+      typeof info.historyCount === "number" ? `${folderName} (${info.historyCount})` : folderName;
     headerRow.append(folderIcon, folderEl);
 
     const content = document.createElement("div");
