@@ -56,38 +56,25 @@ describe("formatSessionTime", () => {
 });
 
 describe("buildSessionItem action visibility", () => {
-  test("normal row exposes delete but not pin", () => {
+  test("normal row exposes no pin control", () => {
     const item = buildSessionItem({
       session: makeSession(),
-      showDeleteButton: true,
       createIcon: fakeIcon,
     });
     expect(item.querySelector(".session-pin-btn")).toBeNull();
-    expect(item.querySelector(".session-delete-btn")).toBeTruthy();
   });
 
-  test("focus options expose neither pin nor delete", () => {
+  test("rename remains available when onRename is provided", () => {
     const item = buildSessionItem({
       session: makeSession(),
-      showPinButton: false,
-      showDeleteButton: false,
+      renameBlockedReason: "sidebar.renameDisabledActive",
+      onRename: vi.fn(),
       createIcon: fakeIcon,
     });
-    expect(item.querySelector(".session-pin-btn")).toBeNull();
-    expect(item.querySelector(".session-delete-btn")).toBeNull();
-  });
-
-  test("delete options expose only delete", () => {
-    const item = buildSessionItem({
-      session: makeSession(),
-      showPinButton: false,
-      showDeleteButton: true,
-      createIcon: fakeIcon,
-    });
-    expect(item.querySelector(".session-pin-btn")).toBeNull();
-    const del = item.querySelector(".session-delete-btn");
-    expect(del).toBeTruthy();
-    expect(del.querySelector("[data-icon='trash-2']")).toBeTruthy();
+    const rename = item.querySelector(".session-rename-btn");
+    expect(rename).toBeTruthy();
+    expect(rename.classList.contains("action-hidden")).toBe(true);
+    expect(rename.disabled).toBe(true);
   });
 });
 
@@ -130,20 +117,19 @@ describe("buildSessionItem state and safety", () => {
     expect(title.querySelector("img")).toBeNull();
   });
 
-  test("blocked delete button is action-hidden and never fires delete", () => {
-    const onDelete = vi.fn();
+  test("blocked rename button is action-hidden and never fires rename", () => {
+    const onRename = vi.fn();
     const item = buildSessionItem({
       session: makeSession(),
-      showDeleteButton: true,
-      deletionBlockedReason: "sidebar.deleteDisabledActive",
-      onDelete,
+      renameBlockedReason: "sidebar.renameDisabledActive",
+      onRename,
       createIcon: fakeIcon,
     });
-    const del = item.querySelector(".session-delete-btn");
-    expect(del.classList.contains("action-hidden")).toBe(true);
-    expect(del.disabled).toBe(true);
-    del.click();
-    expect(onDelete).not.toHaveBeenCalled();
+    const rename = item.querySelector(".session-rename-btn");
+    expect(rename.classList.contains("action-hidden")).toBe(true);
+    expect(rename.disabled).toBe(true);
+    rename.click();
+    expect(onRename).not.toHaveBeenCalled();
   });
 });
 
@@ -280,5 +266,40 @@ describe("row state rules", () => {
         tabs,
       }).open,
     ).toBe(true);
+  });
+});
+
+describe("session row close control", () => {
+  test("an eligible row paints the close control beside the status light", () => {
+    const onClose = vi.fn();
+    const onSelect = vi.fn();
+    const session = makeSession();
+    const project = { path: "/work" };
+    const item = buildSessionItem({
+      session,
+      project,
+      rowProjection: { open: true, current: true, state: "idle" },
+      onClose,
+      onSelect,
+      createIcon: fakeIcon,
+    });
+    const close = item.querySelector(".session-close-btn");
+    expect(close).not.toBeNull();
+    expect(close.tagName).toBe("BUTTON");
+    expect(close.getAttribute("aria-label")).toBe("tabs.closeAction");
+    close.click();
+    expect(onClose).toHaveBeenCalledWith(session, project);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  test("without a close callback the row has no close control", () => {
+    const item = buildSessionItem({
+      session: makeSession(),
+      rowProjection: { open: true, current: false, state: "working" },
+      createIcon: fakeIcon,
+    });
+    expect(item.querySelector(".session-close-btn")).toBeNull();
+    expect(item.querySelector(".session-status")).not.toBeNull();
   });
 });

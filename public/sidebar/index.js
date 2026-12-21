@@ -99,8 +99,6 @@ export class SessionSidebar {
     this.onOpenProject = options.onOpenProject || null;
     this.onRegisterWorkspace = options.onRegisterWorkspace || null;
     this.onSessionNotice = options.onSessionNotice || null;
-    this.onSessionDeleted = options.onSessionDeleted || null;
-    this.getLiveInstances = options.getLiveInstances || null;
     this.getFocusWorkspacePath = options.getFocusWorkspacePath || null;
     this.isFocusActive = options.isFocusActive || null;
     this.onFocusRefresh = options.onFocusRefresh || null;
@@ -147,7 +145,6 @@ export class SessionSidebar {
     // membership and exact-stop capability when the click lands.
     this.canCloseSession = options.canCloseSession || null;
     this.onCloseSession = options.onCloseSession || null;
-    this.onWorkspaceStopped = options.onWorkspaceStopped || null;
     // Tabbed interface: a project header click enters that project, so its own
     // tab set (and active tab) is restored without spawning a runtime.
     this.onTabProjectEnter = options.onTabProjectEnter || null;
@@ -170,6 +167,9 @@ export class SessionSidebar {
     this.workspaceSessionsCache = new Map();
     this._registryBusyRows = new Set();
     this._registryBusyPromises = new Map();
+    this._registryCountBusyRows = new Map();
+    this._registryCountStale = new Set();
+    this._registryWarmupScheduled = false;
     this._registrySessionLoadGeneration = 0;
     this._refreshPromise = null;
     this._refreshQueue = Promise.resolve();
@@ -186,7 +186,7 @@ export class SessionSidebar {
     this._registryPins = null;
     this.statusItemsByPath = new Map();
     this.streamingFiles = new Set();
-    // Last runtimeInstances() result; feeds isLiveSession between refreshes.
+    // Last runtimeInstances() result; feeds live-status reads between refreshes.
     this.liveInstancesSnapshot = [];
     this.projectVisibleSessionCounts = new Map();
     this.contextMenu = null;
@@ -353,208 +353,9 @@ export class SessionSidebar {
     // Streaming/live flips re-evaluate the action gate on the rendered row,
     // so a session that just started working loses its buttons in place.
     const renameBlocked = Boolean(this.renameBlockedReason(filePath));
-    const deleteBlocked = Boolean(this.deletionBlockedReason(filePath));
     items.forEach((el) => {
       if (!el.isConnected) return;
-      applySessionItemActionVisibility(el, { renameBlocked, deleteBlocked });
-    });
-  }
-
-  async deleteSession(filePath) {
-    if (!filePath) return false;
-    const blocked = this.deletionBlockedReason(filePath);
-    if (blocked) {
-      this.onSessionNotice?.(blocked);
-      return false;
-    }
-    const ok = await this.confirmSessionDeletion(1);
-    if (!ok) return false;
-
-    let deleted = false;
-    try {
-      if (typeof this.transport?.sessionDeleteBatch !== "function") {
-        throw new Error("Host session delete unavailable");
-      }
-      const data = await this.transport.sessionDeleteBatch([filePath]);
-      const running = new Set(data.running || []);
-      const errors = new Set(data.errors || []);
-      if (running.has(filePath)) {
-        this.onSessionNotice?.(t("sidebar.deleteSessionRunning"));
-        return false;
-      }
-      deleted = !errors.has(filePath);
-    } catch (err) {
-      console.error("[Sidebar] deleteSession failed:", err);
-      this.onSessionNotice?.(t("sidebar.deleteSessionFailed"));
-      return false;
-    }
-    if (!deleted) {
-      this.onSessionNotice?.(t("sidebar.deleteSessionFailed"));
-      return false;
-    }
-    // The owning registry row may serve its session list from the lazy cache;
-    // drop that entry so the reload below cannot resurrect the deleted file.
-    const owner = this.projects.find(
-      (project) =>
-        Array.isArray(project.sessions) &&
-        project.sessions.some((session) => session?.filePath === filePath),
-    );
-    if (owner?.source === "registry") this.invalidateWorkspaceSessions(owner.path);
-    this.onSessionDeleted?.(filePath);
-    await this.refresh();
-    return true;
-  }
-
-  async confirmSessionDeletion(count) {
-    const message =
-      count === 1
-        ? t("sidebar.deleteSessionConfirmOne", { count })
-        : t("sidebar.deleteSessionConfirmMany", { count });
-    return this.showFallbackConfirmDialog(message);
-  }
-
-  confirmWorkspaceDeletion(workspaceName, count) {
-    return new Promise((resolve) => {
-      const overlay = document.createElement("div");
-      overlay.className = "sidebar-confirm-overlay";
-      const dialog = document.createElement("div");
-      dialog.className = "sidebar-confirm-dialog workspace-delete-confirm-dialog";
-      dialog.setAttribute("role", "dialog");
-      dialog.setAttribute("aria-modal", "true");
-      dialog.setAttribute("aria-label", t("sidebar.deleteWorkspaceMainSessions"));
-
-      const message = document.createElement("div");
-      message.className = "sidebar-confirm-message";
-      message.textContent = t("sidebar.deleteWorkspaceMainSessionsConfirm", { count });
-
-      const prompt = document.createElement("div");
-      prompt.className = "workspace-delete-confirm-prompt";
-      prompt.textContent = t("sidebar.deleteWorkspaceNamePrompt");
-
-      const expected = document.createElement("code");
-      expected.className = "workspace-delete-confirm-name";
-      expected.textContent = workspaceName;
-
-      const label = document.createElement("label");
-      label.className = "workspace-delete-confirm-label";
-      label.textContent = t("sidebar.deleteWorkspaceNameLabel");
-      const input = document.createElement("input");
-      input.type = "text";
-      input.className = "workspace-delete-confirm-input";
-      input.autocomplete = "off";
-      input.setAttribute("aria-label", t("sidebar.deleteWorkspaceNameLabel"));
-      label.appendChild(input);
-
-      const warning = document.createElement("div");
-      warning.className = "workspace-delete-warning";
-      warning.hidden = true;
-      warning.textContent = t("sidebar.deleteWorkspaceNameWarning");
-
-      const actions = document.createElement("div");
-      actions.className = "sidebar-confirm-actions";
-      const cancel = document.createElement("button");
-      cancel.type = "button";
-      cancel.className = "sidebar-confirm-no";
-      cancel.textContent = t("actions.cancel");
-      const confirm = document.createElement("button");
-      confirm.type = "button";
-      confirm.className = "sidebar-confirm-yes";
-      confirm.textContent = t("actions.delete");
-      actions.append(cancel, confirm);
-      dialog.append(message, prompt, expected, label, warning, actions);
-      overlay.appendChild(dialog);
-
-      // Same single-modal invariant as the stop confirm: this dialog owns the
-      // slot while it is open, and settles exactly once.
-      let settled = false;
-      let releaseConfirm = () => {};
-      const cleanup = (result) => {
-        if (settled) return;
-        settled = true;
-        document.removeEventListener("keydown", onKeyDown);
-        overlay.remove();
-        releaseConfirm();
-        resolve(result);
-      };
-      const onKeyDown = (event) => {
-        if (event.key === "Escape") cleanup(false);
-      };
-      const updateWarning = () => {
-        warning.hidden = input.value.length === 0 || input.value === workspaceName;
-      };
-      input.addEventListener("input", updateWarning);
-      cancel.addEventListener("click", () => cleanup(false));
-      confirm.addEventListener("click", () => {
-        if (input.value !== workspaceName) {
-          warning.hidden = false;
-          input.focus();
-          return;
-        }
-        cleanup(true);
-      });
-      overlay.addEventListener("click", (event) => {
-        if (event.target === overlay) cleanup(false);
-      });
-      document.addEventListener("keydown", onKeyDown);
-      document.body.appendChild(overlay);
-      releaseConfirm = this.openConfirmDialog(() => cleanup(false));
-      input.focus();
-    });
-  }
-
-  showFallbackConfirmDialog(message) {
-    return new Promise((resolve) => {
-      const overlay = document.createElement("div");
-      overlay.className = "sidebar-confirm-overlay";
-      const dialog = document.createElement("div");
-      dialog.className = "sidebar-confirm-dialog";
-      dialog.setAttribute("role", "dialog");
-      dialog.setAttribute("aria-modal", "true");
-      dialog.setAttribute("aria-label", t("sidebar.deleteSessionAriaLabel"));
-      const messageElement = document.createElement("div");
-      messageElement.className = "sidebar-confirm-message";
-      messageElement.textContent = message;
-      const actions = document.createElement("div");
-      actions.className = "sidebar-confirm-actions";
-      const cancel = document.createElement("button");
-      cancel.type = "button";
-      cancel.className = "sidebar-confirm-no";
-      cancel.textContent = t("actions.cancel");
-      const confirm = document.createElement("button");
-      confirm.type = "button";
-      confirm.className = "sidebar-confirm-yes";
-      confirm.textContent = t("actions.delete");
-      actions.append(cancel, confirm);
-      dialog.append(messageElement, actions);
-      overlay.appendChild(dialog);
-
-      // Same single-modal invariant as the stop confirm: this dialog owns the
-      // slot while it is open, and settles exactly once.
-      let settled = false;
-      let releaseConfirm = () => {};
-      const cleanup = (result) => {
-        if (settled) return;
-        settled = true;
-        document.removeEventListener("keydown", onKeyDown);
-        overlay.remove();
-        releaseConfirm();
-        resolve(result);
-      };
-
-      const onKeyDown = (event) => {
-        if (event.key === "Escape") cleanup(false);
-      };
-
-      overlay.addEventListener("click", (event) => {
-        if (event.target === overlay) cleanup(false);
-      });
-
-      overlay.querySelector(".sidebar-confirm-no").addEventListener("click", () => cleanup(false));
-      overlay.querySelector(".sidebar-confirm-yes").addEventListener("click", () => cleanup(true));
-
-      document.addEventListener("keydown", onKeyDown);
-      document.body.appendChild(overlay);
-      releaseConfirm = this.openConfirmDialog(() => cleanup(false));
+      applySessionItemActionVisibility(el, { renameBlocked });
     });
   }
 
@@ -624,14 +425,40 @@ export class SessionSidebar {
         void this.ensureWorkspaceSessions(project);
       }
     }
+    // History counts are one-shot per page; a refresh re-arms them.
+    this.scheduleRegistryWarmup();
     return this.projects;
+  }
+
+  /**
+   * Idle-time warmup for the project rows' history counts ({name} ({n})).
+   * Strictly best-effort readdir-only counts, one batch per idle turn; full
+   * session lists stay lazy until a workspace expands.
+   */
+  scheduleRegistryWarmup() {
+    if (this._registryWarmupScheduled || this.tabsMode) return;
+    this._registryWarmupScheduled = true;
+    const warm = async () => {
+      if (typeof document === "undefined") return;
+      const registryRows = this.projects.filter((project) => project.source === "registry");
+      await Promise.allSettled(
+        registryRows.map((project) => this.ensureWorkspaceSessions(project, { countOnly: true })),
+      );
+      this.applyProvisionalSession();
+      this.render();
+    };
+    if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+      window.requestIdleCallback(() => warm(), { timeout: 800 });
+    } else {
+      setTimeout(() => warm(), 800);
+    }
   }
 
   /**
    * Lazily load one registry workspace's sessions on first expand.
    * Cache key is the canonical path; invalidation clears exactly that path.
    */
-  async ensureWorkspaceSessions(project, { force = false } = {}) {
+  async ensureWorkspaceSessions(project, { force = false, countOnly = false } = {}) {
     // Tabbed interface: history is loaded on demand by the Open dialog instead.
     if (this.tabsMode) return;
     if (project?.source !== "registry") return;
@@ -642,18 +469,60 @@ export class SessionSidebar {
     // id carries a `ws:` prefix for UI identity; sending it to the host makes
     // workspace_root fail with workspace_not_found and the row stays empty.
     const hostWorkspaceId = project.registryId || project.workspaceId;
-    const inFlight = this._registryBusyPromises.get(project.workspaceId);
-    if (inFlight) {
+    if (countOnly) {
+      if (
+        typeof project.sessionCount === "number" &&
+        !force &&
+        !this._registryCountStale.has(project.workspaceId)
+      ) {
+        return;
+      }
+      if (this._registryCountBusyRows.has(project.workspaceId)) return;
+      const countToken = {};
+      this._registryCountBusyRows.set(project.workspaceId, countToken);
+      try {
+        if (typeof this.transport?.workspaceSessions !== "function") {
+          throw new Error("Host workspace sessions unavailable");
+        }
+        const data = await this.transport.workspaceSessions(hostWorkspaceId, {
+          countOnly: true,
+        });
+        if (loadGeneration !== this._registrySessionLoadGeneration) return;
+        const current = this.projects.find(
+          (candidate) => candidate.workspaceId === project.workspaceId,
+        );
+        if (!current) return;
+        current.sessionCount = typeof data?.sessionCount === "number" ? data.sessionCount : null;
+        this._registryCountStale.delete(current.workspaceId);
+      } catch (error) {
+        console.error("[Sidebar] workspace count refresh failed:", error);
+      } finally {
+        if (this._registryCountBusyRows.get(project.workspaceId) === countToken) {
+          this._registryCountBusyRows.delete(project.workspaceId);
+        }
+      }
+      return;
+    }
+    let inFlight = this._registryBusyPromises.get(project.workspaceId);
+    while (inFlight) {
       if (!force) return;
-      await inFlight;
+      await inFlight.promise;
+      inFlight = this._registryBusyPromises.get(project.workspaceId);
     }
     if (!force && this.workspaceSessionsCache.has(cacheKey)) {
-      project.sessions = this.workspaceSessionsCache.get(cacheKey);
-      this.applyOpenedSessionRows(project);
+      const current = this.projects.find(
+        (candidate) => candidate.workspaceId === project.workspaceId,
+      );
+      if (current) {
+        current.sessions = this.workspaceSessionsCache.get(cacheKey);
+        this.applyOpenedSessionRows(current);
+      }
       this.render();
       return;
     }
     this._registryBusyRows.add(project.workspaceId);
+    const busyEntry = { promise: null };
+    this._registryBusyPromises.set(project.workspaceId, busyEntry);
     const loadPromise = (async () => {
       try {
         if (typeof this.transport?.workspaceSessions !== "function") {
@@ -688,20 +557,32 @@ export class SessionSidebar {
         }
         const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
         this.workspaceSessionsCache.set(cacheKey, sessions);
-        project.dirName = data?.dirName ?? null;
-        project.sessionCount = typeof data?.sessionCount === "number" ? data.sessionCount : null;
-        project.sessions = sessions;
-        this.applyProvisionalSession();
-        this.applyOpenedSessionRows(project);
+        // Cache first, then resolve the row that is current NOW: a refresh
+        // may have replaced `this.projects` while the request was in flight
+        // without moving the generation, and writing the closure object would
+        // leave the rendered row empty.
+        const current = this.projects.find(
+          (candidate) => candidate.workspaceId === project.workspaceId,
+        );
+        if (current) {
+          current.dirName = data?.dirName ?? null;
+          current.sessionCount = typeof data?.sessionCount === "number" ? data.sessionCount : null;
+          this._registryCountStale.delete(current.workspaceId);
+          current.sessions = sessions;
+          this.applyProvisionalSession();
+          this.applyOpenedSessionRows(current);
+        }
         this.render();
       } catch (error) {
         console.error("[Sidebar] workspace session load failed:", error);
       } finally {
-        this._registryBusyRows.delete(project.workspaceId);
-        this._registryBusyPromises.delete(project.workspaceId);
+        if (this._registryBusyPromises.get(project.workspaceId) === busyEntry) {
+          this._registryBusyPromises.delete(project.workspaceId);
+          this._registryBusyRows.delete(project.workspaceId);
+        }
       }
     })();
-    this._registryBusyPromises.set(project.workspaceId, loadPromise);
+    busyEntry.promise = loadPromise;
     await loadPromise;
   }
 
@@ -811,6 +692,11 @@ export class SessionSidebar {
       this.isWorkspaceExpanded(project) ||
       (focusWorkspacePath && workspacePathKey(project.path) === focusWorkspacePath);
     this._registryBusyRows.clear();
+    this._registryCountBusyRows.clear();
+    for (const project of this.projects) {
+      if (project.source === "registry") this._registryCountStale.add(project.workspaceId);
+    }
+    this._registryWarmupScheduled = false;
     for (const project of this.projects) {
       if (
         project.source === "registry" &&
@@ -1285,12 +1171,13 @@ export class SessionSidebar {
     const registryRow = workspace?.source === "registry";
     const isPinned = Boolean(registryRow && workspace.pinned);
     const items = [
-      // Classic rows: new chat moved from the header "+" into this menu.
+      // Classic rows: new session moved from the header "+" into this menu,
+      // with the same label as the tab bar's create action.
       ...(!this.tabsMode && this.onNewChat
         ? [
             {
               iconKind: "message-square-plus",
-              label: t("sidebar.newChat", { path: this.workspaceDisplayName(workspace) }),
+              label: t("tabs.newAction"),
               action: () => this.onNewChat(workspace),
             },
           ]
@@ -1343,47 +1230,10 @@ export class SessionSidebar {
             },
           ]
         : []),
-      // Stop Running (plan T7/D6, Dr. Lin decision 2): the one user path that
-      // ends a single workspace's Pi runtime. Closing a window detaches
-      // instead of stopping, so without this entry a background workspace's
-      // runtime could not be stopped at all. Absent when nothing runs there
-      // (nothing to stop) and on live-only rows (no registered id the host
-      // would act on), never a permanently dead item. Tabs mode hides it: the
-      // project entry there is "Close project", which already ends the
-      // project's runtimes and its tabs together, so a stop-only entry would
-      // leave the user with tabs whose runtime is gone (Dr. Lin 2026-12-01).
-      ...(this.canStopWorkspace(workspace) && !this.tabsMode
-        ? [
-            {
-              iconKind: "square",
-              label: t("sidebar.stopWorkspace"),
-              action: () => void this.stopWorkspace(workspace),
-            },
-          ]
-        : []),
-      // Registry rows offer list-removal without touching the directory or
-      // its session files — unlike the destructive batch delete below. The
-      // current workspace itself is never removable: its window cannot be
-      // closed, so un-registering it would strand a live row permanently.
-      // Tabs mode omits it entirely: un-registering there would leave the
-      // project's open tabs and runtime behind, so it closes the project
-      // instead (Dr. Lin field report 2026-11-30).
-      ...(registryRow && this.canManageRegistry() && !this.tabsMode
-        ? [
-            {
-              iconKind: "x",
-              label: t("sidebar.removeFromList"),
-              disabledReason: this.isCurrentWorkspace?.(workspace)
-                ? t("sidebar.removeDisabledCurrent")
-                : null,
-              action: () => void this.removeFromList(workspace),
-            },
-          ]
-        : []),
-      // Tabbed mode: one entry that closes the project as a whole (every open
-      // tab and its runtime, Side Chats, then the list row) replaces the batch
-      // session delete, which would delete history behind the open tabs.
-      ...(registryRow && this.tabsMode
+      // Both modes: one entry that closes the project as a whole (every
+      // running session and Side Chat, then the list row); deleting every
+      // main session lives in Settings → Session Management instead.
+      ...(registryRow
         ? [
             {
               iconKind: "x",
@@ -1392,15 +1242,6 @@ export class SessionSidebar {
             },
           ]
         : []),
-      ...(this.tabsMode
-        ? []
-        : [
-            {
-              iconKind: "trash-2",
-              label: t("sidebar.deleteWorkspaceMainSessions"),
-              action: () => this.deleteWorkspaceSessions(workspace),
-            },
-          ]),
     ];
 
     const menu = document.createElement("div");
@@ -1463,8 +1304,9 @@ export class SessionSidebar {
 
   /**
    * Live runtimes still attached to this workspace row. The sidebar's running
-   * set — never the existence of a window — is what the stop entry keys on:
-   * closing a window detaches without stopping (plan D6/T7).
+   * set — never the existence of a window — is what the close confirm's
+   * running-state warning keys on: closing a window detaches without stopping
+   * (plan D6/T7).
    */
   workspaceRunningInstances(workspace) {
     return Array.isArray(workspace?.runningInstances) ? workspace.runningInstances : [];
@@ -1481,27 +1323,9 @@ export class SessionSidebar {
   }
 
   /**
-   * Whether this row offers "Stop Running" (plan D6/T7, Dr. Lin decision 2): a
-   * registry row with at least one live runtime, on a native transport that can
-   * carry the op. A live-only row (removed from the list, agent still running)
-   * has no registered id the host would act on, so it shows no entry rather
-   * than one that could only fail; with nothing running there is nothing to
-   * stop, so the entry is absent instead of permanently disabled.
-   */
-  canStopWorkspace(workspace) {
-    return Boolean(
-      workspace?.source === "registry" &&
-        workspace.registryId &&
-        this.canManageRegistry() &&
-        typeof this.transport?.stopWorkspace === "function" &&
-        this.workspaceRunningInstances(workspace).length > 0,
-    );
-  }
-
-  /**
    * Confirm dialog for closing a project. Names the project and says what the
-   * close ends: every open tab and running session (Side Chats included), and
-   * the row itself. History is kept, so the message never claims deletion.
+   * close ends: every running session (Side Chats included), and the row
+   * itself. History is kept, so the message never claims deletion.
    */
   confirmProjectClose(workspaceName, live) {
     return new Promise((resolve) => {
@@ -1623,147 +1447,6 @@ export class SessionSidebar {
     cacheSidebarProjects(this.projects);
     return true;
   }
-  /**
-   * Confirm dialog for the stop entry: names the workspace and what is running
-   * there, because stopping ends whatever the runtime was doing. The confirm
-   * button is labelled with the stop action, not with `actions.delete`.
-   */
-  confirmWorkspaceStop(workspaceName, live) {
-    return new Promise((resolve) => {
-      const overlay = document.createElement("div");
-      overlay.className = "sidebar-confirm-overlay";
-      const dialog = document.createElement("div");
-      dialog.className = "sidebar-confirm-dialog";
-      dialog.setAttribute("role", "dialog");
-      dialog.setAttribute("aria-modal", "true");
-      dialog.setAttribute("aria-label", t("sidebar.stopWorkspace"));
-
-      const message = document.createElement("div");
-      message.className = "sidebar-confirm-message";
-      message.textContent = t("sidebar.stopWorkspaceConfirm", {
-        workspace: workspaceName,
-        count: live.length,
-      });
-      dialog.appendChild(message);
-      // The running *state*, not just the count: a mid-turn stop kills the turn.
-      if (live.some((instance) => instance?.streaming)) {
-        const busy = document.createElement("div");
-        busy.className = "sidebar-confirm-message";
-        busy.textContent = t("sidebar.stopWorkspaceStreaming");
-        dialog.appendChild(busy);
-      }
-
-      const actions = document.createElement("div");
-      actions.className = "sidebar-confirm-actions";
-      const cancel = document.createElement("button");
-      cancel.type = "button";
-      cancel.className = "sidebar-confirm-no";
-      cancel.textContent = t("actions.cancel");
-      const confirm = document.createElement("button");
-      confirm.type = "button";
-      confirm.className = "sidebar-confirm-yes";
-      confirm.textContent = t("sidebar.stopWorkspace");
-      actions.append(cancel, confirm);
-      dialog.appendChild(actions);
-      overlay.appendChild(dialog);
-
-      // Settling is idempotent: the dialog can be closed by its own buttons,
-      // by Escape, or by the next action dismissing it as stale, and the first
-      // of those wins.
-      let settled = false;
-      let releaseConfirm = () => {};
-      const cleanup = (result) => {
-        if (settled) return;
-        settled = true;
-        document.removeEventListener("keydown", onKeyDown);
-        overlay.remove();
-        releaseConfirm();
-        resolve(result);
-      };
-      const onKeyDown = (event) => {
-        if (event.key === "Escape") cleanup(false);
-      };
-      cancel.addEventListener("click", () => cleanup(false));
-      confirm.addEventListener("click", () => cleanup(true));
-      overlay.addEventListener("click", (event) => {
-        if (event.target === overlay) cleanup(false);
-      });
-      document.addEventListener("keydown", onKeyDown);
-      document.body.appendChild(overlay);
-      releaseConfirm = this.openConfirmDialog(() => cleanup(false));
-    });
-  }
-
-  /**
-   * Stop one workspace's runtime (plan D6/T7). Deliberately allowed for the
-   * current workspace, unlike list-removal: the row stays registered and the
-   * open window degrades to the ordinary stopped-session state — the host
-   * publishes `runtime_stopped` for the session it rendered, so the green dot
-   * and queue pills go with the process.
-   */
-  async stopWorkspace(workspace) {
-    if (!this.canStopWorkspace(workspace)) return;
-    const live = this.workspaceRunningInstances(workspace);
-    const workspaceName = this.workspaceDisplayName(workspace);
-    if (!(await this.confirmWorkspaceStop(workspaceName, live))) return;
-    try {
-      await this.transport.stopWorkspace(workspace.registryId);
-    } catch (error) {
-      console.error("[Sidebar] stop workspace failed:", error);
-      this.onSessionNotice?.(t("sidebar.stopWorkspaceFailed"));
-      return;
-    }
-    // The stopped runtime drops out of the inventory; its streaming light is
-    // gone with it, and the shell refreshes instance-derived state without
-    // touching the open set.
-    for (const instance of live) {
-      if (instance?.sessionFile) this.setStreaming(instance.sessionFile, false);
-    }
-    this.onWorkspaceStopped?.(workspace, live);
-    try {
-      await this.refresh({ workspacePath: workspace.path });
-    } catch (error) {
-      // A reload failure must not swallow the outcome the user just confirmed.
-      console.error("[Sidebar] refresh after workspace stop failed:", error);
-    }
-    this.onSessionNotice?.(
-      t("sidebar.stopWorkspaceStopped", { workspace: workspaceName, count: live.length }),
-    );
-  }
-
-  /** Remove a registry row only; directories and session files untouched. */
-  async removeFromList(workspace) {
-    if (workspace?.source !== "registry" || !this.canManageRegistry()) return;
-    // The current workspace's window cannot be closed; refuse the
-    // un-registration rather than stranding a live row the user cannot
-    // dismiss (mirrors the delete-disabled protections on sessions).
-    if (this.isCurrentWorkspace?.(workspace)) {
-      this.onSessionNotice?.(t("sidebar.removeDisabledCurrent"));
-      return;
-    }
-    let removed = false;
-    try {
-      await this.transport.removeWorkspace(workspace.registryId);
-      this.invalidateWorkspaceSessions(workspace.path);
-      this.expandedWorkspaces.delete(workspace.workspaceId);
-      this._projectRowCache.delete(workspace.workspaceId);
-      removed = true;
-    } catch (error) {
-      console.error("[Sidebar] remove from list failed:", error);
-    } finally {
-      await this.refresh();
-    }
-    if (!removed) return;
-    // After the reload a still-running window keeps a temporary live row;
-    // say so instead of implying the workspace vanished entirely.
-    const key = workspacePathKey(workspace.path);
-    const stillRunning = this.projects.some(
-      (project) => project.source === "live" && workspacePathKey(project.path) === key,
-    );
-    this.onSessionNotice?.(
-      t(stillRunning ? "sidebar.removedFromListStillRunning" : "sidebar.removedFromList"),
-    );
-  }
 
   /** Toolbar entry: pick a folder via broker, register it, expand the row. */
   async addProjectViaPicker() {
@@ -1830,93 +1513,14 @@ export class SessionSidebar {
     }
   }
 
-  deletionBlockedReason(filePath) {
-    if (filePath === this.activeSessionFile) return t("sidebar.deleteDisabledActive");
-    if (this.streamingFiles.has(filePath)) return t("sidebar.deleteDisabledStreaming");
-    if (this.isLiveSession(filePath)) return t("sidebar.deleteDisabledRunning");
-    return null;
-  }
-
   /** Rename is blocked only while the session is the open one or has a
    * running turn. An idle session with a background runtime stays renameable:
    * renaming appends one `session_info` name event instead of rewriting the
-   * transcript. (Delete is stricter and still refuses live runtimes.) */
+   * transcript. */
   renameBlockedReason(filePath) {
     if (filePath === this.activeSessionFile) return t("sidebar.renameDisabledActive");
     if (this.streamingFiles.has(filePath)) return t("sidebar.renameDisabledStreaming");
     return null;
-  }
-
-  isLiveSession(filePath) {
-    const live =
-      typeof this.getLiveInstances === "function"
-        ? this.getLiveInstances()
-        : this.liveInstancesSnapshot;
-    return Array.isArray(live) && live.some((instance) => instance?.sessionFile === filePath);
-  }
-
-  // Deletes every deletable session of a workspace in one confirmed batch.
-  // Paths the server reports as `running` or `errors` remain protected;
-  // only confirmed deletions are removed after the session list reloads.
-  async deleteWorkspaceSessions(workspace) {
-    if (!workspace) return;
-    const inFlight = this._registryBusyPromises.get(workspace.workspaceId);
-    if (inFlight) await inFlight;
-    const currentWorkspace =
-      this.projects.find(
-        (project) => workspacePathKey(project.path) === workspacePathKey(workspace.path),
-      ) || workspace;
-    const workspaceKey = workspacePathKey(currentWorkspace.path);
-    if (
-      currentWorkspace.source === "registry" &&
-      (inFlight ||
-        (!this.workspaceSessionsCache.has(workspaceKey) &&
-          (!Array.isArray(currentWorkspace.sessions) || currentWorkspace.sessions.length === 0)))
-    ) {
-      await this.ensureWorkspaceSessions(currentWorkspace, { force: true });
-    }
-    const filePaths = (currentWorkspace.sessions || [])
-      .map((session) => session?.filePath)
-      .filter(
-        (filePath) =>
-          typeof filePath === "string" && filePath && this.deletionBlockedReason(filePath) === null,
-      );
-    if (filePaths.length === 0) return;
-    const workspaceName =
-      currentWorkspace?.folderName ||
-      basenameLocalPath(currentWorkspace?.path) ||
-      currentWorkspace?.path ||
-      t("sidebar.unavailable");
-    const ok = await this.confirmWorkspaceDeletion(workspaceName, filePaths.length);
-    if (!ok) return;
-
-    let data = { deleted: 0, running: [], errors: [] };
-    try {
-      if (typeof this.transport?.sessionDeleteBatch !== "function") {
-        throw new Error("Host session delete unavailable");
-      }
-      data = await this.transport.sessionDeleteBatch(filePaths);
-      if ((data.running || []).length > 0) {
-        this.onSessionNotice?.(t("sidebar.deleteSessionRunning"));
-      }
-    } catch (err) {
-      console.error("[Sidebar] deleteWorkspaceSessions failed:", err);
-      this.onSessionNotice?.(t("sidebar.deleteSessionFailed"));
-    }
-
-    // A batch that deleted nothing while reporting per-path errors is a
-    // failure, not a silent no-op: every confirmed path was rejected.
-    if (data.deleted === 0 && (data.errors || []).length > 0) {
-      this.onSessionNotice?.(t("sidebar.deleteSessionFailed"));
-    }
-
-    // Batch deletes must invalidate this workspace's cache or the reload
-    // below would restore the deleted sessions from it (ghost entries).
-    this.invalidateWorkspaceSessions(workspace?.path);
-    for (const filePath of filePaths) {
-      if (!(data.errors || []).includes(filePath)) this.onSessionDeleted?.(filePath);
-    }
-    await this.refresh({ workspacePath: currentWorkspace.path });
   }
 
   closeContextMenu() {
@@ -1946,8 +1550,8 @@ export class SessionSidebar {
    * The confirms are modal overlays, but a synthetic or dispatched click can
    * reach an action behind one (a test harness, `element.click()`). Every
    * workspace/session action therefore starts by dismissing whatever confirm is
-   * still open: otherwise the leftover "Stop Running?" dialog reads as *the
-   * dialog that action opened* (PM finding B9).
+   * still open: otherwise the leftover confirm reads as *the dialog that
+   * action opened* (PM finding B9).
    */
   closeConfirmDialog() {
     const pending = this.confirmDialog;
@@ -1974,12 +1578,7 @@ export class SessionSidebar {
     const projection =
       options.rowProjection ?? options.projection ?? this.rowProjectionFor(session, project);
     const renameBlocked = provisional ? true : Boolean(this.renameBlockedReason(session.filePath));
-    const showClose = Boolean(
-      !options.suppressClose &&
-        projection?.open &&
-        typeof this.onCloseSession === "function" &&
-        (typeof this.canCloseSession !== "function" || this.canCloseSession(session, project)),
-    );
+    const showClose = !options.suppressClose && this.closeEligible(session, project, projection);
     const menu = document.createElement("div");
     menu.className = "sidebar-context-menu";
     menu.setAttribute("role", "menu");
@@ -2219,10 +1818,7 @@ export class SessionSidebar {
 
   buildSessionItem(session, project, options = {}) {
     const {
-      showDeleteButton = false,
-      deletionBlockedReason = null,
       renameBlockedReason = null,
-      onDelete = null,
       treeDepth = 0,
       treeIsLast = true,
       treeAncestorChain = null,
@@ -2234,6 +1830,7 @@ export class SessionSidebar {
             this.onSessionSelect(selectedSession, selectedProject)
         : null;
     const rowProjection = options.rowProjection ?? this.rowProjectionFor(session, project);
+    const closeEligible = this.closeEligible(session, project, rowProjection);
     return buildSessionItemNode({
       session,
       project,
@@ -2246,8 +1843,6 @@ export class SessionSidebar {
       attention: this.attention.get(session.filePath) ?? null,
       rowProjection,
       showPinButton: false,
-      showDeleteButton: isProvisional ? false : showDeleteButton,
-      deletionBlockedReason: deletionBlockedReason ?? this.deletionBlockedReason(session.filePath),
       renameBlockedReason: renameBlockedReason ?? this.renameBlockedReason(session.filePath),
       projectSearchText: this.getProjectSearchText(project),
       formattedTime: this.formatTime(session.mtime ?? session.timestamp),
@@ -2255,10 +1850,12 @@ export class SessionSidebar {
       treeIsLast,
       treeAncestorChain,
       onSelect,
-      onDelete: isProvisional ? null : onDelete || ((filePath) => this.deleteSession(filePath)),
       onRename: isProvisional
         ? null
         : (filePath, session, item) => this.renameSession(filePath, session, item),
+      onClose: closeEligible
+        ? (targetSession, targetProject) => this.onCloseSession(targetSession, targetProject)
+        : null,
       onContextMenu: (event, item, session) =>
         this.showSessionContextMenu(event, item, session, { project }),
       createIcon: createActionIcon,
@@ -2399,11 +1996,25 @@ export class SessionSidebar {
     };
   }
 
-  /** Cache-key fields of one row's projection (open/current/state). */
+  /** Open row + exact-stop capability: shared by the row menu and hover ×. */
+  closeEligible(session, project, projection = this.rowProjectionFor(session, project)) {
+    return Boolean(
+      projection?.open &&
+        typeof this.onCloseSession === "function" &&
+        (typeof this.canCloseSession !== "function" || this.canCloseSession(session, project)),
+    );
+  }
+
+  /** Cache-key fields of one row's projection (open/current/state/close). */
   rowProjectionKey(session, project) {
     const projection = session ? this.rowProjectionFor(session, project) : null;
     return projection
-      ? [projection.open === true, projection.current === true, projection.state ?? null]
+      ? [
+          projection.open === true,
+          projection.current === true,
+          projection.state ?? null,
+          this.closeEligible(session, project, projection),
+        ]
       : null;
   }
 
@@ -2561,6 +2172,9 @@ export class SessionSidebar {
             pinnedActive || pinnedCurrent,
           );
           const pinnedTabsCount = this.tabsProjectMeta.counts.get(workspaceId) ?? 0;
+          const pinnedTaskState = this.tabsMode
+            ? null
+            : (this.tabsProjectMeta.tasks.get(workspaceId) ?? null);
           const { group } = buildSidebarWorkspaceGroup({
             workspaceId,
             folderName,
@@ -2569,10 +2183,15 @@ export class SessionSidebar {
             // restored-but-never-started included; history pagination reads
             // the session rows, never this badge.
             sessionCount: pinnedTabsCount,
+            historyCount:
+              !this.tabsMode && typeof workspace?.sessionCount === "number"
+                ? workspace.sessionCount
+                : null,
             expanded: this.isWorkspaceExpanded(expansionWorkspace),
             entryOnly: this.tabsMode,
             current: this.tabsMode && Boolean(pinnedCurrent),
             metaPath: this.tabsMode ? workspacePath : "",
+            taskState: pinnedTaskState,
             onToggle: (expanded) => {
               this.setWorkspaceExpanded(expansionWorkspace, expanded);
               // Pinned rows are project entries too; leaving them fold-only hid
@@ -2615,7 +2234,6 @@ export class SessionSidebar {
               for (const row of pinnedToRender) {
                 container.appendChild(
                   this.buildSessionItem(row.session, workspace, {
-                    showDeleteButton: true,
                     treeDepth: row.depth,
                     treeIsLast: row.isLast,
                     treeAncestorChain: row.ancestorChain,
@@ -2667,10 +2285,11 @@ export class SessionSidebar {
       project.folderName || "",
       project.path || "",
       this.isWorkspaceExpanded(project),
+      this.tabsMode ? null : (project.sessionCount ?? null),
       searchMode,
       tabsCount,
       tabsCurrent,
-      this.tabsMode ? (this.tabsProjectMeta.tasks.get(project.workspaceId) ?? null) : null,
+      this.tabsProjectMeta.tasks.get(project.workspaceId) ?? null,
       project.workspaceId === "" ? String(Math.random()) : "stable", // live rows always rebuild
     ]);
     const sessionsSignature = JSON.stringify([
@@ -2687,7 +2306,6 @@ export class SessionSidebar {
         this.unread.has(row.session.filePath),
         this.streamingFiles?.has(row.session.filePath) || false,
         row.session.filePath === this.activeSessionFile,
-        this.isLiveSession(row.session.filePath), // delete gate reads the live snapshot
         this.rowProjectionKey(row.session, project),
       ]),
     ]);
@@ -2720,15 +2338,15 @@ export class SessionSidebar {
       // The project badge is the unclosed tab count in both modes; history
       // pagination uses the session rows, never this number.
       sessionCount: tabsCount,
+      historyCount:
+        !this.tabsMode && typeof project.sessionCount === "number" ? project.sessionCount : null,
       expanded: this.isWorkspaceExpanded(project),
       // Tabs mode: directory + Git under the name, an entry-only header, and
       // a highlighted current project.
       entryOnly: this.tabsMode,
       current: tabsCurrent,
       metaPath: this.tabsMode ? project.path || "" : "",
-      taskState: this.tabsMode
-        ? (this.tabsProjectMeta.tasks.get(project.workspaceId) ?? null)
-        : null,
+      taskState: this.tabsProjectMeta.tasks.get(project.workspaceId) ?? null,
       onToggle: (expanded) => {
         if (this.tabsMode) {
           // Tabs mode: the project row IS the entry action. Collapsing it would
@@ -2788,7 +2406,6 @@ export class SessionSidebar {
         this.unread.has(row.session.filePath),
         this.streamingFiles?.has(row.session.filePath) || false,
         row.session.filePath === this.activeSessionFile,
-        this.isLiveSession(row.session.filePath),
         this.rowProjectionKey(row.session, project),
       ]);
       liveKeys.add(itemKey);
@@ -2798,7 +2415,6 @@ export class SessionSidebar {
         continue;
       }
       const node = this.buildSessionItem(row.session, project, {
-        showDeleteButton: true,
         treeDepth: row.depth,
         treeIsLast: row.isLast,
         treeAncestorChain: row.ancestorChain,

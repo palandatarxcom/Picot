@@ -363,20 +363,9 @@ test("adding a workspace via the picker spawns and adopts in place", async () =>
         frame.operation === operation,
     );
 
-  // 1. Remove workspace w2 from the registry (the context-menu entry). Its
-  //    old live runtime, if any, stays bound to the deleted uuid.
-  await globalThis.__picotSidebar.removeWorkspace({
-    source: "registry",
-    registryId: "w2-uuid",
-    workspaceId: "ws:w2-uuid",
-    path: "/w2",
-  });
-  await settle();
-  expect(control("workspace.remove").length).toBeGreaterThanOrEqual(1);
-
-  // 2. Re-add it via the picker: pick_folder → workspace.add (new uuid) →
-  //    prepare(spawn) → commit → in-place adoption. The launch is light:
-  //    no full-screen swap overlay covers the page while it runs.
+  // Pick a workspace via the picker: pick_folder → workspace.add → prepare
+  // (spawn) → commit → in-place adoption. The launch is light: no full-screen
+  // swap overlay covers the page while it runs.
   const pickerPromise = globalThis.__picotSidebar.addProjectViaPicker();
   expect(document.body.classList.contains("swapping-instance")).toBe(false);
   await pickerPromise;

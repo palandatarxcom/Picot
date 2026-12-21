@@ -77,6 +77,7 @@ describe("registry workspace history loading", () => {
     };
     const sidebar = sidebarWith(transport);
     const project = registryProject();
+    sidebar.projects = [project];
     await sidebar.ensureWorkspaceSessions(project);
     expect(transport.workspaceSessions).toHaveBeenCalledWith(
       "11111111-2222-3333-4444-555555555555",

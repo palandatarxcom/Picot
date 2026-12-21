@@ -1190,25 +1190,6 @@ html.macos-overlay .sidebar-header {
   transform: rotate(0deg);
 }
 
-.session-delete-btn {
-  background: none;
-  border: none;
-  cursor: pointer;
-  padding: var(--space-0-5) var(--space-1);
-  color: var(--text-dim);
-  border-radius: var(--radius-xs);
-  line-height: 0;
-  flex-shrink: 0;
-  transition:
-    color var(--duration) var(--ease),
-    background var(--duration) var(--ease);
-}
-
-.session-delete-btn:hover {
-  color: #e53e3e;
-  background: rgba(229, 62, 62, 0.1);
-}
-
 .sidebar-confirm-overlay {
   position: fixed;
   inset: 0;
@@ -1462,7 +1443,6 @@ html.macos-overlay .sidebar-header {
   transition: opacity var(--duration) var(--ease);
 }
 
-.session-delete-btn,
 .session-rename-btn {
   position: absolute;
   top: 0;
@@ -1488,10 +1468,6 @@ html.macos-overlay .sidebar-header {
 }
 
 .session-rename-btn {
-  right: 24px;
-}
-
-.session-delete-btn {
   right: 0;
 }
 
@@ -1510,24 +1486,13 @@ html.macos-overlay .sidebar-header {
   mask-size: contain;
 }
 
-.session-delete-btn svg {
-  width: 14px;
-  height: 14px;
-  stroke: currentColor;
-  fill: none;
-  stroke-width: 1.8;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
 .session-item:hover .session-time {
   opacity: 0;
 }
 /* Gated rows (active/streaming/running) keep their buttons out of sight and
    out of tab order; the time label stays visible because no action competes
-   for the slot. JS toggles the classes on streaming/live state flips. */
-.session-rename-btn.action-hidden,
-.session-delete-btn.action-hidden {
+   for the slot. JS toggles the class on streaming state flips. */
+.session-rename-btn.action-hidden {
   display: none;
 }
 
@@ -1535,22 +1500,19 @@ html.macos-overlay .sidebar-header {
   opacity: 1;
 }
 
-.session-item:hover .session-delete-btn,
 .session-item:hover .session-rename-btn {
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
 }
 
-.session-delete-btn:hover,
 .session-rename-btn:hover {
   background: var(--bg-glass-hover);
 }
 
-/* Focus rows show rename + delete only. The shared action slot uses flow
-   layout here so controls stay side by side without overlapping.
-   button. Re-flow rename inside the focus list: same icon, hover behavior,
-   and size as normal mode, laid out left of delete instead of overlapping. */
+/* Focus rows show rename only. The shared action slot uses flow layout here
+   so controls stay side by side without overlapping. Re-flow rename inside
+   the focus list: same icon, hover behavior, and size as normal mode. */
 .focus-session-list .session-action-slot {
   display: inline-flex;
   width: auto;
@@ -1564,28 +1526,11 @@ html.macos-overlay .sidebar-header {
   width: auto;
 }
 
-.focus-session-list .session-action-slot .session-rename-btn,
-.focus-session-list .session-action-slot .session-delete-btn {
+.focus-session-list .session-action-slot .session-rename-btn {
   position: static;
   width: 22px;
   height: 22px;
   padding: 0;
-}
-
-.focus-session-list .session-delete-btn {
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-  transition:
-    opacity var(--duration) var(--ease),
-    visibility var(--duration) var(--ease),
-    background var(--duration) var(--ease);
-}
-
-.focus-session-list .session-item:hover .session-delete-btn {
-  opacity: 1;
-  visibility: visible;
-  pointer-events: auto;
 }
 
 .focus-session-list .session-action-slot .session-rename-btn:hover {
@@ -1730,6 +1675,44 @@ html.macos-overlay .sidebar-header {
 
 .session-item .session-status {
   margin: 0 2px 0 0;
+}
+
+/* Open classic rows put the close control in the status light's place on
+   hover: the light yields to × and returns when the pointer leaves. */
+.session-close-btn {
+  position: absolute;
+  inset-block-start: 50%;
+  inset-inline-start: -5px;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.session-item:has(.session-close-btn):hover .session-status,
+.session-item:has(.session-close-btn):focus-within .session-status {
+  opacity: 0;
+}
+
+.session-item:hover .session-close-btn,
+.session-close-btn:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.session-close-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-glass-hover);
 }
 
 .session-item.active .session-status[data-state="idle"] {

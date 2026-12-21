@@ -87,6 +87,12 @@ const harness = {
   // Opt-in model list: without a model the onboarding gate refuses every send,
   // so a test that exercises the send path asks for these first.
   availableModels: null,
+  // Opt-in /picot-config catalog answer: lets the picker filter enabled models.
+  modelCatalog: null,
+  // Per-session snapshot models; an explicit null means pi reports none.
+  snapshotModels: {},
+  // Per-session get_state models; absent means pi reports no model.
+  stateModels: {},
   // Runtimes that only exist AFTER an open commits: a session nobody has opened
   // has no runtime row in the live list yet.
   instancesOnCommit: [],
@@ -211,7 +217,9 @@ class FakeWebSocket extends EventTarget {
                   : S1),
             isStreaming: false,
             sessionId,
-            model: { provider: "anthropic", id: "claude-test" },
+            model: Object.hasOwn(harness.snapshotModels, sessionId)
+              ? harness.snapshotModels[sessionId]
+              : { provider: "anthropic", id: "claude-test" },
           },
           messages: harness.snapshotMessages[sessionId] ?? [],
         },
@@ -300,6 +308,51 @@ class FakeWebSocket extends EventTarget {
           type: "runtime_response",
           requestId: envelope.requestId,
           response: { success: true, data: { models: harness.availableModels } },
+        });
+        return;
+      }
+      if (
+        envelope.command?.type === "get_state" &&
+        harness.stateModels[envelope.target?.sessionId]
+      ) {
+        this.reply({
+          type: "runtime_response",
+          requestId: envelope.requestId,
+          response: {
+            success: true,
+            data: { model: harness.stateModels[envelope.target.sessionId] },
+          },
+        });
+        return;
+      }
+      if (
+        harness.modelCatalog &&
+        envelope.command?.type === "prompt" &&
+        String(envelope.command.message ?? "").startsWith("/picot-config")
+      ) {
+        const payload = JSON.parse(envelope.command.message.replace("/picot-config", "").trim());
+        this.reply({
+          type: "runtime_response",
+          requestId: envelope.requestId,
+          response: { success: true, data: {} },
+        });
+        const answer = {
+          __picotConfig: payload.id,
+          ok: true,
+          data:
+            payload.op === "list_model_catalog"
+              ? { providers: harness.modelCatalog }
+              : payload.op === "list_scoped_models"
+                ? { modelIds: [] }
+                : {},
+        };
+        sequence += 1;
+        this.reply({
+          type: "runtime_event",
+          protocolVersion: 2,
+          sequence,
+          target: envelope.target,
+          event: { type: "extension_ui_request", message: JSON.stringify(answer) },
         });
         return;
       }
@@ -767,6 +820,7 @@ function clearAllCookies() {
 beforeEach(async () => {
   wsInstances.length = 0;
   sequence = 0;
+  spawnSequence = 0;
   ipc.calls.length = 0;
   harness.stopOutcome = "ok";
   harness.chatInterface = "tabs";
@@ -796,6 +850,9 @@ beforeEach(async () => {
   harness.gitGenerationOffset = 0;
   harness.failPreferenceList = false;
   harness.availableModels = null;
+  harness.modelCatalog = null;
+  harness.snapshotModels = {};
+  harness.stateModels = {};
   harness.instancesOnCommit = [];
   harness.failPreparePaths = [];
   harness.failBindPaths = [];
@@ -3256,6 +3313,24 @@ test("closing this window's project opens the next project in the sidebar order"
   expect(document.body.classList.contains("tabs-empty-project")).toBe(false);
 });
 
+test("the successor project row expands when it lands after a close", async () => {
+  harness.workspaces = [registryRow(W1_ID, W1, "w1"), registryRow(W2_ID, W2, "w2")];
+  harness.projectDocs[`ui.sessionTabs.project.${W2_ID}`] = emptyProjectDoc();
+  await import("./app.js?tabs-desktop-close-successor-expands");
+  await afterBoot();
+  await expectTabsMounted();
+  expect(globalThis.__picotSidebar.isWorkspaceExpanded(W2_ID)).toBe(false);
+
+  harness.workspaces = [registryRow(W2_ID, W2, "w2")];
+  await closeProjectFromSidebar(W1_ID);
+  await vi.waitFor(() => expect(window.location.pathname).toBe(`/workspaces/${W2_ID}`), {
+    timeout: 3000,
+  });
+  await vi.waitFor(() => expect(globalThis.__picotSidebar.isWorkspaceExpanded(W2_ID)).toBe(true), {
+    timeout: 3000,
+  });
+});
+
 test("with no project after it, the previous project takes over", async () => {
   harness.workspaces = [registryRow(W2_ID, W2, "w2"), registryRow(W1_ID, W1, "w1")];
   harness.projectDocs[`ui.sessionTabs.project.${W2_ID}`] = {
@@ -3293,6 +3368,73 @@ test("closing another project from this window keeps the current project", async
   expect(tabIds()).toEqual(["s1", "s2"]);
   expect(window.location.pathname).toBe(`/workspaces/${W1_ID}/sessions/s1`);
   expect(socket.frames("workspace_target_prepare").length).toBe(preparesBefore);
+});
+
+async function waitClassicProjects(waitForRowId = W1_ID) {
+  await vi.waitFor(() => expect(globalThis.__picotSessionView.tabsWorkspaceId()).toBe(W1_ID), {
+    timeout: 3000,
+  });
+  await vi.waitFor(
+    () => expect(document.getElementById("workspace-indicator")?.textContent).toBe(W1),
+    { timeout: 3000 },
+  );
+  await vi.waitFor(
+    () =>
+      expect(
+        globalThis.__picotSidebar
+          .projects()
+          .some((item) => String(item.workspaceId).includes(waitForRowId)),
+      ).toBe(true),
+    { timeout: 3000 },
+  );
+}
+
+test("classic: closing the foreground project navigates to the landing page", async () => {
+  harness.workspaces = [registryRow(W1_ID, W1, "w1"), registryRow(W2_ID, W2, "w2")];
+  await bootClassic(() => import("./app.js?classic-close-foreground-landing"));
+  await waitClassicProjects();
+  const landed = trackLandingNavigation();
+
+  await closeProjectFromSidebar(W1_ID);
+
+  await vi.waitFor(() => expect(landed).toHaveLength(1), { timeout: 3000 });
+  expect(new URL(landed[0]).pathname).toBe("/");
+  expect(
+    globalThis.__picotSidebar.projects().some((item) => String(item.workspaceId).includes(W1_ID)),
+  ).toBe(false);
+});
+
+test("classic: closing a background project only drops its row", async () => {
+  harness.workspaces = [registryRow(W1_ID, W1, "w1"), registryRow(W2_ID, W2, "w2")];
+  await bootClassic(() => import("./app.js?classic-close-background-row"));
+  await waitClassicProjects(W2_ID);
+  const landed = trackLandingNavigation();
+
+  await closeProjectFromSidebar(W2_ID);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  expect(landed).toEqual([]);
+  expect(window.location.pathname).toBe(`/workspaces/${W1_ID}/sessions/s1`);
+  expect(
+    globalThis.__picotSidebar.projects().some((item) => String(item.workspaceId).includes(W2_ID)),
+  ).toBe(false);
+  expect(globalThis.__picotSessionView.tabsWorkspaceId()).toBe(W1_ID);
+});
+
+test("classic: another window closing this project sends it to landing", async () => {
+  harness.workspaces = [registryRow(W1_ID, W1, "w1"), registryRow(W2_ID, W2, "w2")];
+  const socket = await bootClassic(() => import("./app.js?classic-close-other-window-landing"));
+  await waitClassicProjects();
+  const landed = trackLandingNavigation();
+
+  harness.workspaces = [registryRow(W2_ID, W2, "w2")];
+  socket.reply({ type: "registry_changed", reason: "removed", workspaceId: W1_ID });
+
+  await vi.waitFor(() => expect(landed).toHaveLength(1), { timeout: 3000 });
+  expect(new URL(landed[0]).pathname).toBe("/");
+  expect(
+    globalThis.__picotSidebar.projects().some((item) => String(item.workspaceId).includes(W1_ID)),
+  ).toBe(false);
 });
 
 test("a failed registry read during the close leaves the window where it is", async () => {
@@ -5042,6 +5184,85 @@ test("classic: closing a middle tab chooses the left neighbour when no right one
   );
 });
 
+test("classic: cold start auto-expands every project with open sessions", async () => {
+  harness.workspaces = [registryRow(W1_ID, W1, "w1"), registryRow(W2_ID, W2, "w2")];
+  harness.sessionsByWorkspace[W2_ID] = [
+    { id: "b1", filePath: W2_B1, cwd: W2, name: "Beta session", mtime: 1 },
+  ];
+  harness.projectDocs[`ui.sessionTabs.project.${W2_ID}`] = {
+    revision: 1,
+    tabs: [{ sessionId: "b1", sessionFile: W2_B1, title: "Beta session" }],
+    activeSessionId: "b1",
+  };
+  await bootClassic(() => import("./app.js?classic-auto-expand-open-sessions"), {
+    tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
+    activeSessionId: "s1",
+  });
+  const headerFor = (workspaceId) =>
+    document.querySelector(
+      `.workspace-group[data-workspace-id="ws:${workspaceId}"] .workspace-header`,
+    );
+
+  // Both the foreground project and the background project with a stored
+  // open set expand on their own; no manual expand is needed.
+  await vi.waitFor(
+    () => {
+      expect(headerFor(W1_ID)?.getAttribute("aria-expanded")).toBe("true");
+      expect(headerFor(W2_ID)?.getAttribute("aria-expanded")).toBe("true");
+    },
+    { timeout: 3000 },
+  );
+  await vi.waitFor(
+    () =>
+      expect(
+        document.querySelector(`.session-item[data-file-path="${W2_B1}"].session-open`),
+      ).not.toBeNull(),
+    { timeout: 3000 },
+  );
+  expect(
+    document.querySelector(`.session-item[data-file-path="${S1}"].session-open`),
+  ).not.toBeNull();
+});
+
+test("classic: opening a session expands its project row and a later collapse sticks", async () => {
+  harness.workspaces = [registryRow(W1_ID, W1, "w1")];
+  await bootClassic(() => import("./app.js?classic-open-expands-project"), {
+    tabs: [
+      { sessionId: "s1", sessionFile: S1, title: "First session" },
+      { sessionId: "s2", sessionFile: S2, title: "Second session" },
+    ],
+    activeSessionId: "s1",
+  });
+  await expandClassicWorkspace();
+  const header = () =>
+    document.querySelector(`.workspace-group[data-workspace-id="ws:${W1_ID}"] .workspace-header`);
+  await vi.waitFor(() => expect(header()?.getAttribute("aria-expanded")).toBe("true"), {
+    timeout: 3000,
+  });
+  header().click();
+  expect(header()?.getAttribute("aria-expanded")).toBe("false");
+
+  // The loaded rows still exist (hidden) under the collapsed group; opening
+  // one runs openClassicSession and must expand its project row again.
+  classicRow(S2).click();
+  await vi.waitFor(() => expect(header()?.getAttribute("aria-expanded")).toBe("true"), {
+    timeout: 3000,
+  });
+  await vi.waitFor(
+    () =>
+      expect(
+        harness.tabsPuts.some((put) => put?.workspaceId === W1_ID && put?.activeSessionId === "s2"),
+      ).toBe(true),
+    { timeout: 3000 },
+  );
+
+  // The expand is one-shot at the open event: collapsing afterwards sticks.
+  header().click();
+  expect(header()?.getAttribute("aria-expanded")).toBe("false");
+  await waitClassic(120);
+  expect(header()?.getAttribute("aria-expanded")).toBe("false");
+});
+
 test("classic: startup restores only the stored active session, without spawning", async () => {
   // No live runtime yet: the restored active is spawned by its own select.
   harness.instances = [];
@@ -5191,8 +5412,8 @@ test("classic: a cross-project New chat forces a fresh session and grows that pr
   });
   await expandClassicWorkspace();
   const w2Group = () =>
-    [...document.querySelectorAll(".workspace-group")].find(
-      (group) => group.querySelector(".workspace-name")?.textContent === "w2",
+    [...document.querySelectorAll(".workspace-group")].find((group) =>
+      group.querySelector(".workspace-name")?.textContent?.startsWith("w2"),
     );
   await vi.waitFor(() => expect(w2Group()).toBeTruthy(), { timeout: 3000 });
   await vi.waitFor(
@@ -5206,7 +5427,7 @@ test("classic: a cross-project New chat forces a fresh session and grows that pr
     .querySelector(".workspace-header")
     .dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
   const item = [...document.querySelectorAll(".sidebar-context-menu .context-menu-item")].find(
-    (button) => button.textContent === enMessages.sidebar.newChat.replace("{path}", "w2"),
+    (button) => button.textContent === enMessages.tabs.newAction,
   );
   expect(item).toBeTruthy();
   item.click();
@@ -5715,7 +5936,7 @@ test("classic: occupancy is project-scoped so an identical session id in another
   await bootClassic(() => import("./app.js?classic-occupancy-project"), {
     route: `/workspaces/${W1_ID}/sessions/s1`,
   });
-  await expandClassicWorkspace(W1_ID);
+  await globalThis.__picotSidebar.expandWorkspace(W1_ID);
   await vi.waitFor(() => expect(classicRow(w1Dup)).not.toBeNull(), { timeout: 3000 });
   classicRowMenu(w1Dup);
   document.querySelectorAll(".sidebar-context-menu .context-menu-item").forEach((button) => {
@@ -8003,4 +8224,279 @@ test("classic: a provisional entry whose project read resolves late abandons the
   const pointers = harness.tabsPuts.filter((put) => put?.key === "ui.sessionTabs.lastWorkspace");
   expect(pointers.at(-1)?.value?.workspaceId).toBe(W4_ID);
   expect(document.getElementById("messages").textContent).not.toContain("Failed to switch session");
+});
+
+test("classic: the toolbar follows the current viewed session, not the project rollup", async () => {
+  await bootClassic(() => import("./app.js?classic-toolbar-current-session"), {
+    tabs: [
+      { sessionId: "s1", sessionFile: S1, title: "First session" },
+      { sessionId: "s2", sessionFile: S2, title: "Second session" },
+    ],
+    activeSessionId: "s1",
+  });
+  const socket = wsInstances.at(-1);
+  await expandClassicWorkspace();
+  const tag = () => document.getElementById("header-task-tag");
+
+  // The viewed session A is running: the toolbar shows its state.
+  socket.event(FG_TARGET, { type: "agent_start" });
+  await vi.waitFor(() => expect(tag().textContent).toBe("Running"), { timeout: 3000 });
+  expect(tag().hidden).toBe(false);
+
+  // Switching to an idle session B clears the toolbar even though A still runs.
+  classicRow(S2).click();
+  await vi.waitFor(
+    () => expect(window.location.pathname).toBe(`/workspaces/${W1_ID}/sessions/s2`),
+    {
+      timeout: 3000,
+    },
+  );
+  await vi.waitFor(() => expect(tag().hidden).toBe(true), { timeout: 3000 });
+  expect(tag().textContent).toBe("");
+  expect(tag().dataset.state).toBe("none");
+
+  // Back on A it shows the running state again.
+  classicRow(S1).click();
+  await vi.waitFor(
+    () => expect(window.location.pathname).toBe(`/workspaces/${W1_ID}/sessions/s1`),
+    {
+      timeout: 3000,
+    },
+  );
+  await vi.waitFor(() => expect(tag().textContent).toBe("Running"), { timeout: 3000 });
+  expect(tag().hidden).toBe(false);
+});
+
+test("classic: a working session lights the project row dot; all idle draws none", async () => {
+  await bootClassic(() => import("./app.js?classic-project-row-dot"), {
+    tabs: [
+      { sessionId: "s1", sessionFile: S1, title: "First session" },
+      { sessionId: "s2", sessionFile: S2, title: "Second session" },
+    ],
+    activeSessionId: "s1",
+  });
+  const socket = wsInstances.at(-1);
+  await expandClassicWorkspace();
+  const group = () =>
+    [...document.querySelectorAll(".workspace-group")].find((node) =>
+      node.querySelector(".workspace-name")?.textContent?.startsWith("w1"),
+    );
+  const dot = () => group()?.querySelector(".project-task-dot") ?? null;
+
+  await vi.waitFor(() => expect(group()).toBeTruthy(), { timeout: 3000 });
+  expect(dot()).toBeNull();
+
+  socket.event(S2_TARGET, { type: "agent_start" });
+  await vi.waitFor(() => expect(dot()?.dataset.state).toBe("working"), { timeout: 3000 });
+});
+
+test("classic: the row close control runs the exact-stop chain and shrinks the open set", async () => {
+  await bootClassic(() => import("./app.js?classic-row-close-button"), {
+    tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
+    activeSessionId: "s1",
+  });
+  await expandClassicWorkspace();
+  await vi.waitFor(() => expect(classicRow(S2)).not.toBeNull(), { timeout: 3000 });
+  // A history row that is not open gets no close control.
+  expect(classicRow(S2).querySelector(".session-close-btn")).toBeNull();
+
+  const close = classicRow(S1).querySelector(".session-close-btn");
+  expect(close).not.toBeNull();
+  close.click();
+
+  await vi.waitFor(
+    () =>
+      expect(
+        ipc.calls.some(
+          (call) =>
+            call.command === "daemon_agent_stop" &&
+            call.args?.workspaceId === W1_ID &&
+            call.args?.sessionId === "s1" &&
+            call.args?.instanceId === "inst-current" &&
+            call.args?.requireIdle === true,
+        ),
+      ).toBe(true),
+    { timeout: 3000 },
+  );
+  await vi.waitFor(
+    () =>
+      expect(
+        harness.tabsPuts.some(
+          (put) =>
+            put?.workspaceId === W1_ID &&
+            Array.isArray(put.tabs) &&
+            put.tabs.length === 0 &&
+            put.activeSessionId === null,
+        ),
+      ).toBe(true),
+    { timeout: 3000 },
+  );
+});
+
+test("classic: the row close control refuses a working session and keeps it open", async () => {
+  await bootClassic(() => import("./app.js?classic-row-close-working"), {
+    tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
+    activeSessionId: "s1",
+  });
+  const socket = wsInstances.at(-1);
+  await expandClassicWorkspace();
+  socket.event(FG_TARGET, { type: "agent_start" });
+  await vi.waitFor(() => expect(classicRow(S1)?.dataset.state).toBe("working"), {
+    timeout: 3000,
+  });
+
+  const close = classicRow(S1).querySelector(".session-close-btn");
+  expect(close).not.toBeNull();
+  close.click();
+
+  await vi.waitFor(
+    () =>
+      expect(document.getElementById("messages").textContent).toContain(
+        enMessages.tabs.notice.busyNotClosable,
+      ),
+    { timeout: 3000 },
+  );
+  expect(ipc.calls.some((call) => call.command === "daemon_agent_stop")).toBe(false);
+  expect(
+    harness.tabsPuts.some(
+      (put) => put?.workspaceId === W1_ID && Array.isArray(put.tabs) && put.tabs.length === 0,
+    ),
+  ).toBe(false);
+  expect(classicRow(S1).classList.contains("session-open")).toBe(true);
+});
+
+const STUBBED_MODELS = [
+  { provider: "anthropic", id: "claude-old", name: "Old", contextWindow: 100000 },
+  { provider: "anthropic", id: "claude-test", name: "Test", contextWindow: 200000 },
+];
+const VISIBLE_CATALOG = [
+  {
+    provider: "anthropic",
+    models: [
+      {
+        provider: "anthropic",
+        id: "claude-test",
+        available: true,
+        visible: true,
+        contextWindow: 200000,
+      },
+    ],
+  },
+];
+
+function openClassicNewSessionFromMenu() {
+  document
+    .querySelector(".workspace-header")
+    .dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+  const item = [...document.querySelectorAll(".sidebar-context-menu .context-menu-item")].find(
+    (button) => button.textContent === enMessages.tabs.newAction,
+  );
+  expect(item).toBeTruthy();
+  item.click();
+}
+
+async function waitBootModelFetch(socket) {
+  // The handshake's one-second timer is the only boot model refresh; let it
+  // land on s1 before measuring the spawned runtime's refresh.
+  await vi.waitFor(
+    () =>
+      expect(
+        socket.sent.some(
+          (frame) =>
+            frame.type === "runtime_request" &&
+            frame.command?.type === "get_available_models" &&
+            frame.target?.sessionId === "s1",
+        ),
+      ).toBe(true),
+    { timeout: 3000 },
+  );
+  await idle(50);
+}
+
+test("classic: project menu New session refreshes model info for the spawned runtime", async () => {
+  harness.availableModels = STUBBED_MODELS;
+  harness.modelCatalog = VISIBLE_CATALOG;
+  harness.snapshotModels.s1 = { provider: "anthropic", id: "claude-old" };
+  harness.snapshotModels["spawn-1"] = null;
+  harness.stateModels.s1 = { provider: "anthropic", id: "claude-old" };
+  harness.stateModels["spawn-1"] = {
+    provider: "anthropic",
+    id: "claude-test",
+    contextWindow: 200000,
+  };
+  const socket = await bootClassic(() => import("./app.js?classic-new-session-model"), {
+    tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
+    activeSessionId: "s1",
+  });
+  await expandClassicWorkspace();
+  const label = () => document.getElementById("model-dropdown-label").textContent;
+  await vi.waitFor(() => expect(label()).toBe("old"), { timeout: 3000 });
+  await waitBootModelFetch(socket);
+
+  openClassicNewSessionFromMenu();
+  await vi.waitFor(
+    () => expect(socket.snapshotTargets().some((t) => t?.sessionId === "spawn-1")).toBe(true),
+    { timeout: 3000 },
+  );
+  const targeted = (type) =>
+    socket.sent.some(
+      (frame) =>
+        frame.type === "runtime_request" &&
+        frame.command?.type === type &&
+        frame.target?.sessionId === "spawn-1",
+    );
+  await vi.waitFor(() => {
+    expect(targeted("get_available_models")).toBe(true);
+    expect(targeted("get_state")).toBe(true);
+  });
+  // The fresh runtime's get_state model replaced the previous session's label.
+  await vi.waitFor(() => expect(label()).toBe("test"), { timeout: 3000 });
+  document.getElementById("model-dropdown-btn").click();
+  await vi.waitFor(() =>
+    expect(
+      document.querySelectorAll("#model-dropdown-menu .model-dropdown-item").length,
+    ).toBeGreaterThan(0),
+  );
+  expect(document.getElementById("model-dropdown-menu").textContent).toContain("claude-test");
+});
+
+test("classic: a spawned runtime with no selected model adopts a visible model", async () => {
+  harness.availableModels = STUBBED_MODELS;
+  harness.modelCatalog = VISIBLE_CATALOG;
+  harness.snapshotModels.s1 = { provider: "anthropic", id: "claude-old" };
+  harness.snapshotModels["spawn-1"] = null;
+  harness.stateModels.s1 = { provider: "anthropic", id: "claude-old" };
+  const socket = await bootClassic(() => import("./app.js?classic-new-session-model-fallback"), {
+    tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
+    activeSessionId: "s1",
+  });
+  await expandClassicWorkspace();
+  const label = () => document.getElementById("model-dropdown-label").textContent;
+  await vi.waitFor(() => expect(label()).toBe("old"), { timeout: 3000 });
+  await waitBootModelFetch(socket);
+
+  openClassicNewSessionFromMenu();
+  await vi.waitFor(
+    () => expect(socket.snapshotTargets().some((t) => t?.sessionId === "spawn-1")).toBe(true),
+    { timeout: 3000 },
+  );
+  await vi.waitFor(() => {
+    const setModel = socket.sent.find(
+      (frame) =>
+        frame.type === "runtime_request" &&
+        frame.command?.type === "set_model" &&
+        frame.target?.sessionId === "spawn-1",
+    );
+    expect(setModel?.command).toMatchObject({
+      provider: "anthropic",
+      modelId: "claude-test",
+    });
+  });
+  await vi.waitFor(() => expect(label()).toBe("test"), { timeout: 3000 });
+  document.getElementById("model-dropdown-btn").click();
+  await vi.waitFor(() =>
+    expect(
+      document.querySelectorAll("#model-dropdown-menu .model-dropdown-item").length,
+    ).toBeGreaterThan(0),
+  );
 });

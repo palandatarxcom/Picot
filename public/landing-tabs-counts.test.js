@@ -362,7 +362,7 @@ test("classic landing: closing an open row stops its runtime and shrinks the set
     instanceId: "inst-a1",
     requireIdle: true,
   });
-  await vi.waitFor(() => expect(rowCounts()).toEqual(["0", "4"]), { timeout: 3000 });
+  await vi.waitFor(() => expect(rowCounts()).toEqual(["4"]), { timeout: 3000 });
   expect(harness.projectDocs[`ui.sessionTabs.project.${W1_ID}`].tabs).toEqual([]);
 });
 

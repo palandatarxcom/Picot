@@ -26,7 +26,7 @@ function makeRegistryTransport(rows, responses = {}) {
     })),
     pickFolder: vi.fn(async () => responses.pickedFolder ?? ""),
     addWorkspace: vi.fn(async () => responses.addResult ?? { added: true }),
-    removeWorkspace: vi.fn(async () => ({ removed: true })),
+    projectClose: vi.fn(async () => ({ closed: true })),
     runtimeInstances: vi.fn(async () => ({ instances: responses.instances ?? [] })),
     setWorkspacePinned: vi.fn(async () => ({})),
     workspaceSessions: vi.fn(async (workspaceId, options = {}) => {
@@ -42,13 +42,6 @@ function makeRegistryTransport(rows, responses = {}) {
       const response = await globalThis.fetch(
         `/api/search?q=${encodeURIComponent(queryText)}&paths=${encodeURIComponent(JSON.stringify(rows.map((row) => row.canonicalPath)))}`,
       );
-      return response.json();
-    }),
-    sessionDeleteBatch: vi.fn(async (filePaths) => {
-      const response = await globalThis.fetch("/api/sessions/delete-batch", {
-        method: "POST",
-        body: JSON.stringify({ filePaths }),
-      });
       return response.json();
     }),
     sessionRename: vi.fn(async (filePath, name) => {
@@ -103,11 +96,7 @@ async function makeSidebar({
             sessionCountPending: "Session count will be calculated after opening this workspace.",
             alreadyRegistered: "This project is already in the list.",
             newSession: "New chat",
-            removeFromList: "Remove from list",
             removedFromList: "Removed from the list; directory and session files were kept.",
-            removedFromListStillRunning:
-              "Removed from the list; a window is still running — the row disappears once it closes.",
-            removeDisabledCurrent: "Cannot remove the current workspace",
             addFailed: "Could not add project",
           },
         }),
@@ -489,102 +478,8 @@ describe("add / remove / pin registry flows", () => {
     expect(transport.addWorkspace).not.toHaveBeenCalled();
     expect(notices.at(-1)).toMatch(/desktop/i);
 
-    await sidebar.removeFromList(sidebar.projects[0]);
-    expect(transport.removeWorkspace).not.toHaveBeenCalled();
-  });
-
-  test("removeFromList only deletes the DB row and keeps expansion clean", async () => {
-    const { sidebar, transport } = await makeSidebar({
-      rows: REGISTRY_ROWS,
-      fetchRoutes: { instances: [] },
-    });
-    await sidebar.loadSessions();
-    const beta = sidebar.projects.find((project) => project.workspaceId === "ws:uuid-2");
-    sidebar.expandedWorkspaces.add(beta.workspaceId);
-    // After the DB delete, the next registry read no longer carries beta.
-    transport.listWorkspaces.mockImplementation(async () => ({
-      workspaces: [REGISTRY_ROWS[0]],
-      removed: [],
-    }));
-
-    const deleteBatchCalls = () =>
-      globalThis.fetch.mock.calls.filter(([url]) => String(url).includes("delete-batch"));
-
-    await sidebar.removeFromList(beta);
-
-    expect(transport.removeWorkspace).toHaveBeenCalledWith("uuid-2");
-    expect(deleteBatchCalls()).toHaveLength(0);
-    expect(sidebar.projects.some((project) => project.workspaceId === "ws:uuid-2")).toBe(false);
-  });
-
-  test("removeFromList with a running window keeps its live row and says so in the toast", async () => {
-    const runningOnBeta = {
-      port: 49160,
-      pid: 4242,
-      cwd: "/work/beta",
-      startedAt: "2026-08-28T04:00:00.000Z",
-      sessionFile: "/pi/sessions/--work-beta--/2026-08-28T04-00-00-000Z_live.jsonl",
-    };
-    const { sidebar, transport, notices } = await makeSidebar({
-      rows: REGISTRY_ROWS,
-      fetchRoutes: { instances: [runningOnBeta] },
-    });
-    await sidebar.loadSessions();
-    const beta = sidebar.projects.find((project) => project.workspaceId === "ws:uuid-2");
-    transport.listWorkspaces.mockImplementation(async () => ({
-      workspaces: [REGISTRY_ROWS[0]],
-      removed: [],
-    }));
-
-    await sidebar.removeFromList(beta);
-
-    expect(transport.removeWorkspace).toHaveBeenCalledWith("uuid-2");
-    // The live row survives (by design) and now renders its running session.
-    const liveRow = sidebar.projects.find((project) => project.source === "live");
-    expect(liveRow?.path).toBe("/work/beta");
-    expect(liveRow?.sessions.some((session) => session.isRunning)).toBe(true);
-    expect(notices).toContain(
-      "Removed from the list; a window is still running — the row disappears once it closes.",
-    );
-  });
-
-  test("the current workspace cannot be removed from the list", async () => {
-    const { sidebar, transport, notices } = await makeSidebar({
-      rows: REGISTRY_ROWS,
-      isCurrentWorkspace: (project) => project?.path === "/work/beta",
-    });
-    await sidebar.loadSessions();
-    const beta = sidebar.projects.find((project) => project.workspaceId === "ws:uuid-2");
-
-    const event = new window.MouseEvent("contextmenu", { bubbles: true });
-    Object.defineProperty(event, "preventDefault", { value: vi.fn() });
-    sidebar.showWorkspaceContextMenu(event, beta);
-    const removeItem = [...document.querySelectorAll(".context-menu-item")].find((button) =>
-      button.textContent.includes("Remove from list"),
-    );
-    expect(removeItem.disabled).toBe(true);
-    expect(removeItem.title).toBe("Cannot remove the current workspace");
-    sidebar.closeContextMenu();
-
-    // Defensive guard: even a direct call must not reach the DB.
-    await sidebar.removeFromList(beta);
-    expect(transport.removeWorkspace).not.toHaveBeenCalled();
-    expect(notices).toContain("Cannot remove the current workspace");
-  });
-
-  test("a non-current workspace stays removable even while another window runs there", async () => {
-    const { sidebar } = await makeSidebar({ rows: REGISTRY_ROWS });
-    await sidebar.loadSessions();
-    const beta = sidebar.projects.find((project) => project.workspaceId === "ws:uuid-2");
-
-    const event = new window.MouseEvent("contextmenu", { bubbles: true });
-    Object.defineProperty(event, "preventDefault", { value: vi.fn() });
-    sidebar.showWorkspaceContextMenu(event, beta);
-    const removeItem = [...document.querySelectorAll(".context-menu-item")].find((button) =>
-      button.textContent.includes("Remove from list"),
-    );
-    expect(removeItem.disabled).toBe(false);
-    sidebar.closeContextMenu();
+    await sidebar.closeProject(sidebar.projects[0]);
+    expect(transport.projectClose).not.toHaveBeenCalled();
   });
 
   test("registry pin toggles go through transport and refresh order", async () => {
@@ -616,10 +511,7 @@ describe("registry cache invalidation wiring", () => {
     { filePath: "/sessions/b.jsonl", name: "B" },
   ];
 
-  // Server-side state shared by the delete-batch route and the per-workspace
-  // list route, so a refetch genuinely observes earlier deletions.
   async function makeRegistrySidebar({ sessionsForPath } = {}) {
-    const deleted = new Set();
     const { sidebar } = await makeSidebar({
       rows: REGISTRY_ROWS,
       fetchRoutes: {
@@ -631,25 +523,14 @@ describe("registry cache invalidation wiring", () => {
             : path === "/work/alpha"
               ? ALPHA_SESSIONS
               : [];
-          const visibleSessions = sessions.filter((session) => !deleted.has(session.filePath));
           return {
             path,
             dirName: path === "/work/alpha" ? "-work-alpha" : null,
-            sessions: url.searchParams.has("countOnly") ? [] : visibleSessions,
-            sessionCount: visibleSessions.length,
+            sessions: url.searchParams.has("countOnly") ? [] : sessions,
+            sessionCount: sessions.length,
           };
         },
       },
-    });
-    const baseFetch = globalThis.fetch;
-    globalThis.fetch = vi.fn(async (url, init) => {
-      if (String(url).includes("/api/sessions/delete-batch")) {
-        for (const filePath of JSON.parse(init?.body ?? "{}").filePaths ?? []) {
-          deleted.add(filePath);
-        }
-        return { ok: true, json: async () => ({ deleted: 0, errors: [], running: [] }) };
-      }
-      return baseFetch(url, init);
     });
     return { sidebar };
   }
@@ -663,50 +544,6 @@ describe("registry cache invalidation wiring", () => {
     globalThis.fetch.mock.calls.filter(([url]) =>
       String(url).startsWith("/api/workspace-sessions"),
     );
-
-  test("deleteSession drops the owning workspace's cache so deleted files do not return as ghosts", async () => {
-    const { sidebar } = await makeRegistrySidebar();
-    await sidebar.loadSessions();
-    await sidebar.setWorkspaceExpanded(
-      sidebar.projects.find((project) => project.workspaceId === "ws:uuid-1"),
-      true,
-    );
-    await settleFetches();
-    sidebar.showFallbackConfirmDialog = vi.fn(async () => true);
-
-    await sidebar.deleteSession("/sessions/a.jsonl");
-    await settleFetches();
-
-    const alpha = sidebar.projects.find((project) => project.workspaceId === "ws:uuid-1");
-    expect(alpha.sessions.some((session) => session.filePath === "/sessions/a.jsonl")).toBe(false);
-    expect(alpha.sessions.map((session) => session.filePath)).toEqual(["/sessions/b.jsonl"]);
-    expect(
-      workspaceSessionsCalls().filter(([url]) => String(url).includes("alpha")).length,
-    ).toBeGreaterThanOrEqual(2);
-  });
-
-  test("deleteWorkspaceSessions invalidates that workspace's cache entry", async () => {
-    const { sidebar } = await makeRegistrySidebar();
-    await sidebar.loadSessions();
-    await sidebar.setWorkspaceExpanded(
-      sidebar.projects.find((project) => project.workspaceId === "ws:uuid-1"),
-      true,
-    );
-    await settleFetches();
-    sidebar.confirmWorkspaceDeletion = vi.fn(async () => true);
-    const alpha = sidebar.projects.find((project) => project.workspaceId === "ws:uuid-1");
-
-    await sidebar.deleteWorkspaceSessions(alpha);
-    await settleFetches();
-
-    const alphaAfter = sidebar.projects.find((project) => project.workspaceId === "ws:uuid-1");
-    // Both files were deleted server-side; the reload must not resurrect them
-    // from the stale cache (ghost entries).
-    expect(alphaAfter.sessions).toEqual([]);
-    expect(
-      workspaceSessionsCalls().filter(([url]) => String(url).includes("alpha")).length,
-    ).toBeGreaterThanOrEqual(2);
-  });
 
   test("shows a read-only provisional new-chat row until its session file is scanned", async () => {
     const { sidebar } = await makeRegistrySidebar();
@@ -724,7 +561,6 @@ describe("registry cache invalidation wiring", () => {
     expect(document.querySelector(".session-item.active .session-title")?.textContent).toBe(
       "New chat",
     );
-    expect(document.querySelector(".session-item.active .session-delete-btn")).toBeNull();
     expect(document.querySelector(".session-item.active .session-rename-btn")).toBeNull();
   });
 
@@ -1063,22 +899,41 @@ describe("registry cache invalidation wiring", () => {
 });
 
 describe("startup loading", () => {
-  test("startup schedules no history-count warmup and never sends countOnly", async () => {
+  test("startup schedules one idle count-only warmup and shows history counts on names", async () => {
     const previousIdleCallback = window.requestIdleCallback;
-    const requestIdleCallback = vi.fn();
-    window.requestIdleCallback = requestIdleCallback;
+    const idleCallbacks = [];
+    window.requestIdleCallback = vi.fn((callback) => {
+      idleCallbacks.push(callback);
+      return idleCallbacks.length;
+    });
     try {
       const { sidebar, transport } = await makeSidebar({
         rows: REGISTRY_ROWS,
-        fetchRoutes: { instances: [], workspaceSessions: () => ({ sessions: [] }) },
+        fetchRoutes: {
+          instances: [],
+          workspaceSessions: (url) => ({
+            sessionCount: url.searchParams.get("path") === "/work/alpha" ? 2 : 0,
+            sessions: [],
+          }),
+        },
       });
       await sidebar.loadSessions({ quiet: true });
-      await new Promise((resolve) => setTimeout(resolve, 900));
 
-      // The old idle warmup existed only for history counts, which no longer
-      // drive the badge (the open-tab publisher does).
-      expect(requestIdleCallback).not.toHaveBeenCalled();
+      expect(window.requestIdleCallback).toHaveBeenCalledTimes(1);
       expect(transport.workspaceSessions).not.toHaveBeenCalled();
+      for (const callback of idleCallbacks.splice(0)) callback();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      // One readdir-only count per project, no history list scan.
+      expect(transport.workspaceSessions).toHaveBeenCalledTimes(2);
+      for (const [, options] of transport.workspaceSessions.mock.calls) {
+        expect(options).toEqual({ countOnly: true });
+      }
+      const names = [...document.querySelectorAll(".workspace-name")].map(
+        (node) => node.textContent,
+      );
+      expect(names).toContain("alpha (2)");
+      expect(names).toContain("beta (0)");
       for (const project of sidebar.projects) {
         expect(project.sessions).toEqual([]);
       }
@@ -1121,28 +976,92 @@ describe("startup loading", () => {
     );
   });
 
-  test("startup never scans project session lists and sends no count-only request", async () => {
-    const rows = Array.from({ length: 6 }, (_, i) => ({
-      workspaceId: `uuid-${i}`,
-      canonicalPath: `/work/w${i}`,
-      displayName: `w${i}`,
-      pinned: false,
-      lastOpenedAt: null,
-    }));
-    const { sidebar, transport } = await makeSidebar({
-      rows,
-      fetchRoutes: {
-        instances: [],
-        workspaceSessions: () => ({ sessionCount: 5, sessions: [] }),
-      },
+  test("startup warmup uses one count-only request per row and never scans history", async () => {
+    const previousIdleCallback = window.requestIdleCallback;
+    window.requestIdleCallback = vi.fn((callback) => {
+      callback();
+      return 1;
     });
-    await sidebar.loadSessions({ quiet: true });
-    await new Promise((resolve) => setTimeout(resolve, 900));
+    try {
+      const rows = Array.from({ length: 6 }, (_, i) => ({
+        workspaceId: `uuid-${i}`,
+        canonicalPath: `/work/w${i}`,
+        displayName: `w${i}`,
+        pinned: false,
+        lastOpenedAt: null,
+      }));
+      const { sidebar, transport } = await makeSidebar({
+        rows,
+        fetchRoutes: {
+          instances: [],
+          workspaceSessions: () => ({ sessionCount: 5, sessions: [] }),
+        },
+      });
+      await sidebar.loadSessions({ quiet: true });
+      await new Promise((resolve) => setTimeout(resolve, 0));
 
-    expect(transport.workspaceSessions).not.toHaveBeenCalled();
-    for (const project of sidebar.projects) {
-      expect(project.sessions).toEqual([]);
-      expect(project.sessionCount).toBeNull();
+      expect(transport.workspaceSessions).toHaveBeenCalledTimes(6);
+      for (const [, options] of transport.workspaceSessions.mock.calls) {
+        expect(options).toEqual({ countOnly: true });
+      }
+      for (const project of sidebar.projects) {
+        expect(project.sessions).toEqual([]);
+        expect(project.sessionCount).toBe(5);
+      }
+    } finally {
+      if (previousIdleCallback) window.requestIdleCallback = previousIdleCallback;
+      else delete window.requestIdleCallback;
+    }
+  });
+
+  test("expanding and refreshing update the project name's history count", async () => {
+    const previousIdleCallback = window.requestIdleCallback;
+    const idleCallbacks = [];
+    window.requestIdleCallback = vi.fn((callback) => {
+      idleCallbacks.push(callback);
+      return idleCallbacks.length;
+    });
+    const drainIdle = async () => {
+      for (const callback of idleCallbacks.splice(0)) callback();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    };
+    try {
+      let alphaCount = 2;
+      let betaCount = 0;
+      const { sidebar } = await makeSidebar({
+        rows: REGISTRY_ROWS,
+        fetchRoutes: {
+          instances: [],
+          workspaceSessions: (url) => ({
+            sessionCount: url.searchParams.get("path") === "/work/alpha" ? alphaCount : betaCount,
+            sessions: [],
+          }),
+        },
+      });
+      await sidebar.loadSessions({ quiet: true });
+      await drainIdle();
+      const nameOf = (folder) =>
+        [...document.querySelectorAll(".workspace-name")]
+          .map((node) => node.textContent)
+          .find((text) => text.startsWith(folder));
+      expect(nameOf("alpha")).toBe("alpha (2)");
+      expect(nameOf("beta")).toBe("beta (0)");
+
+      // Expanding reads the full bucket: the name suffix follows the answer.
+      alphaCount = 5;
+      const alpha = sidebar.projects.find((project) => project.workspaceId === "ws:uuid-1");
+      await sidebar.setWorkspaceExpanded(alpha, true);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(nameOf("alpha")).toBe("alpha (5)");
+
+      // A registry refresh invalidates cached counts and refetches them once.
+      betaCount = 3;
+      await sidebar.refresh();
+      await drainIdle();
+      expect(nameOf("beta")).toBe("beta (3)");
+    } finally {
+      if (previousIdleCallback) window.requestIdleCallback = previousIdleCallback;
+      else delete window.requestIdleCallback;
     }
   });
 
@@ -1186,6 +1105,138 @@ describe("startup loading", () => {
     );
     expect(sidebar.projects.find((p) => p.workspaceId === "ws:uuid-1")?.sessionCount).toBe(3);
   });
+});
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+test("a session load answered after a refresh replaced the rows lands on the current row", async () => {
+  const sessionsPayload = [{ filePath: "/sessions/a.jsonl", name: "A" }];
+  const { sidebar, transport } = await makeSidebar({
+    rows: REGISTRY_ROWS,
+    fetchRoutes: { instances: [] },
+  });
+  await sidebar.loadSessions();
+
+  const listGate = deferred();
+  transport.listWorkspaces.mockImplementationOnce(() => listGate.promise);
+  const refresh = sidebar.refresh();
+  // Let the queued refresh bump the generation before the expansion starts:
+  // this expansion belongs to the refresh's generation and its answer will
+  // match when it returns after the row replacement.
+  await vi.waitFor(() =>
+    expect(transport.listWorkspaces.mock.calls.length).toBeGreaterThanOrEqual(2),
+  );
+
+  const sessionsGate = deferred();
+  transport.workspaceSessions.mockImplementationOnce(() => sessionsGate.promise);
+  const beta = sidebar.projects.find((project) => project.registryId === "uuid-2");
+  sidebar.setWorkspaceExpanded(beta, true);
+
+  listGate.resolve({ workspaces: REGISTRY_ROWS, removed: [] });
+  await refresh;
+  const currentBeta = sidebar.projects.find((project) => project.registryId === "uuid-2");
+  expect(currentBeta).not.toBe(beta);
+
+  sessionsGate.resolve({
+    path: "/work/beta",
+    dirName: "beta",
+    sessions: sessionsPayload,
+    sessionCount: 1,
+  });
+  await vi.waitFor(() => expect(currentBeta.sessions).toEqual(sessionsPayload));
+  expect(
+    document.querySelector('.session-item[data-file-path="/sessions/a.jsonl"]'),
+  ).not.toBeNull();
+});
+
+test("a retry after a generation bump still lands on the row replaced while it ran", async () => {
+  const sessionsPayload = [{ filePath: "/sessions/a.jsonl", name: "A" }];
+  const { sidebar, transport } = await makeSidebar({
+    rows: REGISTRY_ROWS,
+    fetchRoutes: { instances: [] },
+  });
+  await sidebar.loadSessions();
+
+  const listGate = deferred();
+  transport.listWorkspaces.mockImplementationOnce(() => listGate.promise);
+
+  const firstGate = deferred();
+  const retryGate = deferred();
+  transport.workspaceSessions
+    .mockImplementationOnce(() => firstGate.promise)
+    .mockImplementationOnce(() => retryGate.promise);
+  const beta = sidebar.projects.find((project) => project.registryId === "uuid-2");
+  sidebar.setWorkspaceExpanded(beta, true);
+
+  const refresh = sidebar.refresh();
+  firstGate.resolve({
+    path: "/work/beta",
+    dirName: "beta",
+    sessions: sessionsPayload,
+    sessionCount: 1,
+  });
+  await vi.waitFor(() => expect(transport.workspaceSessions).toHaveBeenCalledTimes(2));
+
+  listGate.resolve({ workspaces: REGISTRY_ROWS, removed: [] });
+  await refresh;
+  const currentBeta = sidebar.projects.find((project) => project.registryId === "uuid-2");
+  expect(currentBeta).not.toBe(beta);
+
+  retryGate.resolve({
+    path: "/work/beta",
+    dirName: "beta",
+    sessions: sessionsPayload,
+    sessionCount: 1,
+  });
+  await vi.waitFor(() => expect(currentBeta.sessions).toEqual(sessionsPayload));
+  expect(
+    document.querySelector('.session-item[data-file-path="/sessions/a.jsonl"]'),
+  ).not.toBeNull();
+});
+
+test("a forced reload waiting on an in-flight load does not clear another load's busy marker", async () => {
+  const payload = {
+    path: "/work/beta",
+    dirName: "beta",
+    sessions: [{ filePath: "/sessions/a.jsonl", name: "A" }],
+    sessionCount: 1,
+  };
+  const { sidebar, transport } = await makeSidebar({
+    rows: REGISTRY_ROWS,
+    fetchRoutes: { instances: [] },
+  });
+  await sidebar.loadSessions();
+  const gates = [deferred(), deferred(), deferred()];
+  transport.workspaceSessions
+    .mockImplementationOnce(() => gates[0].promise)
+    .mockImplementationOnce(() => gates[1].promise)
+    .mockImplementationOnce(() => gates[2].promise);
+  const beta = sidebar.projects.find((project) => project.registryId === "uuid-2");
+
+  const first = sidebar.ensureWorkspaceSessions(beta);
+  const second = sidebar.ensureWorkspaceSessions(beta, { force: true });
+  const third = sidebar.ensureWorkspaceSessions(beta, { force: true });
+  expect(transport.workspaceSessions).toHaveBeenCalledTimes(1);
+
+  gates[0].resolve(payload);
+  await vi.waitFor(() => expect(transport.workspaceSessions).toHaveBeenCalledTimes(2));
+  gates[1].resolve(payload);
+  await second;
+  await vi.waitFor(() => expect(transport.workspaceSessions).toHaveBeenCalledTimes(3));
+  expect(sidebar._registryBusyRows.has(beta.workspaceId)).toBe(true);
+  expect(sidebar._registryBusyPromises.has(beta.workspaceId)).toBe(true);
+
+  gates[2].resolve(payload);
+  await third;
+  await first;
+  expect(sidebar._registryBusyRows.has(beta.workspaceId)).toBe(false);
+  expect(sidebar._registryBusyPromises.has(beta.workspaceId)).toBe(false);
 });
 
 test("an expansion straddling a registry refresh still lands its sessions", async () => {

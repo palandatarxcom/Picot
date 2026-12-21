@@ -25,8 +25,6 @@ beforeEach(async () => {
             deleteDisabledStreaming: "Streaming",
             deleteDisabledRunning: "Running",
             workspaceActions: "Workspace actions",
-            deleteWorkspaceSessions: "Delete all sessions",
-            deleteWorkspaceSessionsConfirm: "Delete {count} sessions?",
             sessionCountPending: "Pending",
             justNow: "Just now",
             minutesAgo: "{minutes}m",

@@ -387,6 +387,7 @@ async function enterFocus(project) {
       typeof project.sessionCount === "number"
         ? project.sessionCount
         : (project.sessions?.length ?? 0),
+    historyCount: typeof project.sessionCount === "number" ? project.sessionCount : null,
   };
   const focusSidebar = new WorkspaceFocusSidebar(sessionList, {
     project,
@@ -395,7 +396,6 @@ async function enterFocus(project) {
     unread: sidebar.unread,
     streaming: sidebar.streamingFiles,
     buildSessionItem,
-    deletionBlockedReason: (filePath) => sidebar.deletionBlockedReason(filePath),
     renameBlockedReason: (filePath) => sidebar.renameBlockedReason(filePath),
     createIcon,
     registerStatusItem: (filePath, item) => {
@@ -409,9 +409,10 @@ async function enterFocus(project) {
     },
     onSessionSelect: handleSessionSelection,
     rowProjectionFor: (session, project) => classicSessionRowProjection(session, project),
+    canCloseSession: sidebar.canCloseSession,
+    onCloseSession: sidebar.onCloseSession,
     onContextMenu: (event, item, session) =>
       sidebar.showSessionContextMenu(event, item, session, { project }),
-    onDelete: (filePath) => sidebar.deleteSession(filePath),
     onRename: (filePath, session, item) => sidebar.renameSession(filePath, session, item),
   });
   currentFocusSidebar = focusSidebar;
@@ -451,6 +452,7 @@ async function enterFocus(project) {
               typeof project.sessionCount === "number"
                 ? project.sessionCount
                 : (project.sessions?.length ?? 0),
+            historyCount: typeof project.sessionCount === "number" ? project.sessionCount : null,
             repository,
           },
         });
@@ -510,6 +512,7 @@ function refreshFocusView() {
         typeof project.sessionCount === "number"
           ? project.sessionCount
           : (project.sessions?.length ?? 0),
+      historyCount: typeof project.sessionCount === "number" ? project.sessionCount : null,
     },
     activeSessionFile: sidebar.activeSessionFile,
     unread: sidebar.unread,
@@ -1143,10 +1146,6 @@ const sidebar = new SessionSidebar(
         console.warn("[Sidebar] session notice:", message);
       }
     },
-    // C4: a deleted session's composer draft goes with it.
-    onSessionDeleted: (filePath) => {
-      if (filePath) void composerDraftStore.clearForSessionFile(filePath);
-    },
     // Tabbed interface: entering a project restores its tab set in place.
     onTabProjectEnter: (workspace) => void enterTabsProject(workspace),
     // Tabbed interface: the project row's menu carries the tab bar's two
@@ -1155,18 +1154,6 @@ const sidebar = new SessionSidebar(
     // refused, so an action never lands on the project the window is leaving.
     onOpenProjectSession: (workspace) => void sessionTabsUi?.openProjectSession?.(workspace),
     onNewProjectSession: (workspace) => void sessionTabsUi?.newProjectSession?.(workspace),
-    // Classic: stopping a workspace's runtimes only refreshes instances and
-    // row state — it never writes the open set.
-    onWorkspaceStopped: (_workspace, live) => {
-      for (const instance of live || []) {
-        if (instance?.sessionFile) sessionStoppedBanner.mark(instance.sessionFile, "stopped");
-      }
-      if (activeUiSessionFile && sessionStoppedBanner.isStopped(activeUiSessionFile)) {
-        sessionStoppedBanner.sync(activeUiSessionFile);
-        updateUI();
-      }
-      void sessionTabsCore?.refreshLiveInstances().then(() => renderClassicSessionRows());
-    },
     isFocusActive: () => currentFocusProject !== null,
     getFocusWorkspacePath: () => currentFocusProject?.path || null,
     onFocusRefresh: () => refreshFocusView(),
@@ -6627,6 +6614,9 @@ function previewCatalogModels() {
 }
 
 async function fetchModelInfo() {
+  // A snapshot, profile restore, or last-model inheritance can bind a model
+  // while this read is in flight; that newer choice outranks a stale reply.
+  const selectionBefore = `${currentModelProvider}\u0000${currentModelId}`;
   try {
     const [modelsResult, stateResult] = await Promise.all([
       rpcCommand({ type: "get_available_models" }, null, true),
@@ -6643,43 +6633,64 @@ async function fetchModelInfo() {
         didAutoOpenEmptyModelsDropdown = false;
       }
     }
-    if (stateData.success && stateData.data?.model) {
-      currentModelProvider = stateData.data.model.provider || "";
-      currentModelId = stateData.data.model.id || "";
-
-      const model = availableModels.find((entry) =>
-        isSelectedModel(entry, {
-          provider: currentModelProvider,
-          modelId: currentModelId,
-        }),
-      );
-      // pi reports a model the registry does not know (config change, removed
-      // provider). Fall back only within the curated list: picking an
-      // un-enabled model here would move the session off the user's choice.
-      if (!model && visibleModels.length > 0) {
-        const fallbackModel = visibleModels[0];
-        const resp = await rpcCommand({
-          type: "set_model",
-          provider: fallbackModel.provider,
-          modelId: fallbackModel.id,
-        });
-        if (resp?.success) {
-          currentModelProvider = fallbackModel.provider || "";
-          currentModelId = fallbackModel.id;
-          if (fallbackModel.contextWindow) {
-            contextWindowSize = fallbackModel.contextWindow;
+    if (stateData.success && stateData.data) {
+      const selectionMoved = `${currentModelProvider}\u0000${currentModelId}` !== selectionBefore;
+      const reportedModel = stateData.data.model;
+      if (!selectionMoved) {
+        if (reportedModel) {
+          currentModelProvider = reportedModel.provider || "";
+          currentModelId = reportedModel.id || "";
+        }
+        const reportedEntry = reportedModel
+          ? availableModels.find((entry) =>
+              isSelectedModel(entry, {
+                provider: currentModelProvider,
+                modelId: currentModelId,
+              }),
+            )
+          : null;
+        // pi reports no model (a fresh runtime) or one the registry does not
+        // know (config change, removed provider). Fall back only within the
+        // curated list: picking an un-enabled model here would move the session
+        // off the user's choice. A no-model runtime prefers the last manual pick.
+        let fallbackModel = null;
+        if (!reportedModel) {
+          const last = visibleModels.length > 0 ? getLastModel() : null;
+          fallbackModel =
+            (last &&
+              visibleModels.find((entry) =>
+                isSelectedModel(entry, { provider: last.provider, modelId: last.modelId }),
+              )) ||
+            visibleModels[0] ||
+            null;
+        } else if (!reportedEntry && visibleModels.length > 0) {
+          fallbackModel = visibleModels[0];
+        }
+        if (fallbackModel) {
+          const resp = await rpcCommand({
+            type: "set_model",
+            provider: fallbackModel.provider,
+            modelId: fallbackModel.id,
+          });
+          if (
+            resp?.success &&
+            `${currentModelProvider}\u0000${currentModelId}` === selectionBefore
+          ) {
+            currentModelProvider = fallbackModel.provider || "";
+            currentModelId = fallbackModel.id;
+            if (fallbackModel.contextWindow) {
+              contextWindowSize = fallbackModel.contextWindow;
+              updateTokenUsage();
+            }
+          }
+        } else if (reportedEntry) {
+          updateModelLabel();
+          if (reportedEntry.contextWindow) {
+            contextWindowSize = reportedEntry.contextWindow;
             updateTokenUsage();
           }
         }
-      } else {
-        updateModelLabel();
-        if (model?.contextWindow) {
-          contextWindowSize = model.contextWindow;
-          updateTokenUsage();
-        }
       }
-    }
-    if (stateData.success && stateData.data) {
       if (stateData.data.thinkingLevel) {
         currentThinkingLevel = stateData.data.thinkingLevel;
         updateThinkingBtn();
@@ -7794,6 +7805,9 @@ async function adoptSpawnedSessionInPlace(prepared, { targetCwd, workspaceGenera
     workspaceGeneration,
   });
   await resetUiForNewSession();
+  // A spawned runtime starts with its own model state; refresh the picker
+  // against it so a new session never opens with an empty selector.
+  void fetchModelInfo();
   // The full-page boot used to show a provisional "New Session" row via
   // refreshInitialSidebar; in-place adoption owns that now. The row rides
   // the pending state and materializes on the refresh below (or the next
@@ -8439,7 +8453,6 @@ globalThis.__picotSessionView = {
 // Test seam for the registry mutation flows (remove/re-add) whose entry
 // points live inside SessionSidebar but need the full app object graph.
 globalThis.__picotSidebar = {
-  removeWorkspace: (workspace) => sidebar.removeFromList(workspace),
   addProjectViaPicker: () => sidebar.addProjectViaPicker(),
   // The rows this window shows, in sidebar order, and the close-project path.
   projects: () => sidebar.projects,
@@ -8452,6 +8465,10 @@ globalThis.__picotSidebar = {
     if (!project) return Promise.resolve(false);
     sidebar.setWorkspaceExpanded(project, true);
     return sidebar.ensureWorkspaceSessions(project).then(() => true);
+  },
+  isWorkspaceExpanded: (workspaceId) => {
+    const project = tabsProjectRow(workspaceId);
+    return Boolean(project && sidebar.isWorkspaceExpanded(project));
   },
   // The sidebar tile "+" path for one project (cross to the current one).
   newProjectChat: (project) => handleNewProjectChat(project),
@@ -10908,13 +10925,20 @@ wsClient.addEventListener("registryChanged", (event) => {
     const order = sidebar.projects.map((item) => canonicalWorkspaceId(item));
     const row = sidebar.projects.find((item) => workspaceIdsMatch(item, closedId));
     if (row) sidebar.removeProjectRow(row);
-    // This window's own project is gone: leaving is still the host registry's
-    // call (an unreadable registry is not proof), same as before.
-    if (
-      tabsProjectRegistryId &&
-      canonicalWorkspaceId({ registryId: closedId }) === tabsProjectRegistryId
-    ) {
-      void leaveClosedTabsProject({ registryId: closedId }, order);
+    const closedTarget = row ?? { registryId: closedId };
+    if (sidebar.tabsMode) {
+      // This window's own project is gone: leaving is still the host registry's
+      // call (an unreadable registry is not proof), same as before.
+      if (
+        tabsProjectRegistryId &&
+        canonicalWorkspaceId({ registryId: closedId }) === tabsProjectRegistryId
+      ) {
+        void leaveClosedTabsProject(closedTarget, order);
+      }
+    } else {
+      // Classic: background closes leave the foreground alone; the foreground
+      // project goes to landing inside leaveClosedTabsProject.
+      void leaveClosedTabsProject(closedTarget, order);
     }
     return;
   }
@@ -10996,15 +11020,35 @@ function tabbedRuntimeFlow() {
 let sessionTabsUi = null;
 
 /**
- * The toolbar's half of the same projection: the CURRENT project's rollup, in
- * words, beside a light of the same state. Never the current tab's state and
- * never another project's (spec §2.2.2).
+ * Tabs mode: the toolbar's half of the same projection — the CURRENT project's
+ * rollup, in words, never the current tab's state and never another project's
+ * (spec §2.2.2). Classic mode: the state of the session being viewed.
  */
-function renderTaskToolbar(workspaceId) {
+function renderTaskToolbar(workspaceId, view = null) {
   const root = document.getElementById("header-task-summary");
   const tag = document.getElementById("header-task-tag");
   if (!root || !tag) return;
-  const summary = taskStatus.toolbarSummary(workspaceId);
+  // Tabs mode: the current PROJECT's rollup (spec §2.2.2). Classic mode has no
+  // tab lights on screen, so the toolbar follows the session being viewed:
+  // idle/unknown/no viewed session shows nothing.
+  let summary;
+  if (!tabsInterfaceMounted) {
+    const activeTab = view?.tabs?.find((tab) => tab.sessionId === view.activeSessionId);
+    const raw = activeTab
+      ? taskStatus.sessionState({
+          workspaceId: workspaceId || "",
+          sessionId: activeTab.sessionId,
+          sessionFile: activeTab.sessionFile || "",
+        })
+      : null;
+    summary = {
+      state: raw && raw !== "idle" && raw !== "unknown" ? raw : null,
+      incomplete: false,
+      hasProject: Boolean(workspaceId),
+    };
+  } else {
+    summary = taskStatus.toolbarSummary(workspaceId);
+  }
   // Same source and colour as the current project's sidebar row. The toolbar
   // shows a coloured TEXT TAG (no dot): the four task words whenever a state
   // is known — even while the rollup is unconfirmed (Dr. Lin 2026-12-07);
@@ -11331,8 +11375,28 @@ function showEmptyTabsProject() {
  * authority: a failed list read leaves the window where it is (an unreadable
  * registry is not proof of where to go).
  */
+/**
+ * Whether a classic window is showing the project that just closed. The
+ * foreground path is what `isCurrentWorkspace` compares; the controller id is
+ * the fallback when a caller only names the project.
+ */
+function isForegroundClassicProject(workspace) {
+  if (!workspace) return false;
+  const closedPath = workspacePathKey(workspace.path || workspace.canonicalPath || "");
+  if (closedPath) return closedPath === workspacePathKey(getCurrentWorkspacePath());
+  const closedId = canonicalWorkspaceId(workspace);
+  return Boolean(closedId && closedId === sessionTabs?.currentWorkspaceId?.());
+}
+
 async function leaveClosedTabsProject(closedWorkspace = null, sidebarOrder = null) {
-  if (!tabsProjectRegistryId || !sidebar.tabsMode) return;
+  if (!sidebar.tabsMode) {
+    // Classic windows have no tab set to hand over: a closed foreground
+    // project has no surface left, so it goes to landing; a background close
+    // leaves the foreground alone (the caller already dropped its row).
+    if (isForegroundClassicProject(closedWorkspace)) navigateToLanding();
+    return;
+  }
+  if (!tabsProjectRegistryId) return;
   const leaving = tabsProjectRegistryId;
   const closedId = canonicalWorkspaceId(closedWorkspace) || leaving;
   if (closedId !== leaving) return; // another project's close is not ours to follow
@@ -11380,7 +11444,10 @@ async function leaveClosedTabsProject(closedWorkspace = null, sidebarOrder = nul
       { ...heirRow, path: heirRow.canonicalPath || heirRow.path || "" },
       { restoreSource: false },
     );
-    if (entered) return;
+    if (entered) {
+      if (expandProjectRow(candidate)) sidebar.render();
+      return;
+    }
     // The user switched while this entry was running: their choice wins.
     if (tabsProjectRegistryId !== leaving) return;
     lastRefused = heirRow.canonicalPath || heirRow.path || candidate;
@@ -12144,7 +12211,7 @@ function createSessionTabsCore({ project, store, canManage, onEmptyActive }) {
       rows.set(findRowId(sidebar, id), summary);
     }
     sidebar.setTabsProjectTasks(rows);
-    renderTaskToolbar(workspaceId);
+    renderTaskToolbar(workspaceId, view);
     return statusBySessionId;
   };
 
@@ -13086,7 +13153,32 @@ function renderClassicSessionRows() {
   if (!core || tabsInterfaceMounted) return;
   core.renderTaskSurfaces(core.controller.view());
   sidebar.render();
-  void core.refreshProjectMeta();
+  return core.refreshProjectMeta();
+}
+
+/** Cold start (classic): expand every project whose open set has members. */
+function expandProjectsWithOpenSessions() {
+  const openSets = sidebar.tabsProjectMeta.openSets;
+  const controller = sessionTabs;
+  const liveWorkspaceId = controller?.currentWorkspaceId?.() ?? null;
+  const liveTabs = controller?.view?.().tabs ?? [];
+  let expanded = false;
+  for (const project of sidebar.projects) {
+    const storedTabs = openSets?.get(project.workspaceId)?.tabs ?? [];
+    const hasLiveTabs = liveTabs.length > 0 && workspaceIdsMatch(project, liveWorkspaceId);
+    if (storedTabs.length === 0 && !hasLiveTabs) continue;
+    sidebar.setWorkspaceExpanded(project, true);
+    expanded = true;
+  }
+  if (expanded) sidebar.render();
+}
+
+/** Open/landing events expand one project row once; later folds are user-owned. */
+function expandProjectRow(workspaceId) {
+  const row = tabsProjectRow(workspaceId);
+  if (!row) return false;
+  sidebar.setWorkspaceExpanded(row, true);
+  return true;
 }
 
 /** Classic row selection: open in the shared set, route through the controller. */
@@ -13236,6 +13328,7 @@ async function openClassicSession(session, project, options = {}) {
     });
   }
   await core.refreshLiveInstances();
+  expandProjectRow(workspaceId);
   renderClassicSessionRows();
   return controller.view();
 }
@@ -13369,7 +13462,7 @@ async function startClassicSessionTabs() {
     }
   }
   await core.refreshLiveInstances();
-  renderClassicSessionRows();
+  renderClassicSessionRows().then(() => expandProjectsWithOpenSessions());
   void sessionTabsUi.recoverMissingTitles?.();
   if (core.controller.view().activeSessionId === null && workspaceIdFromWorkspaceOnlyRoute()) {
     // The workspace-only foreground bind updates the adopted project and

@@ -69,13 +69,10 @@ function localeStub() {
         unavailable: "Unavailable",
         pinWorkspace: "Pin workspace",
         unpinWorkspace: "Unpin workspace",
-        removeFromList: "Remove from list",
+        closeProject: "Close project",
         removedFromList: "Removed from the list; directory and session files were kept.",
         openInFinder: "Open in Finder",
         openInFileManager: "Open in File Manager",
-        deleteWorkspaceMainSessions: "Delete all main sessions",
-        deleteWorkspaceMainSessionsConfirm:
-          "Delete {count} main sessions permanently? Hidden subagent sessions will be kept. This cannot be undone.",
         sessionCountPending: "Session count will be calculated after opening this workspace.",
         workspaceActions: "Workspace actions",
         showMore: "Show more",
@@ -83,9 +80,9 @@ function localeStub() {
         openProject: "Open project",
         emptySession: "Empty session",
         deleteSession: "Delete",
-        newChat: "New chat in {path}",
         justNow: "Just now",
       },
+      tabs: { newAction: "New session" },
     }),
   };
 }
@@ -180,7 +177,6 @@ describe("SessionSidebar regions", () => {
     ]);
     const item = document.querySelector('.session-item[data-file-path="/sessions/alpha.jsonl"]');
     expect(item.querySelector(".session-pin-btn")).toBeNull();
-    expect(item.querySelector(".session-delete-btn")).not.toBeNull();
   });
 
   test("moves pinned workspaces out of Projects into Pinned", () => {
@@ -248,7 +244,7 @@ describe("SessionSidebar regions", () => {
 });
 
 describe("SessionSidebar context menu", () => {
-  test("registry rows expose pin, finder, remove-from-list, and delete-all", () => {
+  test("registry rows expose pin, finder, and close-project", () => {
     const onOpenProject = vi.fn();
     const sidebar = makeRegistrySidebar({
       transport: makeTransport(),
@@ -265,8 +261,7 @@ describe("SessionSidebar context menu", () => {
     expect(menu).toContain("Unpin workspace");
     // Non-macOS test runtime renders the platform-neutral file-manager label.
     expect(menu).toContain("Open in File Manager");
-    expect(menu).toContain("Remove from list");
-    expect(menu).toContain("Delete all main sessions");
+    expect(menu).toContain("Close project");
 
     // The platform file-manager item opens Finder with the whole row object.
     const fileManagerItem = [
@@ -278,7 +273,7 @@ describe("SessionSidebar context menu", () => {
     );
   });
 
-  test("live-only rows keep destructive ops but no registry pin/remove entries", () => {
+  test("live-only rows keep no registry pin/close entries", () => {
     const sidebar = makeRegistrySidebar({
       transport: makeTransport(),
       options: { onOpenProject: vi.fn() },
@@ -291,8 +286,7 @@ describe("SessionSidebar context menu", () => {
       .click();
     const menu = document.querySelector(".sidebar-context-menu").textContent;
     expect(menu).not.toContain("Pin workspace");
-    expect(menu).not.toContain("Remove from list");
-    expect(menu).toContain("Delete all main sessions");
+    expect(menu).not.toContain("Close project");
   });
 
   test("pin action goes through the broker", async () => {
@@ -307,35 +301,6 @@ describe("SessionSidebar context menu", () => {
 
     await sidebar.toggleWorkspacePin(sidebar.projects[0], false);
     expect(transport.setWorkspacePinned).toHaveBeenCalledWith("uuid-beta", true);
-  });
-
-  test("remove-from-list deletes only the registry row via transport", async () => {
-    const transport = makeTransport();
-    const spyDeleteBatch = vi.fn();
-    global.fetch.mockImplementation(async (url) => {
-      if (String(url).includes("delete-batch")) {
-        spyDeleteBatch();
-        return { ok: true, json: async () => ({}) };
-      }
-      if (String(url).includes("/locales/en.json")) return localeStub();
-      if (String(url).startsWith("/api/instances")) {
-        return { ok: true, json: async () => ({ instances: [] }) };
-      }
-      return { ok: false, json: async () => ({}) };
-    });
-    const sidebar = makeRegistrySidebar({ transport });
-    await sidebar.loadSessions({ quiet: true });
-    const beta = sidebar.projects.find((project) => project.workspaceId === "ws:uuid-beta");
-    transport.listWorkspaces.mockImplementation(async () => ({
-      workspaces: [ROW_ALPHA],
-      removed: [],
-    }));
-
-    await sidebar.removeFromList(beta);
-
-    expect(transport.removeWorkspace).toHaveBeenCalledWith("uuid-beta");
-    expect(spyDeleteBatch).not.toHaveBeenCalled();
-    expect(sidebar.projects.some((project) => project.workspaceId === "ws:uuid-beta")).toBe(false);
   });
 });
 
@@ -371,7 +336,7 @@ describe("SessionSidebar PINNED section", () => {
     expect(header.querySelector(".workspace-new-chat-btn")).toBeNull();
     header.querySelector(".workspace-more-actions-btn").click();
     const item = [...document.querySelectorAll(".sidebar-context-menu .context-menu-item")].find(
-      (button) => button.textContent.includes("New chat in alpha"),
+      (button) => button.textContent.includes("New session"),
     );
     item.click();
     expect(onNewChat).toHaveBeenCalledWith(expect.objectContaining({ path: "/work/alpha" }));
