@@ -1721,47 +1721,19 @@ html.macos-overlay .sidebar-header {
   color: var(--accent-text);
 }
 
-/* Status dot shared by mirror-live, unread and streaming indicators.
-   Unread overrides mirror-live's dot in the same slot; streaming overrides both.
-   Dr. Lin 2026-11-30 state scheme, shared with the tab lights: a finished run
-   nobody has read is green, the run itself is blue (busy asks nothing of the
-   user, so it must not wear the "look at me" colour). An unread failure is red
-   and a request that waits for the user is yellow; those two outrank the
-   running and finished dots, so their rules come last in this block. */
-.session-item .session-title::before {
-  content: "";
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  margin-right: 10px;
-  margin-left: 2px;
-  vertical-align: middle;
-  animation: pulse 2s infinite;
+/* Classic rows share the tab light (`.chat-tab-status`): the same six states
+   and the same 12-06 colours. Only an OPEN row is tinted; the current row
+   keeps its own active selection style. */
+.session-item.session-open:not(.active) {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 
-.session-item.mirror-live .session-title::before {
-  background: var(--success);
+.session-item .session-status {
+  margin: 0 2px 0 0;
 }
 
-/* Dr. Lin 2026-11-30 (revised): the dot tracks the AGENT, not the reading state
-   — green while the agent runs (same green as a live mirror), blue once it has
-   finished and the result is waiting to be read. A row can be both, so the
-   running rule comes last and wins. */
-.session-item.unread .session-title::before {
-  background: #3b82f6;
-}
-
-.session-item.streaming .session-title::before {
-  background: var(--success, #34d399);
-}
-
-.session-item.failed .session-title::before {
-  background: var(--error, #f87171);
-}
-
-.session-item.waiting .session-title::before {
-  background: var(--warning, #fbbf24);
+.session-item.active .session-status[data-state="idle"] {
+  background: var(--text-dim, #8a8f98);
 }
 
 /* Mirror mode: read-only input */

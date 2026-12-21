@@ -491,6 +491,25 @@ export function createTaskStatus() {
   }
 
   /**
+   * Whether the projection has a fact of its own for this session — host
+   * facts, local event fallback, or a stale record that must read unknown.
+   * Without one `sessionState` is only the snapshot's idle default, and the
+   * classic row keeps its own attention/unread sets as the light source.
+   */
+  function hasSessionFacts(identity) {
+    const record = find(identity);
+    if (!record) return false;
+    return (
+      record.factSequence > 0 ||
+      record.fallbackStale === true ||
+      record.working ||
+      record.waiting.size > 0 ||
+      record.failed !== null ||
+      record.unread !== null
+    );
+  }
+
+  /**
    * Highest state across every session this window can attribute to the
    * project — open tabs, background tabs, and sessions without a tab.
    */
@@ -552,6 +571,7 @@ export function createTaskStatus() {
     setConnected,
     setProjectIncomplete,
     sessionState,
+    hasSessionFacts,
     projectSummary,
     projectSummaries,
     toolbarSummary,

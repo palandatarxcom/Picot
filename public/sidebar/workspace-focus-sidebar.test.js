@@ -349,3 +349,66 @@ describe("WorkspaceFocusSidebar", () => {
     expect(items[1].dataset.filePath).toBe("/s/former.jsonl");
   });
 });
+
+describe("Focus row projection", () => {
+  test("Focus rows receive the same read-only projection and re-render when its state changes", async () => {
+    let projection = { open: true, current: true, state: "idle", canClose: true };
+    const builder = vi.fn((opts) => {
+      const item = document.createElement("div");
+      item.className = "session-item";
+      item.dataset.filePath = opts.session.filePath;
+      item.dataset.state = opts.rowProjection?.state ?? "none";
+      if (opts.rowProjection?.open) item.classList.add("session-open");
+      return item;
+    });
+    const sidebar = new WorkbenchFocusSidebar();
+    sidebar.project = { path: "/work/alpha", sessions: makeSessions(1) };
+    sidebar.buildSessionItem = builder;
+    sidebar.rowProjectionFor = () => projection;
+    sidebar.render();
+    expect(builder).toHaveBeenCalledTimes(1);
+    expect(builder.mock.calls[0][0].rowProjection).toEqual(projection);
+    const firstRow = sidebar.container.querySelector(".session-item");
+    expect(firstRow.classList.contains("session-open")).toBe(true);
+    expect(firstRow.dataset.state).toBe("idle");
+
+    // Same projection: signature unchanged, row reused (no rebuild).
+    sidebar.render();
+    expect(builder).toHaveBeenCalledTimes(1);
+    expect(sidebar.container.querySelector(".session-item")).toBe(firstRow);
+
+    // State change: signature includes the projection, so the row updates.
+    projection = { open: true, current: true, state: "working", canClose: true };
+    sidebar.render();
+    expect(builder).toHaveBeenCalledTimes(2);
+    expect(sidebar.container.querySelector(".session-item").dataset.state).toBe("working");
+  });
+});
+
+function WorkbenchFocusSidebar() {
+  return new WorkspaceFocusSidebar(document.getElementById("root"), {
+    project: { path: "/work/alpha", sessions: [] },
+    buildSessionItem: () => document.createElement("div"),
+  });
+}
+
+test("Focus rows carry the shared projection and forward the shared context-menu handler", () => {
+  const onContextMenu = vi.fn();
+  const sidebar = new WorkspaceFocusSidebar(document.getElementById("root"), {
+    project: { path: "/work/alpha", sessions: makeSessions(1) },
+    buildSessionItem,
+    rowProjectionFor: () => ({ open: true, current: true, state: "unread", canClose: true }),
+    onContextMenu,
+  });
+  sidebar.render();
+  const item = sidebar.container.querySelector('.session-item[data-file-path="/s/0.jsonl"]');
+  expect(item).not.toBeNull();
+  expect(item.classList.contains("session-open")).toBe(true);
+  expect(item.dataset.state).toBe("unread");
+  item.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+  expect(onContextMenu).toHaveBeenCalledWith(
+    expect.anything(),
+    item,
+    expect.objectContaining({ filePath: "/s/0.jsonl" }),
+  );
+});

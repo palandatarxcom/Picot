@@ -125,12 +125,18 @@ describe("session-row streaming/unread dots", () => {
     expect(row.classList.contains("streaming")).toBe(false);
     expect(row.classList.contains("unread")).toBe(true);
 
+    // A non-opened row reports only the attention states: a streaming run
+    // alone paints nothing, and an unread finish shows the green light.
+    expect(row.dataset.state).toBe("unread");
+    expect(row.classList.contains("session-open")).toBe(false);
+
     // Selecting the session is the only way to clear the unread dot.
     // setActive re-renders through the keyed row cache, so re-query.
     sidebar.setActive("/sessions/a.jsonl");
     const activeRow = document.querySelector('.session-item[data-file-path="/sessions/a.jsonl"]');
     expect(activeRow.classList.contains("unread")).toBe(false);
     expect(activeRow.classList.contains("active")).toBe(true);
+    expect(activeRow.dataset.state).toBe("none");
   });
 
   test("a failure and a waiting request paint their own row states until seen", () => {
@@ -143,11 +149,13 @@ describe("session-row streaming/unread dots", () => {
 
     sidebar.setAttention(file, "failed");
     expect(sidebar.attentionFor(file)).toBe("failed");
+    expect(row().dataset.state).toBe("failed");
     expect(row().classList.contains("failed")).toBe(true);
     expect(row().classList.contains("waiting")).toBe(false);
 
     // A question outranks the older failure: the user must answer it.
     sidebar.setAttention(file, "waiting");
+    expect(row().dataset.state).toBe("waiting");
     expect(row().classList.contains("failed")).toBe(false);
     expect(row().classList.contains("waiting")).toBe(true);
 
@@ -157,6 +165,73 @@ describe("session-row streaming/unread dots", () => {
     const activeRow = row();
     expect(activeRow.classList.contains("waiting")).toBe(false);
     expect(activeRow.classList.contains("failed")).toBe(false);
+    expect(activeRow.dataset.state).toBe("none");
+  });
+
+  test("opened rows carry the shared six-state light and the tint; a stopped row keeps tint with no light", () => {
+    const sidebar = new SessionSidebar(document.getElementById("sessions"), vi.fn(), vi.fn(), {});
+    sidebar.projects = [registryProject()];
+    sidebar.projects[0].sessions.push({ filePath: "/sessions/b.jsonl", name: "B", mtime: 0 });
+    sidebar.setTabsProjectMeta({
+      counts: new Map([["ws:uuid-1", 1]]),
+      openSets: new Map([
+        [
+          "ws:uuid-1",
+          {
+            tabs: [{ sessionId: "a", sessionFile: "/sessions/a.jsonl" }],
+            activeSessionId: "a",
+          },
+        ],
+      ]),
+    });
+    const row = (file) => document.querySelector(`.session-item[data-file-path="${file}"]`);
+    expect(row("/sessions/a.jsonl").classList.contains("session-open")).toBe(true);
+    expect(row("/sessions/a.jsonl").dataset.state).toBe("none");
+
+    sidebar.setStreaming("/sessions/a.jsonl", true);
+    expect(row("/sessions/a.jsonl").dataset.state).toBe("working");
+    sidebar.setAttention("/sessions/a.jsonl", "waiting");
+    expect(row("/sessions/a.jsonl").dataset.state).toBe("waiting");
+    sidebar.setAttention("/sessions/a.jsonl", "failed");
+    expect(row("/sessions/a.jsonl").dataset.state).toBe("failed");
+    sidebar.clearAttention("/sessions/a.jsonl");
+    // Still streaming: working outranks a finished-unread marker.
+    sidebar.markUnread("/sessions/a.jsonl");
+    expect(row("/sessions/a.jsonl").dataset.state).toBe("working");
+    // Stop the run: the finished result stays unread (green).
+    sidebar.setStreaming("/sessions/a.jsonl", false);
+    expect(row("/sessions/a.jsonl").dataset.state).toBe("unread");
+    // Viewing clears it: the light turns off, the open tint remains.
+    sidebar.unread.delete("/sessions/a.jsonl");
+    sidebar.applyStatusToItem("/sessions/a.jsonl");
+    expect(row("/sessions/a.jsonl").dataset.state).toBe("none");
+    expect(row("/sessions/a.jsonl").classList.contains("session-open")).toBe(true);
+
+    // An unopened row ignores streaming/running state entirely.
+    sidebar.setStreaming("/sessions/b.jsonl", true);
+    expect(row("/sessions/b.jsonl").dataset.state).toBe("none");
+    sidebar.markUnread("/sessions/b.jsonl");
+    expect(row("/sessions/b.jsonl").dataset.state).toBe("unread");
+    expect(row("/sessions/b.jsonl").classList.contains("session-open")).toBe(false);
+  });
+
+  test("a state change updates the right row in place and keeps the other row's node", () => {
+    const sidebar = new SessionSidebar(document.getElementById("sessions"), vi.fn(), vi.fn(), {});
+    sidebar.projects = [registryProject()];
+    sidebar.projects[0].sessions.push({ filePath: "/sessions/b.jsonl", name: "B", mtime: 0 });
+    sidebar.render();
+    sidebar.rebuildStatusIndex();
+    sidebar.setActive("/sessions/other.jsonl");
+    const first = document.querySelector('.session-item[data-file-path="/sessions/a.jsonl"]');
+    const second = document.querySelector('.session-item[data-file-path="/sessions/b.jsonl"]');
+    expect(first.dataset.state).toBe("none");
+    sidebar.setAttention("/sessions/b.jsonl", "failed");
+    expect(document.querySelector('.session-item[data-file-path="/sessions/a.jsonl"]')).toBe(first);
+    expect(document.querySelector('.session-item[data-file-path="/sessions/b.jsonl"]')).toBe(
+      second,
+    );
+    expect(second.dataset.state).toBe("failed");
+    expect(first.dataset.state).toBe("none");
   });
 
   test("the row the user is looking at is never flagged", () => {
@@ -168,30 +243,25 @@ describe("session-row streaming/unread dots", () => {
     expect(sidebar.attentionFor("/sessions/a.jsonl")).toBeNull();
   });
 
-  test("style.css paints running green over blue unread, then failure and waiting", () => {
+  test("style.css uses the shared six-state light and removes the old reverse ::before dots", () => {
     const css = readFileSync(join(process.cwd(), "public", "style.css"), "utf8");
     const rule = (selector) => {
       const at = css.indexOf(selector);
       expect(at).toBeGreaterThan(-1);
       return css.slice(at, css.indexOf("}", at));
     };
-    // Dr. Lin 2026-11-30 (revised): the dot describes the AGENT. Green while it
-    // runs (the same green as a live mirror); blue once it finished and the
-    // result is waiting to be read. The two are never the same colour.
-    expect(rule(".session-item.unread .session-title::before")).toContain("#3b82f6");
-    expect(rule(".session-item.streaming .session-title::before")).toContain("var(--success");
-    // Later rule wins the cascade: while both classes are present the running
-    // dot stays green until the turn ends.
-    const unreadAt = css.indexOf(".session-item.unread .session-title::before");
-    const streamingAt = css.indexOf(".session-item.streaming .session-title::before");
-    expect(streamingAt).toBeGreaterThan(unreadAt);
-    // A failure outranks a merely finished run; a waiting question outranks it.
-    expect(rule(".session-item.failed .session-title::before")).toContain("var(--error");
-    expect(rule(".session-item.waiting .session-title::before")).toContain("var(--warning");
-    expect(css.indexOf(".session-item.failed .session-title::before")).toBeGreaterThan(streamingAt);
-    expect(css.indexOf(".session-item.waiting .session-title::before")).toBeGreaterThan(
-      css.indexOf(".session-item.failed .session-title::before"),
-    );
+    // The old reverse door dots (green running / blue unread) are gone; classic
+    // rows now paint the very same `.chat-tab-status[data-state]` light.
+    expect(css).not.toContain(".session-item .session-title::before");
+    expect(css).not.toContain(".session-item.unread .session-title::before");
+    expect(css).not.toContain(".session-item.streaming .session-title::before");
+    expect(rule('.chat-tab-status[data-state="working"]')).toContain("#3b82f6");
+    expect(rule('.chat-tab-status[data-state="unread"]')).toContain("var(--success");
+    expect(rule('.chat-tab-status[data-state="failed"]')).toContain("var(--error");
+    expect(rule('.chat-tab-status[data-state="waiting"]')).toContain("#fb923c");
+    // Open rows are tinted; the current row keeps its active selection style.
+    expect(rule(".session-item.session-open:not(.active)")).toContain("background:");
+    expect(rule(".session-item.active")).toContain("background:");
   });
 
   test("style.css renders the open-session error slot as an error, not plain text", () => {

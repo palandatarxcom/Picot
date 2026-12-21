@@ -1063,143 +1063,128 @@ describe("registry cache invalidation wiring", () => {
 });
 
 describe("startup loading", () => {
-  test("gives idle warmup an 800ms deadline", async () => {
+  test("startup schedules no history-count warmup and never sends countOnly", async () => {
     const previousIdleCallback = window.requestIdleCallback;
     const requestIdleCallback = vi.fn();
     window.requestIdleCallback = requestIdleCallback;
     try {
-      const { sidebar } = await makeSidebar({ rows: REGISTRY_ROWS });
+      const { sidebar, transport } = await makeSidebar({
+        rows: REGISTRY_ROWS,
+        fetchRoutes: { instances: [], workspaceSessions: () => ({ sessions: [] }) },
+      });
       await sidebar.loadSessions({ quiet: true });
+      await new Promise((resolve) => setTimeout(resolve, 900));
 
-      expect(requestIdleCallback).toHaveBeenCalledWith(expect.any(Function), { timeout: 800 });
+      // The old idle warmup existed only for history counts, which no longer
+      // drive the badge (the open-tab publisher does).
+      expect(requestIdleCallback).not.toHaveBeenCalled();
+      expect(transport.workspaceSessions).not.toHaveBeenCalled();
+      for (const project of sidebar.projects) {
+        expect(project.sessions).toEqual([]);
+      }
     } finally {
       if (previousIdleCallback) window.requestIdleCallback = previousIdleCallback;
       else delete window.requestIdleCallback;
     }
   });
 
-  test("warms a registry row added after refresh", async () => {
-    vi.useFakeTimers();
-    try {
-      const rows = [...REGISTRY_ROWS];
-      const { sidebar } = await makeSidebar({
-        rows,
-        fetchRoutes: {
-          instances: [],
-          workspaceSessions: (url) => ({
-            sessionCount: url.searchParams.get("path") === "/work/gamma" ? 7 : 1,
-            sessions: [],
-          }),
-        },
-      });
-      await sidebar.loadSessions({ quiet: true });
-      await vi.advanceTimersByTimeAsync(900);
+  test("a registry row added after refresh loads its history only when expanded", async () => {
+    const rows = [...REGISTRY_ROWS];
+    const { sidebar } = await makeSidebar({
+      rows,
+      fetchRoutes: {
+        instances: [],
+        workspaceSessions: (url) => ({
+          sessionCount: url.searchParams.get("path") === "/work/gamma" ? 7 : 1,
+          sessions: [],
+        }),
+      },
+    });
+    await sidebar.loadSessions({ quiet: true });
 
-      rows.push({
-        workspaceId: "uuid-3",
-        canonicalPath: "/work/gamma",
-        displayName: "gamma",
-        pinned: false,
-        lastOpenedAt: null,
-      });
-      await sidebar.refresh();
-      await vi.advanceTimersByTimeAsync(900);
+    rows.push({
+      workspaceId: "uuid-3",
+      canonicalPath: "/work/gamma",
+      displayName: "gamma",
+      pinned: false,
+      lastOpenedAt: null,
+    });
+    await sidebar.refresh();
+    const gamma = sidebar.projects.find((project) => project.path === "/work/gamma");
+    expect(gamma?.sessions).toEqual([]);
+    expect(gamma?.sessionCount).toBeNull();
 
-      expect(sidebar.projects.find((project) => project.path === "/work/gamma")?.sessionCount).toBe(
-        7,
-      );
-    } finally {
-      vi.useRealTimers();
+    sidebar.setWorkspaceExpanded(gamma, true);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(sidebar.projects.find((project) => project.path === "/work/gamma")?.sessionCount).toBe(
+      7,
+    );
+  });
+
+  test("startup never scans project session lists and sends no count-only request", async () => {
+    const rows = Array.from({ length: 6 }, (_, i) => ({
+      workspaceId: `uuid-${i}`,
+      canonicalPath: `/work/w${i}`,
+      displayName: `w${i}`,
+      pinned: false,
+      lastOpenedAt: null,
+    }));
+    const { sidebar, transport } = await makeSidebar({
+      rows,
+      fetchRoutes: {
+        instances: [],
+        workspaceSessions: () => ({ sessionCount: 5, sessions: [] }),
+      },
+    });
+    await sidebar.loadSessions({ quiet: true });
+    await new Promise((resolve) => setTimeout(resolve, 900));
+
+    expect(transport.workspaceSessions).not.toHaveBeenCalled();
+    for (const project of sidebar.projects) {
+      expect(project.sessions).toEqual([]);
+      expect(project.sessionCount).toBeNull();
     }
   });
 
-  test("warms readdir-only counts and never scans full session lists", async () => {
-    vi.useFakeTimers();
-    try {
-      const rows = Array.from({ length: 6 }, (_, i) => ({
-        workspaceId: `uuid-${i}`,
-        canonicalPath: `/work/w${i}`,
-        displayName: `w${i}`,
+  test("expanding a row whose bucket was unrecorded reads the count on the next refresh", async () => {
+    const rows = [
+      {
+        workspaceId: "uuid-1",
+        canonicalPath: "/work/alpha",
+        displayName: "alpha",
         pinned: false,
         lastOpenedAt: null,
-      }));
-      const { sidebar, transport } = await makeSidebar({
-        rows,
-        fetchRoutes: {
-          instances: [],
-          workspaceSessions: () => ({ sessionCount: 5, sessions: [] }),
-        },
-      });
-      await sidebar.loadSessions({ quiet: true });
+      },
+    ];
+    // null = the host does not know yet, matching a NULL session_bucket row.
+    let sessionCount = null;
+    const { sidebar, transport } = await makeSidebar({
+      rows,
+      fetchRoutes: {
+        instances: [],
+        workspaceSessions: () => ({ sessionCount, sessions: [] }),
+      },
+    });
+    await sidebar.loadSessions({ quiet: true });
+    const alpha = sidebar.projects.find((project) => project.workspaceId === "ws:uuid-1");
+    sidebar.setWorkspaceExpanded(alpha, true);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(sidebar.projects.find((p) => p.workspaceId === "ws:uuid-1")?.sessionCount).toBeNull();
+    const callsBefore = transport.workspaceSessions.mock.calls.length;
 
-      // jsdom lacks requestIdleCallback; the warmup rides the 800ms fallback.
-      await vi.advanceTimersByTimeAsync(900);
-
-      // Count only this sidebar's own transport: other suites' pending
-      // warmup timers must not leak into the assertion.
-      const calls = transport.workspaceSessions.mock.calls;
-      expect(calls).toHaveLength(rows.length);
-      for (const [, options] of calls) {
-        expect(options?.countOnly).toBe(true);
-      }
-      for (const project of sidebar.projects) {
-        expect(project.sessionCount).toBe(5);
-        // Full history stays lazy: no workspace preloaded its session list.
-        expect(project.sessions).toEqual([]);
-      }
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  // The host reports an unrecorded Pi session bucket (a workspace whose runtime
-  // has not answered `get_state` yet) as an UNKNOWN count. A number is treated
-  // as authoritative and short-circuits every later refresh, so latching a
-  // placeholder zero here would permanently show an empty workspace — the
-  // cold-start bug the old synchronous post-spawn bucket write prevented.
-  test("an unknown count is not latched and recovers once the bucket lands", async () => {
-    vi.useFakeTimers();
-    try {
-      const rows = [
-        {
-          workspaceId: "uuid-1",
-          canonicalPath: "/work/alpha",
-          displayName: "alpha",
-          pinned: false,
-          lastOpenedAt: null,
-        },
-      ];
-      // null = the host does not know yet, matching a NULL session_bucket row.
-      let sessionCount = null;
-      const { sidebar, transport } = await makeSidebar({
-        rows,
-        fetchRoutes: {
-          instances: [],
-          workspaceSessions: () => ({ sessionCount, sessions: [] }),
-        },
-      });
-      await sidebar.loadSessions({ quiet: true });
-      await vi.advanceTimersByTimeAsync(900);
-
-      expect(
-        sidebar.projects.find((project) => project.workspaceId === "ws:uuid-1")?.sessionCount,
-      ).toBeNull();
-      const callsBefore = transport.workspaceSessions.mock.calls.length;
-
-      // The detached post-spawn bucket write lands and broadcasts
-      // registry_changed; the next warmup must re-read the count instead of
-      // trusting a latched 0.
-      sessionCount = 3;
-      await sidebar.refresh();
-      await vi.advanceTimersByTimeAsync(900);
-
-      expect(transport.workspaceSessions.mock.calls.length).toBeGreaterThan(callsBefore);
-      expect(
-        sidebar.projects.find((project) => project.workspaceId === "ws:uuid-1")?.sessionCount,
-      ).toBe(3);
-    } finally {
-      vi.useRealTimers();
-    }
+    // The detached post-spawn bucket write lands and broadcasts
+    // registry_changed; the expanded row reloads its history/count.
+    sessionCount = 3;
+    await sidebar.refresh();
+    await sidebar.ensureWorkspaceSessions(
+      sidebar.projects.find((p) => p.workspaceId === "ws:uuid-1"),
+    );
+    expect(transport.workspaceSessions.mock.calls.length).toBeGreaterThan(callsBefore);
+    await sidebar.ensureWorkspaceSessions(
+      sidebar.projects.find((p) => p.workspaceId === "ws:uuid-1"),
+      { force: true },
+    );
+    expect(sidebar.projects.find((p) => p.workspaceId === "ws:uuid-1")?.sessionCount).toBe(3);
   });
 });
 

@@ -336,38 +336,8 @@ export async function startNewProjectChat({
     wantsParallel,
   });
 
-  if (!wantsParallel && sameWorkspace) {
-    return spawnFreshSession({
-      targetCwd,
-      transport,
-      navigate,
-      adoptPrepared,
-      onBeforeSwap,
-      beforeWorkspaceCommit,
-      beforeWorkspaceTransition,
-      onWorkspaceTransitionCancelled,
-      renderError,
-      label: t("sidebar.startingSession"),
-      debugTag: "projectNewChat",
-      errorLabel: t("errors.newChatFailed"),
-    });
-  }
-
-  if (!wantsParallel) {
-    const result = await attachToWorkspace({
-      targetCwd,
-      transport,
-      navigate,
-      adoptPrepared,
-      onBeforeSwap,
-      beforeWorkspaceCommit,
-      beforeWorkspaceTransition,
-      onWorkspaceTransitionCancelled,
-      renderError,
-    });
-    return result !== null;
-  }
-
+  // "New chat in {project}" always means a fresh session — a target project
+  // that already has a live runtime does not attach back to it.
   return spawnFreshSession({
     targetCwd,
     transport,

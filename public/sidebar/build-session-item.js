@@ -53,6 +53,7 @@ export function buildSessionItem({
   onRename = null,
   onContextMenu = null,
   createIcon = null,
+  rowProjection = null,
 }) {
   const item = document.createElement("div");
   item.className = "session-item";
@@ -72,6 +73,12 @@ export function buildSessionItem({
   const title = getSessionDisplayTitle(session);
   const titleRow = document.createElement("div");
   titleRow.className = "session-title-row";
+  // One status light for every classic row: the same dot and `data-state`
+  // the tab light uses. The read-only row projection decides the state; null
+  // means "no light" (never a fake idle).
+  const statusDot = document.createElement("span");
+  statusDot.className = "chat-tab-status session-status";
+  titleRow.appendChild(statusDot);
   if (treeDepth > 0) {
     const prefix = document.createElement("span");
     prefix.className = "session-tree-prefix";
@@ -97,6 +104,7 @@ export function buildSessionItem({
   actionSlot.appendChild(timeElement);
   titleRow.appendChild(actionSlot);
   item.appendChild(titleRow);
+  applySessionItemProjection(item, rowProjection);
 
   if (typeof onSelect === "function") {
     item.addEventListener("click", () => onSelect(session, project));
@@ -161,6 +169,24 @@ export function buildSessionItem({
   });
 
   return item;
+}
+
+/**
+ * Paint the read-only row projection onto an existing row. `open` tints the
+ * row; `state` drives the shared six-state light. Applied in place so a state
+ * flip never rebuilds the row.
+ */
+export function applySessionItemProjection(item, projection = null) {
+  if (!item) return;
+  const state = projection?.state ?? null;
+  item.dataset.state = state || "none";
+  item.classList.toggle("session-open", Boolean(projection?.open));
+  const dot = item.querySelector(".session-status");
+  if (!dot) return;
+  dot.dataset.state = state || "none";
+  const label = t(`tabs.status.${state || "none"}`);
+  dot.title = label;
+  dot.setAttribute("aria-label", label);
 }
 
 /** Toggle the gated action buttons and the slot's all-hidden marker in place,

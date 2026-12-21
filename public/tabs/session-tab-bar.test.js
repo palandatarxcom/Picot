@@ -200,16 +200,18 @@ describe("session tab bar", () => {
         .match(/background:\s*([^;]+);/)?.[1]
         .trim();
     // Dr. Lin 2026-12-06: on the TAB, blue = the agent is running and green =
-    // it finished and the result waits to be read. This is the tab's own
-    // mapping now; the classic session rows keep their existing colours
-    // (green running / blue unread) and must not regress.
+    // it finished and the result waits to be read. Classic rows share that
+    // same `.chat-tab-status` light and the same mapping now; the old
+    // `::before` dots (green running / blue unread) are gone.
     expect(colour('.chat-tab-status[data-state="working"]')).toBe("#3b82f6");
     expect(colour('.chat-tab-status[data-state="unread"]')).toContain("var(--success");
     expect(colour('.chat-tab-status[data-state="working"]')).not.toBe(
       colour('.chat-tab-status[data-state="unread"]'),
     );
-    expect(colour(".session-item.streaming .session-title::before")).toContain("var(--success");
-    expect(colour(".session-item.unread .session-title::before")).toBe("#3b82f6");
+    expect(css).not.toContain(".session-item.streaming .session-title::before");
+    expect(css).not.toContain(".session-item.unread .session-title::before");
+    expect(css).toContain(".session-item.session-open:not(.active)");
+    expect(css).toContain('.session-item.active .session-status[data-state="idle"]');
   });
 
   test("activating another tab never rewrites the other tabs' lights", () => {

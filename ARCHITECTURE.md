@@ -543,6 +543,21 @@ Settings → 外观的下拉框（工作区与 landing 共用一个 controller�
 - tabs 接口的工作区菜单另有两个入口「打开会话」「新建会话」，与页签栏的 Open/New 是同一对动作（同一对话框、同一 spawn 路径），但**永远作用于该行项目**（Dr. Lin 2026-12-04）：点击先让**已在飞行中的切换**落地（那一趟可能正好把窗口带离该行项目），再复核目标；行不是当前项目时走与点击项目行相同的串行项目进入（`enterTabsProject`），进入未被证明（`bindOnly` 被拒、commit 失败、切换期间目标又变）时两个入口都不执行，因此对话框与新会话绝不会落到正在离开或刚刚接管的项目；行已是当前项目且无在飞切换时直接执行，不重复进入。行路径打开的对话框按**已证明的项目**取数据，不第二次等待新切换（否则答复会属于后来接管的项目）。只对 registry 行提供（live-only 行没有 workspace id，无法被命名进入）。**两侧壳都必须接这两个入口**：工作区壳（`app.js`：先落定在飞切换 → 进入该行项目 → 打开/新建）与 landing（`landing.js`：Open = 选中该行项目后走本页历史对话框，不绑定、不建 session；New = 该行 `+` 已在用的按路径 spawn）。landing 在恢复失败、窗口退回 landing 时同样列出项目行，缺一侧就会出现「同一行菜单两种能力」。
 - 物理永久删除：`session_delete_permanent`（control op，`require_native_owner` + per-path 授权 + 全 daemon live 保护）调用 `HostDataPlane::delete_session_permanent` 直接 unlink，不建 `.picot-session-trash`；classic 的 `session_delete_batch` 仍 trash-first。仅 `.jsonl`、canonical 且位于 session root 内、非 symlink、非 live 的文件会被删除，被拒路径进 `errors`。
 
+### 经典模式共享打开集合（2026-08-27）
+
+经典模式侧栏的会话行与多页签共享同一份「打开集合」，不再另设状态或页签栏：
+
+- 同一文档：两种模式读写同一个 `ui.sessionTabs.project.{id}`（`revision`、`tabs`、`activeSessionId`）与 `ui.sessionTabs.lastWorkspace`，无模式后缀、无数据迁移；切模式不转换或回写文档，另一模式直接读原集合。`app.js` 从 `initSessionTabs` 拆出共用的 store / controller 装配（`refreshLiveInstances`、`runtimeStateFor` / `runtimeTargetFor` / `occupancyFor`、任务投影数据、provisional 退休校验）；写入口只有 controller/store。`enterWorkspace` 增加跳过 `saveLastWorkspaceId` 的内部参数，默认行为不变。
+- 行投影与六态灯：`SessionSidebar.buildSessionItem` 与 Focus 的 `_buildSessionItem` 消费同一份只读投影（是否打开、是否当前查看、状态、是否可关闭），普通与 pinned 共用，搜索行不接。状态仍来自唯一任务投影 `taskStatus.sessionState`；经典行复用 `.chat-tab-status[data-state]`、`tabs.status.*` 与 12-06 配色，移除旧 `::before` 反色灯。未打开的历史行只显示 attention 三态（waiting / failed / unread）；`working` 只亮在打开的运行行；灰色 `idle` 只给真正采用且实例确认空闲的当前打开行；`unknown` 虚线圈只属于状态无法证实的打开行；明确停止的打开行保留 tint、灯灭。只给打开行加 tint，当前行保留原有选中样式。
+- 关闭入口与占用判定：主窗口、Focus 与 landing 行共用 `tabs/runtime-occupancy.js` 的 occupancy 匹配（项目限定行优先、纯文件 claim 只拒绝不移除、失败报 unknown）；landing 的「关闭」用短命 controller 走同一 `close` 安全链（occupancy → `requireIdle` stop → 移出集合），不导航、不写 `lastWorkspace`。
+- 状态优先级：有任务事实（taskState）时以它为准，legacy attention 只在无事实时兜底；「新会话」在经典与多页签下都强制新建 runtime（`forceNewSession`），不复用目标项目已有 runtime。
+- 打开：历史行（普通、pinned、搜索）选择经经典打开入口 `openSession` → controller `activateSession` → 既有 prepare → commit → adopt 路由（`handleSessionSelect` 保持路由层，供 controller 回调复用，避免重入打开）；重复选择不新增记录。已采用目标走 `syncSessionTabsAfterAdoption`：无记录 `addSession`，已有记录 `activate(id, { start: false })`，不重复 prepare/spawn。路由失败、取消或未真正 adopt 时沿用 controller 的不可用/回退处理，不把乐观 `activeSessionId` 当已查看，也不清未读。
+- 关闭：行右键菜单的「关闭」只对打开成员且具备 exact-stop 能力时显示（remote 及无能力壳完全不渲染，controller 也拒绝）；菜单资格与重命名权限分别判定，点击重新核对项目、成员与能力。前台项目走前台 controller；非当前项目或 landing 的关闭在点击时用同一工厂建短命 controller，重新读该项目文档，`enterWorkspace` 跳过 `saveLastWorkspaceId`，激活回调不启动 runtime、不传 `onEmptyActive`，后继 id 只写入该项目文档。关闭先探 daemon `occupancy()`：明确不存在只删记录；有 idle 实例用确认的 `workspaceId/sessionId/instanceId` 执行 `stopAgent({ requireIdle: true })`，成功后才移除；working、Closing、未知、occupancy 失败或 stop 被拒均保留集合并走既有提示。关闭当前会话按 `closeTab` 的相邻顺序（右邻优先，其次左邻）真正激活后继；全关走 `onEmptyActive`：清聊天渲染、分页历史、导航索引和旧会话面板，取消当前行并禁止发送，显示项目静态欢迎页，不 spawn 新会话。
+- 停止不等于关闭：`stopWorkspace` / `runtime_stopped` / `runtime_crashed` 只刷新实例与状态、清掉已结束实例的 streaming 并显示已停止提示，不调用 `close`；打开行保留 tint、灯灭、项目徽标不减，点击该行沿既有激活路径重开（不命中「旧路由目标同 id 即健康」短路）。
+- 计数：项目徽标取每项目 `tabs.length`（含恢复未启动与已停未关的会话），启动/registry 刷新及 open/add/close/rebind 等变更后走同一个 `project-tab-counts.js` 发布器；前台项目以 `controller.view()` 覆盖，后台与 landing 同源，remote 以同一 store 读本 host 已知项目的本地文档；失败读不发布、旧响应不覆盖新结果、全关为零。移除 `scheduleRegistryWarmup`、`countOnly` 分支与历史 `sessionCount` 徽标消费；列表分页仍按历史行数。
+- 启动恢复：route 优先、其次 `loadLastWorkspaceId()`；显式 route 已采用的目标按上一节记录。经典从 landing 冷启动复用 `restoreTabbedLaunch` 的项目选择与 `bindLandingProject`，走 workspace-only route，由 `app.js` 读同一项目文档独自尝试恢复 active；没有 active 不自动建新会话、不扫历史确认文件。恢复跑完刷新实例并用 `surfaceRestoreNotice` 通知留下的运行结果。恢复时文件已删除的记录仍留在打开集合与计数中；项目展开拿到惰性列表后，未匹配任何历史项的打开记录用缓存标题补一行合成行（查重看完整缓存与当前 provisional，不看分页可见项，不写回历史缓存），可点击重试或关闭；关闭不删文件。
+- Provisional 窄例外：从未写入历史的空 provisional 在成功切走后仍按多页签规则安全退休（须空闲、已证明文件 absent、走 `close`）；停止已有历史的 runtime 不触发退休。经典不再让 `handleSessionSelect` 无条件抹掉占位，只在安全关闭与身份收敛（`attachSessionFile` / `rebindSession`）时收掉对应行；`setProvisionalSession` 的行 key 可以是 runtime id，但不把裸 id 当文件路径传 RPC。
+
 ## 模块清单
 
 | 模块 | 职责 |

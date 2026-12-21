@@ -1,5 +1,6 @@
 // ABOUTME: Verifies SessionSidebar PINNED/registry rendering through the real sidebar path.
 // ABOUTME: Covers region order, DB-pin groups, context-menu actions, and fold stability.
+
 import { JSDOM } from "jsdom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { initI18n } from "./i18n.js";
@@ -444,5 +445,107 @@ describe("SessionSidebar fold-state stability", () => {
 
     expect(sidebar.isWorkspaceExpanded({ workspaceId: "ws:uuid-live" })).toBe(true);
     expect(sidebar.isWorkspaceExpanded({ workspaceId: "path:/work/live" })).toBe(false);
+  });
+});
+
+describe("pinned rows share the classic row projection", () => {
+  test("an opened pinned row is tinted and reports the projected state", async () => {
+    await initI18n();
+    document.body.innerHTML = '<div id="sessions"></div>';
+    const sidebar = makeRegistrySidebar({
+      transport: makeTransport(),
+      options: {
+        sessionRowProjection: (session) =>
+          session.filePath === "/sessions/alpha.jsonl"
+            ? { open: true, current: false, state: "working", canClose: true }
+            : { open: false, current: false, state: null, canClose: false },
+      },
+    });
+    sidebar.expandedWorkspaces.add("ws:uuid-alpha");
+    seedProjects(sidebar, [ROW_ALPHA, ROW_BETA], [{ id: "ws:uuid-alpha", path: "/work/alpha" }]);
+    const pinnedRow = document.querySelector(
+      '.pinned-group .session-item[data-file-path="/sessions/alpha.jsonl"]',
+    );
+    expect(pinnedRow).not.toBeNull();
+    expect(pinnedRow.classList.contains("session-open")).toBe(true);
+    expect(pinnedRow.dataset.state).toBe("working");
+    expect(pinnedRow.querySelector(".session-status").dataset.state).toBe("working");
+  });
+
+  test("Close appears on an opened pinned row only when the shell can stop exactly", async () => {
+    await initI18n();
+    document.body.innerHTML = '<div id="sessions"></div>';
+    const onCloseSession = vi.fn();
+    const canCloseSession = vi.fn(() => true);
+    const sidebar = makeRegistrySidebar({
+      transport: makeTransport(),
+      options: {
+        canCloseSession,
+        onCloseSession,
+        sessionRowProjection: () => ({
+          open: true,
+          current: false,
+          state: null,
+          canClose: true,
+        }),
+      },
+    });
+    sidebar.expandedWorkspaces.add("ws:uuid-alpha");
+    seedProjects(sidebar, [ROW_ALPHA], [{ id: "ws:uuid-alpha", path: "/work/alpha" }]);
+    const row = document.querySelector(
+      '.pinned-group .session-item[data-file-path="/sessions/alpha.jsonl"]',
+    );
+    row.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    const buttons = [...document.querySelectorAll(".sidebar-context-menu .context-menu-item")];
+    const close = buttons.find((button) =>
+      ["Close", "tabs.openClose"].includes(button.textContent),
+    );
+    expect(close).toBeTruthy();
+    close.click();
+    expect(canCloseSession).toHaveBeenCalledWith(
+      expect.objectContaining({ filePath: "/sessions/alpha.jsonl" }),
+      expect.objectContaining({ workspaceId: "ws:uuid-alpha" }),
+    );
+    expect(onCloseSession).toHaveBeenCalledWith(
+      expect.objectContaining({ filePath: "/sessions/alpha.jsonl" }),
+      expect.objectContaining({ workspaceId: "ws:uuid-alpha" }),
+    );
+
+    // Not a member of the open set: no Close.
+    sidebar.setSessionRowProjection(() => ({
+      open: false,
+      current: false,
+      state: null,
+      canClose: false,
+    }));
+    document.querySelector(".sidebar-context-menu")?.remove();
+    const row2 = document.querySelector(
+      '.pinned-group .session-item[data-file-path="/sessions/alpha.jsonl"]',
+    );
+    row2.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    expect(
+      [...document.querySelectorAll(".sidebar-context-menu .context-menu-item")].some((button) =>
+        ["Close", "tabs.openClose"].includes(button.textContent),
+      ),
+    ).toBe(false);
+
+    // Exact-stop capability absent: no Close even for an open member.
+    sidebar.canCloseSession = () => false;
+    sidebar.setSessionRowProjection(() => ({
+      open: true,
+      current: false,
+      state: null,
+      canClose: true,
+    }));
+    document.querySelector(".sidebar-context-menu")?.remove();
+    const row3 = document.querySelector(
+      '.pinned-group .session-item[data-file-path="/sessions/alpha.jsonl"]',
+    );
+    row3.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    expect(
+      [...document.querySelectorAll(".sidebar-context-menu .context-menu-item")].some((button) =>
+        ["Close", "tabs.openClose"].includes(button.textContent),
+      ),
+    ).toBe(false);
   });
 });

@@ -67,7 +67,7 @@ describe("registry workspace history loading", () => {
     expect(sidebar.projects.length).toBeGreaterThanOrEqual(0);
   });
 
-  test("count-only warmup also sends the raw registry id", async () => {
+  test("the lazy history load sends the raw registry id and no count-only option", async () => {
     const transport = {
       available: true,
       capabilities: { native: true },
@@ -77,10 +77,9 @@ describe("registry workspace history loading", () => {
     };
     const sidebar = sidebarWith(transport);
     const project = registryProject();
-    await sidebar.ensureWorkspaceSessions(project, { countOnly: true });
+    await sidebar.ensureWorkspaceSessions(project);
     expect(transport.workspaceSessions).toHaveBeenCalledWith(
       "11111111-2222-3333-4444-555555555555",
-      { countOnly: true },
     );
     expect(project.sessionCount).toBe(7);
   });

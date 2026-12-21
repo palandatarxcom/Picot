@@ -235,6 +235,19 @@ describe("cross-window integrity (F10)", () => {
     expect(stored.revision).toBe(1);
   });
 
+  test("a strict read propagates the failure so callers never mistake it for an empty set", async () => {
+    const backend = memoryBackend();
+    const store = createSessionTabStore({ backend });
+    backend.get.mockRejectedValue(new Error("db busy"));
+    await expect(store.loadProjectStrict("ws-1")).rejects.toThrow("db busy");
+    // The lenient read keeps its documented default for the write guard.
+    expect(await store.loadProject("ws-1")).toEqual({
+      revision: 0,
+      tabs: [],
+      activeSessionId: null,
+    });
+  });
+
   test("an unreadable store is never written blindly", async () => {
     const backend = memoryBackend();
     const store = createSessionTabStore({ backend });

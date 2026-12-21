@@ -8,6 +8,7 @@ vi.mock("../i18n.js", () => ({
 }));
 
 import { JSDOM } from "jsdom";
+import { projectSessionRow, resolveRowState } from "../tabs/session-row-projection.js";
 import { buildSessionItem, formatSessionTime } from "./build-session-item.js";
 
 function fakeIcon(kind) {
@@ -154,5 +155,130 @@ describe("buildSessionItem callbacks", () => {
     const item = buildSessionItem({ session, project, onSelect, createIcon: fakeIcon });
     item.click();
     expect(onSelect).toHaveBeenCalledWith(session, project);
+  });
+});
+
+describe("classic row projection", () => {
+  test("an open row is tinted and paints the shared six-state light in place", () => {
+    const item = buildSessionItem({
+      session: makeSession(),
+      rowProjection: { open: true, current: true, state: "idle", canClose: true },
+      createIcon: fakeIcon,
+    });
+    expect(item.classList.contains("session-open")).toBe(true);
+    expect(item.dataset.state).toBe("idle");
+    const dot = item.querySelector(".session-status");
+    expect(dot.classList.contains("chat-tab-status")).toBe(true);
+    expect(dot.dataset.state).toBe("idle");
+    expect(dot.title).toBe("tabs.status.idle");
+  });
+
+  test("a closed/unread row has no tint but keeps its attention light", () => {
+    const item = buildSessionItem({
+      session: makeSession(),
+      rowProjection: { open: false, current: false, state: "unread", canClose: false },
+      createIcon: fakeIcon,
+    });
+    expect(item.classList.contains("session-open")).toBe(false);
+    expect(item.dataset.state).toBe("unread");
+    expect(item.querySelector(".session-status").dataset.state).toBe("unread");
+  });
+
+  test("no state paints no light (data-state none)", () => {
+    const item = buildSessionItem({
+      session: makeSession(),
+      rowProjection: { open: true, current: false, state: null, canClose: false },
+      createIcon: fakeIcon,
+    });
+    expect(item.dataset.state).toBe("none");
+    expect(item.querySelector(".session-status").dataset.state).toBe("none");
+  });
+});
+
+describe("row state rules", () => {
+  test("non-open rows show only the three attention states", () => {
+    expect(resolveRowState({ open: false, taskState: "working" })).toBeNull();
+    expect(resolveRowState({ open: false, taskState: "idle" })).toBeNull();
+    expect(resolveRowState({ open: false, taskState: "unknown" })).toBeNull();
+    expect(resolveRowState({ open: false, taskState: "waiting" })).toBe("waiting");
+    expect(resolveRowState({ open: false, taskState: "failed" })).toBe("failed");
+    expect(resolveRowState({ open: false, taskState: "unread" })).toBe("unread");
+  });
+
+  test("task facts outrank sidebar attention; legacy state is the no-facts fallback", () => {
+    // A task projection answer wins: idle is not repainted red by a stale
+    // sidebar failure, so classic matches the tab lights.
+    expect(
+      resolveRowState({
+        open: true,
+        taskState: "idle",
+        legacyState: "failed",
+        current: true,
+        idleConfirmed: true,
+      }),
+    ).toBe("idle");
+    expect(
+      resolveRowState({
+        open: true,
+        taskState: "idle",
+        legacyState: "failed",
+        current: false,
+        idleConfirmed: true,
+      }),
+    ).toBeNull();
+    // With no task facts the legacy attention/unread sets still show.
+    expect(resolveRowState({ open: true, taskState: null, legacyState: "failed" })).toBe("failed");
+    expect(resolveRowState({ open: false, taskState: null, legacyState: "unread" })).toBe("unread");
+    // Priority inside the task facts themselves stays waiting > failed > working > unread.
+    expect(resolveRowState({ open: true, taskState: "waiting", legacyState: "failed" })).toBe(
+      "waiting",
+    );
+    expect(resolveRowState({ open: true, taskState: "failed", legacyState: "working" })).toBe(
+      "failed",
+    );
+    expect(resolveRowState({ open: true, taskState: "working", legacyState: "unread" })).toBe(
+      "working",
+    );
+  });
+
+  test("idle is grey only for the truly adopted current row with a confirmed idle runtime", () => {
+    expect(
+      resolveRowState({ open: true, taskState: "idle", current: true, idleConfirmed: true }),
+    ).toBe("idle");
+    expect(
+      resolveRowState({ open: true, taskState: "idle", current: true, idleConfirmed: false }),
+    ).toBeNull();
+    expect(
+      resolveRowState({ open: true, taskState: "idle", current: false, idleConfirmed: true }),
+    ).toBeNull();
+    expect(resolveRowState({ open: true, taskState: "idle" })).toBeNull();
+  });
+
+  test("unknown is only a light on open rows and never fakes idle", () => {
+    expect(resolveRowState({ open: true, taskState: "unknown" })).toBe("unknown");
+    expect(resolveRowState({ open: false, taskState: "unknown" })).toBeNull();
+  });
+
+  test("projectSessionRow matches by id then file and opens tint", () => {
+    const session = { id: "s1", filePath: "/sessions/a.jsonl" };
+    const tabs = [{ sessionId: "s1", sessionFile: "/sessions/a.jsonl" }];
+    expect(projectSessionRow({ session, tabs })).toEqual({
+      open: true,
+      current: false,
+      state: null,
+    });
+    expect(
+      projectSessionRow({ session: { filePath: "/sessions/other.jsonl" }, tabs }),
+    ).toMatchObject({
+      open: false,
+      state: null,
+    });
+    // A history row without an id still matches its open record by sessionFile.
+    expect(
+      projectSessionRow({
+        session: { filePath: "/sessions/a.jsonl" },
+        tabs,
+      }).open,
+    ).toBe(true);
   });
 });

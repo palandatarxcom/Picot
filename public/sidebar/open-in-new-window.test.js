@@ -151,3 +151,45 @@ describe("open-in-new-window locale keys", () => {
     }
   });
 });
+
+describe("session context menu: Close eligibility is separate from rename", () => {
+  test("an opened active row keeps open-in-new-window and offers Close despite blocked rename", () => {
+    const onCloseSession = vi.fn();
+    const { sidebar } = makeSidebar({
+      options: {
+        canCloseSession: () => true,
+        onCloseSession,
+        sessionRowProjection: () => ({
+          open: true,
+          current: true,
+          state: "idle",
+          canClose: true,
+        }),
+      },
+    });
+    sidebar.activeSessionFile = "/tmp/s.jsonl";
+    const buttons = sessionMenu(sidebar).map((button) => button.textContent);
+    expect(buttons).toContain("sidebar.openInNewWindow");
+    expect(buttons).not.toContain("sidebar.rename");
+    const close = [...document.querySelectorAll(".sidebar-context-menu .context-menu-item")].find(
+      (button) => button.textContent === "tabs.openClose",
+    );
+    expect(close).toBeTruthy();
+    close.click();
+    expect(onCloseSession).toHaveBeenCalledWith(
+      expect.objectContaining({ filePath: "/tmp/s.jsonl" }),
+      null,
+    );
+  });
+
+  test("without the shell close callback no Close entry is rendered", () => {
+    const { sidebar } = makeSidebar({
+      options: {
+        sessionRowProjection: () => ({ open: true, current: false, state: null, canClose: true }),
+      },
+    });
+    const labels = sessionMenu(sidebar).map((button) => button.textContent);
+    expect(labels).not.toContain("tabs.openClose");
+    expect(labels).toContain("sidebar.openInNewWindow");
+  });
+});

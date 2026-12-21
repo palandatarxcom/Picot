@@ -94,6 +94,10 @@ vi.mock("./settings/daemon-section.js", () => ({
     harness.daemon = { activate: vi.fn(), leave: vi.fn() };
     return harness.daemon;
   },
+  tauriDaemonTransport: () => ({
+    occupancy: async () => ({ occupancy: [] }),
+    stopAgent: async () => ({ stopped: true }),
+  }),
 }));
 
 vi.mock("./app/websocket-client.js", () => ({
@@ -1111,8 +1115,9 @@ function tabbedPreferences({ mode = "tabs", doc = null } = {}) {
   };
 }
 
-test("classic cold start restores nothing", async () => {
+test("classic cold start binds the recorded project only, never starting a session", async () => {
   document.cookie = "picot-chat-interface-applied=classic; path=/";
+  const assigns = trackNavigation();
   await bootLanding({
     preferences: tabbedPreferences({
       mode: "classic",
@@ -1125,9 +1130,11 @@ test("classic cold start restores nothing", async () => {
     workspaces: TAB_WORKSPACES,
   });
   harness.wsClient.dispatchEvent(new Event("hostCapabilities"));
-  for (let index = 0; index < 20; index += 1) await Promise.resolve();
-  expect(harness.prepares).toHaveLength(0);
-  expect(harness.commits).toHaveLength(0);
+  await vi.waitFor(() => expect(harness.commits).toHaveLength(1));
+  // Classic enters through the workspace-only route: the target page reads the
+  // same document and restores its active session itself.
+  expect(harness.prepares).toEqual([{ targetCwd: "/work/alpha", options: { bindOnly: true } }]);
+  expect(new URL(assigns[0]).pathname).toBe("/workspaces/wid");
 });
 
 test("tabbed cold start restores only the recorded active session", async () => {
@@ -1385,7 +1392,9 @@ test("an explicit classic setting starts the classic landing and no tab shell", 
   expect(document.body.classList.contains("chat-interface-tabs")).toBe(false);
   expect(document.getElementById("landing").classList.contains("hidden")).toBe(false);
   expect(document.getElementById("session-tab-bar").hidden).toBe(true);
-  expect(harness.prepares).toHaveLength(0);
+  // Classic restores the recorded project with a bind-only transition (no
+  // session spawn); the workspace page restores the active tab itself.
+  expect(harness.prepares).toEqual([{ targetCwd: "/work/alpha", options: { bindOnly: true } }]);
 });
 
 test("a tabbed cold start with a saved tab mounts the shell and its Open needs a project", async () => {
@@ -1585,9 +1594,9 @@ test("landing Settings → Appearance shows the saved classic launch mode", asyn
       .classList.contains("active"),
   ).toBe(true);
   expect(document.getElementById("setting-chat-interface-mode").hidden).toBe(false);
-  // Cold start really is the classic landing: no tab shell, no navigation.
+  // Cold start really is the classic shell: no tab bar, only the project bind.
   expect(document.body.classList.contains("chat-interface-tabs")).toBe(false);
-  expect(harness.prepares).toHaveLength(0);
+  expect(harness.prepares).toEqual([{ targetCwd: "/work/alpha", options: { bindOnly: true } }]);
 });
 
 test("landing Settings saves the mode for the next launch and switches nothing", async () => {
@@ -1606,7 +1615,7 @@ test("landing Settings saves the mode for the next launch and switches nothing",
   expect(select.disabled).toBe(false);
   // Next-launch semantics: this page keeps the mode it sampled.
   expect(document.body.classList.contains("chat-interface-tabs")).toBe(false);
-  expect(harness.prepares).toHaveLength(0);
+  expect(harness.prepares).toEqual([{ targetCwd: "/work/alpha", options: { bindOnly: true } }]);
   expect(document.getElementById("landing").classList.contains("hidden")).toBe(false);
 });
 

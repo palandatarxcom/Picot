@@ -57,7 +57,7 @@ import {
 import { QuickChatDialog } from "./quick-chat-dialog.js";
 import { setupChatInterfaceModeSelect } from "./settings/chat-interface-mode-select.js";
 import { setupConfigRuntime } from "./settings/config-runtime.js";
-import { setupDaemonSection } from "./settings/daemon-section.js";
+import { setupDaemonSection, tauriDaemonTransport } from "./settings/daemon-section.js";
 import { setupEnvironmentPage } from "./settings/environment-page.js";
 import { setupExtensionsTabShell } from "./settings/extensions-tab-shell.js";
 import { createMcpHostOps, setupMcpPage } from "./settings/mcp-page.js";
@@ -84,9 +84,19 @@ import { FOCUS_WORKSPACE_PARAM } from "./sidebar/focus-state.js";
 import { SessionSidebar } from "./sidebar/index.js";
 import { createMainSidebarResizer } from "./sidebar-resizer.js";
 import { createOpenSessionDialog } from "./tabs/open-session-dialog.js";
-import { createProjectTabCountsPublisher } from "./tabs/project-tab-counts.js";
+import {
+  createProjectTabCountsPublisher,
+  readStoredProjectDocs,
+} from "./tabs/project-tab-counts.js";
+import { createOccupancyFor } from "./tabs/runtime-occupancy.js";
+import { findOpenTab } from "./tabs/session-row-projection.js";
 import { createSessionTabBar } from "./tabs/session-tab-bar.js";
-import { createSessionTabStore, preferenceTabBackend } from "./tabs/session-tab-store.js";
+import { createSessionTabController } from "./tabs/session-tab-controller.js";
+import {
+  createSessionTabStore,
+  localStorageTabBackend,
+  preferenceTabBackend,
+} from "./tabs/session-tab-store.js";
 import { applyTheme, getCurrentTheme, themes } from "./themes.js";
 import { showDomConfirm } from "./ui/dom-confirm.js";
 import { WindowCloseCoordinator } from "./window-close-coordinator.js";
@@ -128,6 +138,18 @@ const landingConfig = setupConfigRuntime({ transport, wsClient });
 // selected workspace are separate async phases and must not share a lock.
 let launchInProgress = false;
 let transitionInProgress = false;
+
+// One store for both shells: desktop writes the daemon DB; a paired device
+// keeps the same document in this shell's host-scoped storage.
+const landingHostScope = new URLSearchParams(window.location.search).get(HOST_PARAM) || "local";
+function createLandingTabStore() {
+  return createSessionTabStore({
+    backend: preferencesClient.available()
+      ? preferenceTabBackend({ client: preferencesClient })
+      : localStorageTabBackend({ scope: landingHostScope }),
+  });
+}
+const landingInterfaceMode = createChatInterfaceMode({ client: preferencesClient });
 
 // Quick Chat overlays the landing view. Its mount roots live inside the
 // workspace chrome in index.html; reparent them to <body> so the dialog is
@@ -352,9 +374,7 @@ async function hasAnySavedTabs() {
       console.warn("[tabs] saved tab enumeration failed:", error);
     }
   }
-  const store = createSessionTabStore({
-    backend: preferenceTabBackend({ client: preferencesClient }),
-  });
+  const store = createLandingTabStore();
   const workspaceId = await store.loadLastWorkspaceId();
   if (!workspaceId) return false;
   const doc = await store.loadProject(workspaceId).catch(() => null);
@@ -364,14 +384,14 @@ async function hasAnySavedTabs() {
 async function startTabbedLanding() {
   if (tabbedRestoreStarted) return false;
   tabbedRestoreStarted = true;
-  const mode = createChatInterfaceMode({ client: preferencesClient });
-  if ((await mode.load()) !== "tabs") return false;
+  const mode = await landingInterfaceMode.load();
+  // Both modes read the same stored sets: publish the project badges and the
+  // read-only open-set snapshot before anything else on this page renders.
+  await publishProjectTabCounts();
+  if (mode !== "tabs") return restoreClassicLanding();
 
   document.body.classList.add("chat-interface-tabs");
   sidebar.setTabsMode?.(true);
-  // The rows are drawn from the stored sets, not from a live tab controller:
-  // publish their counts before anything else on this page renders.
-  await publishProjectTabCounts();
 
   const rows = (await transport.listWorkspaces().catch(() => null))?.workspaces;
   // P7a: only an EMPTY registry cold-starts on the landing page. Zero open tabs
@@ -420,6 +440,17 @@ async function startTabbedLanding() {
   return true;
 }
 
+/**
+ * Classic cold start: the same recorded-project selection as the tabbed
+ * restore, but the page only enters the project (bindOnly, workspace-only
+ * route) — app.js alone tries to restore that project's active session.
+ */
+async function restoreClassicLanding() {
+  const rows = (await transport.listWorkspaces().catch(() => null))?.workspaces;
+  if (!Array.isArray(rows) || rows.length === 0) return false;
+  return restoreTabbedLaunch(rows, { classic: true });
+}
+
 function renderLandingTabs() {
   landingTabBar?.render({
     tabs: [],
@@ -452,10 +483,11 @@ async function enterLandingProject(workspace) {
   const path = workspace?.path || "";
   if (!path) return false;
   selectLandingProject(workspace);
+  // Classic: the target page restores its own active session; the landing
+  // only binds the project (workspace-only route).
+  if (landingInterfaceMode.current() === "classic") return bindLandingProject(workspace);
   const canonical = (value) => String(value || "").replace(/^(ws|workspace|history|path):/, "");
-  const store = createSessionTabStore({
-    backend: preferenceTabBackend({ client: preferencesClient }),
-  });
+  const store = createLandingTabStore();
   const workspaceId = canonical(workspace.workspaceId);
   const doc = await store.loadProject(workspaceId).catch(() => null);
   const active = doc?.tabs?.find((tab) => tab.sessionId === doc.activeSessionId);
@@ -531,10 +563,8 @@ async function startLandingSession() {
  * that no longer exists degrades to a remaining one instead of landing, because
  * "this project is gone" is not "no project".
  */
-async function restoreTabbedLaunch(rows = null) {
-  const store = createSessionTabStore({
-    backend: preferenceTabBackend({ client: preferencesClient }),
-  });
+async function restoreTabbedLaunch(rows = null, { classic = false } = {}) {
+  const store = createLandingTabStore();
   const workspaceId = await store.loadLastWorkspaceId();
   const registry = rows ?? (await transport.listWorkspaces().catch(() => null))?.workspaces;
   if (!Array.isArray(registry) || registry.length === 0) return false;
@@ -556,6 +586,9 @@ async function restoreTabbedLaunch(rows = null) {
   selectLandingProject(workspace);
   const doc = await store.loadProject(canonical(workspace.workspaceId)).catch(() => null);
   const active = doc?.tabs?.find((tab) => tab.sessionId === doc.activeSessionId);
+  // Classic enters through the workspace-only route: the target page restores
+  // its own active session from the same document.
+  if (classic) return bindLandingProject(workspace);
   if (active?.sessionFile) return enterWorkspace(path, { sessionPath: active.sessionFile });
   if (doc?.tabs?.length > 0) renderLandingNotice(t("tabs.restoreUnavailable"));
   return bindLandingProject(workspace);
@@ -577,6 +610,84 @@ function handleWorkspaceNewChat(workspace) {
 // 3. Post-add-project navigation.
 function handleRegisterWorkspace(targetCwd) {
   return enterWorkspace(targetCwd || "", { forceNewSession: true });
+}
+
+/** Landing notices take the same i18n-key-plus-detail form as app.js. */
+function landingTabsNotify(message) {
+  const [key, detail] = String(message).split(/:(.*)/s);
+  renderLandingNotice(detail ? t(key, { reason: detail }) : t(key));
+}
+
+/**
+ * Landing's "Close" (spec line 19): the same eligibility and the same safe
+ * chain as the main window — an open member of the project's set on a shell
+ * with the exact-stop capability, then occupancy → requireIdle stopAgent →
+ * out of the stored set. The short-lived controller re-reads the project
+ * document on click and never spawns or moves this page.
+ */
+async function closeLandingSession(session, project) {
+  const canManage = () => Boolean(transport?.capabilities?.management);
+  if (!canManage() || !session?.filePath) return;
+  const owner =
+    project ||
+    sidebar.projects.find((item) =>
+      (item?.sessions || []).some((row) => row?.filePath === session.filePath),
+    ) ||
+    null;
+  const workspaceId = String(
+    owner?.registryId || owner?.workspaceId || session.workspaceId || "",
+  ).replace(/^(ws|workspace|history|path):/, "");
+  if (!workspaceId) return;
+  // The live list only tells busy from idle; an unreadable list is unknown,
+  // never "nothing runs".
+  const live = await transport.runtimeInstances().catch(() => null);
+  const instances = Array.isArray(live?.instances) ? live.instances : null;
+  let controller = null;
+  const fileOf = (sessionId) =>
+    controller?.view().tabs.find((tab) => tab.sessionId === sessionId)?.sessionFile || "";
+  const instanceFor = (sessionId, sessionFileHint = "") => {
+    const file = sessionFileHint || fileOf(sessionId);
+    const byId = (instances || []).find((item) => item?.sessionId === sessionId);
+    if (byId) return byId;
+    if (!file) return null;
+    return (instances || []).find((item) => item?.sessionFile === file) || null;
+  };
+  const runtimeStateFor = (sessionId) => {
+    const file = fileOf(sessionId);
+    if (file && sidebar.isStreaming?.(file)) return "working";
+    const instance = instanceFor(sessionId, file);
+    if (!instances) return instance?.streaming ? "working" : "unknown";
+    if (!instance) return null;
+    return instance.streaming ? "working" : "idle";
+  };
+  controller = createSessionTabController({
+    store: createLandingTabStore(),
+    // A landing close never adopts or spawns a runtime.
+    activateSession: async () => {},
+    runtimeStateFor,
+    runtimeTargetFor: (sessionId) => instanceFor(sessionId),
+    occupancyFor: createOccupancyFor({
+      canManage,
+      occupancy: () => tauriDaemonTransport().occupancy(),
+    }),
+    stopRuntime: (args) => tauriDaemonTransport().stopAgent({ ...args, requireIdle: true }),
+    notify: landingTabsNotify,
+    canCloseRuntime: canManage,
+    onEmptyActive: null,
+    getCwd: () => owner?.path || "",
+  });
+  await controller.enterWorkspace({
+    workspaceId,
+    cwd: owner?.path || "",
+    startActive: false,
+    persistLastWorkspace: false,
+  });
+  if (controller.currentWorkspaceId() !== workspaceId) return;
+  const tab = findOpenTab(controller.view().tabs, session);
+  if (!tab) return;
+  await controller.close(tab.sessionId);
+  await publishProjectTabCounts();
+  sidebar.render();
 }
 
 // Multi-window §5 entry 2: workspace-level "open in new window" rides the
@@ -613,6 +724,10 @@ const sidebar = new SessionSidebar(
     // row's project for the landing history dialog and creates nothing.
     onOpenProjectSession: (workspace) => openLandingRowHistory(workspace),
     onNewProjectSession: (workspace) => void handleWorkspaceNewChat(workspace),
+    // Classic landing rows: the same Close entry and exact-stop capability the
+    // main window offers; a shell that cannot stop a runtime renders none.
+    canCloseSession: () => Boolean(transport?.capabilities?.management),
+    onCloseSession: (session, rowProject) => void closeLandingSession(session, rowProject),
   },
 );
 
@@ -622,8 +737,18 @@ const sidebar = new SessionSidebar(
 // 2026-11-30: closing the current project sent the window here and the other
 // projects' counts were gone).
 const publishProjectTabCounts = createProjectTabCountsPublisher({
-  list: (prefix) => preferencesClient.list(prefix),
   sidebar,
+  // Desktop reads the stored sets through the preference listing; a paired
+  // device reads the same store's host-local documents for the rows it shows.
+  readProjects: async () => {
+    if (preferencesClient.available()) {
+      return preferencesClient.list("ui.sessionTabs.project.");
+    }
+    return readStoredProjectDocs({
+      store: createLandingTabStore(),
+      projects: sidebar.projects,
+    });
+  },
 });
 
 // Same resize contract as the main app: the landing sidebar shares the
@@ -668,7 +793,7 @@ wsClient.addEventListener("hostCapabilities", () => {
   // Ephemeral chat entry is native-only; the registry load needs an
   // authenticated hello first.
   document.getElementById("quick-chat-btn")?.classList.remove("hidden");
-  void sidebar.refresh();
+  void Promise.resolve(sidebar.refresh?.()).then(() => publishProjectTabCounts());
   // The module-top updater init ran before hello_ack and hid the whole
   // Updates section (hasUpdater gates on capabilities.native); re-run it now
   // that capabilities are real — same fix class as loadLandingPiVersion,
