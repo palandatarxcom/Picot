@@ -5184,7 +5184,7 @@ test("classic: closing a middle tab chooses the left neighbour when no right one
   );
 });
 
-test("classic: cold start auto-expands every project with open sessions", async () => {
+test("classic: cold start expands only the active session's project", async () => {
   harness.workspaces = [registryRow(W1_ID, W1, "w1"), registryRow(W2_ID, W2, "w2")];
   harness.sessionsByWorkspace[W2_ID] = [
     { id: "b1", filePath: W2_B1, cwd: W2, name: "Beta session", mtime: 1 },
@@ -5203,25 +5203,13 @@ test("classic: cold start auto-expands every project with open sessions", async 
       `.workspace-group[data-workspace-id="ws:${workspaceId}"] .workspace-header`,
     );
 
-  // Both the foreground project and the background project with a stored
-  // open set expand on their own; no manual expand is needed.
-  await vi.waitFor(
-    () => {
-      expect(headerFor(W1_ID)?.getAttribute("aria-expanded")).toBe("true");
-      expect(headerFor(W2_ID)?.getAttribute("aria-expanded")).toBe("true");
-    },
-    { timeout: 3000 },
-  );
-  await vi.waitFor(
-    () =>
-      expect(
-        document.querySelector(`.session-item[data-file-path="${W2_B1}"].session-open`),
-      ).not.toBeNull(),
-    { timeout: 3000 },
-  );
-  expect(
-    document.querySelector(`.session-item[data-file-path="${S1}"].session-open`),
-  ).not.toBeNull();
+  // Only the foreground project (the restored active session's owner)
+  // expands; a background project with a stored open set stays collapsed —
+  // its open count badge is the visible hint, not forced expansion.
+  await vi.waitFor(() => expect(headerFor(W1_ID)?.getAttribute("aria-expanded")).toBe("true"), {
+    timeout: 3000,
+  });
+  expect(headerFor(W2_ID)?.getAttribute("aria-expanded")).toBe("false");
 });
 
 test("classic: opening a session expands its project row and a later collapse sticks", async () => {

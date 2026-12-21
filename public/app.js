@@ -13156,21 +13156,19 @@ function renderClassicSessionRows() {
   return core.refreshProjectMeta();
 }
 
-/** Cold start (classic): expand every project whose open set has members. */
+/** Cold start (classic): expand only the active session's project. Other
+ * projects with stored open sets stay collapsed — their open-count badge is
+ * the visible hint (Dr. Lin 2026-12-21: expanding them all was noisy). */
 function expandProjectsWithOpenSessions() {
-  const openSets = sidebar.tabsProjectMeta.openSets;
   const controller = sessionTabs;
   const liveWorkspaceId = controller?.currentWorkspaceId?.() ?? null;
-  const liveTabs = controller?.view?.().tabs ?? [];
-  let expanded = false;
-  for (const project of sidebar.projects) {
-    const storedTabs = openSets?.get(project.workspaceId)?.tabs ?? [];
-    const hasLiveTabs = liveTabs.length > 0 && workspaceIdsMatch(project, liveWorkspaceId);
-    if (storedTabs.length === 0 && !hasLiveTabs) continue;
-    sidebar.setWorkspaceExpanded(project, true);
-    expanded = true;
+  const activeSessionId = controller?.view?.()?.activeSessionId ?? null;
+  if (!liveWorkspaceId || !activeSessionId) return;
+  const row = tabsProjectRow(liveWorkspaceId);
+  if (row) {
+    sidebar.setWorkspaceExpanded(row, true);
+    sidebar.render();
   }
-  if (expanded) sidebar.render();
 }
 
 /** Open/landing events expand one project row once; later folds are user-owned. */
