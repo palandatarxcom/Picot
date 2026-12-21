@@ -439,3 +439,42 @@ describe("ToolCardRenderer file reference menu", () => {
     expect(trigger.title).toBe("文件操作");
   });
 });
+
+describe("ToolCardRenderer scroll follow", () => {
+  it("history cards never scroll the transcript; live cards follow the bottom", async () => {
+    vi.stubGlobal("fetch", makeFetchMock());
+    const { initI18n } = await importFreshI18n();
+    await initI18n();
+    const { ToolCardRenderer } = await import("./ui/tool-card.js");
+    const container = document.createElement("div");
+    Object.defineProperty(container, "scrollHeight", { configurable: true, value: 1000 });
+    Object.defineProperty(container, "clientHeight", { configurable: true, value: 400 });
+    let top = 0;
+    const writes = [];
+    Object.defineProperty(container, "scrollTop", {
+      configurable: true,
+      get: () => top,
+      set: (value) => {
+        writes.push(value);
+        top = value;
+      },
+    });
+    const renderer = new ToolCardRenderer(container);
+
+    renderer.createHistoryCard({
+      toolCallId: "history-bash",
+      toolName: "bash",
+      args: { command: "ls" },
+    });
+    renderer.addHistoryResult("history-bash", { content: [{ type: "text", text: "ok" }] }, false);
+    expect(writes).toEqual([]);
+
+    renderer.createToolCard({
+      toolCallId: "live-bash",
+      toolName: "bash",
+      status: "pending",
+      args: { command: "ls" },
+    });
+    expect(writes.at(-1)).toBe(1000);
+  });
+});

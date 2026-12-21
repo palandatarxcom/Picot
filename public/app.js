@@ -4151,13 +4151,10 @@ function handleRPCEvent(event) {
   if (pageHistoryActiveForForeground() && event.type !== "session_leaf") {
     const applied = pageHistory.applyLiveEvent(event);
     if (applied.resync) {
-      pageHistory.clearResyncNeed();
-      // A located older window waits for the reader to return to the latest
-      // page; appending a tail to it would lose the latest-window ordering.
-      if (pageHistory.atLatest !== false) {
-        if (pageHistory.entries.length > 0) void resyncPagedHistoryTail();
-        else void resyncPagedHistoryForBranch();
+      if (event.type === "event_sequence_gap" || event.type === "protocol_error") {
+        pagedImmediateResyncPending = true;
       }
+      consumePendingPagedResync();
     }
   }
   noteTaskEvent(
@@ -4346,6 +4343,8 @@ function handleRPCEvent(event) {
         taskAnalysis?.setStreaming(false);
         // The open turn can never complete: fold it as aborted, not settled.
         if (activeTurn) closeLiveTurn();
+        agentRunActive = false;
+        consumePendingPagedResync();
         sessionStoppedBanner.sync(activeUiSessionFile);
         updateUI();
       }
@@ -4650,6 +4649,12 @@ function turnProducedNothing(turn) {
 
 function openLiveTurn(event = null, { deferElapsed = false } = {}) {
   if (!TURNS_RENDERING) return;
+  // A new live turn must never be removed by an in-flight tail resync started
+  // for the previous run/settle: invalidate it and keep the need for settle.
+  if (pageHistoryActiveForForeground() && pageHistory.pending?.mode === "resync") {
+    pageHistoryLoadToken += 1;
+    pageHistory.markResyncNeeded();
+  }
   closeLiveTurn();
   // A new turn streams its own thinking blocks: an adopted turn can resume
   // mid-message, so the previous turn's blocks must not leak into it.
@@ -4761,6 +4766,7 @@ function noteRunSettled(filePath, event) {
 function handleAgentSettled(event = null) {
   // 兜底：agent_end 正常已处理；此处仅在其未到达（如重连后不再重发）时
   // 确保 streaming/typing 状态归位。幂等，无副作用（不重复通知/markUnread）。
+  agentRunActive = false;
   state.setStreaming(false);
   showTypingIndicator(false);
   const live = getCurrentLiveSessionFile();
@@ -4775,6 +4781,9 @@ function handleAgentSettled(event = null) {
   // The turn's fold now happens structurally at settle time (P1): if
   // agent_end was missed, settle whatever turn is still open.
   if (activeTurn) settleLiveTurn();
+  // Deferred checkpoint resync waits for the live turn to close and runs
+  // before any follow-up drain can open the next run's turn.
+  consumePendingPagedResync();
   // Files-card fallback for a missed agent_end. settleTurnWrites() drains, so
   // whichever path runs first renders the card and the second sees an empty
   // list and returns: the two paths are idempotent by construction.
@@ -4786,6 +4795,7 @@ function handleAgentSettled(event = null) {
 }
 
 function handleAgentStart(event = null) {
+  agentRunActive = true;
   state.setStreaming(true);
   showTypingIndicator(true);
   openLiveTurn(event);
@@ -4810,6 +4820,7 @@ function handleAgentStart(event = null) {
 // session is busy on the failing model during the backoff; surface that so the
 // UI doesn't look idle and the model switcher knows to abort before switching.
 function handleAutoRetryStart(event = null) {
+  agentRunActive = true;
   isAutoRetrying = true;
   lastTurnErrored = true;
   state.setStreaming(true);
@@ -8100,6 +8111,9 @@ function handleMirrorSync(data) {
   const hostWorking = data.lifecycle === "Working";
   const isStreaming = hostWorking || Boolean(data.isStreaming) || sidebarStreaming;
   state.setStreaming(isStreaming);
+  // A foreground snapshot proves the run is active even when this window
+  // missed agent_start (e.g. switching back to a running tab).
+  if (isStreaming) agentRunActive = true;
   showTypingIndicator(isStreaming);
   if (liveFile) sidebar.setStreaming(liveFile, isStreaming);
   // The tab may have been recorded before Pi wrote its JSONL (fresh spawn, no
@@ -8332,6 +8346,10 @@ globalThis.__picotRemoteTerminal = remoteTerminal
 // Main chat paged-history state, used only when the host marks this session
 // `historyMode: "paged"`; normal sessions stay on the legacy full-history path.
 const pageHistory = new HistoryPageState();
+// Session-level run interval for paged checkpoint deferral. state.isStreaming
+// drops at agent_end(willRetry) and on abort, so it cannot gate the resync.
+let agentRunActive = false;
+let pagedImmediateResyncPending = false;
 let pageHistoryLoadToken = 0;
 let pagedLocateIntent = null;
 let pagedLocateDrainTimer = null;
@@ -8395,6 +8413,8 @@ function leavePagedHistory() {
   }
   pageHistory.cancelLoadAll();
   pageHistory.resetPageHistory();
+  agentRunActive = false;
+  pagedImmediateResyncPending = false;
 }
 
 function clearPendingSearchLocate() {
@@ -8602,6 +8622,7 @@ async function executePagedLocate(request, intent = pagedLocateIntent) {
   }
   if (result.accepted && result.status === "in_progress") {
     updatePagedGateControl();
+    consumePendingPagedResync();
     flushDeferredExtensionNotifies();
     return result;
   }
@@ -8626,6 +8647,7 @@ async function executePagedLocate(request, intent = pagedLocateIntent) {
     updatePagedGateControl();
     intent.resolve(null);
   }
+  consumePendingPagedResync();
   flushDeferredExtensionNotifies();
   return result;
 }
@@ -8689,18 +8711,25 @@ function renderPagedHistory({
 
 /** A live checkpoint/anchor arrived while another page request was in
  * flight: consume the deferred resync once that request settles. */
+function clearPagedResyncNeed() {
+  pagedImmediateResyncPending = false;
+  pageHistory.clearResyncNeed();
+}
+
 function consumePendingPagedResync() {
   if (!pageHistoryActiveForForeground() || !pageHistory.needsDiskResync) return;
   if (pageHistory.atLatest === false) {
-    pageHistory.clearResyncNeed();
+    clearPagedResyncNeed();
     return;
   }
   if (pageHistory.loading || pageHistory.status === "in_progress") return;
+  if (agentRunActive && !pagedImmediateResyncPending) return;
+  pagedImmediateResyncPending = false;
   if (pageHistory.entries.length > 0) {
     void resyncPagedHistoryTail();
     return;
   }
-  pageHistory.clearResyncNeed();
+  clearPagedResyncNeed();
   const target = wsClient.getRuntimeTarget();
   if (target) void loadPagedHistory(target, mirrorActiveSessionFile, { preserveSession: true });
 }
@@ -8724,6 +8753,8 @@ async function loadPagedHistory(
   if (!preserveSession || !pageHistoryActive) {
     clearNavigationIndex();
     cancelPagedLocate();
+    agentRunActive = false;
+    pagedImmediateResyncPending = false;
     // A different session owns the transcript from here: drop the previous
     // session's rendered nodes at adoption so a late snapshot cannot wipe the
     // new pages and no old-session content is attributed to the new tab.
@@ -8776,7 +8807,7 @@ async function loadPagedHistory(
     // A pending search locate survives the wait and runs after the retry.
     if (searchLocateCurrent) pendingSearchLocate = searchLocate;
     if (pageHistory.needsDiskResync && pageHistory.entries.length === 0) {
-      pageHistory.clearResyncNeed();
+      clearPagedResyncNeed();
       await loadPagedHistory(target, mirrorActiveSessionFile || sessionFile, {
         preserveSession: true,
       });
@@ -8973,7 +9004,6 @@ async function loadPagedOlderPage() {
   if (!pageHistoryActive) return;
   if (result?.accepted && result.status === "complete") {
     applyPagedResult(result);
-    consumePendingPagedResync();
   } else if (isPagedCursorInvalidated(result)) {
     await recoverInvalidatedPagedCursor();
   } else if (result?.reason === "error") {
@@ -8983,6 +9013,7 @@ async function loadPagedOlderPage() {
   } else {
     updatePagedGateControl();
   }
+  consumePendingPagedResync();
   flushDeferredExtensionNotifies();
 }
 
@@ -9035,7 +9066,6 @@ async function loadPagedNewerPage() {
       appendPagedNewerEntries(result.addedEntries, {
         reachedLatest: result.reachedLatest === true,
       });
-    consumePendingPagedResync();
   } else if (isPagedCursorInvalidated(result)) {
     await recoverInvalidatedPagedCursor();
   } else if (result?.reason === "error") {
@@ -9043,6 +9073,7 @@ async function loadPagedNewerPage() {
   } else {
     updatePagedGateControl();
   }
+  consumePendingPagedResync();
   flushDeferredExtensionNotifies();
 }
 
@@ -9095,6 +9126,7 @@ async function loadPagedAllPages() {
     updatePagedGateControl();
   };
   await step();
+  consumePendingPagedResync();
   flushDeferredExtensionNotifies();
 }
 
@@ -9120,20 +9152,18 @@ function handlePagedLeafEvent(event) {
     void refreshInfoTree();
   }
   if (applied.resync) {
-    // One request in flight: keep needsDiskResync so the settling request
-    // consumes it, instead of bumping the load token for a request that
-    // buildRequest refuses (which stranded the transcript).
-    if (pageHistory.loading || pageHistory.status === "in_progress") return;
-    pageHistory.clearResyncNeed();
-    if (pageHistory.atLatest === false) return;
-    if (pageHistory.entries.length > 0) {
-      void resyncPagedHistoryTail();
-    } else {
-      const target = wsClient.getRuntimeTarget();
-      if (target) {
-        void loadPagedHistory(target, mirrorActiveSessionFile, { preserveSession: true });
-      }
+    // First usable leaf and branch/file resets reconcile immediately even
+    // mid-run; ordinary persistence checkpoints wait for settle.
+    if (
+      applied.anchorArrived ||
+      event.reason === "session_tree" ||
+      event.type === "event_sequence_gap" ||
+      event.type === "protocol_error" ||
+      previous !== pageHistory.identity
+    ) {
+      pagedImmediateResyncPending = true;
     }
+    consumePendingPagedResync();
   }
 }
 
@@ -9145,7 +9175,7 @@ async function resyncPagedHistoryForBranch() {
   const target = wsClient.getRuntimeTarget();
   if (!target?.workspaceId || !target?.sessionId) return;
   clearPagedHistoryAnchorWait();
-  pageHistory.clearResyncNeed();
+  clearPagedResyncNeed();
   const request = pageHistory.buildRequest("initial");
   if (!request) return;
   const loadToken = ++pageHistoryLoadToken;
@@ -9221,6 +9251,15 @@ function applyPagedTailResync(tailEntries) {
     renderPagedHistory();
     return;
   }
+  // The reader's position must survive the swap: a bottom-following reader
+  // lands on the replaced tail's bottom; a mid-history reader keeps their
+  // offset. Removals alone would let the browser clamp mid-surgery.
+  const wasAtBottom =
+    messagesElement.scrollHeight - messagesElement.scrollTop - messagesElement.clientHeight <= 2;
+  const previousTop = messagesElement.scrollTop;
+  // A resync landing while the run is still live must not detach activeTurn:
+  // close it (re-hosting blockers) and re-adopt after the tail.
+  if (activeTurn) closeLiveTurn();
   for (const section of sections.slice(firstOverlap)) {
     const id = section.dataset.turnId;
     if (id) {
@@ -9242,9 +9281,30 @@ function applyPagedTailResync(tailEntries) {
     paged: pageHistoryGateContext(),
   });
   messagesElement.appendChild(fragment);
+  maybeOpenAdoptedLiveTurn();
   updatePagedGateControl();
-  messagesScrollOwner.noteProgrammatic(messagesElement.scrollTop);
+  // Deferred notifies (subagent widgets, mirrors) must land BEFORE the
+  // viewport is measured: their content is part of the tail the reader
+  // returns to, and measuring first strands them above it.
   flushDeferredExtensionNotifies();
+  const maxTop = Math.max(0, messagesElement.scrollHeight - messagesElement.clientHeight);
+  if (wasAtBottom) {
+    const landOnBottom = () => {
+      const bottom = Math.max(0, messagesElement.scrollHeight - messagesElement.clientHeight);
+      messagesScrollOwner.noteProgrammatic(bottom);
+      messagesElement.scrollTop = bottom;
+    };
+    landOnBottom();
+    // Late-landing content (async highlights, follow-up notify flushes) keeps
+    // growing the tail for a few frames; bounded settle passes keep a
+    // following reader on the bottom, mirroring the history anchor.
+    setTimeout(() => requestAnimationFrame(landOnBottom), 80);
+    setTimeout(() => requestAnimationFrame(landOnBottom), 160);
+  } else if (messagesElement.scrollTop !== previousTop) {
+    const restoredTop = Math.min(previousTop, maxTop);
+    messagesScrollOwner.noteProgrammatic(restoredTop);
+    messagesElement.scrollTop = restoredTop;
+  }
 }
 
 async function resyncPagedHistoryTail() {
@@ -9252,12 +9312,11 @@ async function resyncPagedHistoryTail() {
   const request = pageHistory.buildTailResyncRequest();
   if (!request) return;
   clearPagedHistoryAnchorWait();
-  pageHistory.clearResyncNeed();
+  clearPagedResyncNeed();
   const result = await performPagedRequest(request);
   if (!pageHistoryActiveForForeground()) return;
   if (result?.accepted && result.status === "complete") {
     applyPagedResult(result);
-    consumePendingPagedResync();
   } else if (result?.accepted && result.status === "in_progress") {
     updatePagedGateControl();
   } else if (isPagedCursorInvalidated(result)) {
@@ -9265,6 +9324,7 @@ async function resyncPagedHistoryTail() {
     pageHistory.dropInvalidatedCursor();
     updatePagedGateControl();
   }
+  consumePendingPagedResync();
   flushDeferredExtensionNotifies();
 }
 
@@ -9276,7 +9336,7 @@ async function returnToPagedLatest() {
   pageHistory.discardContinuation();
   const request = pageHistory.buildRequest("initial");
   if (!request) return false;
-  pageHistory.clearResyncNeed();
+  clearPagedResyncNeed();
   updatePagedGateControl();
   const result = await performPagedRequest(request);
   if (!pageHistoryActiveForForeground()) return false;
@@ -10290,6 +10350,8 @@ async function abortCurrentRun() {
   // (settled with no duration — an aborted run never completed) so the rail
   // folds and the status timer stops.
   if (activeTurn) closeLiveTurn();
+  agentRunActive = false;
+  consumePendingPagedResync();
 }
 
 function updateTokenUsage() {

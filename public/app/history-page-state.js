@@ -644,6 +644,11 @@ export class HistoryPageState {
     this.needsDiskResync = false;
   }
 
+  /** Re-latch a resync need after an in-flight resync was invalidated. */
+  markResyncNeeded() {
+    this.needsDiskResync = true;
+  }
+
   /** A cursor was rejected because the session file changed: drop the
    * consumed cursor and any cached prefetch, keeping loaded entries. Only
    * the first invalidation recovers (returns true); later ones just clear

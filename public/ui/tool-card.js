@@ -324,7 +324,9 @@ export class ToolCardRenderer {
       state.finalized = false;
     }
     this._refreshState(state, { initial: true });
-    this.scrollToBottom();
+    // Only a live card follows the stream tail; history rebuilds must not
+    // move the reader's viewport.
+    if (!history) this.scrollToBottom();
     return { card, state };
   }
 

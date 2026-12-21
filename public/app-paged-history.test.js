@@ -61,6 +61,7 @@ class FakeWebSocket extends EventTarget {
 beforeEach(async () => {
   wsInstances.length = 0;
   dataRequests.length = 0;
+  runtimeSequence = 0;
   window.history.pushState(null, "", "/workspaces/w1/sessions/s1");
   document.documentElement.innerHTML = readFileSync(
     join(process.cwd(), "public/index.html"),
@@ -116,6 +117,20 @@ afterEach(() => {
 
 const target = { workspaceId: "w1", sessionId: "s1", instanceId: "primary" };
 const sessionFile = "/sessions/s1.jsonl";
+let runtimeSequence = 0;
+
+function sendRuntimeEvent(ws, event) {
+  runtimeSequence += 1;
+  ws.onmessage({
+    data: JSON.stringify({
+      type: "runtime_event",
+      protocolVersion: 2,
+      sequence: runtimeSequence,
+      target,
+      event,
+    }),
+  });
+}
 
 function turnEntries(indices) {
   const entries = [];
@@ -352,6 +367,17 @@ test("checkpoint tail resync preserves older loaded turns and replaces only the 
   );
   expect(olderTurn).toBeTruthy();
 
+  // A usable leaf is already known (avoid the first-anchor immediate path):
+  // this checkpoint is an ordinary mid-run persistence checkpoint.
+  globalThis.__picotPagedHistory.state.anchor = {
+    leafState: "known",
+    leafId: "a8",
+    branchGeneration: 0,
+    sessionFile,
+    sessionId: "s1",
+    runtimeInstanceId: "primary",
+  };
+  sendRuntimeEvent(ws, { type: "agent_start" });
   globalThis.__picotPagedHistory.leaf({
     type: "session_leaf",
     reason: "turn_end",
@@ -363,6 +389,11 @@ test("checkpoint tail resync preserves older loaded turns and replaces only the 
     runtimeInstanceId: "primary",
     checkpoint: { leafId: "a9", entryIds: ["u9", "a9"] },
   });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  // Mid-run checkpoints defer; the authoritative settle consumes the resync.
+  expect(pages().length).toBe(2);
+  sendRuntimeEvent(ws, { type: "agent_end", aborted: false, willRetry: false });
+  sendRuntimeEvent(ws, { type: "agent_settled", aborted: false });
   await waitFor(() => pages().length >= 3);
   const resync = pages().at(-1);
   expect(resync.before).toBeUndefined();

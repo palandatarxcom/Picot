@@ -510,7 +510,10 @@ export class MessageRenderer {
       // it now that the rail shows the final paragraphs.
       const label = thinkingDiv.querySelector(".thinking-label-text");
       if (label) label.textContent = this._thinkingLabelText(thinkingDiv);
-      this.scrollToBottom();
+      // Only the live stream follows the bottom; a history render (streaming:
+      // false) runs inside page surgery where the container can be mid-swap —
+      // a bottom-write there lands on the emptied transcript's top.
+      if (streaming) this.scrollToBottom();
     }
   }
 
