@@ -395,7 +395,7 @@ describe("add / remove / pin registry flows", () => {
     globalThis.fetch = previousFetch;
   });
 
-  test("addProjectViaPicker registers, preserves expansion, and starts a new session", async () => {
+  test("addProjectViaPicker registers, preserves expansion, and hands the project to the registration seam", async () => {
     const rows = [];
     const onRegisterWorkspace = vi.fn().mockResolvedValue(true);
     const { sidebar, transport } = await makeSidebar({
@@ -412,7 +412,10 @@ describe("add / remove / pin registry flows", () => {
     await sidebar.addProjectViaPicker();
 
     expect(transport.addWorkspace).toHaveBeenCalledWith("/work/gamma");
-    expect(onRegisterWorkspace).toHaveBeenCalledWith("/work/gamma");
+    expect(onRegisterWorkspace).toHaveBeenCalledWith("/work/gamma", {
+      workspaceId: "uuid-3",
+      canonicalPath: "/work/gamma",
+    });
     expect(transport.listWorkspaces).not.toHaveBeenCalled();
     expect(sidebar.expandedWorkspaces.has("ws:uuid-3")).toBe(true);
   });
@@ -446,7 +449,7 @@ describe("add / remove / pin registry flows", () => {
     expect(notices).toEqual([]);
   });
 
-  test("re-adding an existing project still starts a new session", async () => {
+  test("re-adding an existing project still enters it through the registration seam", async () => {
     const onRegisterWorkspace = vi.fn().mockResolvedValue(true);
     const { sidebar, transport } = await makeSidebar({
       rows: REGISTRY_ROWS,
@@ -460,7 +463,10 @@ describe("add / remove / pin registry flows", () => {
 
     await sidebar.addProjectViaPicker();
 
-    expect(onRegisterWorkspace).toHaveBeenCalledWith("/work/alpha");
+    expect(onRegisterWorkspace).toHaveBeenCalledWith("/work/alpha", {
+      workspaceId: "uuid-1",
+      canonicalPath: "/work/alpha",
+    });
   });
 
   test("a remote page lists workspaces but cannot mutate the registry", async () => {
