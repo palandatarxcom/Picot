@@ -1,0 +1,1942 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="night">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Picot 设置 · 会话看板原型</title>
+    <style>
+      /* Product tokens copied from public/style-theme.css. */
+      :root {
+        --font-size-sm: 12px;
+        --font-size-md: 14px;
+        --font-size-lg: 16px;
+        --font-size-xl: 20px;
+        --font-size-2xl: 24px;
+        --space-0: 0;
+        --space-0-5: 2px;
+        --space-1: 4px;
+        --space-1-5: 6px;
+        --space-2: 8px;
+        --space-3: 12px;
+        --space-4: 16px;
+        --space-5: 20px;
+        --space-6: 24px;
+        --space-8: 32px;
+        --control-height-xs: 24px;
+        --control-height-sm: 28px;
+        --control-height-md: 32px;
+        --control-height-lg: 40px;
+        --focus-ring-width: 3px;
+        --disabled-opacity: 0.5;
+        --radius-xs: 4px;
+        --radius-sm: 6px;
+        --radius-md: 10px;
+        --radius: 16px;
+        --radius-pill: 999px;
+        --ease: cubic-bezier(0.4, 0, 0.2, 1);
+        --duration: 0.2s;
+        --success: #34d399;
+        --error: #f87171;
+        --warning: #fbbf24;
+      }
+
+      :root,
+      :root[data-theme="night"] {
+        color-scheme: dark;
+        --bg-solid: #212121;
+        --bg-glass: rgba(255, 255, 255, 0.04);
+        --bg-glass-hover: rgba(255, 255, 255, 0.06);
+        --bg-glass-active: rgba(255, 255, 255, 0.08);
+        --bg-glass-strong: rgba(255, 255, 255, 0.05);
+        --text-primary: rgba(255, 255, 255, 0.88);
+        --text-secondary: rgba(255, 255, 255, 0.5);
+        --text-dim: rgba(255, 255, 255, 0.3);
+        --accent: #a0a0a0;
+        --accent-glow: rgba(255, 255, 255, 0.06);
+        --accent-subtle: rgba(255, 255, 255, 0.04);
+        --accent-text: #c0c0c0;
+        --border: rgba(255, 255, 255, 0.06);
+        --border-hover: rgba(255, 255, 255, 0.1);
+        --border-bright: rgba(255, 255, 255, 0.14);
+      }
+      :root[data-theme="midnight"] {
+        color-scheme: dark;
+        --bg-solid: #000000;
+        --bg-glass: rgba(255, 255, 255, 0.03);
+        --bg-glass-hover: rgba(255, 255, 255, 0.05);
+        --bg-glass-active: rgba(255, 255, 255, 0.07);
+        --bg-glass-strong: rgba(255, 255, 255, 0.04);
+        --text-primary: rgba(255, 255, 255, 0.85);
+        --text-secondary: rgba(255, 255, 255, 0.45);
+        --text-dim: rgba(255, 255, 255, 0.32);
+        --accent: #6a7a88;
+        --accent-glow: rgba(106, 122, 136, 0.1);
+        --accent-subtle: rgba(106, 122, 136, 0.06);
+        --accent-text: #8a9aa8;
+        --border: rgba(255, 255, 255, 0.04);
+        --border-hover: rgba(255, 255, 255, 0.08);
+        --border-bright: rgba(255, 255, 255, 0.12);
+      }
+      :root[data-theme="dawn"] {
+        color-scheme: dark;
+        --bg-solid: #1a1d26;
+        --bg-glass: rgba(255, 255, 255, 0.04);
+        --bg-glass-hover: rgba(255, 255, 255, 0.07);
+        --bg-glass-active: rgba(255, 255, 255, 0.09);
+        --bg-glass-strong: rgba(255, 255, 255, 0.06);
+        --text-primary: rgba(255, 255, 255, 0.9);
+        --text-secondary: rgba(255, 255, 255, 0.55);
+        --text-dim: rgba(255, 255, 255, 0.35);
+        --accent: #7a8ab0;
+        --accent-glow: rgba(122, 138, 176, 0.2);
+        --accent-subtle: rgba(122, 138, 176, 0.1);
+        --accent-text: #a0b4d8;
+        --border: rgba(255, 255, 255, 0.08);
+        --border-hover: rgba(255, 255, 255, 0.13);
+        --border-bright: rgba(255, 255, 255, 0.19);
+      }
+      :root[data-theme="clean"] {
+        color-scheme: light;
+        --bg-solid: #ffffff;
+        --bg-glass: rgba(0, 0, 0, 0.03);
+        --bg-glass-hover: rgba(0, 0, 0, 0.06);
+        --bg-glass-active: rgba(0, 0, 0, 0.09);
+        --bg-glass-strong: rgba(0, 0, 0, 0.04);
+        --text-primary: rgba(0, 0, 0, 0.88);
+        --text-secondary: rgba(0, 0, 0, 0.55);
+        --text-dim: rgba(0, 0, 0, 0.35);
+        --accent: #0580c4;
+        --accent-glow: rgba(5, 128, 196, 0.15);
+        --accent-subtle: rgba(5, 128, 196, 0.06);
+        --accent-text: #0470b0;
+        --border: rgba(0, 0, 0, 0.08);
+        --border-hover: rgba(0, 0, 0, 0.14);
+        --border-bright: rgba(0, 0, 0, 0.2);
+        --success: #34c759;
+      }
+      :root[data-theme="terracotta"] {
+        color-scheme: light;
+        --bg-solid: #f4f1ec;
+        --bg-glass: rgba(244, 241, 236, 0.6);
+        --bg-glass-hover: rgba(0, 0, 0, 0.06);
+        --bg-glass-active: rgba(0, 0, 0, 0.1);
+        --bg-glass-strong: rgba(244, 241, 236, 0.7);
+        --text-primary: rgba(0, 0, 0, 0.92);
+        --text-secondary: rgba(0, 0, 0, 0.62);
+        --text-dim: rgba(0, 0, 0, 0.38);
+        --accent: #b06a48;
+        --accent-glow: rgba(176, 106, 72, 0.15);
+        --accent-subtle: rgba(176, 106, 72, 0.08);
+        --accent-text: #a05e3e;
+        --border: rgba(0, 0, 0, 0.06);
+        --border-hover: rgba(0, 0, 0, 0.1);
+        --border-bright: rgba(0, 0, 0, 0.15);
+        --success: #1a8a5a;
+      }
+      :root[data-theme="sage"] {
+        color-scheme: light;
+        --bg-solid: #f0f2ec;
+        --bg-glass: rgba(240, 242, 236, 0.6);
+        --bg-glass-hover: rgba(0, 0, 0, 0.06);
+        --bg-glass-active: rgba(0, 0, 0, 0.1);
+        --bg-glass-strong: rgba(240, 242, 236, 0.7);
+        --text-primary: rgba(0, 0, 0, 0.9);
+        --text-secondary: rgba(0, 0, 0, 0.58);
+        --text-dim: rgba(0, 0, 0, 0.35);
+        --accent: #6a7d5a;
+        --accent-glow: rgba(106, 125, 90, 0.15);
+        --accent-subtle: rgba(106, 125, 90, 0.08);
+        --accent-text: #5a6d4a;
+        --border: rgba(0, 0, 0, 0.06);
+        --border-hover: rgba(0, 0, 0, 0.1);
+        --border-bright: rgba(0, 0, 0, 0.15);
+        --success: #2a8a52;
+      }
+
+      /* Picot .ui-button primitive, adapted only for this standalone file. */
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+      body {
+        min-width: 320px;
+        margin: 0;
+        color: var(--text-primary);
+        background: var(--bg-solid);
+        font-family: -apple-system, "SF Pro Text", "PingFang SC", "Noto Sans SC", sans-serif;
+        font-size: var(--font-size-md);
+        line-height: 1.55;
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
+      }
+      button,
+      select {
+        font: inherit;
+      }
+      button {
+        color: inherit;
+      }
+      .ui-button,
+      .ui-select {
+        min-height: var(--control-height-md);
+        color: inherit;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        transition:
+          background var(--duration) var(--ease),
+          border-color var(--duration) var(--ease),
+          color var(--duration) var(--ease),
+          opacity var(--duration) var(--ease);
+      }
+      .ui-button {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: var(--space-2);
+        padding: 0 var(--space-3);
+        cursor: pointer;
+      }
+      .ui-button--primary {
+        color: var(--bg-solid);
+        background: var(--accent);
+        border-color: var(--accent);
+      }
+      .ui-button--secondary {
+        background: var(--bg-glass);
+      }
+      .ui-button--ghost {
+        color: var(--text-dim);
+        background: transparent;
+        border-color: transparent;
+      }
+      .ui-button:hover:not(:disabled) {
+        border-color: var(--border-hover);
+        background-color: var(--bg-glass-hover);
+      }
+      .ui-button:disabled {
+        cursor: not-allowed;
+        opacity: var(--disabled-opacity);
+      }
+      .ui-button--primary:hover:not(:disabled) {
+        color: var(--bg-solid);
+        background-color: color-mix(in srgb, var(--accent) 90%, var(--bg-solid));
+      }
+      .ui-button:active:not(:disabled) {
+        opacity: 0.72;
+      }
+      .ui-button:focus-visible,
+      .ui-select:focus-visible,
+      .view-tab:focus-visible,
+      .settings-nav-item:focus-visible,
+      .settings-subnav:focus-visible {
+        outline: none;
+        border-color: var(--accent);
+        box-shadow: 0 0 0 var(--focus-ring-width) var(--accent-glow);
+      }
+      .ui-select {
+        min-width: 0;
+        padding: 0 var(--space-3);
+        background: var(--bg-glass);
+        font-size: var(--font-size-sm);
+      }
+
+      .window-titlebar {
+        display: flex;
+        height: 34px;
+        align-items: center;
+        justify-content: center;
+        color: var(--text-dim);
+        border-bottom: 1px solid var(--border);
+        font-size: var(--font-size-sm);
+        user-select: none;
+      }
+      .window-titlebar-label {
+        display: flex;
+        align-items: center;
+        gap: var(--space-2);
+      }
+      .preview-mark {
+        padding: 1px 6px;
+        color: var(--text-secondary);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-pill);
+        font-size: 10px;
+        letter-spacing: 0.02em;
+      }
+      .app-layout {
+        display: grid;
+        grid-template-columns: 204px minmax(0, 1fr);
+        height: calc(100vh - 34px);
+        min-height: 620px;
+      }
+      .settings-nav {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        min-width: 0;
+        padding: var(--space-5) var(--space-3) var(--space-3);
+        border-right: 1px solid var(--border);
+        background: var(--bg-glass);
+      }
+      .settings-nav-title {
+        margin: 0 var(--space-2) var(--space-3);
+        color: var(--text-dim);
+        font-size: var(--font-size-sm);
+        font-weight: 600;
+      }
+      .settings-nav-item,
+      .settings-subnav {
+        display: flex;
+        min-height: 34px;
+        align-items: center;
+        width: 100%;
+        padding: 0 var(--space-2);
+        color: var(--text-secondary);
+        border: 1px solid transparent;
+        border-radius: var(--radius-sm);
+        background: transparent;
+        text-align: left;
+        font-size: var(--font-size-sm);
+      }
+      .settings-nav-item:disabled {
+        cursor: default;
+        opacity: var(--disabled-opacity);
+      }
+      .settings-nav-item.active {
+        color: var(--accent-text);
+        border-color: var(--border);
+        background: var(--accent-subtle);
+      }
+      .settings-subnav {
+        justify-content: space-between;
+        min-height: 30px;
+        margin: 0 0 5px 8px;
+        width: calc(100% - 8px);
+        padding-left: var(--space-3);
+        color: var(--text-secondary);
+        cursor: pointer;
+      }
+      .settings-subnav:hover {
+        background: var(--bg-glass-hover);
+      }
+      .settings-nav-spacer {
+        flex: 1;
+      }
+      .settings-content {
+        min-width: 0;
+        overflow: auto;
+        padding: var(--space-3) var(--space-6);
+        overscroll-behavior: contain;
+      }
+      .settings-tab {
+        max-width: 840px;
+        margin: 0 auto;
+      }
+      .settings-header {
+        display: flex;
+        min-height: 46px;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--space-3);
+        margin-bottom: var(--space-4);
+      }
+      .settings-header h1 {
+        margin: 0;
+        font-size: var(--font-size-xl);
+        font-weight: 600;
+      }
+      .daemon-section {
+        padding: var(--space-3);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+      }
+      .settings-section-title {
+        margin: 0 0 var(--space-2);
+        font-size: var(--font-size-md);
+        font-weight: 650;
+      }
+      .settings-row {
+        display: flex;
+        min-height: 42px;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--space-3);
+        padding: var(--space-1-5) 0;
+      }
+      .settings-label-stack {
+        display: flex;
+        min-width: 0;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .settings-label-main {
+        font-size: var(--font-size-sm);
+        font-weight: 550;
+      }
+      .settings-label-sub,
+      .settings-help {
+        color: var(--text-dim);
+        font-size: var(--font-size-sm);
+      }
+      .settings-help {
+        margin: 0;
+      }
+      .settings-static-value {
+        color: var(--text-secondary);
+        font-size: var(--font-size-sm);
+      }
+      .status-line {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        font-variant-numeric: tabular-nums;
+      }
+      .status-dot {
+        width: 7px;
+        height: 7px;
+        flex: 0 0 7px;
+        border-radius: 50%;
+        background: var(--success);
+      }
+      .status-dot--warning {
+        background: var(--warning);
+      }
+      .status-dot--error {
+        background: var(--error);
+      }
+      .toggle-preview {
+        position: relative;
+        width: 38px;
+        height: 22px;
+        flex: 0 0 38px;
+        padding: 2px;
+        border: 1px solid var(--border-bright);
+        border-radius: var(--radius-pill);
+        background: var(--accent);
+      }
+      .toggle-preview::after {
+        position: absolute;
+        top: 2px;
+        right: 2px;
+        width: 16px;
+        height: 16px;
+        border-radius: 50%;
+        background: var(--bg-solid);
+        content: "";
+      }
+      .pkg-manager-layout {
+        display: grid;
+        grid-template-columns: minmax(175px, 0.38fr) minmax(0, 1fr);
+        gap: var(--space-3);
+        height: min(32rem, 48vh);
+        min-height: 270px;
+      }
+      .pkg-manager-groups,
+      .pkg-manager-detail {
+        min-width: 0;
+        height: 100%;
+        overflow: auto;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        background: var(--bg-glass-strong);
+      }
+      .pkg-manager-groups {
+        padding: var(--space-2);
+      }
+      .project-label {
+        padding: var(--space-2) var(--space-2) var(--space-1);
+        color: var(--text-dim);
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+      }
+      .runtime-row {
+        display: flex;
+        min-height: 40px;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--space-2);
+        padding: var(--space-1-5) var(--space-2);
+        border: 1px solid transparent;
+        border-radius: var(--radius-sm);
+        font-size: var(--font-size-sm);
+      }
+      .runtime-row.is-selected {
+        border-color: var(--border-hover);
+        background: var(--bg-glass-hover);
+      }
+      .runtime-row-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .runtime-state {
+        flex: 0 0 auto;
+        color: var(--text-dim);
+        font-size: 11px;
+      }
+      .runtime-state.is-warning {
+        color: var(--warning);
+      }
+      .runtime-state.is-error {
+        color: var(--error);
+      }
+      .runtime-detail-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--space-2);
+        padding: var(--space-3);
+        border-bottom: 1px solid var(--border);
+      }
+      .mono {
+        font-family: ui-monospace, "SF Mono", Consolas, monospace;
+        font-variant-numeric: tabular-nums;
+      }
+      .runtime-grid {
+        display: grid;
+        grid-template-columns: 112px minmax(0, 1fr);
+        gap: 0 var(--space-3);
+        padding: var(--space-2) var(--space-3);
+        font-size: var(--font-size-sm);
+      }
+      .runtime-grid > * {
+        padding: var(--space-2) 0;
+        border-bottom: 1px solid var(--border);
+      }
+      .runtime-grid dt {
+        color: var(--text-dim);
+      }
+      .runtime-grid dd {
+        min-width: 0;
+        margin: 0;
+        overflow-wrap: anywhere;
+      }
+      .daemon-footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--space-3);
+        margin-top: var(--space-3);
+        padding-top: var(--space-2);
+        border-top: 1px solid var(--border);
+      }
+
+      .dashboard-section {
+        margin-top: var(--space-8);
+        padding-bottom: var(--space-8);
+        scroll-margin-top: var(--space-4);
+      }
+      .dashboard-heading {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: var(--space-4);
+        padding-bottom: var(--space-3);
+        border-bottom: 1px solid var(--border);
+      }
+      .dashboard-title-group {
+        min-width: 0;
+      }
+      .dashboard-title-line {
+        display: flex;
+        align-items: center;
+        gap: var(--space-2);
+      }
+      .dashboard-title-line h2 {
+        margin: 0;
+        font-size: var(--font-size-xl);
+        font-weight: 620;
+      }
+      .dashboard-description {
+        margin: 3px 0 0;
+        color: var(--text-secondary);
+        font-size: var(--font-size-sm);
+      }
+      .attention-badge {
+        display: inline-flex;
+        min-width: 20px;
+        height: 20px;
+        align-items: center;
+        justify-content: center;
+        padding: 0 6px;
+        color: var(--warning);
+        border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
+        border-radius: var(--radius-pill);
+        background: color-mix(in srgb, var(--warning) 10%, transparent);
+        font-size: 11px;
+        font-weight: 650;
+        font-variant-numeric: tabular-nums;
+      }
+      .dashboard-heading-actions {
+        display: flex;
+        align-items: center;
+        gap: var(--space-2);
+      }
+      .dashboard-controls {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--space-2) var(--space-3);
+        padding: var(--space-3) 0;
+      }
+      .demo-control-group {
+        display: flex;
+        min-width: 0;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: var(--space-2);
+      }
+      .demo-label {
+        color: var(--text-dim);
+        font-size: var(--font-size-sm);
+      }
+      .view-tabs {
+        display: grid;
+        grid-template-columns: repeat(8, minmax(0, 1fr));
+        gap: 2px;
+        padding: 3px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        background: var(--bg-glass);
+      }
+      .view-tab {
+        display: flex;
+        min-width: 0;
+        min-height: 42px;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 1px;
+        padding: 2px 3px;
+        color: var(--text-dim);
+        border: 1px solid transparent;
+        border-radius: var(--radius-sm);
+        background: transparent;
+        cursor: pointer;
+        font-size: var(--font-size-sm);
+        line-height: 1.25;
+      }
+      .view-tab[aria-selected="true"] {
+        color: var(--text-primary);
+        border-color: var(--border);
+        background: var(--bg-glass-active);
+      }
+      .view-tab-label {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        white-space: nowrap;
+      }
+      .view-key {
+        color: var(--text-dim);
+        font-size: 10px;
+        font-variant-numeric: tabular-nums;
+      }
+      .view-tab[aria-selected="true"] .view-key {
+        color: var(--accent-text);
+      }
+      .view-tab-badge {
+        display: inline-block;
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: var(--warning);
+      }
+      .dashboard-content {
+        min-height: 330px;
+        padding-top: var(--space-4);
+      }
+      .panel-heading {
+        display: flex;
+        align-items: flex-end;
+        justify-content: space-between;
+        gap: var(--space-3);
+        margin-bottom: var(--space-3);
+      }
+      .panel-heading h3 {
+        margin: 0;
+        font-size: var(--font-size-lg);
+        font-weight: 600;
+      }
+      .panel-heading p {
+        margin: 2px 0 0;
+        color: var(--text-dim);
+        font-size: var(--font-size-sm);
+      }
+      .subtle {
+        color: var(--text-dim);
+      }
+      .secondary {
+        color: var(--text-secondary);
+      }
+      .tiny {
+        font-size: var(--font-size-sm);
+      }
+      .attention-list {
+        display: grid;
+        gap: 1px;
+        margin: 0 0 var(--space-5);
+        padding: var(--space-1) var(--space-3);
+        border: 1px solid color-mix(in srgb, var(--warning) 26%, var(--border));
+        border-radius: var(--radius-md);
+        background: color-mix(in srgb, var(--warning) 4%, var(--bg-solid));
+      }
+      .attention-item {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        align-items: center;
+        gap: var(--space-3);
+        min-height: 68px;
+        padding: var(--space-2) 0;
+        border-bottom: 1px solid var(--border);
+      }
+      .attention-item:last-child {
+        border-bottom: 0;
+      }
+      .attention-copy {
+        min-width: 0;
+      }
+      .attention-title-row {
+        display: flex;
+        align-items: center;
+        gap: var(--space-2);
+        margin-bottom: 2px;
+      }
+      .attention-title {
+        overflow: hidden;
+        font-weight: 560;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .attention-kind {
+        flex: 0 0 auto;
+        color: var(--warning);
+        font-size: 11px;
+      }
+      .attention-detail {
+        overflow: hidden;
+        color: var(--text-secondary);
+        font-size: var(--font-size-sm);
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .section-heading-row {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: var(--space-3);
+        margin: var(--space-4) 0 var(--space-2);
+      }
+      .section-heading-row h3 {
+        margin: 0;
+        font-size: var(--font-size-md);
+        font-weight: 600;
+      }
+      .summary-strip {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        margin-bottom: var(--space-4);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        background: var(--bg-glass-strong);
+      }
+      .summary-item {
+        min-width: 0;
+        padding: var(--space-3);
+        border-right: 1px solid var(--border);
+      }
+      .summary-item:last-child {
+        border-right: 0;
+      }
+      .summary-value {
+        display: block;
+        margin-top: 2px;
+        font-size: var(--font-size-lg);
+        font-weight: 620;
+        font-variant-numeric: tabular-nums;
+      }
+      .summary-label {
+        color: var(--text-dim);
+        font-size: 11px;
+      }
+      .project-group {
+        margin-top: var(--space-4);
+      }
+      .project-heading {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: var(--space-3);
+        padding-bottom: var(--space-2);
+        border-bottom: 1px solid var(--border);
+      }
+      .project-heading strong {
+        font-size: var(--font-size-sm);
+        font-weight: 600;
+      }
+      .session-row {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        align-items: center;
+        gap: var(--space-3);
+        min-height: 48px;
+        padding: var(--space-2) 0;
+        border-bottom: 1px solid var(--border);
+      }
+      .session-row:last-child {
+        border-bottom: 0;
+      }
+      .session-row-main {
+        min-width: 0;
+      }
+      .session-title-line {
+        display: flex;
+        min-width: 0;
+        align-items: center;
+        gap: var(--space-2);
+      }
+      .session-title {
+        overflow: hidden;
+        font-size: var(--font-size-sm);
+        font-weight: 550;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .session-failure {
+        margin-top: 2px;
+        color: var(--error);
+        font-size: 11px;
+        overflow-wrap: anywhere;
+      }
+
+      .session-meta {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0 var(--space-2);
+        margin-top: 2px;
+        color: var(--text-dim);
+        font-size: 11px;
+      }
+      .session-row-end {
+        display: flex;
+        align-items: center;
+        gap: var(--space-3);
+      }
+      .state-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        color: var(--text-secondary);
+        font-size: 11px;
+        white-space: nowrap;
+      }
+      .state-label.is-warning {
+        color: var(--warning);
+      }
+      .state-label.is-error {
+        color: var(--error);
+      }
+      .text-link {
+        padding: 0;
+        color: var(--accent-text);
+        border: 0;
+        background: transparent;
+        cursor: pointer;
+        font-size: var(--font-size-sm);
+      }
+      .text-link:hover {
+        text-decoration: underline;
+        text-underline-offset: 3px;
+      }
+      .metric-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        margin-bottom: var(--space-5);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        background: var(--bg-glass-strong);
+      }
+      .metric {
+        min-width: 0;
+        padding: var(--space-3);
+        border-right: 1px solid var(--border);
+      }
+      .metric:last-child {
+        border-right: 0;
+      }
+      .metric-label {
+        color: var(--text-dim);
+        font-size: var(--font-size-sm);
+      }
+      .metric-value {
+        margin-top: 3px;
+        font-size: 19px;
+        font-weight: 620;
+        font-variant-numeric: tabular-nums;
+      }
+      .metric-foot {
+        margin-top: 2px;
+        color: var(--text-dim);
+        font-size: 11px;
+      }
+      .content-section {
+        margin-top: var(--space-5);
+      }
+      .content-section h4 {
+        margin: 0 0 var(--space-2);
+        font-size: var(--font-size-sm);
+        font-weight: 600;
+      }
+      .kv-list {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        column-gap: var(--space-6);
+      }
+      .kv-row {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: var(--space-3);
+        min-height: 34px;
+        padding: var(--space-1-5) 0;
+        border-bottom: 1px solid var(--border);
+        font-size: var(--font-size-sm);
+      }
+      .kv-row span:first-child {
+        color: var(--text-secondary);
+      }
+      .kv-row span:last-child {
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+      }
+      .route-list {
+        position: relative;
+        display: grid;
+        gap: var(--space-2);
+        padding-left: 21px;
+      }
+      .route-list::before {
+        position: absolute;
+        top: 15px;
+        bottom: 15px;
+        left: 7px;
+        width: 1px;
+        background: var(--border-bright);
+        content: "";
+      }
+      .route-node {
+        position: relative;
+        padding: var(--space-2) var(--space-3);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        background: var(--bg-glass-strong);
+      }
+      .route-node::before {
+        position: absolute;
+        top: 15px;
+        left: -18px;
+        width: 7px;
+        height: 7px;
+        border: 1px solid var(--border-bright);
+        border-radius: 50%;
+        background: var(--bg-solid);
+        content: "";
+      }
+      .route-node-head {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: var(--space-3);
+      }
+      .route-node-title {
+        font-size: var(--font-size-sm);
+        font-weight: 560;
+      }
+      .route-node-meta {
+        color: var(--text-dim);
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+      }
+      .route-node-detail {
+        margin-top: 3px;
+        color: var(--text-secondary);
+        font-size: var(--font-size-sm);
+        overflow-wrap: anywhere;
+      }
+      .tool-chip {
+        display: inline-flex;
+        align-items: center;
+        min-height: 20px;
+        padding: 0 6px;
+        color: var(--accent-text);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-xs);
+        background: var(--bg-glass);
+        font-family: ui-monospace, "SF Mono", Consolas, monospace;
+        font-size: 11px;
+      }
+      .parallel-branch {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: var(--space-2);
+        margin-top: var(--space-2);
+        padding-top: var(--space-2);
+        border-top: 1px solid var(--border);
+      }
+      .branch-card {
+        min-width: 0;
+        padding: var(--space-2);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        background: var(--bg-glass);
+      }
+      .branch-card strong {
+        display: block;
+        font-size: var(--font-size-sm);
+        font-weight: 560;
+      }
+      .branch-card p {
+        margin: 3px 0 0;
+        color: var(--text-secondary);
+        font-size: 11px;
+      }
+      .chat-filters {
+        display: flex;
+        gap: var(--space-1);
+        margin-bottom: var(--space-3);
+      }
+      .filter-button {
+        min-height: 28px;
+        padding: 0 var(--space-2);
+        color: var(--text-dim);
+        border: 1px solid transparent;
+        border-radius: var(--radius-pill);
+        background: transparent;
+        cursor: pointer;
+        font-size: 11px;
+      }
+      .filter-button[aria-pressed="true"] {
+        color: var(--text-primary);
+        border-color: var(--border);
+        background: var(--bg-glass-active);
+      }
+      .chat-timeline {
+        display: grid;
+        gap: 0;
+      }
+      .chat-event {
+        display: grid;
+        grid-template-columns: 74px 1fr;
+        gap: var(--space-3);
+        padding: var(--space-3) 0;
+        border-bottom: 1px solid var(--border);
+      }
+      .chat-event-time {
+        padding-top: 2px;
+        color: var(--text-dim);
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+      }
+      .chat-event-body {
+        min-width: 0;
+      }
+      .chat-event-label {
+        display: flex;
+        align-items: center;
+        gap: var(--space-2);
+        margin-bottom: 4px;
+        color: var(--text-secondary);
+        font-size: 11px;
+      }
+      .chat-event-text {
+        font-size: var(--font-size-sm);
+        overflow-wrap: anywhere;
+      }
+      .chat-event-text p {
+        margin: 0 0 5px;
+      }
+      .chat-event-text p:last-child {
+        margin-bottom: 0;
+      }
+      .tool-output {
+        margin-top: 5px;
+        padding: var(--space-2);
+        color: var(--text-secondary);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        background: var(--bg-glass);
+        font-family: ui-monospace, "SF Mono", Consolas, monospace;
+        font-size: 11px;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      .context-summary {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: var(--space-3);
+        margin-bottom: var(--space-2);
+      }
+      .context-summary strong {
+        font-size: var(--font-size-lg);
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+      }
+      .context-bar {
+        display: flex;
+        height: 22px;
+        overflow: hidden;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        background: var(--bg-glass);
+      }
+      .context-segment {
+        min-width: 3px;
+        height: 100%;
+        border-right: 1px solid var(--bg-solid);
+      }
+      .context-segment:last-child {
+        border-right: 0;
+      }
+      .context-segment.system {
+        background: color-mix(in srgb, var(--accent) 88%, var(--bg-solid));
+      }
+      .context-segment.tools {
+        background: color-mix(in srgb, var(--accent) 62%, var(--bg-solid));
+      }
+      .context-segment.history {
+        background: color-mix(in srgb, var(--accent) 38%, var(--bg-solid));
+      }
+      .context-segment.attachments {
+        background: color-mix(in srgb, var(--accent) 18%, var(--bg-solid));
+      }
+      .context-legend {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: var(--space-2) var(--space-5);
+        margin-top: var(--space-4);
+      }
+      .legend-row {
+        display: grid;
+        grid-template-columns: 9px minmax(0, 1fr) auto;
+        align-items: center;
+        gap: var(--space-2);
+        min-height: 31px;
+        border-bottom: 1px solid var(--border);
+        font-size: var(--font-size-sm);
+      }
+      .legend-swatch {
+        width: 8px;
+        height: 8px;
+        border-radius: 2px;
+      }
+      .legend-swatch.system {
+        background: color-mix(in srgb, var(--accent) 88%, var(--bg-solid));
+      }
+      .legend-swatch.tools {
+        background: color-mix(in srgb, var(--accent) 62%, var(--bg-solid));
+      }
+      .legend-swatch.history {
+        background: color-mix(in srgb, var(--accent) 38%, var(--bg-solid));
+      }
+      .legend-swatch.attachments {
+        background: color-mix(in srgb, var(--accent) 18%, var(--bg-solid));
+      }
+      .compare-toolbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--space-3);
+        margin-bottom: var(--space-3);
+      }
+      .compare-grid {
+        display: grid;
+        grid-template-columns: repeat(var(--compare-count, 2), minmax(0, 1fr));
+        gap: var(--space-3);
+      }
+      .compare-column {
+        min-width: 0;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        background: var(--bg-glass-strong);
+      }
+      .compare-column-header {
+        min-height: 84px;
+        padding: var(--space-3);
+        border-bottom: 1px solid var(--border);
+      }
+      .compare-column-header h4 {
+        margin: 0 0 4px;
+        font-size: var(--font-size-sm);
+        font-weight: 600;
+        line-height: 1.5;
+      }
+      .compare-column-header p {
+        margin: 0;
+        color: var(--text-dim);
+        font-size: 11px;
+      }
+      .compare-stat {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        min-height: 58px;
+        padding: var(--space-2) var(--space-3);
+        border-bottom: 1px solid var(--border);
+      }
+      .compare-stat:last-child {
+        border-bottom: 0;
+      }
+      .compare-stat span:first-child {
+        color: var(--text-dim);
+        font-size: 11px;
+      }
+      .compare-stat strong {
+        font-size: var(--font-size-sm);
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+      }
+      .usage-tabs {
+        display: flex;
+        gap: 2px;
+        padding-bottom: var(--space-2);
+        border-bottom: 1px solid var(--border);
+      }
+      .usage-tab {
+        min-height: 32px;
+        padding: 0 var(--space-3);
+        color: var(--text-dim);
+        border: 1px solid transparent;
+        border-radius: var(--radius-sm);
+        background: transparent;
+        cursor: pointer;
+        font-size: var(--font-size-sm);
+      }
+      .usage-tab[aria-selected="true"] {
+        color: var(--text-primary);
+        border-color: var(--border);
+        background: var(--bg-glass-active);
+      }
+      .usage-chart-heading {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: var(--space-3);
+        margin: var(--space-4) 0 var(--space-2);
+      }
+      .usage-chart-heading strong {
+        font-size: var(--font-size-sm);
+        font-weight: 600;
+      }
+      .bar-chart {
+        display: grid;
+        grid-template-columns: repeat(7, minmax(0, 1fr));
+        align-items: end;
+        gap: var(--space-2);
+        height: 176px;
+        padding: var(--space-3) var(--space-2) 0;
+        border-bottom: 1px solid var(--border-bright);
+        background: repeating-linear-gradient(
+          to top,
+          transparent 0,
+          transparent 42px,
+          var(--border) 43px,
+          transparent 44px
+        );
+      }
+      .bar-column {
+        display: flex;
+        min-width: 0;
+        height: 100%;
+        flex-direction: column;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 5px;
+      }
+      .bar-value {
+        color: var(--text-secondary);
+        font-size: 10px;
+        font-variant-numeric: tabular-nums;
+      }
+      .bar-fill {
+        width: min(100%, 30px);
+        min-height: 3px;
+        border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+        border-radius: 3px 3px 0 0;
+        background: color-mix(in srgb, var(--accent) 42%, transparent);
+      }
+      .bar-label {
+        color: var(--text-dim);
+        font-size: 10px;
+        white-space: nowrap;
+      }
+      .usage-breakdown {
+        margin-top: var(--space-4);
+      }
+      .usage-row {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 90px 90px;
+        align-items: center;
+        gap: var(--space-3);
+        min-height: 40px;
+        border-bottom: 1px solid var(--border);
+        font-size: var(--font-size-sm);
+      }
+      .usage-row > :not(:first-child) {
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+      }
+      .report-header {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: var(--space-3);
+        padding-bottom: var(--space-3);
+        border-bottom: 1px solid var(--border);
+      }
+      .report-header h3 {
+        margin: 0;
+        font-size: var(--font-size-lg);
+        font-weight: 600;
+      }
+      .report-content {
+        max-width: 68ch;
+        padding-top: var(--space-3);
+        line-height: 1.75;
+      }
+      .report-content h4 {
+        margin: var(--space-4) 0 var(--space-1);
+        font-size: var(--font-size-sm);
+        font-weight: 600;
+      }
+      .report-content p {
+        margin: 0;
+        color: var(--text-secondary);
+        font-size: var(--font-size-sm);
+      }
+      .report-content ul {
+        margin: 5px 0 0;
+        padding-left: 20px;
+        color: var(--text-secondary);
+        font-size: var(--font-size-sm);
+      }
+      .report-content li + li {
+        margin-top: 3px;
+      }
+      .loading-state,
+      .empty-state,
+      .error-state {
+        display: grid;
+        min-height: 286px;
+        align-content: center;
+        justify-items: center;
+        padding: var(--space-6);
+        text-align: center;
+      }
+      .state-mark {
+        display: grid;
+        width: 34px;
+        height: 34px;
+        place-items: center;
+        margin-bottom: var(--space-3);
+        color: var(--text-secondary);
+        border: 1px solid var(--border-bright);
+        border-radius: 50%;
+        font-size: var(--font-size-sm);
+      }
+      .empty-state h3,
+      .error-state h3,
+      .loading-state h3 {
+        margin: 0;
+        font-size: var(--font-size-md);
+        font-weight: 600;
+      }
+      .empty-state p,
+      .error-state p,
+      .loading-state p {
+        max-width: 46ch;
+        margin: 5px 0 var(--space-3);
+        color: var(--text-secondary);
+        font-size: var(--font-size-sm);
+      }
+      .skeleton-line {
+        width: min(460px, 100%);
+        height: 10px;
+        margin-top: 9px;
+        border-radius: var(--radius-pill);
+        background: var(--bg-glass-active);
+      }
+      .skeleton-line.short {
+        width: min(280px, 72%);
+      }
+      .notification-preview {
+        position: fixed;
+        z-index: 10;
+        right: 24px;
+        bottom: 24px;
+        width: min(354px, calc(100vw - 32px));
+        padding: var(--space-3);
+        border: 1px solid var(--border-bright);
+        border-radius: var(--radius-md);
+        background: var(--bg-solid);
+        box-shadow: 0 12px 34px rgba(0, 0, 0, 0.25);
+      }
+      .notification-preview[hidden] {
+        display: none;
+      }
+      .notification-topline {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--space-3);
+        color: var(--text-dim);
+        font-size: 11px;
+      }
+      .notification-brand {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .notification-brand .status-dot {
+        width: 6px;
+        height: 6px;
+        flex-basis: 6px;
+        background: var(--accent);
+      }
+      .notification-close {
+        width: 28px;
+        height: 28px;
+        color: var(--text-dim);
+        border: 0;
+        border-radius: var(--radius-sm);
+        background: transparent;
+        cursor: pointer;
+      }
+      .notification-close:hover {
+        background: var(--bg-glass-hover);
+      }
+      .notification-title {
+        margin: 5px 0 2px;
+        font-size: var(--font-size-sm);
+        font-weight: 650;
+      }
+      .notification-body {
+        margin: 0;
+        color: var(--text-secondary);
+        font-size: var(--font-size-sm);
+      }
+      .notification-open {
+        width: 100%;
+        justify-content: flex-start;
+        margin-top: var(--space-2);
+        padding-left: 0;
+        color: var(--accent-text);
+        border-color: transparent;
+        background: transparent;
+        font-size: var(--font-size-sm);
+      }
+      .notification-open:hover {
+        color: var(--text-primary);
+        border-color: transparent;
+        background: transparent;
+      }
+      .feedback {
+        min-height: 20px;
+        margin-top: var(--space-2);
+        color: var(--text-dim);
+        font-size: 11px;
+      }
+
+      @media (max-width: 840px) {
+        .app-layout {
+          grid-template-columns: 176px minmax(0, 1fr);
+        }
+        .settings-content {
+          padding-right: var(--space-4);
+          padding-left: var(--space-4);
+        }
+        .dashboard-heading {
+          align-items: flex-start;
+          flex-direction: column;
+        }
+        .dashboard-heading-actions {
+          width: 100%;
+        }
+      }
+      @media (max-width: 620px) {
+        .app-layout {
+          display: block;
+          height: calc(100vh - 34px);
+          min-height: 0;
+        }
+        .settings-nav {
+          display: none;
+        }
+        .settings-content {
+          height: 100%;
+          padding: var(--space-3) var(--space-3);
+        }
+        .settings-header {
+          min-height: 40px;
+        }
+        .pkg-manager-layout {
+          grid-template-columns: minmax(0, 1fr);
+          height: auto;
+        }
+        .pkg-manager-groups {
+          max-height: 200px;
+        }
+        .pkg-manager-detail {
+          min-height: 220px;
+        }
+        .dashboard-section {
+          margin-top: var(--space-6);
+        }
+        .dashboard-controls {
+          align-items: flex-start;
+          flex-direction: column;
+        }
+        .view-tabs {
+          grid-template-columns: repeat(4, minmax(0, 1fr));
+        }
+        .summary-strip,
+        .metric-grid {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .summary-item:nth-child(2),
+        .metric:nth-child(2) {
+          border-right: 0;
+        }
+        .summary-item:nth-child(-n + 2),
+        .metric:nth-child(-n + 2) {
+          border-bottom: 1px solid var(--border);
+        }
+        .kv-list,
+        .context-legend {
+          grid-template-columns: minmax(0, 1fr);
+        }
+        .parallel-branch {
+          grid-template-columns: minmax(0, 1fr);
+        }
+        .compare-grid {
+          grid-template-columns: minmax(0, 1fr);
+        }
+        .compare-column-header {
+          min-height: 0;
+        }
+        .chat-event {
+          grid-template-columns: 54px 1fr;
+        }
+        .attention-item {
+          grid-template-columns: minmax(0, 1fr);
+        }
+        .attention-item .ui-button {
+          justify-self: start;
+        }
+        .usage-row {
+          grid-template-columns: minmax(0, 1fr) 72px 72px;
+          gap: var(--space-2);
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        *,
+        *::before,
+        *::after {
+          scroll-behavior: auto !important;
+          transition-duration: 0.01ms !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="window-titlebar" aria-label="Picot settings preview">
+      <div class="window-titlebar-label">
+        <span>Picot</span>
+        <span>·</span>
+        <span>设置</span>
+        <span class="preview-mark">原型预览 · 假数据</span>
+      </div>
+    </div>
+    <main class="app-layout">
+      <aside class="settings-nav" aria-label="设置导航">
+        <div class="settings-nav-title">设置</div>
+        <button class="settings-nav-item" type="button" disabled>常规</button>
+        <button class="settings-nav-item active" type="button" aria-current="page">守护进程</button>
+        <button class="settings-subnav" type="button" data-action="jump-dashboard">
+          <span>会话看板</span><span class="attention-badge">2</span>
+        </button>
+        <button class="settings-nav-item" type="button" disabled>外观</button>
+        <button class="settings-nav-item" type="button" disabled>模型</button>
+        <button class="settings-nav-item" type="button" disabled>扩展包</button>
+        <button class="settings-nav-item" type="button" disabled>技能</button>
+        <button class="settings-nav-item" type="button" disabled>MCP</button>
+        <button class="settings-nav-item" type="button" disabled>子代理</button>
+        <button class="settings-nav-item" type="button" disabled>用量</button>
+        <div class="settings-nav-spacer"></div>
+        <button class="settings-nav-item" type="button" disabled>返回聊天</button>
+      </aside>
+
+      <div class="settings-content">
+        <section class="settings-tab" aria-labelledby="daemon-heading">
+          <header class="settings-header">
+            <h1 id="daemon-heading">守护进程</h1>
+            <button class="ui-button ui-button--ghost" type="button" data-action="jump-dashboard">跳到会话看板 ↓</button>
+          </header>
+          <section class="daemon-section" aria-label="守护进程设置">
+            <h2 class="settings-section-title">守护进程</h2>
+            <div class="settings-row">
+              <span class="settings-label-main">状态</span>
+              <span class="status-line settings-static-value"><span class="status-dot"></span>运行中 · v0.6.5</span>
+            </div>
+            <div class="settings-row">
+              <span class="settings-label-stack">
+                <span class="settings-label-main">退出 Picot 后继续运行 agent</span>
+                <span class="settings-label-sub">关闭 Picot 时，agent 会继续在后台运行。</span>
+              </span>
+              <span class="toggle-preview" role="img" aria-label="已开启，仅展示状态"></span>
+            </div>
+            <h3 class="settings-section-title" style="margin-top: 12px">运行中的 agent</h3>
+            <div class="pkg-manager-layout" aria-label="运行中的 agent 列表与详情">
+              <div class="pkg-manager-groups">
+                <div class="project-label">PICOT / V3</div>
+                <div class="runtime-row is-selected"><span class="runtime-row-name">迁移会话历史索引</span><span class="runtime-state">运行中</span></div>
+                <div class="runtime-row"><span class="runtime-row-name">检查 Windows 构建脚本</span><span class="runtime-state">运行中</span></div>
+                <div class="project-label">临床指标平台</div>
+                <div class="runtime-row"><span class="runtime-row-name">补齐月报字段映射</span><span class="runtime-state is-warning">等待回答</span></div>
+                <div class="project-label">数据工具箱</div>
+                <div class="runtime-row"><span class="runtime-row-name">重算周报缓存指标</span><span class="runtime-state is-error">失败</span></div>
+              </div>
+              <section class="pkg-manager-detail" aria-label="选中 agent 的运行时详情">
+                <div class="runtime-detail-header">
+                  <span class="settings-label-main">运行时详情</span>
+                  <span class="mono subtle tiny">rt-7f2c4a91</span>
+                </div>
+                <dl class="runtime-grid">
+                  <dt>会话名称</dt><dd>迁移会话历史索引</dd>
+                  <dt>Session ID</dt><dd class="mono">session-8bd12a60-1cc4</dd>
+                  <dt>项目</dt><dd>~/Projects/picot-v3</dd>
+                  <dt>状态</dt><dd><span class="status-line"><span class="status-dot"></span>Working · turn 18</span></dd>
+                  <dt>当前工具</dt><dd><span class="tool-chip">bash</span> bun run test:focused</dd>
+                </dl>
+              </section>
+            </div>
+            <div class="daemon-footer">
+              <span class="settings-label-stack">
+                <span class="settings-label-main">重启守护进程</span>
+                <span class="settings-label-sub">停止后台守护进程并启动新实例。</span>
+              </span>
+              <button class="ui-button ui-button--secondary" type="button" disabled>重启</button>
+            </div>
+          </section>
+
+          <section class="dashboard-section" id="session-dashboard" aria-labelledby="dashboard-heading">
+            <header class="dashboard-heading">
+              <div class="dashboard-title-group">
+                <div class="dashboard-title-line">
+                  <h2 id="dashboard-heading">会话看板</h2>
+                  <span class="attention-badge" aria-label="2 个会话需要关注">2</span>
+                </div>
+                <p class="dashboard-description">会话状态、执行路线与用量概览 · 样例数据，不连接 daemon</p>
+              </div>
+              <div class="dashboard-heading-actions">
+                <button class="ui-button ui-button--secondary" type="button" data-action="preview-notification">预览系统通知</button>
+              </div>
+            </header>
+
+            <div class="dashboard-controls">
+              <div class="demo-control-group">
+                <label class="demo-label" for="demo-mode">演示状态</label>
+                <select class="ui-select" id="demo-mode" aria-label="切换原型数据状态">
+                  <option value="sample">样例数据</option>
+                  <option value="loading">加载中</option>
+                  <option value="empty">空数据</option>
+                  <option value="failure">加载失败</option>
+                </select>
+              </div>
+              <div class="demo-control-group">
+                <label class="demo-label" for="theme-select">主题</label>
+                <select class="ui-select" id="theme-select" aria-label="预览 Picot 主题">
+                  <option value="night" selected>Night</option>
+                  <option value="midnight">Midnight</option>
+                  <option value="dawn">Dawn</option>
+                  <option value="clean">Clean</option>
+                  <option value="terracotta">Terracotta</option>
+                  <option value="sage">Sage</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="view-tabs" role="tablist" aria-label="会话看板视图">
+              <button class="view-tab" id="tab-home" type="button" role="tab" data-view="home" aria-controls="view-panel" aria-selected="true" tabindex="0"><span class="view-key">1</span><span class="view-tab-label">首页 <i class="view-tab-badge" aria-hidden="true"></i></span></button>
+              <button class="view-tab" id="tab-overview" type="button" role="tab" data-view="overview" aria-controls="view-panel" aria-selected="false" tabindex="-1"><span class="view-key">2</span><span class="view-tab-label">总览</span></button>
+              <button class="view-tab" id="tab-route" type="button" role="tab" data-view="route" aria-controls="view-panel" aria-selected="false" tabindex="-1"><span class="view-key">3</span><span class="view-tab-label">路线</span></button>
+              <button class="view-tab" id="tab-chat" type="button" role="tab" data-view="chat" aria-controls="view-panel" aria-selected="false" tabindex="-1"><span class="view-key">4</span><span class="view-tab-label">对话</span></button>
+              <button class="view-tab" id="tab-context" type="button" role="tab" data-view="context" aria-controls="view-panel" aria-selected="false" tabindex="-1"><span class="view-key">5</span><span class="view-tab-label">上下文</span></button>
+              <button class="view-tab" id="tab-compare" type="button" role="tab" data-view="compare" aria-controls="view-panel" aria-selected="false" tabindex="-1"><span class="view-key">6</span><span class="view-tab-label">对比</span></button>
+              <button class="view-tab" id="tab-usage" type="button" role="tab" data-view="usage" aria-controls="view-panel" aria-selected="false" tabindex="-1"><span class="view-key">7</span><span class="view-tab-label">用量</span></button>
+              <button class="view-tab" id="tab-analyze" type="button" role="tab" data-view="analyze" aria-controls="view-panel" aria-selected="false" tabindex="-1"><span class="view-key">8</span><span class="view-tab-label">复盘</span></button>
+            </div>
+            <div id="view-panel" class="dashboard-content" role="tabpanel" aria-labelledby="tab-home" tabindex="0"></div>
+            <p class="feedback" id="prototype-feedback" role="status" aria-live="polite">原型演示：视图切换与状态预览为本地交互，不执行 agent 操作。</p>
+          </section>
+        </section>
+      </div>
+    </main>
+
+    <aside class="notification-preview" id="notification-preview" aria-label="OS 通知样式预览" aria-live="polite" hidden>
+      <div class="notification-topline">
+        <span class="notification-brand"><span class="status-dot"></span>Picot · 系统通知预览</span>
+        <button class="notification-close" type="button" data-action="dismiss-notification" aria-label="关闭通知预览">×</button>
+      </div>
+      <p class="notification-title">会话需要你</p>
+      <p class="notification-body">「迁移会话历史索引」正在等待 bash 权限批准。</p>
+      <button class="ui-button notification-open" type="button" data-action="open-notification">点击查看待处理会话　→</button>
+    </aside>
+
+    <script>
+      const sessions = [
+        { id: "s1", title: "迁移会话历史索引", project: "Picot / v3", state: "等待权限", kind: "permission", detail: "bash 请求执行 bun run test:focused，等待你批准。", model: "claude-opus-4-1", tokens: "41,280", cost: "$0.84", turns: "18", time: "2 分钟前" },
+        { id: "s2", title: "补齐临床月报字段映射", project: "临床指标平台", state: "等待回答", kind: "question", detail: "agent 在询问缺失值是否按院区拆分统计。", model: "gpt-5", tokens: "63,812", cost: "$1.12", turns: "27", time: "6 分钟前" },
+        { id: "s3", title: "检查 Windows 构建脚本", project: "Picot / v3", state: "运行中", kind: "running", detail: "正在验证 sidecar 路径处理。", model: "claude-sonnet-4", tokens: "17,429", cost: "$0.26", turns: "9", time: "刚刚" },
+        { id: "s4", title: "审阅工具路由回归", project: "数据工具箱", state: "运行中", kind: "running", detail: "子代理正在并行检查 read / bash 的回放记录。", model: "gpt-5-codex", tokens: "29,614", cost: "$0.43", turns: "13", time: "1 分钟前" },
+        { id: "s5", title: "重算周报缓存指标", project: "数据工具箱", state: "失败", kind: "failed", detail: "bash 退出码 1：输入文件 reports/week-24.csv 不存在。", model: "claude-sonnet-4", tokens: "8,906", cost: "$0.09", turns: "4", time: "18 分钟前" },
+        { id: "s6", title: "整理项目迁移说明", project: "Picot / v3", state: "空闲", kind: "idle", detail: "最近更新：今天 09:12。", model: "claude-opus-4-1", tokens: "12,577", cost: "$0.31", turns: "6", time: "今天 09:12" },
+      ];
+      const views = ["home", "overview", "route", "chat", "context", "compare", "usage", "analyze"];
+      const viewNames = { home: "首页", overview: "总览", route: "路线", chat: "对话", context: "上下文", compare: "对比", usage: "用量", analyze: "复盘" };
+      const emptyCopy = {
+        home: ["还没有可显示的会话", "会话开始运行后，等待处理项与项目分组会显示在这里。"],
+        overview: ["此会话还没有使用记录", "收到第一条消息后，这里会显示 token、成本、turn 数和 context 用量。"],
+        route: ["此会话还没有 turn", "工具调用与并行 subagent 路线会在 agent 开始处理后出现。"],
+        chat: ["此会话还没有消息", "prompt、thinking、工具调用和回复会按发生顺序显示。"],
+        context: ["暂无 context 快照", "生成第一轮会话记录后，系统提示、工具定义、历史与附件占比会显示在这里。"],
+        compare: ["尚未选择可比较的会话", "选中有记录的会话后，可并排比较 token、成本、turn 与运行状态。"],
+        usage: ["所选范围没有用量记录", "调整日期范围，或等待会话产生新的 token 与成本记录。"],
+        analyze: ["尚未生成复盘报告", "点击「生成复盘」后，agent 会针对当前会话整理过程、风险和改进建议。"],
+      };
+      let activeView = "home";
+      let currentSessionId = "s1";
+      let mode = "sample";
+      let usageDimension = "day";
+      let chatFilter = "all";
+      let compareThird = false;
+      let reportState = "ready";
+      const panel = document.getElementById("view-panel");
+      const feedback = document.getElementById("prototype-feedback");
+      const notification = document.getElementById("notification-preview");
+      const esc = (value) => String(value).replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
+      const currentSession = () => sessions.find((session) => session.id === currentSessionId) || sessions[0];
+      const sessionMeta = (session) => `${esc(session.project)} <span aria-hidden="true">·</span> ${esc(session.model)} <span aria-hidden="true">·</span> ${esc(session.turns)} turns`;
+
+      function sessionState(session) {
+        const type = session.kind === "permission" || session.kind === "question" ? "is-warning" : session.kind === "failed" ? "is-error" : "";
+        const dot = session.kind === "failed" ? "status-dot--error" : session.kind === "permission" || session.kind === "question" ? "status-dot--warning" : "";
+        return `<span class="state-label ${type}"><span class="status-dot ${dot}"></span>${esc(session.state)}</span>`;
+      }
+      function sessionRow(session, includeAction = false) {
+        const action = includeAction ? `<button class="text-link" type="button" data-action="open-chat" data-session-id="${esc(session.id)}">打开会话</button>` : "";
+        const failure = session.kind === "failed" ? `<div class="session-failure">${esc(session.detail)}</div>` : "";
+        return `<div class="session-row"><div class="session-row-main"><div class="session-title-line"><span class="session-title">${esc(session.title)}</span>${sessionState(session)}</div><div class="session-meta"><span>${esc(session.model)}</span><span>${esc(session.tokens)} tokens</span><span>${esc(session.cost)}</span><span>${esc(session.time)}</span></div>${failure}</div><div class="session-row-end">${action}</div></div>`;
+      }
+      function renderHome() {
+        const attention = sessions.filter((session) => session.kind === "permission" || session.kind === "question");
+        const grouped = [...new Set(sessions.map((session) => session.project))].map((project) => {
+          const items = sessions.filter((session) => session.project === project);
+          return `<section class="project-group"><div class="project-heading"><strong>${esc(project)}</strong><span class="subtle tiny">${items.length} 个会话</span></div>${items.map((session) => sessionRow(session, session.kind !== "failed")).join("")}</section>`;
+        }).join("");
+        return `<div class="panel-heading"><div><h3>需要你关注</h3><p>等待处理的权限与问题固定置顶。</p></div><span class="state-label is-warning"><span class="status-dot status-dot--warning"></span>2 项待处理</span></div><div class="attention-list">${attention.map((session) => `<div class="attention-item"><div class="attention-copy"><div class="attention-title-row"><span class="attention-title">${esc(session.title)}</span><span class="attention-kind">${session.kind === "permission" ? "权限请求" : "等待回答"}</span></div><div class="attention-detail">${esc(session.detail)}</div></div><button class="ui-button ui-button--secondary" type="button" data-action="open-chat" data-session-id="${esc(session.id)}">查看会话</button></div>`).join("")}</div><div class="summary-strip"><div class="summary-item"><span class="summary-label">运行中</span><strong class="summary-value">2</strong></div><div class="summary-item"><span class="summary-label">等待处理</span><strong class="summary-value" style="color:var(--warning)">2</strong></div><div class="summary-item"><span class="summary-label">失败</span><strong class="summary-value" style="color:var(--error)">1</strong></div><div class="summary-item"><span class="summary-label">全部会话</span><strong class="summary-value">6</strong></div></div><div class="section-heading-row"><h3>按项目分组</h3><span class="subtle tiny">最近活动优先</span></div>${grouped}`;
+      }
+      function renderOverview() {
+        const session = currentSession();
+        return `<div class="panel-heading"><div><h3>${esc(session.title)}</h3><p>${sessionMeta(session)}</p></div><span class="subtle tiny">更新于 ${esc(session.time)}</span></div><div class="metric-grid"><div class="metric"><div class="metric-label">总成本</div><div class="metric-value">${esc(session.cost)}</div><div class="metric-foot">输入 $0.61 · 输出 $0.23</div></div><div class="metric"><div class="metric-label">总 token</div><div class="metric-value">${esc(session.tokens)}</div><div class="metric-foot">输入 36,904 · 输出 4,376</div></div><div class="metric"><div class="metric-label">Turns</div><div class="metric-value">${esc(session.turns)}</div><div class="metric-foot">平均 2,293 tokens / turn</div></div><div class="metric"><div class="metric-label">Context 用量</div><div class="metric-value">67.7%</div><div class="metric-foot">22,187 / 32,768 tokens</div></div></div><div class="content-section"><h4>会话信息</h4><div class="kv-list"><div class="kv-row"><span>模型</span><span>${esc(session.model)}</span></div><div class="kv-row"><span>缓存读取</span><span>18,421 tokens</span></div><div class="kv-row"><span>项目</span><span>${esc(session.project)}</span></div><div class="kv-row"><span>最近活动</span><span>${esc(session.time)}</span></div><div class="kv-row"><span>输入 token</span><span>36,904</span></div><div class="kv-row"><span>输出 token</span><span>4,376</span></div></div></div>`;
+      }
+      function renderRoute() {
+        const session = currentSession();
+        return `<div class="panel-heading"><div><h3>Turn ${esc(session.turns)} · 执行路线</h3><p>${esc(session.title)} · 2 个并行 subagent · 总耗时 14.8 秒</p></div><span class="state-label"><span class="status-dot"></span>已完成</span></div><div class="route-list"><div class="route-node"><div class="route-node-head"><span class="route-node-title">User prompt</span><span class="route-node-meta">09:42:16</span></div><div class="route-node-detail">为分页叶节点定位补充回归测试，并检查历史状态恢复逻辑。</div></div><div class="route-node"><div class="route-node-head"><span class="route-node-title">主 agent · <span class="mono">claude-opus-4-1</span></span><span class="route-node-meta">thinking · 1.2 s</span></div><div class="route-node-detail">拆分实现与测试审查任务，然后合并结果。</div></div><div class="route-node"><div class="route-node-head"><span class="route-node-title"><span class="tool-chip">read</span> app/history-page-state.js</span><span class="route-node-meta">1.4 s · 1,307 tokens</span></div><div class="route-node-detail">检查 active leaf 与缓存窗口更新顺序。</div><div class="parallel-branch"><div class="branch-card"><strong>↳ 子代理：叶节点检查</strong><p><span class="tool-chip">read</span> history-page-state.js · <span class="tool-chip">bash</span> grep test cases</p><p>结论：切回旧 session 时需保留分页锚点。</p></div><div class="branch-card"><strong>↳ 子代理：测试覆盖审阅</strong><p><span class="tool-chip">read</span> app/history-page-state.test.js · <span class="tool-chip">bash</span> bun run test:focused</p><p>结论：补充 A → B → A 的状态恢复断言。</p></div></div></div><div class="route-node"><div class="route-node-head"><span class="route-node-title"><span class="tool-chip">edit</span> app/history-page-state.js</span><span class="route-node-meta">3.8 s · 2,118 tokens</span></div><div class="route-node-detail">按稳定 entry ID 保留活动分支窗口。</div></div><div class="route-node"><div class="route-node-head"><span class="route-node-title"><span class="tool-chip">bash</span> bun run test:focused public/app/history-page-state.test.js</span><span class="route-node-meta">2.6 s · exit 0</span></div><div class="route-node-detail">18 tests passed · 两个子代理结果已并入主 turn。</div></div><div class="route-node"><div class="route-node-head"><span class="route-node-title">Assistant reply</span><span class="route-node-meta">09:42:31</span></div><div class="route-node-detail">状态恢复已覆盖；分页游标按会话身份隔离。</div></div></div>`;
+      }
+      const chatEvents = [
+        { time: "09:42:16", kind: "prompt", label: "Prompt", body: "为分页叶节点定位补充回归测试，并检查历史状态恢复逻辑。" },
+        { time: "09:42:17", kind: "thinking", label: "Thinking · 1.2 s", body: "需要同时核对状态恢复与旧窗口重新激活时的分页锚点。" },
+        { time: "09:42:18", kind: "tool", label: "Tool call · read", body: "app/history-page-state.js", output: "activeLeaf: entry-18\nloadedWindow: 5 turns\nrestorePath: session switch" },
+        { time: "09:42:21", kind: "thinking", label: "Thinking · 3.4 s", body: "把实现与测试审阅拆成并行任务，主线程继续核对读取调用。" },
+        { time: "09:42:25", kind: "tool", label: "Tool call · bash", body: "bun run test:focused public/app/history-page-state.test.js", output: "18 tests passed · 2.6 s" },
+        { time: "09:42:31", kind: "reply", label: "Assistant reply", body: "状态恢复已覆盖。A → B → A 时，历史窗口仍绑定原会话身份，旧请求不会覆盖当前会话。" },
+      ];
+      function renderChat() {
+        const session = currentSession();
+        const filtered = chatFilter === "all" ? chatEvents : chatEvents.filter((event) => event.kind === chatFilter);
+        const filters = [["all", "全部"], ["prompt", "Prompt"], ["thinking", "Thinking"], ["tool", "Tools"], ["reply", "回复"]].map(([key, label]) => `<button class="filter-button" type="button" data-chat-filter="${key}" aria-pressed="${chatFilter === key}">${label}</button>`).join("");
+        return `<div class="panel-heading"><div><h3>${esc(session.title)}</h3><p>${filtered.length} 条记录 · 按原始顺序回放</p></div><span class="subtle tiny">Turn ${esc(session.turns)}</span></div><div class="chat-filters" role="group" aria-label="筛选对话记录">${filters}</div><div class="chat-timeline">${filtered.map((event) => `<article class="chat-event"><time class="chat-event-time">${event.time}</time><div class="chat-event-body"><div class="chat-event-label">${event.kind === "tool" ? "" : ""}${esc(event.label)}</div><div class="chat-event-text">${event.body.startsWith("bun run") ? `<code class="mono">${esc(event.body)}</code>` : `<p>${esc(event.body)}</p>`}${event.output ? `<pre class="tool-output">${esc(event.output)}</pre>` : ""}</div></div></article>`).join("")}</div>`;
+      }
+      function renderContext() {
+        const session = currentSession();
+        return `<div class="panel-heading"><div><h3>Context 窗口构成</h3><p>${esc(session.title)} · 最近一次快照</p></div><span class="subtle tiny">模型上限 32,768 tokens</span></div><div class="context-summary"><strong>22,187 <span class="secondary">/ 32,768 tokens · 67.7%</span></strong><span class="tiny subtle">剩余 10,581 tokens</span></div><div class="context-bar" role="img" aria-label="已用 context 约 67.7%，已用部分由系统提示 11%、工具定义 8%、历史消息 62%、附件 19% 构成"><span class="context-segment system" style="width:7.4%"></span><span class="context-segment tools" style="width:5.4%"></span><span class="context-segment history" style="width:41.9%"></span><span class="context-segment attachments" style="width:13%"></span><span style="flex:1"></span></div><div class="context-legend"><div class="legend-row"><i class="legend-swatch system"></i><span>系统提示</span><strong class="mono">2,412 · 10.9%</strong></div><div class="legend-row"><i class="legend-swatch tools"></i><span>工具定义</span><strong class="mono">1,764 · 8.0%</strong></div><div class="legend-row"><i class="legend-swatch history"></i><span>历史消息</span><strong class="mono">13,786 · 62.1%</strong></div><div class="legend-row"><i class="legend-swatch attachments"></i><span>附件与结果</span><strong class="mono">4,225 · 19.0%</strong></div></div><div class="content-section"><h4>Context 变化</h4><div class="kv-list"><div class="kv-row"><span>本轮新增</span><span>1,842 tokens</span></div><div class="kv-row"><span>缓存读取</span><span>18,421 tokens</span></div><div class="kv-row"><span>最近压缩</span><span>Turn 11 · 09:36</span></div><div class="kv-row"><span>压缩阈值</span><span>28,672 tokens</span></div></div></div>`;
+      }
+      function renderCompare() {
+        const compared = [sessions[0], sessions[2], ...(compareThird ? [sessions[3]] : [])];
+        const cards = compared.map((session) => `<section class="compare-column"><header class="compare-column-header"><h4>${esc(session.title)}</h4><p>${esc(session.project)} · ${esc(session.model)}</p></header><div class="compare-stat"><span>总 token</span><strong>${esc(session.tokens)}</strong></div><div class="compare-stat"><span>总成本</span><strong>${esc(session.cost)}</strong></div><div class="compare-stat"><span>Turns</span><strong>${esc(session.turns)}</strong></div><div class="compare-stat"><span>状态</span><strong>${esc(session.state)}</strong></div><div class="compare-stat"><span>最近活动</span><strong>${esc(session.time)}</strong></div></section>`).join("");
+        return `<div class="compare-toolbar"><div><h3 style="margin:0;font-size:var(--font-size-lg)">会话对比</h3><p class="subtle tiny" style="margin:2px 0 0">最多并排比较 3 个会话</p></div><button class="ui-button ui-button--secondary" type="button" data-action="toggle-compare" ${compareThird ? "aria-pressed=\"true\"" : "aria-pressed=\"false\""}>${compareThird ? "移除第三个" : "+ 添加会话"}</button></div><div class="compare-grid" style="--compare-count:${compared.length}">${cards}</div>`;
+      }
+      const usageData = {
+        day: { title: "每日成本", unit: "USD", bars: [["06/01", 0.98], ["06/02", 1.72], ["06/03", 0.66], ["06/04", 2.14], ["06/05", 1.41], ["06/06", 3.18], ["06/07", 2.65]], rows: [["2026-06-07", "126,481", "$2.65"], ["2026-06-06", "158,902", "$3.18"], ["2026-06-05", "74,212", "$1.41"]] },
+        model: { title: "按模型聚合", unit: "USD", bars: [["Opus 4.1", 8.14], ["GPT-5", 4.72], ["Sonnet 4", 2.96], ["Gemini 2.5", 1.98]], rows: [["claude-opus-4-1", "621,348", "$8.14"], ["gpt-5", "312,806", "$4.72"], ["claude-sonnet-4", "204,135", "$2.96"], ["gemini-2.5-pro", "188,420", "$1.98"]] },
+        project: { title: "按项目聚合", unit: "USD", bars: [["Picot", 9.38], ["临床月报", 5.21], ["数据工具箱", 3.67], ["其他", 1.12]], rows: [["Picot / v3", "710,442", "$9.38"], ["临床指标平台", "389,107", "$5.21"], ["数据工具箱", "264,981", "$3.67"], ["其他项目", "91,038", "$1.12"]] },
+      };
+      function renderUsage() {
+        const data = usageData[usageDimension];
+        const max = Math.max(...data.bars.map((item) => item[1]));
+        const tabs = [["day", "按日"], ["model", "按模型"], ["project", "按项目"]].map(([key, label]) => `<button class="usage-tab" type="button" role="tab" data-usage-dimension="${key}" aria-selected="${usageDimension === key}">${label}</button>`).join("");
+        const bars = data.bars.map(([label, value]) => `<div class="bar-column"><span class="bar-value">$${value.toFixed(2)}</span><span class="bar-fill" style="height:${Math.round((value / max) * 112)}px" title="${esc(label)} · $${value.toFixed(2)}"></span><span class="bar-label">${esc(label)}</span></div>`).join("");
+        const rows = data.rows.map(([label, tokens, cost]) => `<div class="usage-row"><span>${esc(label)}</span><span>${esc(tokens)}</span><strong>${esc(cost)}</strong></div>`).join("");
+        return `<div class="panel-heading"><div><h3>成本与 token</h3><p>2026-06-01 至 2026-06-07 · 5 个项目 · 3 个模型</p></div><span class="subtle tiny">合计 $19.38</span></div><div class="usage-tabs" role="tablist" aria-label="用量聚合维度">${tabs}</div><div class="usage-chart-heading"><strong>${data.title}</strong><span class="subtle tiny">${data.unit} · 最近 7 天</span></div><div class="bar-chart" style="grid-template-columns:repeat(${data.bars.length},minmax(0,1fr))" role="img" aria-label="${data.title}成本柱状图">${bars}</div><div class="usage-breakdown"><div class="usage-row subtle tiny"><span>分组</span><span>Tokens</span><span>成本</span></div>${rows}</div>`;
+      }
+      function renderAnalyze() {
+        if (reportState === "loading") return `<div class="loading-state" role="status" aria-live="polite"><div class="state-mark">…</div><h3>正在复盘会话</h3><p>原型模拟 agent 阅读对话、工具调用和失败恢复记录。</p><div class="skeleton-line"></div><div class="skeleton-line short"></div></div>`;
+        const session = currentSession();
+        return `<div class="report-header"><div><h3>会话复盘报告</h3><p class="subtle tiny" style="margin:2px 0 0">生成于今天 09:48 · 读取 ${esc(session.turns)} 个 turns 与 6 次工具调用</p></div><button class="ui-button ui-button--secondary" type="button" data-action="analyze">重新生成</button></div><article class="report-content"><h4>结果概览</h4><p>本轮完成历史窗口恢复检查。主 agent 读取状态模块后并行安排了叶节点逻辑与测试覆盖审阅，最终补充 A → B → A 的恢复断言；focused suite 18 项通过。</p><h4>有效做法</h4><ul><li>先读现有 session 状态，再拆分独立审阅任务，减少重复扫描。</li><li>用稳定 entry ID 作为窗口锚点，避免把不同会话的迟到响应混在一起。</li></ul><h4>可改进点</h4><ul><li>第一次测试前可先检查目标 fixture 是否包含完整父链，减少一次失败重跑。</li></ul><h4>后续建议</h4><p>保留 A → B → A 与切换期间请求迟到两类用例；下一轮验证可补充 branch generation 变化时的游标失效场景。</p></article>`;
+      }
+      function renderSample() {
+        const session = currentSession();
+        if (activeView === "home") return renderHome();
+        if (activeView === "overview") return renderOverview();
+        if (activeView === "route") return renderRoute();
+        if (activeView === "chat") return renderChat();
+        if (activeView === "context") return renderContext();
+        if (activeView === "compare") return renderCompare();
+        if (activeView === "usage") return renderUsage();
+        return renderAnalyze();
+      }
+      function renderState() {
+        if (mode === "loading") {
+          panel.innerHTML = `<div class="loading-state" role="status" aria-live="polite"><div class="state-mark">···</div><h3>正在加载${viewNames[activeView]}数据</h3><p>正在读取会话、运行状态与用量快照。此为静态加载状态演示。</p><div class="skeleton-line"></div><div class="skeleton-line"></div><div class="skeleton-line short"></div></div>`;
+          return;
+        }
+        if (mode === "failure") {
+          panel.innerHTML = `<div class="error-state" role="alert"><div class="state-mark" style="color:var(--error)">!</div><h3>无法加载会话数据</h3><p>与 daemon 的会话快照暂时不可用。保留当前页面，并允许重新读取。</p><button class="ui-button ui-button--secondary" type="button" data-action="retry">重试</button></div>`;
+          return;
+        }
+        if (mode === "empty") {
+          const [title, body] = emptyCopy[activeView];
+          panel.innerHTML = `<div class="empty-state"><div class="state-mark">—</div><h3>${title}</h3><p>${body}</p><button class="ui-button ui-button--secondary" type="button" data-action="show-samples">显示样例数据</button></div>`;
+          return;
+        }
+        panel.innerHTML = renderSample();
+      }
+      function setView(view, focusTab = false) {
+        if (!views.includes(view)) return;
+        activeView = view;
+        document.querySelectorAll("[data-view]").forEach((tab) => {
+          const selected = tab.dataset.view === view;
+          tab.setAttribute("aria-selected", String(selected));
+          tab.tabIndex = selected ? 0 : -1;
+          if (selected && focusTab) tab.focus();
+        });
+        panel.setAttribute("aria-labelledby", `tab-${view}`);
+        renderState();
+      }
+      function setMode(nextMode) {
+        mode = nextMode;
+        document.getElementById("demo-mode").value = mode;
+        renderState();
+        feedback.textContent = mode === "sample" ? "样例数据已显示。" : `演示状态：${document.getElementById("demo-mode").selectedOptions[0].textContent}。未发出数据请求。`;
+      }
+      function openSession(sessionId, destination = "chat") {
+        const session = sessions.find((item) => item.id === sessionId);
+        if (!session) return;
+        currentSessionId = sessionId;
+        setMode("sample");
+        setView(destination);
+        feedback.textContent = `原型定位：${session.title} · ${destination === "home" ? "待处理会话" : "会话详情"}。没有打开真实 session。`;
+      }
+      function jumpToDashboard() {
+        document.getElementById("session-dashboard").scrollIntoView({ block: "start" });
+        document.getElementById("tab-home").focus();
+      }
+      document.addEventListener("click", (event) => {
+        const viewTab = event.target.closest("[data-view]");
+        if (viewTab) {
+          setView(viewTab.dataset.view);
+          feedback.textContent = `${viewNames[activeView]}视图已打开。键盘 1–8 也可切换。`;
+          return;
+        }
+        const filter = event.target.closest("[data-chat-filter]");
+        if (filter) {
+          chatFilter = filter.dataset.chatFilter;
+          renderState();
+          return;
+        }
+        const dimension = event.target.closest("[data-usage-dimension]");
+        if (dimension) {
+          usageDimension = dimension.dataset.usageDimension;
+          renderState();
+          return;
+        }
+        const action = event.target.closest("[data-action]");
+        if (!action) return;
+        switch (action.dataset.action) {
+          case "jump-dashboard": jumpToDashboard(); break;
+          case "preview-notification":
+            notification.hidden = false;
+            feedback.textContent = "OS 通知文案预览已显示。浏览器未申请通知权限，也没有调用系统通知 API。";
+            break;
+          case "dismiss-notification": notification.hidden = true; break;
+          case "open-notification":
+            notification.hidden = true;
+            openSession("s1", "home");
+            feedback.textContent = "通知点击建议路径：打开会话看板首页并定位待处理会话。此行为待产品确认。";
+            break;
+          case "open-chat": openSession(action.dataset.sessionId, "chat"); break;
+          case "open-route": setView("route"); break;
+          case "retry": setMode("sample"); break;
+          case "show-samples": setMode("sample"); break;
+          case "toggle-compare":
+            compareThird = !compareThird;
+            renderState();
+            feedback.textContent = compareThird ? "已添加第三个会话，当前比较 3 / 3。" : "已移除第三个会话，当前比较 2 / 3。";
+            break;
+          case "analyze":
+            reportState = "loading";
+            renderState();
+            feedback.textContent = "复盘生成中，演示将在约 900 ms 后显示样例报告。";
+            window.setTimeout(() => {
+              reportState = "ready";
+              if (activeView === "analyze" && mode === "sample") {
+                renderState();
+                feedback.textContent = "样例复盘报告已显示。没有调用 agent。";
+              }
+            }, 900);
+            break;
+        }
+      });
+      document.getElementById("demo-mode").addEventListener("change", (event) => setMode(event.target.value));
+      document.getElementById("theme-select").addEventListener("change", (event) => {
+        document.documentElement.dataset.theme = event.target.value;
+        feedback.textContent = `已切换到 ${event.target.options[event.target.selectedIndex].text} 主题预览。`;
+      });
+      document.addEventListener("keydown", (event) => {
+        const target = event.target;
+        const editing = target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
+        if (editing || event.altKey || event.ctrlKey || event.metaKey) return;
+        if (/^[1-8]$/.test(event.key)) {
+          event.preventDefault();
+          const view = views[Number(event.key) - 1];
+          setView(view);
+          feedback.textContent = `${viewNames[view]}视图已打开。`;
+          return;
+        }
+        if (target.matches?.("[role=tab][data-view]")) {
+          const index = views.indexOf(target.dataset.view);
+          const next = event.key === "ArrowRight" ? (index + 1) % views.length : event.key === "ArrowLeft" ? (index + views.length - 1) % views.length : event.key === "Home" ? 0 : event.key === "End" ? views.length - 1 : -1;
+          if (next >= 0) {
+            event.preventDefault();
+            setView(views[next], true);
+          }
+        }
+      });
+      renderState();
+    </script>
+  </body>
+</html>
