@@ -109,43 +109,6 @@ async function attachToWorkspace({
   }
 }
 
-// Registering a workspace must end in a fresh primary session owned by this
-// window. The same primitive is also used by the header "+ New Session" path;
-// it spawns a fresh headless pi and navigates THIS window to it.
-export async function startRegisteredWorkspaceSession({
-  targetCwd,
-  transport,
-  navigate,
-  adoptPrepared,
-  onBeforeSwap,
-  beforeWorkspaceCommit,
-  beforeWorkspaceTransition,
-  onWorkspaceTransitionCancelled,
-  renderError,
-}) {
-  if (!targetCwd) {
-    renderError(t("errors.newSessionPathUnavailable"));
-    return false;
-  }
-  if (typeof navigate !== "function") {
-    renderError(t("errors.newSessionNavUnavailable"));
-    return false;
-  }
-  return spawnFreshSession({
-    targetCwd,
-    transport,
-    navigate,
-    adoptPrepared,
-    onBeforeSwap,
-    beforeWorkspaceCommit,
-    beforeWorkspaceTransition,
-    onWorkspaceTransitionCancelled,
-    renderError,
-    label: t("sidebar.startingSession"),
-    debugTag: "workspaceRegister",
-  });
-}
-
 export async function startInWindowNewSession({
   transport,
   getCurrentCwd,
@@ -399,16 +362,7 @@ export async function openProjectWorkspace({
   }
 }
 
-export async function openFolderAsWorkspace({
-  transport,
-  navigate,
-  adoptPrepared,
-  onBeforeSwap,
-  beforeWorkspaceCommit,
-  beforeWorkspaceTransition,
-  onWorkspaceTransitionCancelled,
-  renderError,
-}) {
+export async function openFolderAsWorkspace({ transport, navigate, renderError }) {
   if (!transport) {
     renderError(t("errors.openFolderOnlyNative"));
     return false;
@@ -418,25 +372,25 @@ export async function openFolderAsWorkspace({
     const selectedPath = await transport.pickFolder();
     if (!selectedPath) return false;
 
-    // Registration must precede the owner-bound runtime admission. An
-    // existing registry row is deliberately not a no-op: adding a workspace
-    // always opens a fresh primary session in the current window.
+    // Register the folder, then enter it EMPTY: opening a project is about
+    // finding it, never starting a task (a no-file spawn poisons its history).
     if (typeof transport.addWorkspace !== "function") {
       throw new Error("Workspace registration is unavailable");
     }
+    if (typeof transport.prepareWorkspaceTarget !== "function") {
+      throw new Error("Native workspace transition is unavailable");
+    }
     const registration = await transport.addWorkspace(selectedPath);
     const targetCwd = registration?.workspace?.canonicalPath || selectedPath;
-    return startRegisteredWorkspaceSession({
-      targetCwd,
-      transport,
-      navigate,
-      adoptPrepared,
-      onBeforeSwap,
-      beforeWorkspaceCommit,
-      beforeWorkspaceTransition,
-      onWorkspaceTransitionCancelled,
-      renderError,
+    const prepared = await transport.prepareWorkspaceTarget(targetCwd, { bindOnly: true });
+    if (typeof prepared?.transitionGeneration !== "number") {
+      throw new Error("Workspace binding was not prepared");
+    }
+    await transport.commitWorkspaceTransition(prepared.transitionGeneration, {
+      permitId: prepared.permitId,
     });
+    navigate(prepared.targetOrigin, { targetCwd });
+    return true;
   } catch (e) {
     renderError(`${t("errors.openFolderFailed")}: ${String(e)}`);
     return false;

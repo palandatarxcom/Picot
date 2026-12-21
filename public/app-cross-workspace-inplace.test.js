@@ -351,7 +351,7 @@ test("a spawned new session adopts in place and releases the ephemeral locks", a
   expect(globalThis.__picotSidebar.isProvisionalPending()).toBe(true);
 });
 
-test("adding a workspace via the picker spawns and adopts in place", async () => {
+test("adding a workspace via the picker binds it empty instead of spawning", async () => {
   await import("./app.js?cross-inplace-readd");
   const ws = wsInstances.at(-1);
   await settle();
@@ -364,8 +364,8 @@ test("adding a workspace via the picker spawns and adopts in place", async () =>
     );
 
   // Pick a workspace via the picker: pick_folder → workspace.add → prepare
-  // (spawn) → commit → in-place adoption. The launch is light: no full-screen
-  // swap overlay covers the page while it runs.
+  // (bindOnly, no runtime) → commit → workspace-only route with the static
+  // welcome. The launch is light: no full-screen swap overlay covers the page.
   const pickerPromise = globalThis.__picotSidebar.addProjectViaPicker();
   expect(document.body.classList.contains("swapping-instance")).toBe(false);
   await pickerPromise;
@@ -374,10 +374,16 @@ test("adding a workspace via the picker spawns and adopts in place", async () =>
   expect(control("pick_folder").length).toBeGreaterThanOrEqual(1);
   expect(control("workspace.add").length).toBeGreaterThanOrEqual(1);
   const prepare = control("workspace_target_prepare").at(-1);
-  expect(prepare?.args?.forceNewSession).toBe(true);
+  expect(prepare?.args?.bindOnly).toBe(true);
+  expect(prepare?.args?.forceNewSession).toBe(false);
   expect(control("workspace_transition_commit").length).toBeGreaterThanOrEqual(1);
-  // The document survived: the route moved onto the added workspace.
-  expect(window.location.pathname).toBe("/workspaces/w2/sessions/s2");
+  // The document survived: the route moved onto the added workspace's
+  // workspace-only page and no session runtime was adopted.
+  expect(window.location.pathname).toBe("/workspaces/w2-uuid");
+  expect(document.querySelector("#messages .welcome")).not.toBeNull();
+  expect(
+    ws.sent.some((frame) => frame.type === "runtime_subscribe" && frame.target?.sessionId === "s2"),
+  ).toBe(false);
 });
 
 test("a registry_changed arriving mid-launch still refreshes the sidebar", async () => {

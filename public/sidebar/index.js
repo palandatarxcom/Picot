@@ -1497,6 +1497,7 @@ export class SessionSidebar {
     if (typeof this.onRegisterWorkspace === "function") {
       const launched = await this.onRegisterWorkspace(
         result?.workspace?.canonicalPath || pickedPath,
+        result?.workspace,
       );
       if (launched !== false) return;
     }

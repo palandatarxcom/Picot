@@ -243,7 +243,6 @@ import {
   openFolderAsWorkspace,
   startInWindowNewSession,
   startNewProjectChat,
-  startRegisteredWorkspaceSession,
 } from "./workspace/actions.js";
 import { FileBrowser } from "./workspace/file-browser.js";
 import {
@@ -1128,7 +1127,7 @@ const sidebar = new SessionSidebar(
       if (!project?.path) return handleOpenFolder();
       return transport.openInApp(project.path);
     },
-    onRegisterWorkspace: (targetCwd) => handleRegisteredWorkspace(targetCwd),
+    onRegisterWorkspace: (targetCwd, workspace) => handleRegisteredWorkspace(targetCwd, workspace),
     // Focus mode is disabled for feedback (2026-09): entry button hidden by
     // omitting onWorkspaceFocus — _workspaceFocusEnabled() then yields false.
     // Focus machinery (enterFocus/WorkspaceFocusSidebar/URL param) stays.
@@ -11362,6 +11361,7 @@ function showEmptyTabsProject() {
   leavePagedHistory();
   clearNavigationIndex();
   clearConversationRenderers();
+  widgetMirrorRegistry.handleSessionSwitch([]);
   renderWorkspaceWelcome();
   updateUI();
 }
@@ -13464,8 +13464,10 @@ async function startClassicSessionTabs() {
   void sessionTabsUi.recoverMissingTitles?.();
   if (core.controller.view().activeSessionId === null && workspaceIdFromWorkspaceOnlyRoute()) {
     // The workspace-only foreground bind updates the adopted project and
-    // writes the pointer through the guarded entry.
+    // writes the pointer through the guarded entry; the empty project renders
+    // its static welcome page (same path as closing the last tab).
     await applyWorkspaceForeground(project);
+    showEmptyTabsProject();
   } else {
     const startupWorkspaceId = canonicalWorkspaceId(project);
     noteAdoptedProject(startupWorkspaceId);
@@ -14384,22 +14386,28 @@ document.querySelector(".mode-link:first-child")?.addEventListener("click", () =
 });
 
 // ═══════════════════════════════════════
-// Register workspace and create its first primary session
+// Register workspace: bind it empty, never spawn its first session
 // ═══════════════════════════════════════
 
-function handleRegisteredWorkspace(targetCwd) {
-  return withSessionLaunchBusy(() =>
-    startRegisteredWorkspaceSession({
-      targetCwd,
-      transport,
-      navigate: navigateInWindow,
-      adoptPrepared: adoptSpawnedSessionInPlace,
-      beforeWorkspaceCommit: () => commitTerminalTransition(),
-      beforeWorkspaceTransition: prepareEphemeralWorkspaceTransition,
-      onWorkspaceTransitionCancelled: cancelEphemeralWorkspaceTransition,
-      renderError: (message) => messageRenderer.renderError(message),
-    }),
-  );
+function handleRegisteredWorkspace(targetCwd, workspace) {
+  return withSessionLaunchBusy(async () => {
+    const path = workspace?.canonicalPath || targetCwd || "";
+    if (!path) return false;
+    // Refresh first so the new registry row exists before the binding renders
+    // the sidebar foreground highlight against it.
+    await sidebar.refresh().catch(() => null);
+    const row = sidebar.projects.find(
+      (item) => workspacePathKey(item.path) === workspacePathKey(path),
+    ) || { ...workspace, path };
+    const bound = await bindWorkspaceWithoutRuntime(row);
+    if (bound.ok || bound.committed) {
+      showEmptyTabsProject();
+      if (!bound.ok) reportSwitchFailure(row, null);
+      return true;
+    }
+    reportSwitchFailure(row, null);
+    return false;
+  });
 }
 
 // ═══════════════════════════════════════
@@ -14414,10 +14422,6 @@ async function handleOpenFolder() {
       openFolderAsWorkspace({
         transport,
         navigate: navigateInWindow,
-        adoptPrepared: adoptSpawnedSessionInPlace,
-        beforeWorkspaceCommit: () => commitTerminalTransition(),
-        beforeWorkspaceTransition: prepareEphemeralWorkspaceTransition,
-        onWorkspaceTransitionCancelled: cancelEphemeralWorkspaceTransition,
         renderError: (message) => messageRenderer.renderError(message),
       }),
     );

@@ -487,7 +487,7 @@ describe("native navigation stays on host origin", () => {
     expect(navigate).toHaveBeenCalledWith(expect.any(String), { targetCwd: "/work/gamma" });
   });
 
-  it("openFolderAsWorkspace registers and starts a fresh session", async () => {
+  it("openFolderAsWorkspace registers and binds the project empty", async () => {
     const transport = makeTransport();
     transport.pickFolder = vi.fn().mockResolvedValue("/work/delta");
     transport.addWorkspace.mockResolvedValue({
@@ -499,7 +499,6 @@ describe("native navigation stays on host origin", () => {
     const ok = await openFolderAsWorkspace({
       transport,
       navigate,
-      onBeforeSwap: vi.fn(),
       renderError: vi.fn(),
     });
 
@@ -507,13 +506,13 @@ describe("native navigation stays on host origin", () => {
     expect(transport.pickFolder).toHaveBeenCalled();
     expect(transport.addWorkspace).toHaveBeenCalledWith("/work/delta");
     expect(transport.prepareWorkspaceTarget).toHaveBeenCalledWith("/work/delta", {
-      forceNewSession: true,
-      reuseExisting: false,
+      bindOnly: true,
     });
+    expect(transport.commitWorkspaceTransition).toHaveBeenCalled();
     expect(navigate).toHaveBeenCalledWith(expect.any(String), { targetCwd: "/work/delta" });
   });
 
-  it("openFolderAsWorkspace starts a fresh session for an existing registration", async () => {
+  it("openFolderAsWorkspace binds an existing registration empty", async () => {
     const transport = makeTransport();
     transport.pickFolder = vi.fn().mockResolvedValue("/work/existing");
     transport.addWorkspace.mockResolvedValue({
@@ -525,15 +524,14 @@ describe("native navigation stays on host origin", () => {
     const ok = await openFolderAsWorkspace({
       transport,
       navigate,
-      onBeforeSwap: vi.fn(),
       renderError: vi.fn(),
     });
 
     expect(ok).toBe(true);
     expect(transport.prepareWorkspaceTarget).toHaveBeenCalledWith("/work/existing", {
-      forceNewSession: true,
-      reuseExisting: false,
+      bindOnly: true,
     });
+    expect(transport.commitWorkspaceTransition).toHaveBeenCalled();
     expect(navigate).toHaveBeenCalledWith(expect.any(String), { targetCwd: "/work/existing" });
   });
 });

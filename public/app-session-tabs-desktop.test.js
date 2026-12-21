@@ -3389,6 +3389,99 @@ async function waitClassicProjects(waitForRowId = W1_ID) {
   );
 }
 
+// Dr. Lin's rule: opening/registering a project always enters its static page.
+// Classic registration must bind the project empty — a spawned runtime without
+// a session file makes the host refuse every later open of that project's
+// history ("runtime identity for this session is unverified; retry").
+test("classic: adding a project binds it empty and shows the static welcome without spawning", async () => {
+  addedProjectFixture();
+  const socket = await bootClassic(() => import("./app.js?classic-add-project-empty"));
+  const preparesBefore = socket.frames("workspace_target_prepare").length;
+
+  await globalThis.__picotSidebar.addProjectViaPicker();
+
+  await vi.waitFor(() => expect(window.location.pathname).toBe(`/workspaces/${W2_ID}`), {
+    timeout: 3000,
+  });
+  await vi.waitFor(
+    () =>
+      expect(document.querySelector("#messages .welcome-workspace")?.textContent).toContain("/w2"),
+    { timeout: 3000 },
+  );
+
+  // Only a bindOnly prepare: the added project becomes the window's project
+  // and shows its static welcome page; no runtime is spawned.
+  const prepares = socket.frames("workspace_target_prepare").slice(preparesBefore);
+  expect(prepares.map((frame) => frame.args?.bindOnly)).toEqual([true]);
+  expect(prepares.filter((frame) => frame.args?.forceNewSession === true)).toEqual([]);
+  expect(prepares[0].args.targetCwd).toBe(W2);
+  expect(harness.boundWorkspaceId).toBe(W2_ID);
+  expect(document.getElementById("message-input").disabled).toBe(true);
+  expect(
+    globalThis.__picotSidebar.projects().some((item) => String(item.workspaceId).includes(W2_ID)),
+  ).toBe(true);
+});
+
+test("classic: opening the added project's history after registration succeeds", async () => {
+  addedProjectFixture({
+    snapshotMessages: {
+      b1: [
+        { role: "user", content: [{ type: "text", text: "hello from w2" }] },
+        { role: "assistant", content: [{ type: "text", text: "w2 reply" }] },
+      ],
+    },
+  });
+  const socket = await bootClassic(() => import("./app.js?classic-add-project-history"));
+
+  await globalThis.__picotSidebar.addProjectViaPicker();
+  await vi.waitFor(() => expect(window.location.pathname).toBe(`/workspaces/${W2_ID}`), {
+    timeout: 3000,
+  });
+  await vi.waitFor(() => expect(classicRow(W2_B1)).not.toBeNull(), { timeout: 3000 });
+
+  const preparesBefore = socket.frames("workspace_target_prepare").length;
+  classicRow(W2_B1).click();
+
+  await vi.waitFor(
+    () => expect(window.location.pathname).toBe(`/workspaces/${W2_ID}/sessions/b1`),
+    { timeout: 3000 },
+  );
+  // The history open prepares by sessionPath on a project with no spawned
+  // runtime — the host fail-closed guard is never tripped.
+  const opens = socket.frames("workspace_target_prepare").slice(preparesBefore);
+  expect(opens).toHaveLength(1);
+  expect(opens[0].args?.sessionPath).toBe(W2_B1);
+  expect(opens[0].args?.forceNewSession).toBe(false);
+  expect(socket.frames("workspace_target_prepare").some((f) => f.args?.forceNewSession)).toBe(
+    false,
+  );
+  expect(document.getElementById("messages").textContent).not.toContain("unverified");
+});
+
+test("classic: a workspace-only route with no open tab renders the static welcome", async () => {
+  harness.workspaces = [registryRow(W1_ID, W1, "w1")];
+  harness.projectDocs[`ui.sessionTabs.project.${W1_ID}`] = emptyProjectDoc();
+  // No live runtime: the page boots from the registry row alone.
+  harness.instances = [];
+  const socket = await bootClassic(() => import("./app.js?classic-workspace-only-empty"), {
+    route: `/workspaces/${W1_ID}`,
+    noBootstrap: true,
+  });
+
+  await vi.waitFor(
+    () =>
+      expect(document.querySelector("#messages .welcome-workspace")?.textContent).toContain("/w1"),
+    { timeout: 3000 },
+  );
+  // The empty project keeps its workspace-only route, renders the static
+  // welcome and opens no session (composer inert until a session is opened).
+  await vi.waitFor(() => expect(document.getElementById("message-input").disabled).toBe(true), {
+    timeout: 3000,
+  });
+  expect(window.location.pathname).toBe(`/workspaces/${W1_ID}`);
+  expect(socket.frames("workspace_target_prepare")).toEqual([]);
+});
+
 test("classic: closing the foreground project navigates to the landing page", async () => {
   harness.workspaces = [registryRow(W1_ID, W1, "w1"), registryRow(W2_ID, W2, "w2")];
   await bootClassic(() => import("./app.js?classic-close-foreground-landing"));

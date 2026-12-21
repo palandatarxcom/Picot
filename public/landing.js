@@ -594,7 +594,7 @@ async function restoreTabbedLaunch(rows = null, { classic = false } = {}) {
   return bindLandingProject(workspace);
 }
 
-// ── Sidebar seams (all four route into enterWorkspace) ─────────────────────
+// ── Sidebar seams ──────────────────────────────────────────────────────────
 
 // 1. Session-row selection.
 function handleSessionSelect(session, project) {
@@ -607,9 +607,9 @@ function handleWorkspaceNewChat(workspace) {
   return enterWorkspace(workspace?.path || "", { forceNewSession: true });
 }
 
-// 3. Post-add-project navigation.
+// 3. Post-add-project navigation: bind the project empty (no auto session).
 function handleRegisterWorkspace(targetCwd) {
-  return enterWorkspace(targetCwd || "", { forceNewSession: true });
+  return bindLandingProject({ path: targetCwd || "" });
 }
 
 /** Landing notices take the same i18n-key-plus-detail form as app.js. */

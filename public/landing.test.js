@@ -713,7 +713,7 @@ test("session-row seam routes prepare → commit → navigate", async () => {
   expect(navigated.searchParams.has("focusWorkspaceId")).toBe(false);
 });
 
-test("new-chat and post-add seams force a new session", async () => {
+test("new-chat seam forces a new session", async () => {
   await bootLanding();
   trackNavigation();
   await harness.sidebarInstance.onNewChat({ path: "/tmp/zero" });
@@ -722,9 +722,17 @@ test("new-chat and post-add seams force a new session", async () => {
     forceNewSession: true,
     reuseExisting: false,
   });
+});
+
+test("post-add registration seam binds the project empty", async () => {
+  await bootLanding();
+  trackNavigation();
   const launched = await harness.sidebarInstance.onRegisterWorkspace("/tmp/added");
   expect(launched).toBe(true);
-  expect(harness.prepares[1].options.forceNewSession).toBe(true);
+  // Dr. Lin's rule: registering a project enters its static page, never an
+  // auto-started session (a no-file spawn poisons that project's history).
+  expect(harness.prepares).toEqual([{ targetCwd: "/tmp/added", options: { bindOnly: true } }]);
+  expect(harness.commits).toHaveLength(1);
 });
 
 test("empty-registry picker can enter a workspace while picker lock is held", async () => {
@@ -733,7 +741,7 @@ test("empty-registry picker can enter a workspace while picker lock is held", as
   await vi.waitFor(() => expect(harness.pickerCalls).toEqual([1]));
   await vi.waitFor(() => expect(harness.prepares).toHaveLength(1));
   expect(harness.prepares[0].targetCwd).toBe("/tmp/picked");
-  expect(harness.prepares[0].options.forceNewSession).toBe(true);
+  expect(harness.prepares[0].options).toEqual({ bindOnly: true });
   expect(harness.commits).toEqual(harness.generations);
 });
 
