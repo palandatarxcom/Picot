@@ -160,7 +160,13 @@ import { WorkspaceFocusSidebar } from "./sidebar/workspace-focus-sidebar.js";
 import { createMainSidebarResizer, createSidebarResizer } from "./sidebar-resizer.js";
 import { createChatEmptyState } from "./tabs/chat-empty-state.js";
 import { createOpenSessionDialog, sessionTitle } from "./tabs/open-session-dialog.js";
-import { createProjectTabCountsPublisher, findRowId } from "./tabs/project-tab-counts.js";
+import {
+  createProjectTabCountsPublisher,
+  findRowId,
+  readStoredProjectDocs,
+} from "./tabs/project-tab-counts.js";
+import { createOccupancyFor } from "./tabs/runtime-occupancy.js";
+import { findOpenTab, projectSessionRow } from "./tabs/session-row-projection.js";
 import { RESTORE_NOTICE, restoreNotice } from "./tabs/session-run-restore.js";
 import { createSessionTabBar } from "./tabs/session-tab-bar.js";
 import { createSessionTabController } from "./tabs/session-tab-controller.js";
@@ -237,7 +243,6 @@ import {
   openFolderAsWorkspace,
   startInWindowNewSession,
   startNewProjectChat,
-  startRegisteredWorkspaceSession,
 } from "./workspace/actions.js";
 import { FileBrowser } from "./workspace/file-browser.js";
 import {
@@ -381,6 +386,7 @@ async function enterFocus(project) {
       typeof project.sessionCount === "number"
         ? project.sessionCount
         : (project.sessions?.length ?? 0),
+    historyCount: typeof project.sessionCount === "number" ? project.sessionCount : null,
   };
   const focusSidebar = new WorkspaceFocusSidebar(sessionList, {
     project,
@@ -389,7 +395,6 @@ async function enterFocus(project) {
     unread: sidebar.unread,
     streaming: sidebar.streamingFiles,
     buildSessionItem,
-    deletionBlockedReason: (filePath) => sidebar.deletionBlockedReason(filePath),
     renameBlockedReason: (filePath) => sidebar.renameBlockedReason(filePath),
     createIcon,
     registerStatusItem: (filePath, item) => {
@@ -401,8 +406,12 @@ async function enterFocus(project) {
     onNewTask: (p) => {
       handleNewProjectChat(p);
     },
-    onSessionSelect: handleSessionSelect,
-    onDelete: (filePath) => sidebar.deleteSession(filePath),
+    onSessionSelect: handleSessionSelection,
+    rowProjectionFor: (session, project) => classicSessionRowProjection(session, project),
+    canCloseSession: sidebar.canCloseSession,
+    onCloseSession: sidebar.onCloseSession,
+    onContextMenu: (event, item, session) =>
+      sidebar.showSessionContextMenu(event, item, session, { project }),
     onRename: (filePath, session, item) => sidebar.renameSession(filePath, session, item),
   });
   currentFocusSidebar = focusSidebar;
@@ -442,6 +451,7 @@ async function enterFocus(project) {
               typeof project.sessionCount === "number"
                 ? project.sessionCount
                 : (project.sessions?.length ?? 0),
+            historyCount: typeof project.sessionCount === "number" ? project.sessionCount : null,
             repository,
           },
         });
@@ -501,6 +511,7 @@ function refreshFocusView() {
         typeof project.sessionCount === "number"
           ? project.sessionCount
           : (project.sessions?.length ?? 0),
+      historyCount: typeof project.sessionCount === "number" ? project.sessionCount : null,
     },
     activeSessionFile: sidebar.activeSessionFile,
     unread: sidebar.unread,
@@ -1107,7 +1118,7 @@ function clearConversationRenderers() {
 // Session sidebar
 const sidebar = new SessionSidebar(
   document.getElementById("session-list"),
-  handleSessionSelect,
+  handleSessionSelection,
   handleNewProjectChat,
   {
     // Registry data source + workspace.* controls ride the broker transport.
@@ -1116,7 +1127,7 @@ const sidebar = new SessionSidebar(
       if (!project?.path) return handleOpenFolder();
       return transport.openInApp(project.path);
     },
-    onRegisterWorkspace: (targetCwd) => handleRegisteredWorkspace(targetCwd),
+    onRegisterWorkspace: (targetCwd, workspace) => handleRegisteredWorkspace(targetCwd, workspace),
     // Focus mode is disabled for feedback (2026-09): entry button hidden by
     // omitting onWorkspaceFocus — _workspaceFocusEnabled() then yields false.
     // Focus machinery (enterFocus/WorkspaceFocusSidebar/URL param) stays.
@@ -1133,10 +1144,6 @@ const sidebar = new SessionSidebar(
       } else {
         console.warn("[Sidebar] session notice:", message);
       }
-    },
-    // C4: a deleted session's composer draft goes with it.
-    onSessionDeleted: (filePath) => {
-      if (filePath) void composerDraftStore.clearForSessionFile(filePath);
     },
     // Tabbed interface: entering a project restores its tab set in place.
     onTabProjectEnter: (workspace) => void enterTabsProject(workspace),
@@ -1331,7 +1338,18 @@ wsClient.addEventListener("runtimeStarted", (event) => {
     // file the park is keyed by.
     const sessionFile = backgroundSessionFiles.resolve(event.detail);
     piQueuePark.forget(sessionFile);
-    sessionStoppedBanner.clear(sessionFile);
+    // The null stop key belongs to the foreground runtime alone: a background
+    // runtimeStarted with an unresolved file must never clear (or set) it.
+    const current = wsClient.getRuntimeTarget();
+    const ownsForeground =
+      Boolean(current) &&
+      event.detail?.workspaceId === current.workspaceId &&
+      event.detail?.sessionId === current.sessionId &&
+      (!event.detail?.instanceId ||
+        !current.instanceId ||
+        event.detail.instanceId === current.instanceId);
+    if (ownsForeground) sessionStoppedBanner.clear(sessionFile || null);
+    else if (sessionFile) sessionStoppedBanner.clear(sessionFile);
     if (sessionFile && sessionFile === activeUiSessionFile) {
       renderPiQueue(null);
       sessionStoppedBanner.sync(activeUiSessionFile);
@@ -3820,7 +3838,7 @@ wsClient.addEventListener("notificationActivated", (e) => {
   if (wsClient.getRuntimeTarget()?.sessionId === sessionFile) return;
   if (wsClient.connectionState !== "open") return;
   try {
-    void handleSessionSelect({ filePath: sessionFile, cwd: cwd || undefined });
+    void handleSessionSelection({ filePath: sessionFile, cwd: cwd || undefined });
   } catch (error) {
     console.error("[Notifications] failed to route to the finished session:", error);
   }
@@ -3920,7 +3938,7 @@ wsClient.addEventListener("projectControlChanged", (e) => {
   // session and held here — there is no tab controller to hold it. The event of
   // this window's own take-back select is skipped: it is GAINING control.
   const sessionId = e.detail?.sessionId;
-  if (!sessionTabs && sessionId && sessionId === wsClient.getRuntimeTarget()?.sessionId) {
+  if (!tabsInterfaceMounted && sessionId && sessionId === wsClient.getRuntimeTarget()?.sessionId) {
     if (classicTakeBackSessionId !== sessionId) {
       classicControlMirror.mark(sessionId);
       updateUI();
@@ -3941,6 +3959,7 @@ wsClient.addEventListener("projectTabsChanged", (e) => {
   const workspaceId = canonicalWorkspaceId({ workspaceId: e.detail?.workspaceId });
   if (!workspaceId || !sessionTabs?.isProjectMirror(workspaceId)) return;
   const previousActive = sessionTabs.view().activeSessionId;
+  const previousRoute = wsClient.getRuntimeTarget();
   sessionTabs.adoptRemoteSet({
     workspaceId,
     tabs: e.detail?.tabs,
@@ -3951,6 +3970,14 @@ wsClient.addEventListener("projectTabsChanged", (e) => {
   // switch, so nothing would ever reach this window: read its state here.
   const activeSessionId = sessionTabs.view().activeSessionId;
   if (activeSessionId && activeSessionId !== previousActive) {
+    // Only an actual foreground route-target change counts as an activation.
+    if (
+      (previousRoute?.sessionId ?? null) !== activeSessionId ||
+      (previousRoute?.workspaceId &&
+        normalizedWorkspaceId(previousRoute.workspaceId) !== normalizedWorkspaceId(workspaceId))
+    ) {
+      noteForegroundActivation();
+    }
     followMirroredActiveSession(workspaceId, activeSessionId);
   }
   sessionTabsUi?.render();
@@ -4323,16 +4350,34 @@ function handleRPCEvent(event) {
       // The process that held the queued messages is gone, so its pills must
       // not outlive it: returning to that session spawns a fresh runtime.
       piQueuePark.forget(eventSessionFile);
+      if (!tabsInterfaceMounted) {
+        // Classic: only refresh the instances/state and clear the ended
+        // runtime's streaming — this never closes the session or its row.
+        if (eventSessionFile) sidebar.setStreaming(eventSessionFile, false);
+        void sessionTabsCore?.refreshLiveInstances().then(() => renderClassicSessionRows());
+      }
       sessionTabsUi?.render();
       renderPiQueue(piQueuePark.get(activeUiSessionFile));
       // B′ in-place stopped state: the runtime behind this view is gone, so
       // no streaming UI may survive it and the composer is dead — the host
       // rejects sends to a stopped runtime (unauthorized_target), so the
       // composer must not offer a send that cannot succeed.
-      sessionStoppedBanner.mark(
-        eventSessionFile,
-        event.type === "runtime_crashed" ? "crashed" : "stopped",
-      );
+      {
+        // The null stop key is written only by THIS foreground target's own
+        // event; a mirrored/background frame may mark only a real file.
+        const ownsForegroundStopKey = Boolean(currentTarget) && eventBelongsToCurrentRuntime;
+        if (ownsForegroundStopKey) {
+          sessionStoppedBanner.mark(
+            eventSessionFile,
+            event.type === "runtime_crashed" ? "crashed" : "stopped",
+          );
+        } else if (eventSessionFile) {
+          sessionStoppedBanner.mark(
+            eventSessionFile,
+            event.type === "runtime_crashed" ? "crashed" : "stopped",
+          );
+        }
+      }
       if (eventSessionFile === activeUiSessionFile) {
         if (state.isStreaming) {
           state.setStreaming(false);
@@ -4430,6 +4475,17 @@ function handleBackgroundRPCEvent(sessionFile, event, runtimeId) {
       // the green dot must not outlive its process, and neither may its queue.
       sidebar.setStreaming(sessionFile, false);
       piQueuePark.forget(sessionFile);
+      // An explicit stop is a state of its own: suppress the row light (tint
+      // stays) and forbid the healthy routing-target shortcut.
+      // A background instance never owns the foreground's null stop key; an
+      // unresolved file simply cannot be marked.
+      if (sessionFile) {
+        sessionStoppedBanner.mark(
+          sessionFile,
+          event.type === "runtime_crashed" ? "crashed" : "stopped",
+        );
+      }
+      sessionTabsUi?.render();
       break;
     case "tool_execution_start":
       // ask_user_question in a background session parks its card state; the
@@ -6568,6 +6624,9 @@ function previewCatalogModels() {
 }
 
 async function fetchModelInfo() {
+  // A snapshot, profile restore, or last-model inheritance can bind a model
+  // while this read is in flight; that newer choice outranks a stale reply.
+  const selectionBefore = `${currentModelProvider}\u0000${currentModelId}`;
   try {
     const [modelsResult, stateResult] = await Promise.all([
       rpcCommand({ type: "get_available_models" }, null, true),
@@ -6584,43 +6643,64 @@ async function fetchModelInfo() {
         didAutoOpenEmptyModelsDropdown = false;
       }
     }
-    if (stateData.success && stateData.data?.model) {
-      currentModelProvider = stateData.data.model.provider || "";
-      currentModelId = stateData.data.model.id || "";
-
-      const model = availableModels.find((entry) =>
-        isSelectedModel(entry, {
-          provider: currentModelProvider,
-          modelId: currentModelId,
-        }),
-      );
-      // pi reports a model the registry does not know (config change, removed
-      // provider). Fall back only within the curated list: picking an
-      // un-enabled model here would move the session off the user's choice.
-      if (!model && visibleModels.length > 0) {
-        const fallbackModel = visibleModels[0];
-        const resp = await rpcCommand({
-          type: "set_model",
-          provider: fallbackModel.provider,
-          modelId: fallbackModel.id,
-        });
-        if (resp?.success) {
-          currentModelProvider = fallbackModel.provider || "";
-          currentModelId = fallbackModel.id;
-          if (fallbackModel.contextWindow) {
-            contextWindowSize = fallbackModel.contextWindow;
+    if (stateData.success && stateData.data) {
+      const selectionMoved = `${currentModelProvider}\u0000${currentModelId}` !== selectionBefore;
+      const reportedModel = stateData.data.model;
+      if (!selectionMoved) {
+        if (reportedModel) {
+          currentModelProvider = reportedModel.provider || "";
+          currentModelId = reportedModel.id || "";
+        }
+        const reportedEntry = reportedModel
+          ? availableModels.find((entry) =>
+              isSelectedModel(entry, {
+                provider: currentModelProvider,
+                modelId: currentModelId,
+              }),
+            )
+          : null;
+        // pi reports no model (a fresh runtime) or one the registry does not
+        // know (config change, removed provider). Fall back only within the
+        // curated list: picking an un-enabled model here would move the session
+        // off the user's choice. A no-model runtime prefers the last manual pick.
+        let fallbackModel = null;
+        if (!reportedModel) {
+          const last = visibleModels.length > 0 ? getLastModel() : null;
+          fallbackModel =
+            (last &&
+              visibleModels.find((entry) =>
+                isSelectedModel(entry, { provider: last.provider, modelId: last.modelId }),
+              )) ||
+            visibleModels[0] ||
+            null;
+        } else if (!reportedEntry && visibleModels.length > 0) {
+          fallbackModel = visibleModels[0];
+        }
+        if (fallbackModel) {
+          const resp = await rpcCommand({
+            type: "set_model",
+            provider: fallbackModel.provider,
+            modelId: fallbackModel.id,
+          });
+          if (
+            resp?.success &&
+            `${currentModelProvider}\u0000${currentModelId}` === selectionBefore
+          ) {
+            currentModelProvider = fallbackModel.provider || "";
+            currentModelId = fallbackModel.id;
+            if (fallbackModel.contextWindow) {
+              contextWindowSize = fallbackModel.contextWindow;
+              updateTokenUsage();
+            }
+          }
+        } else if (reportedEntry) {
+          updateModelLabel();
+          if (reportedEntry.contextWindow) {
+            contextWindowSize = reportedEntry.contextWindow;
             updateTokenUsage();
           }
         }
-      } else {
-        updateModelLabel();
-        if (model?.contextWindow) {
-          contextWindowSize = model.contextWindow;
-          updateTokenUsage();
-        }
       }
-    }
-    if (stateData.success && stateData.data) {
       if (stateData.data.thinkingLevel) {
         currentThinkingLevel = stateData.data.thinkingLevel;
         updateThinkingBtn();
@@ -7005,7 +7085,7 @@ setupSessionSearchDialog({
         // A collapsed workspace group hides the row the search jumps to:
         // expand the group and center the row before the select lands.
         sidebar?.revealSessionInWorkspace?.(project, target);
-        void handleSessionSelect(target, project);
+        void handleSessionSelection(target, project);
         return;
       }
     }
@@ -7376,26 +7456,59 @@ function handleSessionSelect(session, project, options = {}) {
   // but a FAILED or cancelled switch leaves the previous session adopted, so its
   // identity is kept aside and restored when the target never moved.
   const previousActivation = activatedSession;
+  const selectedFile = session?.filePath || "";
+  const previousActiveFile = sidebar.activeSessionFile;
+  const previousRead = selectedFile
+    ? {
+        unread: sidebar.unread.has(selectedFile),
+        attention: sidebar.attention.get(selectedFile) ?? null,
+      }
+    : null;
   clearActivatedSession();
-  // Selecting another session abandons an unpersisted provisional row (Pi
-  // never wrote its JSONL). This is the single choke point both sidebars
-  // converge on — the normal sidebar's wrapped rows and the Focus sidebar's
-  // own onSessionSelect — so the retirement cannot diverge between modes.
-  // Selecting the provisional row itself (Focus renders it through the raw
-  // builder) keeps the row: the chat stays in that session.
-  if (
-    session?.filePath &&
-    sidebar.provisionalSession &&
-    sidebar.provisionalSession.filePath !== session.filePath
-  ) {
-    sidebar.retireProvisionalSession();
-  }
+  // The provisional row is no longer retired here: both modes retire an empty
+  // session only through the safe close path (idle + proven absent + exact
+  // stop), and identity convergence clears the row when the real file lands.
   const run = sessionSelectChain.then(() => handleSessionSelectImpl(session, project, options));
   // Keep the chain alive even if this selection rejects.
   sessionSelectChain = run.catch(() => {});
   const restore = () => restoreActivatedSession(previousActivation);
   void run.then(restore, restore);
-  return run;
+  const restoreOnFailure = (result) => {
+    if (!previousRead) return result;
+    if (result?.workspaceId && result?.sessionId) return result;
+    // A failed/cancelled route never adopted the session: the previous row
+    // stays current and an unread/attention mark is not cleared by the try.
+    if (
+      sidebar.activeSessionFile === selectedFile &&
+      sidebar.activeSessionFile !== previousActiveFile
+    ) {
+      sidebar.activeSessionFile = previousActiveFile;
+    }
+    if (previousRead.unread && !sidebar.unread.has(selectedFile)) {
+      sidebar.unread.add(selectedFile);
+      sidebar.saveUnread?.();
+    }
+    if (previousRead.attention && sidebar.attention.get(selectedFile) !== previousRead.attention) {
+      sidebar.attention.set(selectedFile, previousRead.attention);
+    }
+    sidebar.render();
+    return result;
+  };
+  return run.then(
+    (result) => restoreOnFailure(result),
+    (error) => {
+      restoreOnFailure(null);
+      throw error;
+    },
+  );
+}
+
+/** Classic rows open through the shared set; everything else keeps routing. */
+function handleSessionSelection(session, project, options = {}) {
+  if (!sessionTabsCore || tabsInterfaceMounted || chatInterfaceMode.isTabs()) {
+    return handleSessionSelect(session, project, options);
+  }
+  return openClassicSession(session, project, options);
 }
 
 async function handleSessionSelectImpl(session, project, options = {}) {
@@ -7475,7 +7588,11 @@ async function handleSessionSelectImpl(session, project, options = {}) {
         sessionFile: session.filePath,
         selectedWorkspacePath,
         workspaceGeneration: committed?.workspaceGeneration,
+        requestOwnership: options?.requestOwnership ?? null,
       });
+      // A stale classic request was abandoned before route adoption: do not
+      // run post-adoption workspace side effects for a target nobody adopted.
+      if (!adopted) return null;
       void settleEphemeralForAdoptedWorkspace();
       sidebar.refresh({ workspacePath: selectedWorkspacePath });
       return adopted;
@@ -7536,6 +7653,7 @@ async function handleSessionSelectImpl(session, project, options = {}) {
       return await adoptPreparedRuntimeInDocument(prepared, {
         sessionFile: session.filePath,
         selectedWorkspacePath,
+        requestOwnership: options?.requestOwnership ?? null,
       });
     } catch (error) {
       console.error("[Session route] runtime transition failed:", error);
@@ -7569,11 +7687,20 @@ async function handleSessionSelectImpl(session, project, options = {}) {
 // generation clients must rebind from the commit reply instead.
 async function adoptPreparedRuntimeInDocument(
   prepared,
-  { sessionFile = null, selectedWorkspacePath = "", workspaceGeneration = null } = {},
+  {
+    sessionFile = null,
+    selectedWorkspacePath = "",
+    workspaceGeneration = null,
+    requestOwnership = null,
+  } = {},
 ) {
   const instances = (await transport.runtimeInstances())?.instances || [];
   const target = resolvePreparedRuntimeTarget(instances, prepared);
   if (!target) throw new Error("Prepared session runtime is unavailable");
+  // A classic open request carries its click-time ownership through every
+  // adoption await: if another path took the foreground while the runtime
+  // list was in flight, abandon before touching route/controller/runtime.
+  if (requestOwnership && !requestOwnership.owns()) return null;
   canonicalBootHistoryPending = false;
   const preparedHistoryMode = normalizeHistoryMode(prepared?.historyMode);
   if (preparedHistoryMode) rememberHistoryMode(target, preparedHistoryMode);
@@ -7613,13 +7740,21 @@ async function adoptPreparedRuntimeInDocument(
   // The real adoption boundary: the host confirmed the binding, this window
   // adopted the route and the target now names the session. Reading starts
   // here (spec §2.2.5) — no focus, scroll or rendering requirement.
+  noteForegroundActivation();
+  noteAdoptedProject(target.workspaceId);
   noteActivatedSession({
     workspaceId: target.workspaceId,
     sessionId: target.sessionId,
     sessionFile,
   });
-  void syncSessionTabsAfterAdoption(target, sessionFile);
+  requestOwnership?.noteOwnCommit?.();
+  void syncSessionTabsAfterAdoption(target, sessionFile, requestOwnership);
   mirrorActiveSessionFile = sessionFile;
+  // A successful adoption means a live runtime is (re)attached: the stopped
+  // banner/latch ends with it, including the foreground's null-file key (the
+  // old unknown-file foreground target is gone).
+  sessionStoppedBanner.clear(null);
+  if (sessionFile) sessionStoppedBanner.clear(sessionFile);
   // The Pi-persisted session id belongs to the session this window just left:
   // Info reads before the new snapshot must use the adopted target id, never
   // the previous file's header id (which fails as session_file_mismatch).
@@ -7663,6 +7798,12 @@ async function settleEphemeralForAdoptedWorkspace() {
 // runtime in place and reset the chat surface for the brand-new session.
 // The swap overlay raised before prepare comes down in actions.js on success.
 async function adoptSpawnedSessionInPlace(prepared, { targetCwd, workspaceGeneration } = {}) {
+  // Positive spawn provenance, recorded before adoption so the post-adoption
+  // sync sees this session as an in-window draft, never as history.
+  sessionTabsCore?.noteSpawnDraft?.({
+    workspaceId: prepared?.targetWorkspaceId,
+    sessionId: prepared?.targetSessionId,
+  });
   if (targetCwd) foregroundWorkspacePath = targetCwd;
   updateWorkspaceIndicator(targetCwd || foregroundWorkspacePath);
   if (targetCwd && !filePreviewPanel.hasPersistedTabs?.(targetCwd)) {
@@ -7674,6 +7815,9 @@ async function adoptSpawnedSessionInPlace(prepared, { targetCwd, workspaceGenera
     workspaceGeneration,
   });
   await resetUiForNewSession();
+  // A spawned runtime starts with its own model state; refresh the picker
+  // against it so a new session never opens with an empty selector.
+  void fetchModelInfo();
   // The full-page boot used to show a provisional "New Session" row via
   // refreshInitialSidebar; in-place adoption owns that now. The row rides
   // the pending state and materializes on the refresh below (or the next
@@ -7906,7 +8050,7 @@ function handleMirrorSync(data) {
     // persisted row instead of showing both.
     sidebar.rebindProvisionalSession(receivedSessionFile);
     sidebar.setActive(receivedSessionFile);
-    if (!sessionTabs) setSessionInfoTabAvailable(true);
+    if (!tabsInterfaceMounted) setSessionInfoTabAvailable(true);
     restoreSessionUiState(receivedSessionFile);
     resolveAndApplyFocus();
     // An in-place switch keeps this document, so nothing re-fires the Info
@@ -7999,6 +8143,7 @@ function handleMirrorSync(data) {
     data.runtimeSessionId || data.sessionId || data.sessionFile || null;
   // Commit authoritative route before any host data or Git probe. Those v2
   // requests derive workspace scope from WebSocketClient's current route.
+  const previousRoutingTarget = wsClient.getRuntimeTarget();
   wsClient.setRoutingContext({
     workspaceId: authoritativeWorkspaceId,
     sessionId: authoritativeSessionId,
@@ -8009,6 +8154,14 @@ function handleMirrorSync(data) {
     sessionId: authoritativeSessionId,
     instanceId: data.instanceId,
   });
+  if (
+    (previousRoutingTarget?.sessionId ?? null) !== (authoritativeSessionId ?? null) ||
+    (previousRoutingTarget?.workspaceId &&
+      normalizedWorkspaceId(previousRoutingTarget.workspaceId) !==
+        normalizedWorkspaceId(authoritativeWorkspaceId))
+  ) {
+    noteForegroundActivation();
+  }
   // F1: a confirmed-file (or route) change bumps the foreground sequence so
   // operations frozen for the previous identity can never land here. A
   // pending fork prefill survives only its own fork-result sync (previous
@@ -8287,6 +8440,15 @@ globalThis.__picotSessionDebug = sessionDebug;
 // gate it feeds (same pattern as __picotSessionDebug).
 globalThis.__picotSessionView = {
   select: handleSessionSelect,
+  // Test seam: classic assembly (shared open set + controller) is live.
+  classicReady: () => Boolean(sessionTabsCore && !tabsInterfaceMounted),
+  tabsWorkspaceId: () => sessionTabs?.currentWorkspaceId?.() ?? null,
+  // Increments only on actual foreground activation/route/project change.
+  foregroundGeneration: () => foregroundActivationGeneration,
+  // Counts persisted landing-evidence keys only (not spawn/adopted sets).
+  draftEvidenceCount: () => sessionTabsCore?.draftEvidenceCount?.() ?? 0,
+  draftEvidenceKeys: () => sessionTabsCore?.draftEvidenceKeys?.() ?? [],
+  pendingSearchLocate: () => pendingSearchLocate,
   configReady: () => configReadiness.isReady(),
   // Test seam for the same-workspace session branch: it compares against the
   // file browser's current workspace, which only a host-driven file-tree load
@@ -8304,7 +8466,6 @@ globalThis.__picotSessionView = {
 // Test seam for the registry mutation flows (remove/re-add) whose entry
 // points live inside SessionSidebar but need the full app object graph.
 globalThis.__picotSidebar = {
-  removeWorkspace: (workspace) => sidebar.removeFromList(workspace),
   addProjectViaPicker: () => sidebar.addProjectViaPicker(),
   // The rows this window shows, in sidebar order, and the close-project path.
   projects: () => sidebar.projects,
@@ -8317,6 +8478,10 @@ globalThis.__picotSidebar = {
     if (!project) return Promise.resolve(false);
     sidebar.setWorkspaceExpanded(project, true);
     return sidebar.ensureWorkspaceSessions(project).then(() => true);
+  },
+  isWorkspaceExpanded: (workspaceId) => {
+    const project = tabsProjectRow(workspaceId);
+    return Boolean(project && sidebar.isWorkspaceExpanded(project));
   },
   // The sidebar tile "+" path for one project (cross to the current one).
   newProjectChat: (project) => handleNewProjectChat(project),
@@ -9219,6 +9384,29 @@ function scrollToPagedEntry(entryId) {
 
 function locateSearchHitEntry(entryId, searchToken = null) {
   return locatePagedEntry(entryId, { searchToken });
+}
+
+/**
+ * A search hit whose session is already the healthy foreground target skips
+ * re-adoption but still has to consume its entryId through the existing locate
+ * path (load the paged window first if the page is not active yet).
+ */
+function locateSearchHitOnCurrentSession({ target, sessionFile, entryId } = {}) {
+  if (!entryId || !target?.workspaceId || !target?.sessionId) return;
+  rememberSearchLocate(sessionFile, entryId);
+  if (!pendingSearchLocate) return;
+  if (pageHistoryActiveForForeground()) {
+    const pending = takePendingSearchLocate(sessionFile);
+    if (pending) void locateSearchHitEntry(entryId, pending.token);
+    return;
+  }
+  if (historyModeForTarget(target, sessionFile) === "paged") {
+    void loadPagedHistory(target, sessionFile);
+    return;
+  }
+  // A legacy session has no entry-level locate path: do not leave a stale
+  // pending locate behind for the next route.
+  clearPendingSearchLocate();
 }
 
 function locatePagedEntry(entryId, { searchToken = null, scroll = true } = {}) {
@@ -10798,13 +10986,20 @@ wsClient.addEventListener("registryChanged", (event) => {
     const order = sidebar.projects.map((item) => canonicalWorkspaceId(item));
     const row = sidebar.projects.find((item) => workspaceIdsMatch(item, closedId));
     if (row) sidebar.removeProjectRow(row);
-    // This window's own project is gone: leaving is still the host registry's
-    // call (an unreadable registry is not proof), same as before.
-    if (
-      tabsProjectRegistryId &&
-      canonicalWorkspaceId({ registryId: closedId }) === tabsProjectRegistryId
-    ) {
-      void leaveClosedTabsProject({ registryId: closedId }, order);
+    const closedTarget = row ?? { registryId: closedId };
+    if (sidebar.tabsMode) {
+      // This window's own project is gone: leaving is still the host registry's
+      // call (an unreadable registry is not proof), same as before.
+      if (
+        tabsProjectRegistryId &&
+        canonicalWorkspaceId({ registryId: closedId }) === tabsProjectRegistryId
+      ) {
+        void leaveClosedTabsProject(closedTarget, order);
+      }
+    } else {
+      // Classic: background closes leave the foreground alone; the foreground
+      // project goes to landing inside leaveClosedTabsProject.
+      void leaveClosedTabsProject(closedTarget, order);
     }
     return;
   }
@@ -10813,7 +11008,12 @@ wsClient.addEventListener("registryChanged", (event) => {
   // the launch is still in flight — swallowing it there hides a re-added
   // workspace's history rows until some later refresh. The extra refresh is
   // idempotent; the sidebar's own state preserves expansion and scroll.
-  void sidebar.refresh().then(() => leaveClosedTabsProject());
+  void sidebar
+    .refresh()
+    .then(() => {
+      void sessionTabsCore?.refreshProjectMeta?.();
+    })
+    .then(() => leaveClosedTabsProject());
 });
 
 wsClient.addEventListener("hostCapabilities", () => {
@@ -10859,6 +11059,9 @@ const chatInterfaceMode = createChatInterfaceMode({
   canPersist: canPersistUiPreference,
 });
 let sessionTabs = null;
+let sessionTabsCore = null;
+let sessionTabsInitStarted = false;
+let tabsInterfaceMounted = false;
 // No open tab in tabs mode: the composer is inert until a session is opened.
 let tabsEmptyState = false;
 
@@ -10878,15 +11081,35 @@ function tabbedRuntimeFlow() {
 let sessionTabsUi = null;
 
 /**
- * The toolbar's half of the same projection: the CURRENT project's rollup, in
- * words, beside a light of the same state. Never the current tab's state and
- * never another project's (spec §2.2.2).
+ * Tabs mode: the toolbar's half of the same projection — the CURRENT project's
+ * rollup, in words, never the current tab's state and never another project's
+ * (spec §2.2.2). Classic mode: the state of the session being viewed.
  */
-function renderTaskToolbar(workspaceId) {
+function renderTaskToolbar(workspaceId, view = null) {
   const root = document.getElementById("header-task-summary");
   const tag = document.getElementById("header-task-tag");
   if (!root || !tag) return;
-  const summary = taskStatus.toolbarSummary(workspaceId);
+  // Tabs mode: the current PROJECT's rollup (spec §2.2.2). Classic mode has no
+  // tab lights on screen, so the toolbar follows the session being viewed:
+  // idle/unknown/no viewed session shows nothing.
+  let summary;
+  if (!tabsInterfaceMounted) {
+    const activeTab = view?.tabs?.find((tab) => tab.sessionId === view.activeSessionId);
+    const raw = activeTab
+      ? taskStatus.sessionState({
+          workspaceId: workspaceId || "",
+          sessionId: activeTab.sessionId,
+          sessionFile: activeTab.sessionFile || "",
+        })
+      : null;
+    summary = {
+      state: raw && raw !== "idle" && raw !== "unknown" ? raw : null,
+      incomplete: false,
+      hasProject: Boolean(workspaceId),
+    };
+  } else {
+    summary = taskStatus.toolbarSummary(workspaceId);
+  }
   // Same source and colour as the current project's sidebar row. The toolbar
   // shows a coloured TEXT TAG (no dot): the four task words whenever a state
   // is known — even while the rollup is unconfirmed (Dr. Lin 2026-12-07);
@@ -10969,6 +11192,23 @@ async function surfaceRestoreNotice(target, sessionFile) {
  */
 let tabsProjectRegistryId = null;
 
+// App-level foreground activation generation: every successful foreground
+// activation, route switch or foreground project change bumps it. Draft
+// retirement binds one captured value for its whole batch.
+let foregroundActivationGeneration = 0;
+function noteForegroundActivation() {
+  foregroundActivationGeneration += 1;
+}
+
+// Most recently CONFIRMED adopted project (adoption proof commit point). A
+// provisional entry into another project never updates this; restore-pointer
+// compensation only ever targets this project.
+let lastAdoptedProjectId = null;
+function noteAdoptedProject(workspaceId) {
+  const normalized = normalizedWorkspaceId(workspaceId);
+  if (normalized) lastAdoptedProjectId = normalized;
+}
+
 /** The project this window shows is a mirror: another window holds its control. */
 function tabsProjectMirror() {
   return Boolean(sessionTabs?.isProjectMirror(tabsProjectRegistryId));
@@ -11043,19 +11283,25 @@ function enterTabsProject(workspace, { restoreSource = true } = {}) {
     else if (!previous) dropTabsProjection({ navigate: false });
     return false;
   };
+  const projectChanged = Boolean(targetId && targetId !== previous);
+  let sourceRetirement = null;
   tabsProjectEntry = tabsProjectEntry
     .catch(() => {})
     .then(async () => {
       // Leaving the CURRENT project abandons its history-less sessions: only
       // unsent input is lost (Dr. Lin 2026-12-06). Re-clicking the project the
       // window is already on is not a switch and retires nothing.
-      if (targetId && targetId !== previous) {
-        await entry.retireProvisionalTabs?.();
+      if (projectChanged) {
+        const retireGeneration = foregroundActivationGeneration;
+        sourceRetirement = await entry.retireProvisionalTabs?.({
+          generation: retireGeneration,
+        });
       }
       return entry.enter({
         workspaceId: targetId,
         cwd: workspace.path || workspace.canonicalPath,
         startActive: true,
+        persistLastWorkspace: false,
       });
     })
     .then(async (view) => {
@@ -11065,6 +11311,30 @@ function enterTabsProject(workspace, { restoreSource = true } = {}) {
       // project — but only a proven binding (or an adopted session) makes the
       // window actually be on it.
       tabsProjectRegistryId = targetId;
+      if (projectChanged) {
+        noteForegroundActivation();
+        const projectCommitGeneration = foregroundActivationGeneration;
+        noteAdoptedProject(targetId);
+        if (sessionTabs?.view().activeSessionId !== null) {
+          void sessionTabsCore?.persistLastWorkspacePointer?.({
+            workspaceId: targetId,
+            generation: projectCommitGeneration,
+          });
+        }
+        // Cleanup only for a retirement that completed under its captured
+        // generation; the keep-set is re-read at cleanup time.
+        if (sourceRetirement?.completed) {
+          const cleanupGeneration = foregroundActivationGeneration;
+          const previousDoc = sessionTabsCore
+            ? await sessionTabsCore.store.loadProjectStrict(previous).catch(() => null)
+            : null;
+          if (previousDoc && foregroundActivationGeneration === cleanupGeneration) {
+            sessionTabsCore?.clearProjectDraftEvidence?.(previous, {
+              keepTabs: previousDoc.tabs,
+            });
+          }
+        }
+      }
       sessionTabsUi?.render();
       // N5(c): an empty project has no active tab. Give the window a
       // legitimate Registered binding for THAT project (bindOnly: no runtime,
@@ -11116,18 +11386,31 @@ function reportSwitchFailure(workspace, error) {
 async function restoreTabsProjection(workspaceId) {
   const row = tabsProjectRow(workspaceId);
   if (!sessionTabsUi || !row) return;
+  // Request-level ownership: a restore whose source document read resolves
+  // after a newer foreground takeover must not re-enter the old project.
+  const restoreOwnership = captureForegroundOwnership();
+  let entered;
   try {
     // Display only: the source session was never stopped, so nothing spawns.
-    await sessionTabsUi.enter({
+    entered = await sessionTabsUi.enter({
       workspaceId: canonicalWorkspaceId(row),
       cwd: row.path || row.canonicalPath,
       startActive: false,
+      persistLastWorkspace: false,
+      commitGuard: restoreOwnership.owns,
     });
   } catch (error) {
     console.warn("[tabs] restoring the previous project failed:", error);
     return;
   }
+  if (entered === null || !restoreOwnership.owns()) return;
   tabsProjectRegistryId = canonicalWorkspaceId(row);
+  noteForegroundActivation();
+  noteAdoptedProject(tabsProjectRegistryId);
+  void sessionTabsCore?.persistLastWorkspacePointer?.({
+    workspaceId: tabsProjectRegistryId,
+    generation: foregroundActivationGeneration,
+  });
   tabsEmptyState = sessionTabs?.view().activeSessionId === null;
   sessionTabsUi.render();
   updateUI();
@@ -11140,6 +11423,7 @@ function showEmptyTabsProject() {
   leavePagedHistory();
   clearNavigationIndex();
   clearConversationRenderers();
+  widgetMirrorRegistry.handleSessionSwitch([]);
   renderWorkspaceWelcome();
   updateUI();
 }
@@ -11153,8 +11437,28 @@ function showEmptyTabsProject() {
  * authority: a failed list read leaves the window where it is (an unreadable
  * registry is not proof of where to go).
  */
+/**
+ * Whether a classic window is showing the project that just closed. The
+ * foreground path is what `isCurrentWorkspace` compares; the controller id is
+ * the fallback when a caller only names the project.
+ */
+function isForegroundClassicProject(workspace) {
+  if (!workspace) return false;
+  const closedPath = workspacePathKey(workspace.path || workspace.canonicalPath || "");
+  if (closedPath) return closedPath === workspacePathKey(getCurrentWorkspacePath());
+  const closedId = canonicalWorkspaceId(workspace);
+  return Boolean(closedId && closedId === sessionTabs?.currentWorkspaceId?.());
+}
+
 async function leaveClosedTabsProject(closedWorkspace = null, sidebarOrder = null) {
-  if (!tabsProjectRegistryId || !sidebar.tabsMode) return;
+  if (!sidebar.tabsMode) {
+    // Classic windows have no tab set to hand over: a closed foreground
+    // project has no surface left, so it goes to landing; a background close
+    // leaves the foreground alone (the caller already dropped its row).
+    if (isForegroundClassicProject(closedWorkspace)) navigateToLanding();
+    return;
+  }
+  if (!tabsProjectRegistryId) return;
   const leaving = tabsProjectRegistryId;
   const closedId = canonicalWorkspaceId(closedWorkspace) || leaving;
   if (closedId !== leaving) return; // another project's close is not ours to follow
@@ -11202,7 +11506,10 @@ async function leaveClosedTabsProject(closedWorkspace = null, sidebarOrder = nul
       { ...heirRow, path: heirRow.canonicalPath || heirRow.path || "" },
       { restoreSource: false },
     );
-    if (entered) return;
+    if (entered) {
+      if (expandProjectRow(candidate)) sidebar.render();
+      return;
+    }
     // The user switched while this entry was running: their choice wins.
     if (tabsProjectRegistryId !== leaving) return;
     lastRefused = heirRow.canonicalPath || heirRow.path || candidate;
@@ -11226,6 +11533,7 @@ async function leaveClosedTabsProject(closedWorkspace = null, sidebarOrder = nul
  * when other projects still exist (landing would claim there is none).
  */
 function dropTabsProjection({ navigate = true } = {}) {
+  noteForegroundActivation();
   tabsProjectRegistryId = null;
   sessionTabs?.forget?.(null);
   tabsEmptyState = true;
@@ -11251,7 +11559,10 @@ function showTabsLanding() {
  * and routing only — it never binds the window or opens a session.
  */
 async function applyWorkspaceForeground(workspace) {
+  noteForegroundActivation();
   const workspaceId = canonicalWorkspaceId(workspace);
+  noteAdoptedProject(workspaceId);
+  const pointerGeneration = foregroundActivationGeneration;
   try {
     wsClient.setRoutingContext({ workspaceId, sessionId: null });
   } catch (error) {
@@ -11271,6 +11582,10 @@ async function applyWorkspaceForeground(workspace) {
   }
   await refreshFileBrowserForWorkspace(workspace.path, { force: true }).catch(() => null);
   void gitPanel.refresh();
+  void sessionTabsCore?.persistLastWorkspacePointer?.({
+    workspaceId,
+    generation: pointerGeneration,
+  });
 }
 /**
  * Bind a project without a runtime. Resolves `{ok, committed}`: `committed` says
@@ -11321,34 +11636,105 @@ async function bindWorkspaceWithoutRuntime(workspace) {
   }
 }
 
-async function syncSessionTabsAfterAdoption(target, sessionFile) {
+/**
+ * Foreground ownership credential shared by every async path that may commit a
+ * controller document or restore pointer after an await (adoption sync, failed
+ * switch rollback). Ownership = foreground generation + route workspace/session
+ * + adopted project. instanceId is intentionally NOT part of the credential:
+ * every guarded commit is project-level (controller project document, restore
+ * pointer), so replacing an instance inside the same project/session does not
+ * change which project owns the foreground — instance identity is handled by
+ * the runtime adoption path itself, not by this guard.
+ */
+function captureForegroundOwnership(expectedAdoptedProjectId = lastAdoptedProjectId) {
+  const routeTarget = wsClient.getRuntimeTarget();
+  const ownership = {
+    generation: foregroundActivationGeneration,
+    routePath: window.location.pathname,
+    routeWorkspaceId: normalizedWorkspaceId(routeTarget?.workspaceId),
+    routeSessionId: routeTarget?.sessionId || "",
+    initialAdoptedProjectId: normalizedWorkspaceId(lastAdoptedProjectId),
+    expectedAdoptedProjectId: normalizedWorkspaceId(expectedAdoptedProjectId),
+    owns: () => {
+      if (foregroundActivationGeneration !== ownership.generation) return false;
+      if (window.location.pathname !== ownership.routePath) return false;
+      const currentRoute = wsClient.getRuntimeTarget();
+      if (normalizedWorkspaceId(currentRoute?.workspaceId) !== ownership.routeWorkspaceId) {
+        return false;
+      }
+      if ((currentRoute?.sessionId || "") !== ownership.routeSessionId) return false;
+      const adopted = normalizedWorkspaceId(lastAdoptedProjectId);
+      return (
+        adopted === ownership.initialAdoptedProjectId ||
+        adopted === ownership.expectedAdoptedProjectId
+      );
+    },
+    // Only call after this request's own synchronous commit: advances the
+    // credential with the state the request itself just established, so
+    // later awaits are still judged against "did another path take over",
+    // never against a freshly observed third-party scene.
+    noteOwnCommit: () => {
+      const currentRoute = wsClient.getRuntimeTarget();
+      ownership.generation = foregroundActivationGeneration;
+      ownership.routePath = window.location.pathname;
+      ownership.routeWorkspaceId = normalizedWorkspaceId(currentRoute?.workspaceId);
+      ownership.routeSessionId = currentRoute?.sessionId || "";
+      ownership.initialAdoptedProjectId = normalizedWorkspaceId(lastAdoptedProjectId);
+      ownership.expectedAdoptedProjectId = normalizedWorkspaceId(lastAdoptedProjectId);
+    },
+  };
+  return ownership;
+}
+
+async function syncSessionTabsAfterAdoption(target, sessionFile, requestOwnership = null) {
   const ui = sessionTabsUi;
   if (!ui || !target?.workspaceId) return;
+  const ownership = requestOwnership ?? captureForegroundOwnership(target.workspaceId);
+  const ownsForeground = ownership.owns;
+  if (!ownsForeground()) return;
   // The tab shell adopted this session: it is now the window's read session
   // (spec §2.2.5).
+  noteAdoptedProject(target.workspaceId);
   noteActivatedSession({
     workspaceId: target.workspaceId,
     sessionId: target.sessionId,
     sessionFile,
   });
+  sessionTabsCore?.noteAdoptedSession?.({ ...target, sessionFile });
   try {
     if (ui.workspaceId() !== target.workspaceId) {
       const project = sidebar.projects.find((item) => item.workspaceId === target.workspaceId);
-      await ui.enter({
+      const entered = await ui.enter({
         workspaceId: target.workspaceId,
         cwd: project?.path || sessionFile?.cwd || getCurrentWorkspacePath(),
         // The adoption already owns the foreground runtime: only display.
         startActive: false,
+        persistLastWorkspace: false,
+        commitGuard: ownsForeground,
+      });
+      // A newer foreground path took over while the document read was in
+      // flight: leave the controller where that path placed it and abandon
+      // this whole stale sync (no generation, adoption, or pointer effects).
+      if (entered === null || !ownsForeground()) return;
+      noteForegroundActivation();
+      noteAdoptedProject(target.workspaceId);
+      ownership.noteOwnCommit();
+      void sessionTabsCore?.persistLastWorkspacePointer?.({
+        workspaceId: target.workspaceId,
+        generation: ownership.generation,
       });
       ui.render();
     }
+    if (!ownsForeground()) return;
     if (target.sessionId) {
       ui.noteTitle(target.sessionId, sessionFile);
       // A fresh spawn is recorded under the provisional runtime id; the host
       // later binds the Pi header id for the same file. Adopt it so the tab and
       // the history list agree on one identity.
       await ui.rebindByFile({ sessionId: target.sessionId, sessionFile });
+      if (!ownsForeground()) return;
       await ui.showSession({ sessionId: target.sessionId, sessionFile });
+      if (!ownsForeground()) return;
       ui.render();
       void surfaceRestoreNotice(target, sessionFile);
     }
@@ -11379,6 +11765,11 @@ async function syncSessionTabsAfterAdoption(target, sessionFile) {
 function canonicalWorkspaceId(project) {
   const raw = String(project?.registryId || project?.workspaceId || "");
   return raw.replace(/^(ws|workspace|history|path):/, "");
+}
+
+/** Strip a display prefix from a workspace id value (not a project row). */
+function normalizedWorkspaceId(value) {
+  return String(value || "").replace(/^(ws|workspace|history|path):/, "");
 }
 
 /** `/workspaces/<id>` (no session segment) names an empty-project binding. */
@@ -11446,20 +11837,15 @@ function tabsNotify(message, { tone } = {}) {
 }
 
 async function initSessionTabs() {
-  if (sessionTabs) return;
-  if ((await chatInterfaceMode.load()) !== "tabs") return;
-  const barRoot = document.getElementById("session-tab-bar");
-  const dialogRoot = document.getElementById("tabs-open-dialog");
-  const emptyRoot = document.getElementById("tabs-empty-state");
-  if (!barRoot || !dialogRoot || !emptyRoot) return;
-  const canManage = () => Boolean(transport?.capabilities?.management);
-  // Desktop: the daemon DB is the persistence of record, written through the
-  // atomic revision-checked op so two windows cannot clobber each other.
-  // A paired device currently has NO database write face (Dr. Lin 2026-11-29
-  // deferred it), so its set is shell-local UI state, scoped per host — it is
-  // deliberately not described or treated as database persistence.
-  const hostScope = new URLSearchParams(window.location.search).get(HOST_PARAM) || "local";
-  const store = createSessionTabStore({
+  if (sessionTabs || sessionTabsInitStarted) return;
+  sessionTabsInitStarted = true;
+  const mode = await chatInterfaceMode.load();
+  if (mode === "tabs") return startTabbedSessionTabs();
+  return startClassicSessionTabs();
+}
+
+function createSessionTabsStore({ canManage, hostScope }) {
+  return createSessionTabStore({
     backend: canManage()
       ? preferenceTabBackend({
           client: preferencesClient,
@@ -11475,16 +11861,13 @@ async function initSessionTabs() {
         })
       : localStorageTabBackend({ scope: hostScope }),
   });
-  // The route's project wins; a landing boot falls back to the project recorded
-  // at the last exit (P7). Both are resolved through the bounded registry wait:
-  // a cached boot must not end with "no project, no tabs".
-  const routeProject = await resolveTabsProject(null);
-  const project = routeProject || (await resolveTabsProject(await store.loadLastWorkspaceId()));
-  if (!project) return;
-  tabsProjectRegistryId = canonicalWorkspaceId(project) || null;
+}
 
-  document.body.classList.add("chat-interface-tabs");
-  sidebar.setTabsMode(true);
+function createSessionTabsCore({ project, store, canManage, onEmptyActive }) {
+  let renderView = () => {};
+  const setRender = (fn) => {
+    renderView = typeof fn === "function" ? fn : () => {};
+  };
 
   // `runtime_instances` rides the navigation face, which a paired device also
   // has: always refresh, or a remote tab could not tell "idle" from "working".
@@ -11580,8 +11963,8 @@ async function initSessionTabs() {
     runtimeSnapshotKnown = false;
     taskStatus.setSnapshotKnown(false);
     runtimeTaskFacts = { incarnation: "", sequence: 0, rows: [] };
-    render();
-    void refreshLiveInstances().then(render);
+    renderView();
+    void refreshLiveInstances().then(() => renderView());
   };
   wsClient.addEventListener("taskFactsStale", () => {
     // A dropped fact is not "nothing happened": mark the facts unconfirmed and
@@ -11591,8 +11974,8 @@ async function initSessionTabs() {
     runtimeSnapshotKnown = false;
     taskStatus.setSnapshotKnown(false);
     taskStatus.invalidateFacts();
-    render();
-    void refreshLiveInstances().then(render);
+    renderView();
+    void refreshLiveInstances().then(() => renderView());
   });
   wsClient.addEventListener("connected", reconcileAfterReconnect);
   wsClient.addEventListener("disconnected", () => {
@@ -11601,7 +11984,7 @@ async function initSessionTabs() {
     subscribedRuntimeTargets.clear();
     runtimeSnapshotKnown = false;
     taskStatus.setSnapshotKnown(false);
-    render();
+    renderView();
   });
 
   /**
@@ -11647,11 +12030,39 @@ async function initSessionTabs() {
   // snapshot is unavailable or stale — including on a remote page, where a
   // working tab must never offer the close control.
   const tabSessionFile = (sessionId) =>
-    sessionTabs?.view().tabs.find((tab) => tab.sessionId === sessionId)?.sessionFile || "";
+    controller?.view().tabs.find((tab) => tab.sessionId === sessionId)?.sessionFile || "";
 
+  const runtimeStateForTab = (sessionId, sessionFileHint = "") => {
+    const streamingFile = sessionFileHint || tabSessionFile(sessionId);
+    const instance = tabsRuntimeInstance(sessionId, streamingFile);
+    if (streamingFile && sidebar.isStreaming(streamingFile)) return "working";
+    // No authoritative snapshot this launch/refresh: the tab's state is
+    // unknown, so a close must refuse rather than assume "nothing runs".
+    if (!runtimeSnapshotKnown) return instance?.streaming ? "working" : "unknown";
+    if (!instance) return null;
+    return instance.streaming ? "working" : "idle";
+  };
+  const runtimeStateFor = (sessionId) => runtimeStateForTab(sessionId);
+  const runtimeTargetForTab = (sessionId, sessionFileHint = "") =>
+    tabsRuntimeInstance(sessionId, sessionFileHint || tabSessionFile(sessionId));
+  const runtimeTargetFor = (sessionId) => runtimeTargetForTab(sessionId);
+  const stopRuntime = (args) => tauriDaemonTransport().stopAgent({ ...args, requireIdle: true });
+  const projectForWorkspace = (workspaceId) =>
+    sidebar.projects.find((item) => workspaceIdsMatch(item, workspaceId)) || project || null;
+
+  const stripProjectId = (value) =>
+    String(value || "").replace(/^(ws|workspace|history|path):/, "");
+  const occupancyFor = createOccupancyFor({
+    canManage,
+    occupancy: () => tauriDaemonTransport().occupancy(),
+  });
+
+  // The controller reads/writes only through injected callbacks, so the same
+  // factory builds the foreground controller and a background close's
+  // one-shot controller.
   const controller = createSessionTabController({
     store,
-    activateSession: async ({ workspaceId, sessionId, sessionFile, cwd }) => {
+    activateSession: async ({ workspaceId, sessionId, sessionFile, cwd, routeOptions }) => {
       // Already the foreground runtime and healthy: nothing to adopt. A tab
       // marked unavailable is retried instead, so a stopped runtime can be
       // revived by selecting its tab.
@@ -11663,17 +12074,58 @@ async function initSessionTabs() {
       // take-back (§6), so the "already the foreground runtime" shortcut must
       // not swallow it.
       const takingBack = sessionTabs?.isProjectMirror(workspaceId) ?? false;
-      if (!retrying && !takingBack && currentTarget?.sessionId === sessionId) return;
+      // Classic: a stopped session keeps its old routing target until adopted
+      // again. Only a confirmed (snapshot-known, not stopped) live instance may
+      // take the shortcut — a stale cached list or an explicit stop never can.
+      const reviveFile = sessionFile || tabSessionFile(sessionId);
+      const reviveLive = !tabsInterfaceMounted
+        ? Boolean(
+            runtimeSnapshotKnown &&
+              !sessionStoppedBanner.isStopped(reviveFile || null) &&
+              tabsRuntimeInstance(sessionId, reviveFile),
+          )
+        : true;
+      // A shortcut needs the SAME project too: two projects can hold the same
+      // session id and the other project's runtime is not this one's.
+      const sameProjectTarget =
+        !workspaceId ||
+        !currentTarget?.workspaceId ||
+        stripProjectId(currentTarget.workspaceId) === stripProjectId(workspaceId);
+      if (
+        !retrying &&
+        !takingBack &&
+        sameProjectTarget &&
+        currentTarget?.sessionId === sessionId &&
+        reviveLive
+      ) {
+        // A search hit on the session already in front still has to run its
+        // locate; the healthy shortcut must not swallow the entry id.
+        if (routeOptions?.entryId) {
+          locateSearchHitOnCurrentSession({
+            target: currentTarget,
+            sessionFile: sessionFile || tabSessionFile(sessionId),
+            entryId: routeOptions.entryId,
+          });
+        }
+        return;
+      }
       if (!sessionFile) throw new Error(t("tabs.notice.stateUnknown"));
       // A select can take control back from another window, and that take-over's
       // broadcast rides this same call: it must not read as a loss here.
       controlRequestWorkspaceId = workspaceId;
       let adopted;
       try {
-        adopted = await handleSessionSelect({ filePath: sessionFile, cwd }, project);
+        adopted = await handleSessionSelect(
+          { filePath: sessionFile, cwd },
+          projectForWorkspace(workspaceId),
+          routeOptions || {},
+        );
       } finally {
         controlRequestWorkspaceId = null;
       }
+      // A classic request whose click-time ownership was superseded while the
+      // adoption awaited is abandoned quietly: the newer path owns foreground.
+      if (routeOptions?.requestOwnership && !routeOptions.requestOwnership.owns()) return;
       // The legacy entry points return quietly on focus-elsewhere, a cancelled
       // leave guard or a failed adopt; the tab must not be recorded as active
       // unless the routing target really moved.
@@ -11690,81 +12142,55 @@ async function initSessionTabs() {
         await controller.rebindSession(sessionId, { sessionId: adopted.sessionId, sessionFile });
         return;
       }
-      if (!activationReached(current, sessionId)) {
+      // Adoption proof is the (workspace, session) pair: a failed cross-project
+      // switch can leave the previous target alive with the SAME session id,
+      // and that is not a successful adoption of this request.
+      const reachedWorkspace =
+        !workspaceId ||
+        !current?.workspaceId ||
+        stripProjectId(current.workspaceId) === stripProjectId(workspaceId);
+      if (!adopted || !activationReached(current, sessionId) || !reachedWorkspace) {
         throw new Error(t("tabs.notice.activateFailedReason.notAdopted"));
       }
     },
-    runtimeStateFor: (sessionId) => {
-      const streamingFile = tabSessionFile(sessionId);
-      const instance = tabsRuntimeInstance(sessionId, streamingFile);
-      if (streamingFile && sidebar.isStreaming(streamingFile)) return "working";
-      // No authoritative snapshot this launch/refresh: the tab's state is
-      // unknown, so a close must refuse rather than assume "nothing runs".
-      if (!runtimeSnapshotKnown) return instance?.streaming ? "working" : "unknown";
-      if (!instance) return null;
-      return instance.streaming ? "working" : "idle";
-    },
-    runtimeTargetFor: (sessionId) => tabsRuntimeInstance(sessionId, tabSessionFile(sessionId)),
-    stopRuntime: (args) => tauriDaemonTransport().stopAgent({ ...args, requireIdle: true }),
+    runtimeStateFor,
+    runtimeTargetFor,
+    stopRuntime,
     // A shell without the exact-stop capability gets no close path at all
     // (Dr. Lin 2026-11-29): the controller refuses, the bar renders no ×, so a
     // remote tab can never look closed while its runtime keeps running.
     canCloseRuntime: canManage,
-    // Authoritative occupancy: the sidebar summary is a display surface and does
-    // not carry Closing runtimes, so "absent from the list" never means "gone".
-    occupancyFor: async ({ sessionId, sessionFile }) => {
-      if (!canManage()) return null;
-      try {
-        const reply = await tauriDaemonTransport().occupancy();
-        const rows = Array.isArray(reply?.occupancy) ? reply.occupancy : [];
-        const match = rows.find(
-          (row) =>
-            (row?.sessionId && row.sessionId === sessionId) ||
-            (sessionFile && row?.sessionFile === sessionFile),
-        );
-        return match
-          ? {
-              present: true,
-              workspaceId: match.workspaceId ?? null,
-              sessionId: match.sessionId ?? null,
-              instanceId: match.instanceId ?? null,
-              closing: match.closing === true,
-            }
-          : { present: false };
-      } catch (error) {
-        // A failed probe is not "dormant": report it as unknown.
-        console.warn("[tabs] occupancy read failed:", error);
-        return null;
-      }
-    },
+    occupancyFor,
     notify: tabsNotify,
-    // Closing the last tab must leave a real empty surface, not a chat that
-    // still belongs to the closed session.
-    onEmptyActive: async () => {
-      tabsEmptyState = true;
-      setSessionInfoTabAvailable(false);
-      leavePagedHistory();
-      clearNavigationIndex();
-      clearConversationRenderers();
-      widgetMirrorRegistry.handleSessionSwitch([]);
-      renderWorkspaceWelcome();
-      updateUI();
-    },
-    getCwd: () => project.path || getCurrentWorkspacePath(),
+    onEmptyActive,
+    getCwd: () => project?.path || getCurrentWorkspacePath(),
   });
 
   // Every project row counts that project's unclosed tabs, restored but never
   // started included (P2/A3). The shared publisher translates the stored
   // registry ids into this sidebar's row ids, keeps the newest read, and never
-  // turns a failed read into "no project has tabs".
+  // turns a failed read into "no project has tabs". A shell without the
+  // preference listing (a paired device) reads the same store's local docs
+  // for the projects this page knows.
   const publishProjectTabCounts = createProjectTabCountsPublisher({
-    list: (prefix) => preferencesClient.list(prefix),
+    list:
+      canManage() && typeof preferencesClient.list === "function"
+        ? (prefix) => preferencesClient.list(prefix)
+        : null,
+    readProjects: () => readStoredProjectDocs({ store, projects: sidebar.projects }),
     sidebar,
     // This window owns one project's set: its stored document can lag the tabs
     // actually open here.
     liveTabCount: () => {
       const workspaceId = controller.currentWorkspaceId();
-      return workspaceId ? { workspaceId, count: controller.view().tabs.length } : null;
+      if (!workspaceId) return null;
+      const view = controller.view();
+      return {
+        workspaceId,
+        count: view.tabs.length,
+        tabs: view.tabs,
+        activeSessionId: view.activeSessionId,
+      };
     },
   });
   const refreshProjectMeta = async () => {
@@ -11775,33 +12201,6 @@ async function initSessionTabs() {
     } catch (error) {
       console.warn("[tabs] project row refresh failed:", error);
     }
-  };
-
-  const render = () => {
-    barRoot.hidden = false;
-    const view = controller.view();
-    tabBar.render({
-      ...view,
-      // One projection feeds the tab lights, the project rows and the toolbar:
-      // a background session keeps ITS light while another tab is selected, and
-      // no surface can disagree with another.
-      statusBySessionId: renderTaskSurfaces(view),
-      canClose: canManage(),
-      // §7: a project another window took over stays on screen, read-only,
-      // with the banner's take-back as the way out.
-      mirrored: controller.isProjectMirror(controller.currentWorkspaceId()),
-    });
-    // P5/P7a: a project with no open tab shows its static empty state; the
-    // chat surface and composer stay out of the way instead of offering a
-    // dead input for a session nobody opened.
-    const hasActiveTab = Boolean(view.activeSessionId);
-    emptyState.setVisible(!hasActiveTab);
-    // ownerDocument: an init continuation may still run after its document was
-    // torn down (test teardown, navigation), and must not throw there.
-    barRoot.ownerDocument?.body?.classList.toggle("tabs-empty-project", !hasActiveTab);
-    tabsEmptyState = !hasActiveTab;
-    setSessionInfoTabAvailable(hasActiveTab);
-    void refreshProjectMeta();
   };
 
   /**
@@ -11874,25 +12273,129 @@ async function initSessionTabs() {
       rows.set(findRowId(sidebar, id), summary);
     }
     sidebar.setTabsProjectTasks(rows);
-    renderTaskToolbar(workspaceId);
+    renderTaskToolbar(workspaceId, view);
     return statusBySessionId;
   };
 
+  // Unified draft provenance: a draft is provably "never written to disk" only
+  // when it was spawned in THIS window, or the host proves its announced file
+  // absent AND nothing shows it ever landed (no title, no history row, no
+  // prior present observation). Being adopted or having been live is NOT
+  // evidence of never landing.
+  const spawnDraftKeys = new Set();
+  const spawnDraftIds = new Set();
+  const spawnDraftFiles = new Set();
+  const adoptedNotDraftKeys = new Set();
+  const adoptedNotDraftFiles = new Set();
+  // Persisted landing evidence is scoped by (workspaceId, session/file) and
+  // bounded: entries are cleared when their tab closes or their project leaves.
+  const persistedTraceKeys = new Set();
+  const adoptedKey = (workspaceId, sessionId) =>
+    `${String(workspaceId || "").replace(/^(ws|workspace|history|path):/, "")}\u0000${sessionId}`;
+  const noteSpawnDraft = ({ workspaceId, sessionId, sessionFile } = {}) => {
+    if (workspaceId && sessionId) spawnDraftKeys.add(adoptedKey(workspaceId, sessionId));
+    if (sessionId) spawnDraftIds.add(sessionId);
+    if (sessionFile) spawnDraftFiles.add(sessionFile);
+  };
+  const isSpawnDraft = (workspaceId, sessionId, sessionFile = "") =>
+    (workspaceId && sessionId && spawnDraftKeys.has(adoptedKey(workspaceId, sessionId))) ||
+    (sessionId && spawnDraftIds.has(sessionId)) ||
+    Boolean(sessionFile && spawnDraftFiles.has(sessionFile));
+  const evidenceKey = (workspaceId, kind, value) =>
+    `${String(workspaceId || "").replace(/^(ws|workspace|history|path):/, "")}\u0000${kind}:${value}`;
+  const recordPersistedTrace = (tab, workspaceId) => {
+    if (tab.sessionId) {
+      persistedTraceKeys.add(evidenceKey(workspaceId, "id", tab.sessionId));
+    }
+    if (tab.sessionFile) {
+      persistedTraceKeys.add(evidenceKey(workspaceId, "file", tab.sessionFile));
+    }
+  };
+  const hasPersistedTrace = (tab, workspaceId) => {
+    if (tab.unavailable) return true;
+    if (typeof tab.title === "string" && tab.title.trim()) return true;
+    if (
+      tab.sessionFile &&
+      persistedTraceKeys.has(evidenceKey(workspaceId, "file", tab.sessionFile))
+    ) {
+      return true;
+    }
+    if (tab.sessionId && persistedTraceKeys.has(evidenceKey(workspaceId, "id", tab.sessionId))) {
+      return true;
+    }
+    // Any history row this page loaded for THIS project is a landing trace.
+    const wantedProject = String(workspaceId || "").replace(/^(ws|workspace|history|path):/, "");
+    for (const row of sidebar.projects || []) {
+      const rowProject = normalizedWorkspaceId(row?.registryId || row?.workspaceId);
+      if (!rowProject || rowProject !== wantedProject) continue;
+      for (const session of row?.sessions || []) {
+        // Only real history rows count: provisional and synthetic open-row
+        // injections are derived from the open set itself.
+        if (!session || session.provisional || session.openSynthetic) continue;
+        if (
+          (tab.sessionFile && session.filePath === tab.sessionFile) ||
+          (tab.sessionId && (session.id === tab.sessionId || session.sessionId === tab.sessionId))
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  const clearProjectDraftEvidence = (workspaceId, { keepTabs = [] } = {}) => {
+    const prefix = `${String(workspaceId || "").replace(/^(ws|workspace|history|path):/, "")}\u0000`;
+    // Evidence lives as long as its open record: records still in this
+    // project's open set keep their evidence; everything else is dropped.
+    const keepIds = new Set();
+    const keepFiles = new Set();
+    for (const tab of keepTabs || []) {
+      if (tab?.sessionId) keepIds.add(String(tab.sessionId));
+      if (tab?.sessionFile) keepFiles.add(String(tab.sessionFile));
+    }
+    for (const key of [...persistedTraceKeys]) {
+      if (!key.startsWith(prefix)) continue;
+      const rest = key.slice(prefix.length);
+      if (rest.startsWith("id:") && keepIds.has(rest.slice(3))) continue;
+      if (rest.startsWith("file:") && keepFiles.has(rest.slice(5))) continue;
+      persistedTraceKeys.delete(key);
+    }
+  };
+  const clearTabDraftEvidence = (workspaceId, { sessionId, sessionFile } = {}) => {
+    if (sessionId) persistedTraceKeys.delete(evidenceKey(workspaceId, "id", sessionId));
+    if (sessionFile) persistedTraceKeys.delete(evidenceKey(workspaceId, "file", sessionFile));
+  };
+
   /**
-   * Tabs of a session with no history file yet: a brand-new session whose first
-   * turn has never been written to disk. Leaving such a tab abandons nothing
-   * but unsent input (Dr. Lin 2026-12-06), so it is closed with the switch.
-   *
-   * Only an IDLE empty tab qualifies: a run under way (or a session that just
-   * has not reported its file yet) may still become history, so it is kept.
-   * Sessions with a `sessionFile` are never touched here.
+   * Tabs that are provably "empty provisional drafts" — never written to disk.
+   * A restored record whose file was later deleted is NOT a draft. Only an
+   * IDLE draft qualifies, and a running turn never does.
    */
-  const idleLeavableTabs = (view, keepSessionId = null) => {
-    const runtime = controller.runtimeBySessionId();
+  const draftLeavableTabs = (view, keepSessionId = null, sourceController = controller) => {
+    const runtime = sourceController.runtimeBySessionId();
+    const workspaceId = sourceController.currentWorkspaceId();
+    const isDraft = (tab) => {
+      if (
+        adoptedNotDraftKeys.has(adoptedKey(workspaceId, tab.sessionId)) ||
+        (tab.sessionFile && adoptedNotDraftFiles.has(tab.sessionFile))
+      ) {
+        return false;
+      }
+      // Host landing evidence outranks spawn provenance: a spawned session
+      // that ever landed (title, history row, prior present) leaves the draft
+      // candidates permanently.
+      if (hasPersistedTrace(tab, workspaceId)) {
+        recordPersistedTrace(tab, workspaceId);
+        return false;
+      }
+      // With zero landing trace only a trace-less absent/no-path record remains
+      // eligible (absentHistoryTabs proves the absence).
+      return true;
+    };
     return view.tabs
       .filter((tab) => tab.sessionId !== keepSessionId)
       .filter((tab) => runtime[tab.sessionId] !== "working")
-      .filter((tab) => !sidebar.isStreaming(tab.sessionFile || ""));
+      .filter((tab) => !sidebar.isStreaming(tab.sessionFile || ""))
+      .filter((tab) => isDraft(tab));
   };
 
   /**
@@ -11902,7 +12405,7 @@ async function initSessionTabs() {
    * `unknown` answer keeps the tab. Tabs without any announced path are absent
    * by definition.
    */
-  const absentHistoryTabs = async (tabs) => {
+  const absentHistoryTabs = async (tabs, workspaceId = null) => {
     const withFile = tabs.filter((tab) => tab.sessionFile);
     const absent = new Set();
     if (withFile.length > 0) {
@@ -11913,6 +12416,11 @@ async function initSessionTabs() {
         });
         for (const entry of reply?.statuses ?? []) {
           if (entry?.state === "absent" && entry?.path) absent.add(entry.path);
+          if (entry?.state === "present" && entry?.path) {
+            if (workspaceId) {
+              persistedTraceKeys.add(evidenceKey(workspaceId, "file", entry.path));
+            }
+          }
         }
       } catch (error) {
         // Unprovable is not "no history": keep every tab.
@@ -11928,39 +12436,440 @@ async function initSessionTabs() {
   };
 
   /**
-   * Close the empty tabs this window is leaving. Reuses the existing tab close
-   * (exact-runtime stop, occupancy re-check); a shell that cannot stop runtimes
-   * keeps them, and a refused close leaves the tab in place.
+   * Close the empty draft tabs this window is leaving. Reuses the existing tab
+   * close (exact-runtime stop, occupancy re-check); a shell that cannot stop
+   * runtimes keeps them, and a refused close leaves both the tab and the
+   * sidebar placeholder in place. `targetController` lets a background project
+   * retire ITS source drafts after a cross-project adoption.
    */
-  const retireProvisionalTabs = async ({ keepSessionId = null } = {}) => {
-    if (!canManage()) return [];
-    const candidates = idleLeavableTabs(controller.view(), keepSessionId);
-    if (candidates.length === 0) return [];
-    const first = await absentHistoryTabs(candidates);
-    if (first.size === 0) return [];
+  const retireProvisionalTabs = async ({
+    keepSessionId = null,
+    targetController = controller,
+    // Captured by the switching caller at the successful-adoption commit point;
+    // never re-captured here or after any await.
+    generation = foregroundActivationGeneration,
+  } = {}) => {
+    const cancelledResult = () => ({ completed: false });
+    const completedResult = () => ({ completed: foregroundActivationGeneration === generation });
+    if (!canManage()) return { completed: foregroundActivationGeneration === generation };
+    const retirementWorkspaceId = targetController.currentWorkspaceId();
+    const initialView = targetController.view();
+    const initialActiveSessionId = initialView.activeSessionId;
+    const initialRoute = wsClient.getRuntimeTarget();
+    const initialRouteSessionId = initialRoute?.sessionId ?? null;
+    const initialRouteWorkspaceId = initialRoute?.workspaceId ?? null;
+    const initialSidebarFile = sidebar.activeSessionFile;
+    /**
+     * Async post-await guard: same project, still an idle draft member, the
+     * app-level foreground generation unchanged (no reactivation/route/project
+     * change since the batch began), and the draft was not newly activated or
+     * viewed relative to the batch baseline.
+     */
+    const stillSafeToRetire = (tab) => {
+      if (foregroundActivationGeneration !== generation) return false;
+      if (targetController.currentWorkspaceId() !== retirementWorkspaceId) return false;
+      const liveView = targetController.view();
+      if (!liveView.tabs.some((entry) => entry.sessionId === tab.sessionId)) return false;
+      if (
+        initialActiveSessionId !== tab.sessionId &&
+        targetController.view().activeSessionId === tab.sessionId
+      ) {
+        return false;
+      }
+      if (controller.currentWorkspaceId() === retirementWorkspaceId) {
+        const foregroundView = controller.view();
+        if (
+          foregroundView.activeSessionId === tab.sessionId &&
+          initialActiveSessionId !== tab.sessionId
+        ) {
+          return false;
+        }
+        const route = wsClient.getRuntimeTarget();
+        if (
+          route?.sessionId === tab.sessionId &&
+          normalizedWorkspaceId(route.workspaceId) ===
+            normalizedWorkspaceId(retirementWorkspaceId) &&
+          !(
+            initialRouteSessionId === tab.sessionId &&
+            normalizedWorkspaceId(initialRouteWorkspaceId) ===
+              normalizedWorkspaceId(retirementWorkspaceId)
+          )
+        ) {
+          return false;
+        }
+        const shownFile = sidebar.activeSessionFile;
+        if (
+          shownFile &&
+          shownFile === (tab.sessionFile || tab.sessionId) &&
+          initialSidebarFile !== shownFile
+        ) {
+          return false;
+        }
+      }
+      return draftLeavableTabs(liveView, keepSessionId, targetController).some(
+        (entry) => entry.sessionId === tab.sessionId,
+      );
+    };
+    const candidates = draftLeavableTabs(initialView, keepSessionId, targetController);
+    if (candidates.length === 0) return completedResult();
+    const first = await absentHistoryTabs(candidates, retirementWorkspaceId);
+    if (first.size === 0) return completedResult();
     // Check-then-close: the file may have appeared (or the run started) between
     // the answer and the close, so only tabs that are STILL idle and STILL
     // absent are closed.
-    const stillThere = idleLeavableTabs(controller.view(), keepSessionId).filter((tab) =>
-      first.has(tab.sessionId),
-    );
-    if (stillThere.length === 0) return [];
-    const confirmed = await absentHistoryTabs(stillThere);
+    const stillThere = draftLeavableTabs(
+      targetController.view(),
+      keepSessionId,
+      targetController,
+    ).filter((tab) => first.has(tab.sessionId));
+    if (stillThere.length === 0) return completedResult();
+    const confirmed = await absentHistoryTabs(stillThere, retirementWorkspaceId);
+    // Any foreground activation during the absence probes aborts the batch.
+    if (foregroundActivationGeneration !== generation) return cancelledResult();
     const closed = [];
+    let cancelled = false;
     for (const tab of stillThere) {
+      if (foregroundActivationGeneration !== generation) {
+        cancelled = true;
+        break;
+      }
       if (!confirmed.has(tab.sessionId)) continue;
-      if (controller.runtimeBySessionId()[tab.sessionId] === "working") continue;
+      if (targetController.runtimeBySessionId()[tab.sessionId] === "working") continue;
+      // Guard failure aborts the whole batch: never close a later draft after
+      // a re-activation or a refused close (previously reset the token).
+      if (!stillSafeToRetire(tab)) {
+        cancelled = true;
+        break;
+      }
       try {
-        await controller.close(tab.sessionId);
-        closed.push(tab.sessionId);
+        await targetController.close(tab.sessionId, {
+          guard: () => stillSafeToRetire(tab),
+        });
       } catch (error) {
         console.warn("[tabs] could not close an empty session:", error);
+        cancelled = true;
+        break;
       }
+      // Only a close that actually removed the record retires the row or the
+      // placeholder: a refused close keeps both AND stops this batch. Any
+      // interruption marks the batch cancelled so callers skip project-level
+      // evidence cleanup.
+      const stillMember = targetController
+        .view()
+        .tabs.some((entry) => entry.sessionId === tab.sessionId);
+      if (stillMember) {
+        cancelled = true;
+        break;
+      }
+      clearTabDraftEvidence(retirementWorkspaceId, tab);
+      if (foregroundActivationGeneration !== generation) {
+        // The close itself moved the foreground (e.g. active draft successor);
+        // this item is legally closed, the rest of the batch is abandoned.
+        closed.push(tab.sessionId);
+        cancelled = true;
+        break;
+      }
+      if (
+        sidebar.provisionalSession &&
+        (sidebar.provisionalSession.sessionId === tab.sessionId ||
+          sidebar.provisionalSession.filePath === tab.sessionId ||
+          (tab.sessionFile && sidebar.provisionalSession.filePath === tab.sessionFile))
+      ) {
+        sidebar.retireProvisionalSession();
+      }
+      closed.push(tab.sessionId);
     }
-    if (closed.length > 0) render();
-    return closed;
+    if (closed.length > 0) renderView();
+    return { completed: !cancelled && foregroundActivationGeneration === generation };
   };
 
+  // Serialized lastWorkspace restore-pointer writes tagged with the switch
+  // generation that requested them. A write whose foreground generation is
+  // already stale at send time is skipped; one that races a newer switch while
+  // in flight is discarded and the current foreground pointer is re-asserted so
+  // an old switch can never leave a stale pointer as the final state.
+  let lastWorkspacePersistChain = Promise.resolve();
+  // Most recent pointer project this queue confirmed written to the host:
+  // skipped-before-send repairs consult it so an already-correct pointer is
+  // not rewritten again.
+  let lastConfirmedPointerWorkspaceId = null;
+  // Compensation targets the most recently ADOPTED project only: a temporary
+  // entry into another project (provisional doc load) never owns the restore
+  // pointer. A write that completed for the adopted project already left the
+  // pointer correct; any other (or skipped-before-send) write re-asserts it.
+  const repairAdoptedPointer = async (writtenWorkspaceId) => {
+    const adoptedProjectId = lastAdoptedProjectId;
+    if (!adoptedProjectId) return;
+    const confirmed = writtenWorkspaceId ?? lastConfirmedPointerWorkspaceId;
+    if (confirmed && normalizedWorkspaceId(confirmed) === normalizedWorkspaceId(adoptedProjectId)) {
+      return;
+    }
+    const repaired = await store.saveLastWorkspaceId(adoptedProjectId).catch(() => null);
+    if (!repaired?.ok) {
+      console.warn("[tabs] keeping the previous lastWorkspace pointer after repair failed");
+      return;
+    }
+    lastConfirmedPointerWorkspaceId = adoptedProjectId;
+  };
+  const persistLastWorkspacePointer = ({ workspaceId, generation }) => {
+    const run = lastWorkspacePersistChain.then(async () => {
+      if (foregroundActivationGeneration !== generation) {
+        console.warn("[tabs] stale lastWorkspace pointer write discarded");
+        // Skipped before send is the same race as discarded after a completed
+        // write: a queued write made stale by an in-project reselect still
+        // owes the adopted project's pointer its final re-assertion.
+        await repairAdoptedPointer(null);
+        return { ok: false, reason: "stale" };
+      }
+      const saved = await store.saveLastWorkspaceId(workspaceId).catch(() => null);
+      if (!saved?.ok) {
+        console.warn("[tabs] lastWorkspace pointer update failed; keeping the previous pointer");
+        return saved ?? { ok: false };
+      }
+      lastConfirmedPointerWorkspaceId = workspaceId;
+      if (foregroundActivationGeneration !== generation) {
+        console.warn("[tabs] stale lastWorkspace pointer write discarded after a newer switch");
+        await repairAdoptedPointer(workspaceId);
+        return { ok: false, reason: "stale" };
+      }
+      return saved;
+    });
+    lastWorkspacePersistChain = run.then(
+      () => {},
+      () => {},
+    );
+    return run;
+  };
+
+  const buildUi = () => ({
+    workspaceId: () => controller.currentWorkspaceId(),
+    // Pointer writes are owned by app.js's generation-guarded entry: every
+    // app-side project document switch is read-only for lastWorkspace.
+    enter: (options) => controller.enterWorkspace({ ...options, persistLastWorkspace: false }),
+    recoverMissingTitles: async () => {
+      const workspaceId = controller.currentWorkspaceId();
+      const missing = controller.view().tabs.filter((tab) => !tab.title && tab.sessionFile);
+      for (const tab of missing) {
+        try {
+          const result = await transport.readSavedSessionTitle(
+            workspaceId,
+            tab.sessionId,
+            tab.sessionFile,
+          );
+          const current = controller.view().tabs.find((item) => item.sessionId === tab.sessionId);
+          if (controller.currentWorkspaceId() !== workspaceId) return;
+          if (
+            !current ||
+            current.title ||
+            current.sessionFile !== tab.sessionFile ||
+            !result?.title
+          )
+            continue;
+          await controller.noteTitle(tab.sessionId, result.title);
+          renderView();
+        } catch (error) {
+          console.warn("[tabs] saved title recovery failed:", error);
+        }
+      }
+    },
+    showSession: async ({ sessionId, sessionFile }) =>
+      controller.openSessionIds().has(sessionId)
+        ? controller.activate(sessionId, { start: false })
+        : controller.addSession({ sessionId, sessionFile: sessionFile || "" }),
+    attachSessionFile: async (sessionId, sessionFile) => {
+      if (!sessionId || !sessionFile) return;
+      const tab = controller
+        .view()
+        .tabs.find((entry) => entry.sessionId === sessionId && !entry.sessionFile);
+      if (!tab) return;
+      // A spawn draft's announced path is recorded so its provenance survives
+      // until the first JSONL is actually written.
+      if (isSpawnDraft(controller.currentWorkspaceId(), sessionId, "")) {
+        spawnDraftFiles.add(sessionFile);
+        spawnDraftIds.add(sessionId);
+      }
+      await controller.noteSessionFile(sessionId, sessionFile);
+      renderView();
+    },
+    rebindByFile: async ({ sessionId, sessionFile }) => {
+      const stale = controller
+        .view()
+        .tabs.find(
+          (tab) =>
+            tab.sessionFile && tab.sessionFile === sessionFile && tab.sessionId !== sessionId,
+        );
+      if (stale) {
+        if (isSpawnDraft(controller.currentWorkspaceId(), stale.sessionId, "")) {
+          spawnDraftIds.add(sessionId);
+          if (sessionFile) spawnDraftFiles.add(sessionFile);
+        }
+        await controller.rebindSession(stale.sessionId, { sessionId, sessionFile });
+      }
+    },
+    setSessionTitle: async (workspaceId, sessionId, sessionFile, title, isCurrent = () => true) => {
+      try {
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (!isCurrent()) return;
+          if (controller.currentWorkspaceId() === workspaceId) {
+            const tab = controller
+              .view()
+              .tabs.find(
+                (item) =>
+                  item.sessionId === sessionId || (sessionFile && item.sessionFile === sessionFile),
+              );
+            if (tab) {
+              await controller.noteTitle(tab.sessionId, title);
+              renderView();
+            }
+            return;
+          }
+          const doc = await store.loadProject(workspaceId);
+          if (!isCurrent()) return;
+          if (controller.currentWorkspaceId() === workspaceId) continue;
+          const tab = doc.tabs.find(
+            (item) =>
+              item.sessionId === sessionId || (sessionFile && item.sessionFile === sessionFile),
+          );
+          if (!tab || tab.title === title) return;
+          const result = await store.saveProject(workspaceId, {
+            ...doc,
+            tabs: doc.tabs.map((item) => (item === tab ? { ...item, title } : item)),
+          });
+          if (result.ok) return;
+          if (result.reason !== "revision_conflict") throw new Error(result.reason);
+        }
+        throw new Error("session title changed concurrently");
+      } catch (error) {
+        console.error("[tabs] session title persistence failed:", error);
+      }
+    },
+    noteTitle: (sessionId, sessionFile) => {
+      // Titles come from the sidebar's cached history when it already has the
+      // session; otherwise the next reconcile fills it in.
+      const cached = [];
+      for (const project of sidebar.projects) {
+        if (Array.isArray(project?.sessions)) cached.push(...project.sessions);
+      }
+      const match = cached.find((session) => session?.filePath === sessionFile);
+      if (match) controller.noteTitle(sessionId, sessionTitle(match));
+    },
+    render: () => renderView(),
+    // A project switch leaves the current project's empty tabs behind.
+    retireProvisionalTabs: (options) => retireProvisionalTabs(options),
+  });
+
+  return {
+    store,
+    controller,
+    refreshLiveInstances,
+    renderTaskSurfaces,
+    retireProvisionalTabs,
+    refreshProjectMeta,
+    setRender,
+    buildUi,
+    canManage,
+    runtimeStateForTab,
+    runtimeTargetForTab,
+    occupancyFor,
+    stopRuntime,
+    noteSpawnDraft,
+    clearProjectDraftEvidence,
+    clearTabDraftEvidence,
+    persistLastWorkspacePointer,
+    // Persisted landing-evidence keys only (spawn/adopted provenance excluded).
+    draftEvidenceCount: () => persistedTraceKeys.size,
+    draftEvidenceKeys: () => [...persistedTraceKeys],
+    noteAdoptedSession: ({ workspaceId, sessionId, sessionFile } = {}) => {
+      // A successful adoption of a non-spawn record makes it NOT a draft forever
+      // (a history item later deleted externally must never become a candidate).
+      if (!workspaceId || !sessionId) return;
+      if (isSpawnDraft(workspaceId, sessionId, sessionFile || "")) return;
+      adoptedNotDraftKeys.add(adoptedKey(workspaceId, sessionId));
+      if (sessionFile) adoptedNotDraftFiles.add(sessionFile);
+    },
+    isSnapshotKnown: () => runtimeSnapshotKnown,
+  };
+}
+
+async function startTabbedSessionTabs() {
+  const barRoot = document.getElementById("session-tab-bar");
+  const dialogRoot = document.getElementById("tabs-open-dialog");
+  const emptyRoot = document.getElementById("tabs-empty-state");
+  if (!barRoot || !dialogRoot || !emptyRoot) return;
+  const canManage = () => Boolean(transport?.capabilities?.management);
+  // Desktop: the daemon DB is the persistence of record, written through the
+  // atomic revision-checked op so two windows cannot clobber each other.
+  // A paired device currently has NO database write face (Dr. Lin 2026-11-29
+  // deferred it), so its set is shell-local UI state, scoped per host — it is
+  // deliberately not described or treated as database persistence.
+  const hostScope = new URLSearchParams(window.location.search).get(HOST_PARAM) || "local";
+  const store = createSessionTabsStore({ canManage, hostScope });
+  // The route's project wins; a landing boot falls back to the project recorded
+  // at the last exit (P7). Both are resolved through the bounded registry wait:
+  // a cached boot must not end with "no project, no tabs".
+  const routeProject = await resolveTabsProject(null);
+  const project = routeProject || (await resolveTabsProject(await store.loadLastWorkspaceId()));
+  if (!project) return;
+  tabsProjectRegistryId = canonicalWorkspaceId(project) || null;
+
+  document.body.classList.add("chat-interface-tabs");
+  sidebar.setTabsMode(true);
+
+  tabsInterfaceMounted = true;
+  const core = createSessionTabsCore({
+    project,
+    store,
+    canManage,
+    // Closing the last tab must leave a real empty surface, not a chat that
+    // still belongs to the closed session.
+    onEmptyActive: async () => {
+      tabsEmptyState = true;
+      setSessionInfoTabAvailable(false);
+      leavePagedHistory();
+      clearNavigationIndex();
+      clearConversationRenderers();
+      widgetMirrorRegistry.handleSessionSwitch([]);
+      renderWorkspaceWelcome();
+      updateUI();
+    },
+  });
+  const {
+    controller,
+    refreshLiveInstances,
+    retireProvisionalTabs,
+    renderTaskSurfaces,
+    refreshProjectMeta,
+  } = core;
+  sessionTabs = controller;
+  if (!sessionTabsCore) sessionTabsCore = core;
+  const render = () => {
+    barRoot.hidden = false;
+    const view = controller.view();
+    tabBar.render({
+      ...view,
+      // One projection feeds the tab lights, the project rows and the toolbar:
+      // a background session keeps ITS light while another tab is selected, and
+      // no surface can disagree with another.
+      statusBySessionId: renderTaskSurfaces(view),
+      canClose: canManage(),
+      // §7: a project another window took over stays on screen, read-only,
+      // with the banner's take-back as the way out.
+      mirrored: controller.isProjectMirror(controller.currentWorkspaceId()),
+    });
+    // P5/P7a: a project with no open tab shows its static empty state; the
+    // chat surface and composer stay out of the way instead of offering a
+    // dead input for a session nobody opened.
+    const hasActiveTab = Boolean(view.activeSessionId);
+    emptyState.setVisible(!hasActiveTab);
+    // ownerDocument: an init continuation may still run after its document was
+    // torn down (test teardown, navigation), and must not throw there.
+    barRoot.ownerDocument?.body?.classList.toggle("tabs-empty-project", !hasActiveTab);
+    tabsEmptyState = !hasActiveTab;
+    setSessionInfoTabAvailable(hasActiveTab);
+    void refreshProjectMeta();
+  };
+
+  core.setRender(render);
   const activate = async (sessionId) => {
     tabsEmptyState = false;
     await controller.activate(sessionId);
@@ -11975,7 +12884,9 @@ async function initSessionTabs() {
       reachedTab &&
       !reachedTab.unavailable
     ) {
-      await retireProvisionalTabs({ keepSessionId: sessionId });
+      // Capture the ownership generation at this activation's commit point.
+      const retireGeneration = foregroundActivationGeneration;
+      await retireProvisionalTabs({ keepSessionId: sessionId, generation: retireGeneration });
     }
     // After, not before: selecting a tab that was never started is what spawns
     // its runtime, so a read placed before it cannot see the instance the tab
@@ -11985,8 +12896,13 @@ async function initSessionTabs() {
   };
 
   const close = async (sessionId) => {
+    const workspaceId = controller.currentWorkspaceId();
+    const tab = controller.view().tabs.find((entry) => entry.sessionId === sessionId);
     await refreshLiveInstances();
     await controller.close(sessionId);
+    if (tab && !controller.view().tabs.some((entry) => entry.sessionId === sessionId)) {
+      core.clearTabDraftEvidence(workspaceId, tab);
+    }
     render();
   };
 
@@ -12123,124 +13039,30 @@ async function initSessionTabs() {
     },
   });
 
-  sessionTabs = controller;
   sessionTabsUi = {
-    workspaceId: () => controller.currentWorkspaceId(),
+    ...core.buildUi(),
     newTab,
-    // The row path opens the dialog on the project it just proved, so it must
-    // not wait for a newer entry: `openDialog` would re-read "whatever is
-    // current now" after that wait and could answer for another project.
     openProjectSession: (workspace) => forProjectRow(workspace, openDialogNow),
     newProjectSession: (workspace) => forProjectRow(workspace, newTab),
-    enter: (options) => controller.enterWorkspace(options),
-    recoverMissingTitles: async () => {
-      const workspaceId = controller.currentWorkspaceId();
-      const missing = controller.view().tabs.filter((tab) => !tab.title && tab.sessionFile);
-      for (const tab of missing) {
-        try {
-          const result = await transport.readSavedSessionTitle(
-            workspaceId,
-            tab.sessionId,
-            tab.sessionFile,
-          );
-          const current = controller.view().tabs.find((item) => item.sessionId === tab.sessionId);
-          if (controller.currentWorkspaceId() !== workspaceId) return;
-          if (
-            !current ||
-            current.title ||
-            current.sessionFile !== tab.sessionFile ||
-            !result?.title
-          )
-            continue;
-          await controller.noteTitle(tab.sessionId, result.title);
-          render();
-        } catch (error) {
-          console.warn("[tabs] saved title recovery failed:", error);
-        }
-      }
-    },
-    showSession: async ({ sessionId, sessionFile }) =>
-      controller.openSessionIds().has(sessionId)
-        ? controller.activate(sessionId, { start: false })
-        : controller.addSession({ sessionId, sessionFile: sessionFile || "" }),
-    attachSessionFile: async (sessionId, sessionFile) => {
-      if (!sessionId || !sessionFile) return;
-      const tab = controller
-        .view()
-        .tabs.find((entry) => entry.sessionId === sessionId && !entry.sessionFile);
-      if (!tab) return;
-      await controller.noteSessionFile(sessionId, sessionFile);
-      render();
-    },
-    rebindByFile: async ({ sessionId, sessionFile }) => {
-      const stale = controller
-        .view()
-        .tabs.find(
-          (tab) =>
-            tab.sessionFile && tab.sessionFile === sessionFile && tab.sessionId !== sessionId,
-        );
-      if (stale) await controller.rebindSession(stale.sessionId, { sessionId, sessionFile });
-    },
-    setSessionTitle: async (workspaceId, sessionId, sessionFile, title, isCurrent = () => true) => {
-      try {
-        for (let attempt = 0; attempt < 2; attempt += 1) {
-          if (!isCurrent()) return;
-          if (controller.currentWorkspaceId() === workspaceId) {
-            const tab = controller
-              .view()
-              .tabs.find(
-                (item) =>
-                  item.sessionId === sessionId || (sessionFile && item.sessionFile === sessionFile),
-              );
-            if (tab) {
-              await controller.noteTitle(tab.sessionId, title);
-              render();
-            }
-            return;
-          }
-          const doc = await store.loadProject(workspaceId);
-          if (!isCurrent()) return;
-          if (controller.currentWorkspaceId() === workspaceId) continue;
-          const tab = doc.tabs.find(
-            (item) =>
-              item.sessionId === sessionId || (sessionFile && item.sessionFile === sessionFile),
-          );
-          if (!tab || tab.title === title) return;
-          const result = await store.saveProject(workspaceId, {
-            ...doc,
-            tabs: doc.tabs.map((item) => (item === tab ? { ...item, title } : item)),
-          });
-          if (result.ok) return;
-          if (result.reason !== "revision_conflict") throw new Error(result.reason);
-        }
-        throw new Error("session title changed concurrently");
-      } catch (error) {
-        console.error("[tabs] session title persistence failed:", error);
-      }
-    },
-    noteTitle: (sessionId, sessionFile) => {
-      // Titles come from the sidebar's cached history when it already has the
-      // session; otherwise the next reconcile fills it in.
-      const cached = [];
-      for (const project of sidebar.projects) {
-        if (Array.isArray(project?.sessions)) cached.push(...project.sessions);
-      }
-      const match = cached.find((session) => session?.filePath === sessionFile);
-      if (match) controller.noteTitle(sessionId, sessionTitle(match));
-    },
-    render,
-    // A project switch leaves the current project's empty tabs behind.
-    retireProvisionalTabs: (options) => retireProvisionalTabs(options),
   };
   // Facts first: the transcript this project paints must be described by the
   // same fact version the surfaces will confirm.
   await refreshLiveInstances();
+  // Startup restore is the first foreground builder: there is no prior
+  // foreground ownership to protect (UI is not ready yet), so this read
+  // intentionally takes no commitGuard.
   await controller.enterWorkspace({
     workspaceId: canonicalWorkspaceId(project),
     cwd: project.path,
     // Restore semantics (spec P7): the active tab of the restored project is
     // started/reattached; every other restored tab stays lazy.
     startActive: true,
+    persistLastWorkspace: false,
+  });
+  noteAdoptedProject(canonicalWorkspaceId(project));
+  void core.persistLastWorkspacePointer({
+    workspaceId: canonicalWorkspaceId(project),
+    generation: foregroundActivationGeneration,
   });
   // Same reason as the history-open path: the restored active tab is idle only
   // once this launch has read the live runtime list.
@@ -12272,6 +13094,449 @@ async function initSessionTabs() {
   if (workspaceIdFromWorkspaceOnlyRoute()) {
     await applyWorkspaceForeground(project);
     showEmptyTabsProject();
+  }
+}
+
+/** The session file for a runtime target, from what this page already knows. */
+function sessionFileForRuntimeTarget(target) {
+  if (!target?.sessionId) return "";
+  const direct = mirrorActiveSessionFile || activeUiSessionFile;
+  if (direct) return direct;
+  const tab = sessionTabs?.view().tabs.find((item) => item.sessionId === target.sessionId);
+  if (tab?.sessionFile) return tab.sessionFile;
+  for (const project of sidebar.projects) {
+    const row = (project?.sessions || []).find(
+      (session) => session?.id === target.sessionId || session?.sessionId === target.sessionId,
+    );
+    if (row?.filePath) return row.filePath;
+  }
+  return "";
+}
+
+/** The same read-only row projection for every classic sidebar row. */
+function classicSessionRowProjection(session, project) {
+  const controller = sessionTabs;
+  const core = sessionTabsCore;
+  if (!controller || !core || tabsInterfaceMounted || !session) return null;
+  const workspaceId =
+    canonicalWorkspaceId(project) || canonicalWorkspaceId({ workspaceId: session.workspaceId });
+  if (!workspaceId) return null;
+  const isCurrentProject = controller.currentWorkspaceId() === workspaceId;
+  const view = isCurrentProject ? controller.view() : null;
+  const published = sidebar.tabsProjectMeta.openSets?.get(project?.workspaceId || "") ?? null;
+  const tabs = view ? view.tabs : published?.tabs || [];
+  const openTab = findOpenTab(tabs, session);
+  const sessionId = openTab?.sessionId || session?.id || session?.sessionId || "";
+  const sessionFile = openTab?.sessionFile || session?.filePath || "";
+  const opened = Boolean(openTab);
+  const taskIdentity = { workspaceId, sessionId, sessionFile };
+  // Open rows use the task projection exactly like a tab light (the snapshot
+  // default idle included); an unopened history row only when the projection
+  // has a fact of its own, else the sidebar attention/unread sets remain the
+  // source.
+  const taskState =
+    (sessionId || sessionFile) && (opened || taskStatus.hasSessionFacts(taskIdentity))
+      ? taskStatus.sessionState(taskIdentity)
+      : null;
+  const attention = sidebar.attention.get(session?.filePath) ?? null;
+  const legacyState =
+    attention === "waiting"
+      ? "waiting"
+      : attention === "failed"
+        ? "failed"
+        : opened && sidebar.streamingFiles.has(session?.filePath)
+          ? "working"
+          : sidebar.unread.has(session?.filePath)
+            ? "unread"
+            : null;
+  const target = wsClient.getRuntimeTarget();
+  // The grey idle light belongs to the truly adopted current session only:
+  // the routing target, the tab record's active id and the successful
+  // activation all have to name it.
+  const currentAdopted = Boolean(
+    openTab &&
+      view &&
+      view.activeSessionId === openTab.sessionId &&
+      target?.sessionId === openTab.sessionId &&
+      (!target?.workspaceId || target.workspaceId === workspaceId) &&
+      activatedSession?.sessionId === openTab.sessionId &&
+      activatedSession?.workspaceId === workspaceId,
+  );
+  const instance = openTab
+    ? tabsRuntimeInstance(openTab.sessionId, openTab.sessionFile || sessionFile)
+    : null;
+  const idleConfirmed = Boolean(
+    core.isSnapshotKnown() &&
+      instance &&
+      instance.streaming !== true &&
+      !sidebar.streamingFiles.has(openTab.sessionFile || sessionFile),
+  );
+  const projection = projectSessionRow({
+    session: { ...session, id: session?.id ?? openTab?.sessionId },
+    tabs,
+    taskState,
+    legacyState,
+    current: currentAdopted,
+    idleConfirmed,
+  });
+  // A confirmed stop turns the light off but keeps the open tint and leaves
+  // the underlying attention/unread state untouched for the next run.
+  if (sessionFile && sessionStoppedBanner.isStopped(sessionFile)) {
+    return { ...projection, state: null };
+  }
+  return projection;
+}
+
+/** One-shot controller for closing a background project's session. */
+function createBackgroundSessionTabController(core, project) {
+  const canManage = () => Boolean(transport?.capabilities?.management);
+  let controller = null;
+  const fileOf = (sessionId) =>
+    controller?.view().tabs.find((tab) => tab.sessionId === sessionId)?.sessionFile || "";
+  controller = createSessionTabController({
+    store: core.store,
+    // Background activation records the successor id; it never starts or
+    // adopts a runtime in this window.
+    activateSession: async () => {},
+    runtimeStateFor: (sessionId) => core.runtimeStateForTab(sessionId, fileOf(sessionId)),
+    runtimeTargetFor: (sessionId) => core.runtimeTargetForTab(sessionId, fileOf(sessionId)),
+    occupancyFor: core.occupancyFor,
+    stopRuntime: core.stopRuntime,
+    notify: tabsNotify,
+    canCloseRuntime: canManage,
+    onEmptyActive: null,
+    getCwd: () => project?.path || "",
+  });
+  return controller;
+}
+
+function renderClassicSessionRows() {
+  const core = sessionTabsCore;
+  if (!core || tabsInterfaceMounted) return;
+  core.renderTaskSurfaces(core.controller.view());
+  sidebar.render();
+  return core.refreshProjectMeta();
+}
+
+/** Cold start (classic): expand only the active session's project. Other
+ * projects with stored open sets stay collapsed — their open-count badge is
+ * the visible hint (Dr. Lin 2026-12-21: expanding them all was noisy). */
+function expandProjectsWithOpenSessions() {
+  const controller = sessionTabs;
+  const liveWorkspaceId = controller?.currentWorkspaceId?.() ?? null;
+  const activeSessionId = controller?.view?.()?.activeSessionId ?? null;
+  if (!liveWorkspaceId || !activeSessionId) return;
+  const row = tabsProjectRow(liveWorkspaceId);
+  if (row) {
+    sidebar.setWorkspaceExpanded(row, true);
+    sidebar.render();
+  }
+}
+
+/** Open/landing events expand one project row once; later folds are user-owned. */
+function expandProjectRow(workspaceId) {
+  const row = tabsProjectRow(workspaceId);
+  if (!row) return false;
+  sidebar.setWorkspaceExpanded(row, true);
+  return true;
+}
+
+/** Classic row selection: open in the shared set, route through the controller. */
+async function openClassicSession(session, project, options = {}) {
+  const core = sessionTabsCore;
+  const controller = sessionTabs;
+  if (!core || !controller || tabsInterfaceMounted || chatInterfaceMode.isTabs()) {
+    return handleSessionSelect(session, project, options);
+  }
+  if (!session?.filePath) return handleSessionSelect(session, project, options);
+  const owner =
+    project ||
+    sidebar.projects.find((item) =>
+      (item?.sessions || []).some((row) => row?.filePath === session.filePath),
+    ) ||
+    null;
+  const workspaceId =
+    canonicalWorkspaceId(owner) || canonicalWorkspaceId({ workspaceId: session.workspaceId });
+  if (!workspaceId) return handleSessionSelect(session, project, options);
+  const sourceWorkspaceId = controller.currentWorkspaceId();
+  const sourceProject =
+    (sourceWorkspaceId &&
+      sidebar.projects.find((item) => workspaceIdsMatch(item, sourceWorkspaceId))) ||
+    null;
+  const sourceCwd =
+    sourceProject?.path || foregroundWorkspacePath || getCurrentWorkspacePath() || "";
+  const enteredTarget = controller.currentWorkspaceId() !== workspaceId;
+  const switchingProject = Boolean(
+    enteredTarget && sourceWorkspaceId && sourceWorkspaceId !== workspaceId,
+  );
+  // Click-time ownership for the whole request: every await→commit point
+  // (provisional entry, adoption, failed-switch rollback) is judged against
+  // whether another path took the foreground after this click, never against
+  // a freshly recaptured scene.
+  const requestOwnership = captureForegroundOwnership();
+  if (enteredTarget) {
+    // Provisional entry only: the restore pointer (lastWorkspace) and the
+    // source retirement are committed after the switch is proven adopted.
+    const entered = await controller.enterWorkspace({
+      workspaceId,
+      cwd: owner?.path || session?.cwd || "",
+      startActive: false,
+      persistLastWorkspace: false,
+      commitGuard: requestOwnership.owns,
+    });
+    if (entered === null || !requestOwnership.owns()) return controller.view();
+    noteForegroundActivation();
+    requestOwnership.noteOwnCommit();
+  }
+  let openedView = null;
+  const sessionId =
+    findOpenTab(controller.view().tabs, session)?.sessionId ??
+    session.id ??
+    session.sessionId ??
+    session.filePath;
+  try {
+    await controller.openSession({
+      sessionId,
+      sessionFile: session.filePath,
+      title: sessionTitle(session),
+      routeOptions: {
+        ...(options?.entryId ? { entryId: options.entryId } : null),
+        requestOwnership,
+      },
+    });
+    openedView = controller.view();
+  } catch (error) {
+    console.warn("[tabs] classic open failed:", error);
+    openedView = controller.view();
+  }
+  const activeTab = openedView?.tabs.find((tab) => tab.sessionId === openedView.activeSessionId);
+  const routeTarget = wsClient.getRuntimeTarget();
+  // Unified adoption proof: the controller is on the requested project and the
+  // live routing target names the ACTIVE tab's workspace and session — a
+  // failed switch that leaves another project's same-id target is not adopted.
+  const adopted = Boolean(
+    activeTab &&
+      !activeTab.unavailable &&
+      controller.currentWorkspaceId() === workspaceId &&
+      routeTarget?.workspaceId &&
+      normalizedWorkspaceId(routeTarget.workspaceId) === normalizedWorkspaceId(workspaceId) &&
+      routeTarget.sessionId === activeTab.sessionId &&
+      (activeTab.sessionId === sessionId ||
+        activeTab.sessionFile === session.filePath ||
+        findOpenTab([activeTab], session)),
+  );
+  if (!adopted) {
+    // A newer foreground path took over after this click: abandon the failed
+    // request quietly, without rollback, render or another failure notice.
+    if (!requestOwnership.owns()) return controller.view();
+    // One failed switch commits nothing: the controller returns to the source
+    // project document and lastWorkspace was never written for the target.
+    // The rollback read shares the click-time credential: a takeover while
+    // the source document read is in flight makes its commitGuard refuse.
+    if (switchingProject && sourceWorkspaceId) {
+      const rolledBack = await controller.enterWorkspace({
+        workspaceId: sourceWorkspaceId,
+        cwd: sourceCwd,
+        startActive: false,
+        persistLastWorkspace: false,
+        commitGuard: requestOwnership.owns,
+      });
+      if (rolledBack === null || !requestOwnership.owns()) return controller.view();
+      noteForegroundActivation();
+      requestOwnership.noteOwnCommit();
+    }
+    await core.refreshLiveInstances();
+    renderClassicSessionRows();
+    return controller.view();
+  }
+  if (!requestOwnership.owns()) return controller.view();
+  // The single ownership generation for this switch: captured here at the
+  // adoption commit point and threaded through pointer + retirement.
+  const commitGeneration = foregroundActivationGeneration;
+  // Commit point (adoption proven): 1) controller already holds the target
+  // project document; 2) persist the restore pointer (best-effort, generation
+  // tagged so an old write can never overwrite a newer foreground state);
+  // 3) retire source drafts under the same captured generation.
+  if (enteredTarget) {
+    await core.persistLastWorkspacePointer({ workspaceId, generation: commitGeneration });
+  }
+  if (switchingProject && sourceWorkspaceId) {
+    const background = createBackgroundSessionTabController(core, sourceProject);
+    await background.enterWorkspace({
+      workspaceId: sourceWorkspaceId,
+      cwd: sourceCwd,
+      startActive: false,
+      persistLastWorkspace: false,
+    });
+    const retired = await core.retireProvisionalTabs({
+      targetController: background,
+      generation: commitGeneration,
+    });
+    // Evidence cleanup belongs to the same ownership generation: a cancelled
+    // retirement skips cleanup entirely, and a completed one re-reads the
+    // project's current open set at cleanup time instead of a stale snapshot.
+    if (retired?.completed && foregroundActivationGeneration === commitGeneration) {
+      const sourceDoc = await core.store.loadProjectStrict(sourceWorkspaceId).catch(() => null);
+      if (sourceDoc && foregroundActivationGeneration === commitGeneration) {
+        core.clearProjectDraftEvidence(sourceWorkspaceId, { keepTabs: sourceDoc.tabs });
+      }
+    }
+  } else {
+    await core.retireProvisionalTabs({
+      keepSessionId: activeTab.sessionId,
+      generation: commitGeneration,
+    });
+  }
+  await core.refreshLiveInstances();
+  expandProjectRow(workspaceId);
+  renderClassicSessionRows();
+  return controller.view();
+}
+
+/** Right-click Close: re-check membership/capability, stop exactly, drop the row. */
+async function closeClassicSession(session, project) {
+  const core = sessionTabsCore;
+  const controller = sessionTabs;
+  if (!core || !controller || tabsInterfaceMounted || !session?.filePath) return;
+  if (!transport?.capabilities?.management) return;
+  const owner =
+    project ||
+    sidebar.projects.find((item) =>
+      (item?.sessions || []).some((row) => row?.filePath === session.filePath),
+    ) ||
+    null;
+  const workspaceId =
+    canonicalWorkspaceId(owner) || canonicalWorkspaceId({ workspaceId: session.workspaceId });
+  if (!workspaceId) return;
+  if (controller.currentWorkspaceId() === workspaceId) {
+    const view = controller.view();
+    const tab =
+      findOpenTab(view.tabs, session) ||
+      view.tabs.find(
+        (entry) => entry.sessionId === session.sessionId || entry.sessionFile === session.filePath,
+      );
+    if (!tab) return;
+    await core.refreshLiveInstances();
+    // The async refresh may have let a project switch or another close land:
+    // re-check the project and membership before closing anything.
+    if (controller.currentWorkspaceId() !== workspaceId) return;
+    const freshTab =
+      findOpenTab(controller.view().tabs, session) ||
+      controller.view().tabs.find((entry) => entry.sessionId === tab.sessionId);
+    if (!freshTab) return;
+    await controller.close(freshTab.sessionId);
+    if (!controller.view().tabs.some((entry) => entry.sessionId === freshTab.sessionId)) {
+      core.clearTabDraftEvidence(workspaceId, freshTab);
+    }
+    await core.refreshLiveInstances();
+    renderClassicSessionRows();
+    return;
+  }
+  const background = createBackgroundSessionTabController(core, owner);
+  await background.enterWorkspace({
+    workspaceId,
+    cwd: owner?.path || "",
+    startActive: false,
+    // A background project's close never moves this window's lastWorkspace.
+    persistLastWorkspace: false,
+  });
+  if (background.currentWorkspaceId() !== workspaceId) return;
+  const tab = findOpenTab(background.view().tabs, session);
+  if (!tab) return;
+  await core.refreshLiveInstances();
+  const freshTab =
+    findOpenTab(background.view().tabs, session) ||
+    background.view().tabs.find((entry) => entry.sessionId === tab.sessionId);
+  if (!freshTab) return;
+  await background.close(freshTab.sessionId);
+  if (!background.view().tabs.some((entry) => entry.sessionId === freshTab.sessionId)) {
+    core.clearTabDraftEvidence(workspaceId, freshTab);
+  }
+  await core.refreshLiveInstances();
+  renderClassicSessionRows();
+}
+
+async function startClassicSessionTabs() {
+  const canManage = () => Boolean(transport?.capabilities?.management);
+  const hostScope = new URLSearchParams(window.location.search).get(HOST_PARAM) || "local";
+  const store = createSessionTabsStore({ canManage, hostScope });
+  const routeProject = await resolveTabsProject(null);
+  const project = routeProject || (await resolveTabsProject(await store.loadLastWorkspaceId()));
+  if (!project) return;
+  const core = createSessionTabsCore({
+    project,
+    store,
+    canManage,
+    // All tabs closed: clear the chat, paged history, navigation index and old
+    // panels; cancel the current row and paint the project's static welcome.
+    onEmptyActive: async () => {
+      tabsEmptyState = true;
+      setSessionInfoTabAvailable(false);
+      leavePagedHistory();
+      clearNavigationIndex();
+      clearConversationRenderers();
+      widgetMirrorRegistry.handleSessionSwitch([]);
+      sidebar.setActive(null);
+      renderWorkspaceWelcome();
+      updateUI();
+    },
+  });
+  sessionTabsCore = core;
+  sessionTabs = core.controller;
+  sessionTabsUi = { ...core.buildUi() };
+  core.setRender(renderClassicSessionRows);
+  sidebar.setSessionRowProjection(classicSessionRowProjection);
+  sidebar.openedTabsFor = (row) => {
+    const workspaceId = canonicalWorkspaceId(row);
+    if (!workspaceId || core.controller.currentWorkspaceId() !== workspaceId) return null;
+    return core.controller.view().tabs;
+  };
+  sidebar.canCloseSession = () => Boolean(transport?.capabilities?.management);
+  sidebar.onCloseSession = (session, rowProject) => {
+    void closeClassicSession(session, rowProject);
+  };
+  await core.refreshProjectMeta();
+  // Startup restore is the first foreground builder: there is no prior
+  // foreground ownership to protect (UI is not ready yet), so this read
+  // intentionally takes no commitGuard.
+  await core.controller.enterWorkspace({
+    workspaceId: canonicalWorkspaceId(project),
+    cwd: project.path,
+    startActive: false,
+    persistLastWorkspace: false,
+  });
+  await core.refreshLiveInstances();
+  const routeTarget = wsClient.getRuntimeTarget();
+  const explicitRoute = Boolean(
+    routeTarget?.workspaceId &&
+      routeTarget?.sessionId &&
+      workspaceIdsMatch(project, routeTarget.workspaceId),
+  );
+  if (explicitRoute) {
+    await syncSessionTabsAfterAdoption(routeTarget, sessionFileForRuntimeTarget(routeTarget));
+  } else {
+    const view = core.controller.view();
+    const active = view.tabs.find((tab) => tab.sessionId === view.activeSessionId);
+    if (active?.sessionFile) {
+      await handleSessionSelect({ filePath: active.sessionFile, cwd: project.path || "" }, project);
+    }
+  }
+  await core.refreshLiveInstances();
+  renderClassicSessionRows().then(() => expandProjectsWithOpenSessions());
+  void sessionTabsUi.recoverMissingTitles?.();
+  if (core.controller.view().activeSessionId === null && workspaceIdFromWorkspaceOnlyRoute()) {
+    // The workspace-only foreground bind updates the adopted project and
+    // writes the pointer through the guarded entry; the empty project renders
+    // its static welcome page (same path as closing the last tab).
+    await applyWorkspaceForeground(project);
+    showEmptyTabsProject();
+  } else {
+    const startupWorkspaceId = canonicalWorkspaceId(project);
+    noteAdoptedProject(startupWorkspaceId);
+    void core.persistLastWorkspacePointer({
+      workspaceId: startupWorkspaceId,
+      generation: foregroundActivationGeneration,
+    });
   }
 }
 
@@ -13183,22 +14448,28 @@ document.querySelector(".mode-link:first-child")?.addEventListener("click", () =
 });
 
 // ═══════════════════════════════════════
-// Register workspace and create its first primary session
+// Register workspace: bind it empty, never spawn its first session
 // ═══════════════════════════════════════
 
-function handleRegisteredWorkspace(targetCwd) {
-  return withSessionLaunchBusy(() =>
-    startRegisteredWorkspaceSession({
-      targetCwd,
-      transport,
-      navigate: navigateInWindow,
-      adoptPrepared: adoptSpawnedSessionInPlace,
-      beforeWorkspaceCommit: () => commitTerminalTransition(),
-      beforeWorkspaceTransition: prepareEphemeralWorkspaceTransition,
-      onWorkspaceTransitionCancelled: cancelEphemeralWorkspaceTransition,
-      renderError: (message) => messageRenderer.renderError(message),
-    }),
-  );
+function handleRegisteredWorkspace(targetCwd, workspace) {
+  return withSessionLaunchBusy(async () => {
+    const path = workspace?.canonicalPath || targetCwd || "";
+    if (!path) return false;
+    // Refresh first so the new registry row exists before the binding renders
+    // the sidebar foreground highlight against it.
+    await sidebar.refresh().catch(() => null);
+    const row = sidebar.projects.find(
+      (item) => workspacePathKey(item.path) === workspacePathKey(path),
+    ) || { ...workspace, path };
+    const bound = await bindWorkspaceWithoutRuntime(row);
+    if (bound.ok || bound.committed) {
+      showEmptyTabsProject();
+      if (!bound.ok) reportSwitchFailure(row, null);
+      return true;
+    }
+    reportSwitchFailure(row, null);
+    return false;
+  });
 }
 
 // ═══════════════════════════════════════
@@ -13213,10 +14484,6 @@ async function handleOpenFolder() {
       openFolderAsWorkspace({
         transport,
         navigate: navigateInWindow,
-        adoptPrepared: adoptSpawnedSessionInPlace,
-        beforeWorkspaceCommit: () => commitTerminalTransition(),
-        beforeWorkspaceTransition: prepareEphemeralWorkspaceTransition,
-        onWorkspaceTransitionCancelled: cancelEphemeralWorkspaceTransition,
         renderError: (message) => messageRenderer.renderError(message),
       }),
     );

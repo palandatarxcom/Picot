@@ -223,6 +223,47 @@ describe("buildSidebarWorkspaceGroup", () => {
     );
   });
 
+  test("hides the open-count badge at zero and shows it from one up", () => {
+    setupDom();
+    const zero = buildSidebarWorkspaceGroup({
+      workspaceId: "ws:zero",
+      folderName: "zero",
+      sessionCount: 0,
+    });
+    document.getElementById("container").appendChild(zero.group);
+    expect(zero.group.querySelector(".workspace-count")).toBeNull();
+
+    const one = buildSidebarWorkspaceGroup({
+      workspaceId: "ws:one",
+      folderName: "one",
+      sessionCount: 1,
+    });
+    document.getElementById("container").appendChild(one.group);
+    expect(one.group.querySelector(".workspace-count").textContent).toBe("1");
+  });
+
+  test("renders the project name with its history count suffix beside the open badge", () => {
+    setupDom();
+    const { group } = buildSidebarWorkspaceGroup({
+      workspaceId: "ws:history",
+      folderName: "alpha",
+      sessionCount: 2,
+      historyCount: 7,
+    });
+    document.getElementById("container").appendChild(group);
+    expect(group.querySelector(".workspace-name").textContent).toBe("alpha (7)");
+    expect(group.querySelector(".workspace-count").textContent).toBe("2");
+
+    const empty = buildSidebarWorkspaceGroup({
+      workspaceId: "ws:empty",
+      folderName: "zero",
+      sessionCount: 0,
+      historyCount: 0,
+    });
+    expect(empty.group.querySelector(".workspace-name").textContent).toBe("zero (0)");
+    expect(empty.group.querySelector(".workspace-count")).toBeNull();
+  });
+
   test("defaults to folded and toggles via click", () => {
     setupDom();
     const result = buildSidebarWorkspaceGroup({

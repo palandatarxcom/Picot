@@ -30,13 +30,7 @@ beforeEach(async () => {
             workspaceActions: "Workspace actions",
             newChat: "New chat in {path}",
             deleteSession: "Delete",
-            deleteWorkspaceMainSessions: "Delete all main sessions",
-            deleteWorkspaceMainSessionsConfirm:
-              "Delete {count} main sessions permanently? Hidden subagent sessions will be kept. This cannot be undone.",
             sessionCountPending: "Session count will be calculated after opening this workspace.",
-            deleteWorkspaceNamePrompt: "Type workspace name to confirm:",
-            deleteWorkspaceNameWarning: "Workspace name does not match.",
-            deleteWorkspaceNameLabel: "Workspace name",
             deleteDisabledActive: "Cannot delete the active session",
             deleteDisabledStreaming: "Cannot delete a streaming session",
             deleteDisabledRunning: "Cannot delete a running session",

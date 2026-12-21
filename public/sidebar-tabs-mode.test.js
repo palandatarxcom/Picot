@@ -247,7 +247,10 @@ describe("tabs mode project rows carry real project facts (A3)", () => {
     const counts = [...container.querySelectorAll(".workspace-count")].map(
       (node) => node.textContent,
     );
-    expect(counts).toEqual(["3", "0"]);
+    expect(counts).toEqual(["3"]);
+    expect(
+      container.querySelectorAll(".workspace-group")[1].querySelector(".workspace-count"),
+    ).toBeNull();
   });
 
   // Dr. Lin field report 2026-11-30: publishing counts replaced every row's DOM
@@ -298,15 +301,16 @@ describe("tabs mode project rows carry real project facts (A3)", () => {
     expect(dots[1].title).toContain("unconfirmed");
   });
 
-  test("a project with no task state shows no dot at all, and classic rows never do", () => {
+  test("a project with no task state shows no dot at all; classic rows carry the rollup dot", () => {
     const { container, sidebar } = twoProjects();
     sidebar.setTabsProjectTasks({ "ws-alpha": { state: null, incomplete: false } });
     expect(container.querySelectorAll(".project-task-dot")).toHaveLength(0);
 
-    // Classic rows carry no task rollup: the projection is tabbed-mode only.
+    // Classic project rows draw the same rollup light.
     const classic = setup();
     classic.sidebar.setTabsProjectTasks({ "ws-alpha": { state: "working", incomplete: false } });
-    expect(classic.container.querySelectorAll(".project-task-dot")).toHaveLength(0);
+    const classicDots = [...classic.container.querySelectorAll(".project-task-dot")];
+    expect(classicDots.map((dot) => dot.dataset.state)).toEqual(["working"]);
   });
 
   test("an unchanged count publish keeps every row's node", () => {
@@ -413,7 +417,7 @@ describe("tabbed project row affordances (Dr. Lin 2026-11-30)", () => {
     expect(container.querySelector(".workspace-new-chat-btn")).toBeNull();
   });
 
-  test("classic row menu offers New chat and calls onNewChat with the workspace", () => {
+  test("classic row menu offers New session and calls onNewChat with the workspace", () => {
     const onNewChat = vi.fn();
     const { container, sidebar } = setup({ onNewChat });
     sidebar.projects = [project({ path: "/work/alpha", workspaceId: "ws-alpha" })];
@@ -425,7 +429,7 @@ describe("tabbed project row affordances (Dr. Lin 2026-11-30)", () => {
       sidebar.projects[0],
     );
     const items = [...container.ownerDocument.querySelectorAll(".context-menu-item")];
-    expect(items[0].textContent.trim()).toBe("New chat in alpha");
+    expect(items[0].textContent.trim()).toBe("New session");
     items[0].click();
     expect(onNewChat).toHaveBeenCalledWith(
       expect.objectContaining({ path: "/work/alpha", workspaceId: "ws-alpha" }),
@@ -467,38 +471,59 @@ describe("tabbed project row affordances (Dr. Lin 2026-11-30)", () => {
     expect(labels).toContain("Close project");
     expect(labels).not.toContain("Open in New Window");
     expect(labels).not.toContain("Delete all main sessions");
-    // Tabs mode closes the project as a whole; the classic list-removal entry
-    // (which leaves the runtime and the tab set behind) is not offered.
     expect(labels).not.toContain("Remove from list");
+    expect(labels).not.toContain("Stop Running");
     sidebar.closeContextMenu();
   });
 
-  test("remove-from-list belongs to classic mode only, and never appears twice", () => {
-    // A second, identical registry block used to be appended after the project
-    // close entry, so the user saw "Remove from list" twice in both modes.
-    for (const [tabsMode, expected] of [
-      [true, 0],
-      [false, 1],
-    ]) {
-      const { sidebar, container } = setup({ tabsMode });
-      sidebar.projects = [{ ...project({ path: "/work/alpha", workspaceId: "ws-alpha" }) }];
-      sidebar.projects[0].registryId = "w-alpha";
+  test("Close project belongs to both modes, never appears twice, and is enabled for the current project", async () => {
+    for (const tabsMode of [true, false]) {
+      const onProjectClosed = vi.fn();
+      const { sidebar, container, transport } = setup({
+        tabsMode,
+        onProjectClosed,
+        isCurrentWorkspace: () => true,
+      });
+      transport.stopWorkspace = vi.fn();
+      transport.projectClose = vi.fn(async () => ({ closed: true }));
+      sidebar.projects = [
+        {
+          ...project({ path: "/work/alpha", workspaceId: "ws-alpha" }),
+          registryId: "w-alpha",
+          runningInstances: [{ sessionFile: "/sessions/a.jsonl" }],
+        },
+      ];
       sidebar._registryPins = [];
       sidebar.render();
       sidebar.showWorkspaceContextMenu(
         { preventDefault() {}, clientX: 0, clientY: 0 },
         sidebar.projects[0],
       );
-      const labels = [...container.ownerDocument.querySelectorAll(".context-menu-item")].map(
-        (node) => node.textContent.trim(),
+      const items = [...container.ownerDocument.querySelectorAll(".context-menu-item")];
+      const labels = items.map((node) => node.textContent.trim());
+      expect(labels.filter((label) => label === "Close project")).toHaveLength(1);
+      expect(labels).not.toContain("Remove from list");
+      expect(labels).not.toContain("Stop Running");
+
+      const close = items.find((node) => node.textContent.trim() === "Close project");
+      expect(close.disabled).toBe(false);
+      expect(close.title).toBe("");
+      close.click();
+      await vi.waitFor(() =>
+        expect(container.ownerDocument.querySelector(".sidebar-confirm-yes")).not.toBeNull(),
       );
-      expect(labels.filter((label) => label === "Remove from list")).toHaveLength(expected);
-      expect(new Set(labels).size).toBe(labels.length);
-      sidebar.closeContextMenu();
+      container.ownerDocument.querySelector(".sidebar-confirm-yes").click();
+      await vi.waitFor(() => expect(transport.projectClose).toHaveBeenCalledWith("w-alpha"));
+      expect(onProjectClosed).toHaveBeenCalledWith(
+        expect.objectContaining({ registryId: "w-alpha" }),
+      );
+      for (const node of container.ownerDocument.querySelectorAll(".sidebar-confirm-overlay")) {
+        node.remove();
+      }
     }
   });
 
-  test("classic mode keeps the batch session delete and no project close", () => {
+  test("classic mode offers Close project and no batch session delete", () => {
     const { sidebar, container } = setup();
     sidebar.projects = [{ ...project({ registryId: "w-alpha" }) }];
     sidebar.render();
@@ -509,8 +534,10 @@ describe("tabbed project row affordances (Dr. Lin 2026-11-30)", () => {
     const labels = [...container.ownerDocument.querySelectorAll(".context-menu-item")].map((node) =>
       node.textContent.trim(),
     );
-    expect(labels).toContain("Delete all main sessions");
-    expect(labels).not.toContain("Close project");
+    expect(labels).toContain("Close project");
+    expect(labels).not.toContain("Delete all main sessions");
+    expect(labels).not.toContain("Remove from list");
+    expect(labels).not.toContain("Stop Running");
     sidebar.closeContextMenu();
   });
 
@@ -538,8 +565,9 @@ describe("tabbed project row affordances (Dr. Lin 2026-11-30)", () => {
     expect(onOpenProjectSession).toHaveBeenCalledTimes(1);
   });
 
-  // Classic mode keeps its own row actions: the tab entries do not exist there.
-  test("classic rows offer neither tab entry", () => {
+  // Classic mode keeps its own row actions: the tabs "Open session" entry does
+  // not exist there; its create entry shares the "New session" wording.
+  test("classic rows offer no Open session entry", () => {
     const { sidebar, container } = setup({
       onOpenProjectSession: vi.fn(),
       onNewProjectSession: vi.fn(),
@@ -554,7 +582,7 @@ describe("tabbed project row affordances (Dr. Lin 2026-11-30)", () => {
       node.textContent.trim(),
     );
     expect(labels).not.toContain("Open session");
-    expect(labels).not.toContain("New session");
+    expect(labels.filter((label) => label === "New session")).toHaveLength(1);
     sidebar.closeContextMenu();
   });
 });

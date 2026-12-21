@@ -16,6 +16,10 @@ const W2 = "/w2";
 const harness = {
   workspaces: [],
   projectDocs: {},
+  interfaceMode: "tabs",
+  instances: [],
+  occupancy: [],
+  stops: [],
 };
 
 const wsInstances = [];
@@ -63,6 +67,7 @@ class FakeWebSocket extends EventTarget {
           git: true,
           terminal: true,
           management: true,
+          ...(harness.capabilities ?? {}),
         },
       });
       return;
@@ -78,8 +83,8 @@ class FakeWebSocket extends EventTarget {
         ok: true,
         path: W1,
         dirName: "project",
-        sessions: [],
-        sessionCount: 0,
+        sessions: harness.sessionsByWorkspace?.[envelope.workspaceId] ?? [],
+        sessionCount: harness.sessionsByWorkspace?.[envelope.workspaceId]?.length ?? 0,
         isGit: false,
         messages: [],
       });
@@ -110,10 +115,19 @@ class FakeWebSocket extends EventTarget {
           return;
         }
         case "preference.get":
-          respond({ value: envelope.args?.key === "ui.chatInterface" ? "tabs" : null });
+          respond({
+            value:
+              envelope.args?.key === "ui.chatInterface"
+                ? harness.interfaceMode
+                : (harness.projectDocs[envelope.args?.key] ?? null),
+          });
+          return;
+        case "preference.set":
+          if (envelope.args?.key) harness.projectDocs[envelope.args.key] = envelope.args.value;
+          respond({});
           return;
         case "runtime_instances":
-          respond({ instances: [] });
+          respond({ instances: harness.instances });
           return;
         default:
           respond({});
@@ -139,6 +153,14 @@ class FakeWebSocket extends EventTarget {
 
 beforeEach(async () => {
   wsInstances.length = 0;
+  // The launch-mode cookie would otherwise freeze an earlier test's mode.
+  document.cookie = "picot-chat-interface-applied=; Max-Age=0; path=/";
+  harness.interfaceMode = "tabs";
+  harness.capabilities = null;
+  harness.instances = [];
+  harness.occupancy = [];
+  harness.stops = [];
+  harness.sessionsByWorkspace = {};
   harness.workspaces = [
     { workspaceId: W1_ID, canonicalPath: W1, displayName: "w1", pinned: false },
     { workspaceId: W2_ID, canonicalPath: W2, displayName: "w2", pinned: false },
@@ -184,7 +206,16 @@ beforeEach(async () => {
     return new Response(JSON.stringify({}), { status: 404 });
   });
   globalThis.__TAURI__ = {
-    core: { invoke: vi.fn(async () => ({ occupancy: [] })) },
+    core: {
+      invoke: vi.fn(async (command, args) => {
+        if (command === "daemon_agent_occupancy") return { occupancy: harness.occupancy };
+        if (command === "daemon_agent_stop") {
+          harness.stops.push(args);
+          return { stopped: true };
+        }
+        return { occupancy: [] };
+      }),
+    },
   };
   await initI18n();
   vi.spyOn(console, "debug").mockImplementation(() => {});
@@ -271,4 +302,105 @@ test("an unnamed registry change still reloads the list", async () => {
     timeout: 3000,
   });
   expect(socket.frames("workspace.list").length).toBeGreaterThan(listCalls);
+});
+
+/** Expand the first project row and return the rendered row for one file. */
+async function expandProjectRow(filePath) {
+  document.querySelector(".workspace-group .workspace-header").click();
+  await vi.waitFor(
+    () =>
+      expect(document.querySelector(`.session-item[data-file-path="${filePath}"]`)).not.toBeNull(),
+    { timeout: 3000 },
+  );
+  return document.querySelector(`.session-item[data-file-path="${filePath}"]`);
+}
+
+function openRowContextMenu(row) {
+  row.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+  return [...document.querySelectorAll(".sidebar-context-menu .context-menu-item")];
+}
+
+// Spec line 19: a landing open row closes through the same safe chain as the
+// main window — occupancy first, then the exact requireIdle stop, then out of
+// the stored set (count and tint follow).
+test("classic landing: closing an open row stops its runtime and shrinks the set", async () => {
+  harness.interfaceMode = "classic";
+  harness.occupancy = [
+    {
+      workspaceId: W1_ID,
+      sessionId: "a1",
+      sessionFile: "/sessions/w1-a1.jsonl",
+      instanceId: "inst-a1",
+      closing: false,
+    },
+  ];
+  harness.instances = [
+    {
+      workspaceId: W1_ID,
+      sessionId: "a1",
+      sessionFile: "/sessions/w1-a1.jsonl",
+      instanceId: "inst-a1",
+      streaming: false,
+    },
+  ];
+  await import("./landing.js?landing-close-open-row");
+  await landingReady();
+  await vi.waitFor(() => expect(rowCounts()).toEqual(["1", "4"]), { timeout: 3000 });
+
+  const row = await expandProjectRow("/sessions/w1-a1.jsonl");
+  expect(row.classList.contains("session-open")).toBe(true);
+  const closeButton = openRowContextMenu(row).find(
+    (button) => button.textContent === enMessages.tabs.openClose,
+  );
+  expect(closeButton).toBeTruthy();
+
+  closeButton.click();
+  await vi.waitFor(() => expect(harness.stops).toHaveLength(1), { timeout: 3000 });
+  expect(harness.stops[0]).toMatchObject({
+    workspaceId: W1_ID,
+    sessionId: "a1",
+    instanceId: "inst-a1",
+    requireIdle: true,
+  });
+  await vi.waitFor(() => expect(rowCounts()).toEqual(["4"]), { timeout: 3000 });
+  expect(harness.projectDocs[`ui.sessionTabs.project.${W1_ID}`].tabs).toEqual([]);
+});
+
+// Eligibility matches the main window: only an open member of the set can be
+// closed, and a shell without the exact-stop capability renders no close item.
+test("classic landing: a remote shell and a non-member row offer no Close", async () => {
+  harness.interfaceMode = "classic";
+  harness.capabilities = { management: false };
+  harness.sessionsByWorkspace = {
+    [W2_ID]: [{ filePath: "/sessions/w2-hist.jsonl", id: "hist", name: "History" }],
+  };
+  await import("./landing.js?landing-close-not-offered");
+  await landingReady();
+  await vi.waitFor(() => expect(rowCounts()).toEqual(["1", "4"]), { timeout: 3000 });
+
+  // An open member on a shell without exact-stop capability: no Close item.
+  const openRow = await expandProjectRow("/sessions/w1-a1.jsonl");
+  expect(openRow.classList.contains("session-open")).toBe(true);
+  expect(
+    openRowContextMenu(openRow).some((button) => button.textContent === enMessages.tabs.openClose),
+  ).toBe(false);
+
+  // A history row outside the open set: no Close item either.
+  document.querySelectorAll(".workspace-group .workspace-header")[1].click();
+  await vi.waitFor(
+    () =>
+      expect(
+        document.querySelector('.session-item[data-file-path="/sessions/w2-hist.jsonl"]'),
+      ).not.toBeNull(),
+    { timeout: 3000 },
+  );
+  const historyRow = document.querySelector(
+    '.session-item[data-file-path="/sessions/w2-hist.jsonl"]',
+  );
+  expect(historyRow.classList.contains("session-open")).toBe(false);
+  expect(
+    openRowContextMenu(historyRow).some(
+      (button) => button.textContent === enMessages.tabs.openClose,
+    ),
+  ).toBe(false);
 });

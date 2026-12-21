@@ -113,6 +113,17 @@ describe("session state", () => {
     status.noteLive(S2, { streaming: true });
     expect(status.sessionState(S2)).toBe("working");
   });
+
+  it("reports whether the projection has a fact of its own for a session", () => {
+    const status = createTaskStatus();
+    expect(status.hasSessionFacts(S1)).toBe(false);
+    status.noteWorking(S1);
+    expect(status.hasSessionFacts(S1)).toBe(true);
+    status.noteFinished(S1, { failed: true });
+    status.markViewed(S1);
+    expect(status.sessionState(S1)).toBe("idle");
+    expect(status.hasSessionFacts(S1)).toBe(false);
+  });
 });
 
 describe("host-published facts", () => {
@@ -127,6 +138,14 @@ describe("host-published facts", () => {
     viewedEpoch: 0,
     sequence: 1,
     ...overrides,
+  });
+
+  it("counts a host fact as the projection's own answer even when idle", () => {
+    const status = createTaskStatus();
+    expect(status.hasSessionFacts(S1)).toBe(false);
+    status.noteTaskFact(fact({ sequence: 3 }));
+    expect(status.sessionState(S1)).toBe("idle");
+    expect(status.hasSessionFacts(S1)).toBe(true);
   });
 
   it("takes the waiting count from the host and drops the local guess", () => {

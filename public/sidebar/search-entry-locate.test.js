@@ -103,3 +103,43 @@ test("search failure clears stale result rows and surfaces a localized notice", 
   expect(document.querySelector(".search-result-item")).toBeNull();
   expect(onSessionNotice).toHaveBeenCalledWith(enMessages.sidebar.searchFailed);
 });
+
+test("a search row stays un-tinted and offers no Close even for an opened session", async () => {
+  const onSessionSelect = vi.fn();
+  const transport = {
+    searchSessions: vi.fn(async () => ({
+      results: [
+        {
+          filePath: "/sessions/s1.jsonl",
+          sessionName: "Session One",
+          matches: [{ role: "user", snippet: "needle", entryId: "u0" }],
+        },
+      ],
+    })),
+  };
+  const onCloseSession = vi.fn();
+  const sidebar = new SessionSidebar(
+    document.getElementById("session-list"),
+    onSessionSelect,
+    vi.fn(),
+    {
+      transport,
+      canCloseSession: () => true,
+      onCloseSession,
+      sessionRowProjection: () => ({ open: true, current: false, state: "unread", canClose: true }),
+    },
+  );
+  sidebar.searchQuery = "needle";
+  await sidebar.fullTextSearch("needle");
+  const item = document.querySelector(".search-result-item");
+  expect(item.classList.contains("session-open")).toBe(false);
+  expect(item.querySelector(".session-status")).toBeNull();
+  expect(item.dataset.state).toBeUndefined();
+  item.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+  const labels = [...document.querySelectorAll(".sidebar-context-menu .context-menu-item")].map(
+    (button) => button.textContent,
+  );
+  expect(labels).not.toContain(enMessages.tabs.openClose);
+  item.click();
+  expect(onSessionSelect).toHaveBeenCalledTimes(1);
+});

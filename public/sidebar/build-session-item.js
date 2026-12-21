@@ -40,8 +40,6 @@ export function buildSessionItem({
   isUnread = false,
   isStreaming = false,
   attention = null,
-  showDeleteButton = false,
-  deletionBlockedReason = null,
   renameBlockedReason = null,
   projectSearchText = "",
   formattedTime = "",
@@ -49,10 +47,11 @@ export function buildSessionItem({
   treeIsLast = true,
   treeAncestorChain = null,
   onSelect = null,
-  onDelete = null,
   onRename = null,
+  onClose = null,
   onContextMenu = null,
   createIcon = null,
+  rowProjection = null,
 }) {
   const item = document.createElement("div");
   item.className = "session-item";
@@ -72,6 +71,26 @@ export function buildSessionItem({
   const title = getSessionDisplayTitle(session);
   const titleRow = document.createElement("div");
   titleRow.className = "session-title-row";
+  // One status light for every classic row: the same dot and `data-state`
+  // the tab light uses. The read-only row projection decides the state; null
+  // means "no light" (never a fake idle).
+  const statusDot = document.createElement("span");
+  statusDot.className = "chat-tab-status session-status";
+  titleRow.appendChild(statusDot);
+  if (typeof onClose === "function") {
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "session-close-btn";
+    closeBtn.textContent = "×";
+    const closeLabel = t("tabs.closeAction", { name: title });
+    closeBtn.title = closeLabel;
+    closeBtn.setAttribute("aria-label", closeLabel);
+    closeBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      onClose(session, project);
+    });
+    titleRow.appendChild(closeBtn);
+  }
   if (treeDepth > 0) {
     const prefix = document.createElement("span");
     prefix.className = "session-tree-prefix";
@@ -97,6 +116,7 @@ export function buildSessionItem({
   actionSlot.appendChild(timeElement);
   titleRow.appendChild(actionSlot);
   item.appendChild(titleRow);
+  applySessionItemProjection(item, rowProjection);
 
   if (typeof onSelect === "function") {
     item.addEventListener("click", () => onSelect(session, project));
@@ -136,51 +156,43 @@ export function buildSessionItem({
     actionSlot.appendChild(renameBtn);
   }
 
-  if (showDeleteButton) {
-    const deleteBtn = document.createElement("button");
-    deleteBtn.type = "button";
-    deleteBtn.className = "session-delete-btn";
-    deleteBtn.title = deletionBlockedReason || t("sidebar.deleteSession");
-    deleteBtn.setAttribute("aria-label", deletionBlockedReason || t("sidebar.deleteSession"));
-    if (deletionBlockedReason) {
-      deleteBtn.disabled = true;
-      deleteBtn.classList.add("action-hidden");
-    }
-    if (typeof createIcon === "function") deleteBtn.appendChild(createIcon("trash-2"));
-    deleteBtn.addEventListener("click", (event) => {
-      event.stopPropagation();
-      if (deleteBtn.disabled) return;
-      if (typeof onDelete === "function") onDelete(session.filePath);
-    });
-    actionSlot.appendChild(deleteBtn);
-  }
-
   applySessionItemActionVisibility(item, {
     renameBlocked: Boolean(renameBlockedReason),
-    deleteBlocked: Boolean(deletionBlockedReason),
   });
 
   return item;
 }
 
-/** Toggle the gated action buttons and the slot's all-hidden marker in place,
- * so streaming/live state flips update rendered rows without a rebuild. */
-export function applySessionItemActionVisibility(item, { renameBlocked, deleteBlocked }) {
+/**
+ * Paint the read-only row projection onto an existing row. `open` tints the
+ * row; `state` drives the shared six-state light. Applied in place so a state
+ * flip never rebuilds the row.
+ */
+export function applySessionItemProjection(item, projection = null) {
+  if (!item) return;
+  const state = projection?.state ?? null;
+  item.dataset.state = state || "none";
+  item.classList.toggle("session-open", Boolean(projection?.open));
+  const dot = item.querySelector(".session-status");
+  if (!dot) return;
+  dot.dataset.state = state || "none";
+  const label = t(`tabs.status.${state || "none"}`);
+  dot.title = label;
+  dot.setAttribute("aria-label", label);
+}
+
+/** Toggle the gated rename control and the slot's all-hidden marker in place,
+ * so streaming state flips update rendered rows without a rebuild. */
+export function applySessionItemActionVisibility(item, { renameBlocked } = {}) {
   if (!item) return;
   const renameBtn = item.querySelector(".session-rename-btn");
-  const deleteBtn = item.querySelector(".session-delete-btn");
   if (renameBtn) {
     renameBtn.disabled = Boolean(renameBlocked);
     renameBtn.classList.toggle("action-hidden", Boolean(renameBlocked));
   }
-  if (deleteBtn) {
-    deleteBtn.disabled = Boolean(deleteBlocked);
-    deleteBtn.classList.toggle("action-hidden", Boolean(deleteBlocked));
-  }
   const slot = item.querySelector(".session-action-slot");
   if (slot) {
     const renameHidden = !renameBtn || Boolean(renameBlocked);
-    const deleteHidden = !deleteBtn || Boolean(deleteBlocked);
-    slot.classList.toggle("all-actions-hidden", renameHidden && deleteHidden);
+    slot.classList.toggle("all-actions-hidden", renameHidden);
   }
 }

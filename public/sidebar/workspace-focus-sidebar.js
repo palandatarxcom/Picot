@@ -39,15 +39,18 @@ export class WorkspaceFocusSidebar {
     this.unread = options.unread instanceof Set ? options.unread : new Set();
     this.streaming = options.streaming instanceof Set ? options.streaming : new Set();
     this.buildSessionItem = options.buildSessionItem || null;
-    this.deletionBlockedReason = options.deletionBlockedReason || null;
+    // Same read-only row projection the normal sidebar rows consume.
+    this.rowProjectionFor = options.rowProjectionFor || null;
     this.renameBlockedReason = options.renameBlockedReason || null;
     this.createIcon = options.createIcon || createIcon;
     this.cardInfo = options.cardInfo || null;
     this.onBack = options.onBack || null;
     this.onNewTask = options.onNewTask || null;
     this.onSessionSelect = options.onSessionSelect || null;
-    this.onDelete = options.onDelete || null;
+    this.onContextMenu = options.onContextMenu || null;
     this.onRename = options.onRename || null;
+    this.canCloseSession = options.canCloseSession || null;
+    this.onCloseSession = options.onCloseSession || null;
     this.registerStatusItem = options.registerStatusItem || null;
     this.initialLimit = INITIAL_LIMIT;
     this.step = STEP;
@@ -141,6 +144,7 @@ export class WorkspaceFocusSidebar {
         session.filePath === this.activeSessionFile,
         this.unread.has(key),
         this.streaming.has(key),
+        this.rowProjectionKey(session),
       ]);
       const cached = this.sessionNodes.get(key);
       const item = cached?.signature === signature ? cached.item : this._buildSessionItem(row);
@@ -156,6 +160,7 @@ export class WorkspaceFocusSidebar {
 
   _buildSessionItem(row) {
     const { session } = row;
+    const rowProjection = this.rowProjectionFor?.(session, this.project) ?? null;
     const item = this.buildSessionItem({
       session,
       project: this.project,
@@ -163,25 +168,54 @@ export class WorkspaceFocusSidebar {
       // "new task" the active file still points at the previous session
       // until Pi persists the new one. Selection-based retirement (app.js
       // handleSessionSelect) removes the row when the user switches away.
-      isActive: session?.provisional === true || session.filePath === this.activeSessionFile,
+      isActive:
+        session?.provisional === true ||
+        session.filePath === this.activeSessionFile ||
+        Boolean(rowProjection?.current),
       isUnread: this.unread.has(session.filePath),
       isStreaming: this.streaming.has(session.filePath),
+      rowProjection,
       treeDepth: row.depth,
       treeIsLast: row.isLast,
       treeAncestorChain: row.ancestorChain,
       formattedTime: formatSessionTime(session.mtime ?? session.timestamp),
       showPinButton: false,
-      showDeleteButton: true,
-      deletionBlockedReason: this.deletionBlockedReason?.(session.filePath) ?? null,
       renameBlockedReason: this.renameBlockedReason?.(session.filePath) ?? null,
       onSelect: (s, p) => this.onSessionSelect?.(s, p),
-      onDelete: (filePath) => this.onDelete?.(filePath),
+      onContextMenu: this.onContextMenu
+        ? (event, item, session) => this.onContextMenu(event, item, session)
+        : null,
       onRename: (filePath, targetSession, targetItem) =>
         this.onRename?.(filePath, targetSession, targetItem),
+      onClose: this.closeEligible(session, rowProjection)
+        ? (targetSession, targetProject) => this.onCloseSession(targetSession, targetProject)
+        : null,
       createIcon: this.createIcon,
     });
     this.registerStatusItem?.(session.filePath, item);
     return item;
+  }
+
+  /** Open row + exact-stop capability: same rule as the normal sidebar rows. */
+  closeEligible(session, projection = this.rowProjectionFor?.(session, this.project) ?? null) {
+    return Boolean(
+      projection?.open &&
+        typeof this.onCloseSession === "function" &&
+        (typeof this.canCloseSession !== "function" || this.canCloseSession(session, this.project)),
+    );
+  }
+
+  /** Cache-key fields of one row's projection. */
+  rowProjectionKey(session) {
+    const projection = this.rowProjectionFor?.(session, this.project) ?? null;
+    return projection
+      ? [
+          projection.open === true,
+          projection.current === true,
+          projection.state ?? null,
+          this.closeEligible(session, projection),
+        ]
+      : null;
   }
 
   _updateToggle() {
@@ -236,7 +270,9 @@ export class WorkspaceFocusSidebar {
     folderIcon.setAttribute("aria-hidden", "true");
     const folderEl = document.createElement("span");
     folderEl.className = "wqi-folder-name";
-    folderEl.textContent = info.folder || folderNameOf(this.project);
+    const folderName = info.folder || folderNameOf(this.project);
+    folderEl.textContent =
+      typeof info.historyCount === "number" ? `${folderName} (${info.historyCount})` : folderName;
     headerRow.append(folderIcon, folderEl);
 
     const content = document.createElement("div");

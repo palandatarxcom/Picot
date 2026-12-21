@@ -35,11 +35,15 @@ export function createSessionTabStore({ backend }) {
   // we could not read would destroy the user's recovery position.
   const readFailures = new Set();
 
+  const readStrict = async (key) => {
+    const value = await backend.get(key);
+    readFailures.delete(key);
+    return normalizeTabDoc(value);
+  };
+
   const read = async (key) => {
     try {
-      const value = await backend.get(key);
-      readFailures.delete(key);
-      return normalizeTabDoc(value);
+      return await readStrict(key);
     } catch (error) {
       console.error("[tabs] tab store read failed:", error);
       readFailures.add(key);
@@ -91,6 +95,20 @@ export function createSessionTabStore({ backend }) {
   return {
     loadProject(workspaceId) {
       return read(projectKey(workspaceId));
+    },
+    /**
+     * Same read, but a backend failure propagates instead of degrading to an
+     * empty document: callers that project the stored set (badges, row tint)
+     * must be able to tell "cannot read" from "no open sessions".
+     */
+    async loadProjectStrict(workspaceId) {
+      const key = projectKey(workspaceId);
+      try {
+        return await readStrict(key);
+      } catch (error) {
+        readFailures.add(key);
+        throw error;
+      }
     },
     saveProject(workspaceId, doc) {
       const run = write(projectKey(workspaceId), normalizeTabDoc(doc));

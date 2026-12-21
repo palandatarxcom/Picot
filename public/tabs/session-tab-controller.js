@@ -12,7 +12,7 @@ import { activateTab, closeTab, findTab, normalizeTabState, openTab } from "./se
  *   from the authoritative runtime list at close time.
  * - runtimeTargetFor(sessionId) → {instanceId} | null for the exact stop triple.
  * - stopRuntime({workspaceId, sessionId, instanceId}) → existing exact stop.
- * - occupancyFor({sessionId, sessionFile}) → authoritative live/closing state.
+ * - occupancyFor({sessionId, sessionFile, workspaceId}) → authoritative live/closing state.
  * - store → the tab document. Nothing here reads project history: entering a
  *   project costs one document read (Dr. Lin 2026-12-02).
  * - notify(message, {tone}) → user-visible message.
@@ -295,12 +295,24 @@ export function createSessionTabController({
      * proof (Dr. Lin 2026-12-02). A recorded session that is gone is discovered
      * when the tab is opened and keeps its record until the user closes it.
      */
-    async enterWorkspace({ workspaceId, cwd, startActive = false }) {
+    async enterWorkspace({
+      workspaceId,
+      cwd,
+      startActive = false,
+      persistLastWorkspace = true,
+      commitGuard = null,
+    }) {
       const doc = await store.loadProject(workspaceId);
+      // Ownership check covers the document commit itself: a stale caller
+      // whose project read resolves after a newer foreground adoption must
+      // not re-enter its old document over the new one.
+      if (typeof commitGuard === "function" && !commitGuard()) return null;
       if (current?.workspaceId !== workspaceId) titles = new Map();
       current = { workspaceId, cwd: cwd ?? null, doc, unavailable: new Set() };
       dirty = false;
-      void store.saveLastWorkspaceId(workspaceId);
+      // A background document (another project's set, a one-shot close) must
+      // never move the remembered workspace of THIS window.
+      if (persistLastWorkspace) void store.saveLastWorkspaceId(workspaceId);
       if (startActive) await controller.activate(current.doc.activeSessionId);
       return view();
     },
@@ -309,7 +321,7 @@ export function createSessionTabController({
      * Activate an open tab. `start` false only re-points the foreground without
      * spawning (restore of non-active tabs never starts a runtime).
      */
-    async activate(sessionId, { start = true } = {}) {
+    async activate(sessionId, { start = true, routeOptions = null } = {}) {
       if (!current || !sessionId) return view();
       const tab = findTab(current.doc, sessionId);
       if (!tab) return view();
@@ -326,6 +338,7 @@ export function createSessionTabController({
             sessionFile: tab.sessionFile ?? "",
             workspaceId: current.workspaceId,
             cwd: current.cwd ?? getCwd(),
+            routeOptions,
           });
           if (current === project && generation === activationGeneration) {
             current.unavailable.delete(sessionId);
@@ -364,14 +377,14 @@ export function createSessionTabController({
     },
 
     /** The user picked a history entry (Open). */
-    async openSession({ sessionId, sessionFile, title }) {
+    async openSession({ sessionId, sessionFile, title, routeOptions = null }) {
       if (!current || !sessionId) return view();
       const previousSessionId = current.doc.activeSessionId;
       const opened = openTab(current.doc, { sessionId, sessionFile, title });
       const openedSessionId = opened.activeSessionId;
       apply({ ...opened, activeSessionId: previousSessionId || openedSessionId });
       if (title) rememberTitle(openedSessionId, title);
-      return controller.activate(openedSessionId);
+      return controller.activate(openedSessionId, { routeOptions });
     },
 
     /**
@@ -385,8 +398,9 @@ export function createSessionTabController({
      * refuses at the API level, so no menu, shortcut or stale control can turn
      * into a hidden close that leaves the runtime running.
      */
-    async close(sessionId) {
+    async close(sessionId, { guard = null } = {}) {
       if (!current) return view();
+      const guardAllows = () => (typeof guard === "function" ? guard() !== false : true);
       // The close belongs to the document loaded here: `forget` drops it and
       // `enterWorkspace` builds a fresh one while an await below still runs, so
       // every resumption proves the document is unchanged. A stale reply must
@@ -405,12 +419,18 @@ export function createSessionTabController({
       // the list" must never be read as "stopped".
       if (typeof occupancyFor === "function") {
         const occupancy = await Promise.resolve(
-          occupancyFor({ sessionId, sessionFile: tab.sessionFile ?? "" }),
+          occupancyFor({
+            sessionId,
+            sessionFile: tab.sessionFile ?? "",
+            workspaceId: current.workspaceId,
+          }),
         ).catch(() => null);
         // Another window can close the project while the probe runs; a replaced
-        // document has no tab left to close.
+        // document has no tab left to close. An automatic retirement's guard
+        // is re-evaluated after every await so a re-activated draft survives.
         if (!live()) return view();
-        if (occupancy === null) {
+        if (!guardAllows()) return view();
+        if (occupancy === null || occupancy.unknown === true) {
           notify("tabs.notice.stateUnknown", { tone: "error" });
           return view();
         }
@@ -455,6 +475,7 @@ export function createSessionTabController({
             return view();
           }
           if (!live()) return view();
+          if (!guardAllows()) return view();
           const wasActiveOccupancy = current.doc.activeSessionId === sessionId;
           apply(closeTab(current.doc, sessionId));
           titles.delete(sessionId);
@@ -470,6 +491,7 @@ export function createSessionTabController({
         }
       }
 
+      if (!guardAllows()) return view();
       const state = runtimeStateFor(sessionId);
       if (state === "unknown") {
         notify("tabs.notice.stateUnknown", { tone: "error" });
@@ -499,7 +521,9 @@ export function createSessionTabController({
           return view();
         }
         if (!live()) return view();
+        if (!guardAllows()) return view();
       }
+      if (!guardAllows()) return view();
       const wasActive = current.doc.activeSessionId === sessionId;
       apply(closeTab(current.doc, sessionId));
       titles.delete(sessionId);

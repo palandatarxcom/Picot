@@ -1,7 +1,8 @@
 // ABOUTME: Projected tab counts: registry ids reach the sidebar rows that show
 // ABOUTME: them, and an older read never overwrites a newer answer.
 import { beforeEach, expect, test, vi } from "vitest";
-import { createProjectTabCountsPublisher } from "./project-tab-counts.js";
+import { createProjectTabCountsPublisher, readStoredProjectDocs } from "./project-tab-counts.js";
+import { createSessionTabStore } from "./session-tab-store.js";
 
 function fakeSidebar(projects = [{ workspaceId: "ws:w1", registryId: "w1" }]) {
   return {
@@ -96,4 +97,142 @@ test("a shell without a preference listing still reports its own project", async
 
   await expect(publish()).resolves.toBe(true);
   expect(sidebar.published.at(-1)).toEqual({ "ws:w1": 2 });
+});
+
+test("the accepted read also publishes each project's open set for classic rows", async () => {
+  const sidebar = fakeSidebar();
+  const publish = createProjectTabCountsPublisher({
+    list: async () => ({
+      "ui.sessionTabs.project.w1": {
+        revision: 3,
+        tabs: [{ sessionId: "a", sessionFile: "/s/a.jsonl", title: "A" }],
+        activeSessionId: "a",
+      },
+    }),
+    sidebar,
+  });
+  let meta = null;
+  sidebar.setTabsProjectMeta = ({ counts, openSets }) => {
+    meta = { counts: Object.fromEntries(counts), openSets: Object.fromEntries(openSets) };
+  };
+  await publish();
+  expect(meta.counts).toEqual({ "ws:w1": 1 });
+  expect(meta.openSets["ws:w1"]).toEqual({
+    tabs: [{ sessionId: "a", sessionFile: "/s/a.jsonl", title: "A" }],
+    activeSessionId: "a",
+  });
+});
+
+test("the shell's own controller view overrides the stored open set for the foreground project", async () => {
+  const sidebar = fakeSidebar();
+  const publish = createProjectTabCountsPublisher({
+    list: async () => ({
+      "ui.sessionTabs.project.w1": {
+        revision: 1,
+        tabs: [{ sessionId: "stale" }],
+        activeSessionId: "stale",
+      },
+    }),
+    sidebar,
+    liveTabCount: () => ({
+      workspaceId: "w1",
+      count: 2,
+      tabs: [{ sessionId: "a" }, { sessionId: "b" }],
+      activeSessionId: "b",
+    }),
+  });
+  let meta = null;
+  sidebar.setTabsProjectMeta = ({ counts, openSets }) => {
+    meta = { counts: Object.fromEntries(counts), openSets: Object.fromEntries(openSets) };
+  };
+  await publish();
+  expect(meta.counts).toEqual({ "ws:w1": 2 });
+  expect(meta.openSets["ws:w1"]).toEqual({
+    tabs: [{ sessionId: "a" }, { sessionId: "b" }],
+    activeSessionId: "b",
+  });
+});
+
+test("without a preference listing a shell reads its local store documents instead", async () => {
+  const sidebar = fakeSidebar([{ workspaceId: "ws:w1", registryId: "w1" }]);
+  const readProjects = vi.fn(async () => ({
+    "ui.sessionTabs.project.w1": { tabs: [{ sessionId: "a" }] },
+  }));
+  const publish = createProjectTabCountsPublisher({ sidebar, readProjects });
+  await expect(publish()).resolves.toBe(true);
+  expect(readProjects).toHaveBeenCalledTimes(1);
+  expect(sidebar.published.at(-1)).toEqual({ "ws:w1": 1 });
+});
+
+test("a failed local-store read publishes nothing and keeps good counts", async () => {
+  const sidebar = fakeSidebar();
+  let fail = false;
+  const publish = createProjectTabCountsPublisher({
+    sidebar,
+    readProjects: async () => {
+      if (fail) throw new Error("storage broken");
+      return { "ui.sessionTabs.project.w1": doc(2) };
+    },
+  });
+  await publish();
+  expect(sidebar.published).toHaveLength(1);
+  fail = true;
+  await expect(publish()).resolves.toBe(false);
+  expect(sidebar.published).toHaveLength(1);
+});
+
+test("a real store read failure propagates instead of publishing zeros over good counts", async () => {
+  const sidebar = fakeSidebar([{ workspaceId: "ws:w1", registryId: "w1" }]);
+  const store = createSessionTabStore({
+    backend: {
+      get: async () => {
+        throw new Error("storage read failed");
+      },
+    },
+  });
+  await expect(readStoredProjectDocs({ store, projects: sidebar.projects })).rejects.toThrow(
+    "storage read failed",
+  );
+  let fail = false;
+  const publish = createProjectTabCountsPublisher({
+    sidebar,
+    readProjects: async () => {
+      if (fail) return readStoredProjectDocs({ store, projects: sidebar.projects });
+      return { "ui.sessionTabs.project.w1": doc(3) };
+    },
+  });
+  await publish();
+  expect(sidebar.published.at(-1)).toEqual({ "ws:w1": 3 });
+  fail = true;
+  await expect(publish()).resolves.toBe(false);
+  expect(sidebar.published).toHaveLength(1);
+});
+
+test("readStoredProjectDocs reads each known project through the store's strict read", async () => {
+  const docs = new Map([
+    [
+      "ui.sessionTabs.project.w1",
+      { revision: 2, tabs: [{ sessionId: "a" }], activeSessionId: "a" },
+    ],
+  ]);
+  const store = createSessionTabStore({
+    backend: { get: async (key) => docs.get(key) ?? null },
+  });
+  const result = await readStoredProjectDocs({
+    store,
+    projects: [
+      { workspaceId: "ws:w1", registryId: "w1" },
+      { workspaceId: "ws:w2", registryId: "w2" },
+    ],
+  });
+  expect(result["ui.sessionTabs.project.w1"]).toEqual({
+    revision: 2,
+    tabs: [{ sessionId: "a" }],
+    activeSessionId: "a",
+  });
+  expect(result["ui.sessionTabs.project.w2"]).toEqual({
+    revision: 0,
+    tabs: [],
+    activeSessionId: null,
+  });
 });

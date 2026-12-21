@@ -172,6 +172,7 @@ export function buildSidebarWorkspaceGroup({
   folderName,
   workspacePath,
   sessionCount = 0,
+  historyCount = null,
   expanded = false,
   entryOnly = false,
   current = false,
@@ -200,7 +201,8 @@ export function buildSidebarWorkspaceGroup({
 
   const nameEl = document.createElement("span");
   nameEl.className = "project-name workspace-name";
-  nameEl.textContent = folderName;
+  nameEl.textContent =
+    typeof historyCount === "number" ? `${folderName} (${historyCount})` : folderName;
   if (workspacePath) {
     const fullPath = displayNativePath(workspacePath);
     if (entryOnly) {
@@ -231,8 +233,6 @@ export function buildSidebarWorkspaceGroup({
     header.appendChild(nameEl);
   }
 
-  const countEl = document.createElement("span");
-  countEl.className = "project-count workspace-count";
   // Tabbed interface: the row's own task rollup over every session of the
   // project. Only a KNOWN state draws a light; an unconfirmed rollup keeps the
   // last known colour and marks it in its label, and an unknown one draws
@@ -263,9 +263,14 @@ export function buildSidebarWorkspaceGroup({
     header.title = header.title ? `${header.title}\n${note}` : note;
   }
   const countKnown = typeof sessionCount === "number";
-  countEl.textContent = countKnown ? String(sessionCount) : "—";
-  if (!countKnown) countEl.setAttribute("aria-label", t("sidebar.sessionCountPending"));
-  header.appendChild(countEl);
+  // A zero open count draws no badge at all (no empty placeholder).
+  if (!countKnown || sessionCount > 0) {
+    const countEl = document.createElement("span");
+    countEl.className = "project-count workspace-count";
+    countEl.textContent = countKnown ? String(sessionCount) : "—";
+    if (!countKnown) countEl.setAttribute("aria-label", t("sidebar.sessionCountPending"));
+    header.appendChild(countEl);
+  }
 
   if (onContextMenu) {
     header.addEventListener("contextmenu", (event) => {

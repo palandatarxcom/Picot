@@ -253,21 +253,9 @@ export class WsTransport {
     return this._control("workspace.add", { path });
   }
 
-  removeWorkspace(workspaceId) {
-    return this._control("workspace.remove", { workspaceId });
-  }
-
-  // Stop one workspace's runtime (plan T7/D6). Closing a window detaches
-  // instead of stopping, so this op is the only user path that ends a single
-  // workspace's Pi process — the sidebar's "Stop Running" entry calls it.
-  // `workspace.remove` keeps its list-removal-only semantics either way.
-  stopWorkspace(workspaceId) {
-    return this._control("workspace_close", { workspaceId });
-  }
-  // Tabbed interface: close a project as a whole — stop everything it holds
-  // open (agent sessions and Side Chats), clear its tab record and drop its
-  // registry row. Session files are kept. `workspace.remove` stays
-  // list-removal-only and `workspace_close` stays runtime-stop-only.
+  // Close a project as a whole — stop everything it holds open (agent sessions
+  // and Side Chats), clear its tab record and drop its registry row. Session
+  // files are kept.
   projectClose(workspaceId) {
     return this._control("project_close", { workspaceId });
   }
@@ -554,10 +542,6 @@ export class WsTransport {
 
   sessionRename(filePath, name) {
     return this._control("session_rename", { filePath, name });
-  }
-
-  sessionDeleteBatch(filePaths) {
-    return this._control("session_delete_batch", { filePaths });
   }
 
   /** Tabbed interface only: permanent (unlink) session-file deletion. */
