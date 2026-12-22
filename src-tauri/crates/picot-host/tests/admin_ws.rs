@@ -1835,6 +1835,201 @@ async fn agent_stop_stops_exactly_the_matching_runtime() {
     fixture.state.shutdown_graceful("test").await;
 }
 
+/// `agent.insights` reads one exact live runtime's Pi session stats and
+/// returns only the safe projected fields: identity, sample time, and usage.
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_insights_reads_exact_runtime_and_projects_only_safe_fields() {
+    use picot_host::runtime_coordinator::RuntimeTarget;
+
+    let fixture = Fixture::boot(MIRROR_ACK_TIMEOUT).await;
+    let (mut socket, _) = fixture.attach().await;
+    let running = RuntimeTarget::with_owner("w1", "s1", "i1", "o1", 1);
+    let mut process = fixture
+        .state
+        .runtimes
+        .register_in_memory(running)
+        .expect("an in-memory runtime stands in for a spawned Pi");
+    send_json(
+        &mut socket,
+        json!({
+            "type": "admin_request",
+            "id": "r1",
+            "op": "agent.insights",
+            "args": {"workspaceId": "w1", "sessionId": "s1", "instanceId": "i1"},
+        }),
+    )
+    .await;
+    let budget_request = tokio::time::timeout(Duration::from_secs(5), process.read_request())
+        .await
+        .expect("a Pi budget request within the deadline")
+        .expect("the in-memory bridge is open");
+    assert_eq!(budget_request["type"], "prompt", "{budget_request}");
+    let budget_message = budget_request["message"].as_str().expect("prompt message");
+    let budget_json: Value = serde_json::from_str(
+        budget_message
+            .strip_prefix("/picot-config ")
+            .expect("picot-config prefix"),
+    )
+    .expect("budget request JSON");
+    assert_eq!(budget_json["op"], "context_budget");
+    let budget_token = budget_json["id"]
+        .as_str()
+        .expect("budget token")
+        .to_string();
+    let budget_rpc_id = budget_request["id"].as_str().expect("rpc id").to_string();
+    process
+        .write_frame(json!({
+            "type": "extension_ui_request",
+            "id": "ui-budget-1",
+            "method": "notify",
+            "message": json!({
+                "__picotContextProjection": budget_token,
+                "ok": true,
+                "data": { "withinBudget": true }
+            }).to_string()
+        }))
+        .await
+        .expect("budget reply frame");
+    process
+        .write_frame(json!({
+            "id": budget_rpc_id,
+            "type": "response",
+            "command": "prompt",
+            "success": true
+        }))
+        .await
+        .expect("budget prompt response");
+
+    let outbound = tokio::time::timeout(Duration::from_secs(5), process.read_request())
+        .await
+        .expect("a Pi request within the deadline")
+        .expect("the in-memory bridge is open");
+    assert_eq!(outbound["type"], "get_session_stats", "{outbound}");
+    let rpc_id = outbound["id"].as_str().expect("rpc request id").to_string();
+    process
+        .write_frame(json!({
+            "id": rpc_id,
+            "type": "response",
+            "command": "get_session_stats",
+            "success": true,
+            "data": {
+                "sessionFile": "/tmp/s1.jsonl",
+                "tokens": {"input": 100, "output": 20, "cacheRead": 30, "cacheWrite": 10, "total": 160},
+                "cost": 0.5,
+                "contextUsage": {"tokens": 80, "contextWindow": 1000, "percent": 8},
+                "totalMessages": 2,
+                "userMessages": 1,
+                "assistantMessages": 1,
+                "toolResults": 0,
+                "rawPrompt": "PROMPT-SECRET",
+                "messages": [{"role": "user", "content": "BODY-SECRET"}],
+            },
+        }))
+        .await
+        .expect("the fake Pi response frame");
+
+    let response = next_json(&mut socket).await;
+    assert_eq!(response["ok"], true, "{response}");
+    let result = &response["result"];
+    assert_eq!(result["workspaceId"], "w1");
+    assert_eq!(result["sessionId"], "s1");
+    assert_eq!(result["instanceId"], "i1");
+    assert_eq!(result["sessionFile"], "/tmp/s1.jsonl");
+    assert_eq!(result["tokens"]["total"], 160);
+    assert_eq!(result["cost"], 0.5);
+    assert_eq!(result["contextUsage"]["tokens"], 80);
+    assert_eq!(result["totalMessages"], 2);
+    assert_eq!(result["assistantMessages"], 1);
+    assert!(result["sampledAt"].as_u64().is_some(), "{result}");
+    let encoded = result.to_string();
+    assert!(!encoded.contains("PROMPT-SECRET"), "{encoded}");
+    assert!(!encoded.contains("BODY-SECRET"), "{encoded}");
+    assert!(!encoded.contains("rawPrompt"), "{encoded}");
+    assert!(!encoded.contains("messages"), "{encoded}");
+
+    // A wrong triple is refused by name and does not touch another runtime.
+    let refused = request(
+        &mut socket,
+        "r2",
+        "agent.insights",
+        json!({"workspaceId": "w1", "sessionId": "s1", "instanceId": "i-other"}),
+    )
+    .await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unknown agent"),
+        "{refused}"
+    );
+
+    // Over-budget history is refused by the cheap preflight: no native stats
+    // scan is dispatched and the result stays unknown.
+    send_json(
+        &mut socket,
+        json!({
+            "type": "admin_request",
+            "id": "r3",
+            "op": "agent.insights",
+            "args": {"workspaceId": "w1", "sessionId": "s1", "instanceId": "i1"},
+        }),
+    )
+    .await;
+    let budget_request = tokio::time::timeout(Duration::from_secs(5), process.read_request())
+        .await
+        .expect("a budget request within the deadline")
+        .expect("the in-memory bridge is open");
+    let budget_message = budget_request["message"].as_str().expect("prompt message");
+    let budget_json: Value = serde_json::from_str(
+        budget_message
+            .strip_prefix("/picot-config ")
+            .expect("picot-config prefix"),
+    )
+    .expect("budget request JSON");
+    let budget_token = budget_json["id"]
+        .as_str()
+        .expect("budget token")
+        .to_string();
+    let budget_rpc_id = budget_request["id"].as_str().expect("rpc id").to_string();
+    process
+        .write_frame(json!({
+            "type": "extension_ui_request",
+            "id": "ui-budget-2",
+            "method": "notify",
+            "message": json!({
+                "__picotContextProjection": budget_token,
+                "ok": true,
+                "data": { "withinBudget": false }
+            }).to_string()
+        }))
+        .await
+        .expect("over-budget reply frame");
+    process
+        .write_frame(json!({
+            "id": budget_rpc_id,
+            "type": "response",
+            "command": "prompt",
+            "success": true
+        }))
+        .await
+        .expect("over-budget prompt response");
+    let over = next_json(&mut socket).await;
+    assert_eq!(over["ok"], true, "{over}");
+    assert_eq!(over["result"]["workspaceId"], "w1");
+    assert_eq!(over["result"]["tokens"], Value::Null, "{over}");
+    assert_eq!(over["result"]["cost"], Value::Null, "{over}");
+    assert_eq!(over["result"]["contextUsage"], Value::Null, "{over}");
+    assert_eq!(over["result"]["totalMessages"], Value::Null, "{over}");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), process.read_request())
+            .await
+            .is_err(),
+        "over-budget insights must not dispatch get_session_stats"
+    );
+    fixture.state.shutdown_graceful("test").await;
+}
+
 #[tokio::test]
 async fn relay_device_list_exposes_only_safe_fields_and_omits_revoked() {
     tokio::time::timeout(Duration::from_secs(10), async {

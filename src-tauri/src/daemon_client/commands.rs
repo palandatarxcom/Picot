@@ -11,6 +11,7 @@
 //! | `daemon_set_keep_running` | writes the policy file and **nothing else** — no probe, no request, no restart (spec §3.2.2) |
 //! | `daemon_restart` | shells into [`crate::run_restart`]'s T9 transaction |
 //! | `daemon_agent_stop` | stops one exact Pi runtime (closing a session tab) |
+//! | `daemon_agent_insights` | reads current context estimate and session cumulative usage for one exact live runtime (Settings → Daemon detail) |
 //! | `relay_status` / `relay_set_enabled` / `relay_offer` | the Pair Device block's three relay ops (relay Phase 2, plan T6), forwarded over the daemon's admin channel |
 //!
 //! Two rules are load-bearing, because they are caller-validation rules rather
@@ -219,6 +220,32 @@ pub async fn daemon_agent_occupancy(
     }
 }
 
+/// Read-only session/context insights for one exact live runtime (Settings →
+/// Daemon runtime detail). The daemon re-resolves the full identity and reads
+/// from that instance only; this command forwards the safe projected fields.
+#[tauri::command]
+pub async fn daemon_agent_insights(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    workspace_id: String,
+    session_id: String,
+    instance_id: String,
+) -> Result<Value, String> {
+    let link = caller_link(&app, &window)?;
+    let reply = link
+        .client()
+        .request(
+            "agent.insights",
+            json!({
+                "workspaceId": workspace_id,
+                "sessionId": session_id,
+                "instanceId": instance_id,
+            }),
+        )
+        .await;
+    agent_insights_payload(reply)
+}
+
 /// The Pair Device block's state read (relay Phase 2, plan T6): the daemon's
 /// `relay.status` op forwarded over the admin channel. The daemon owns the
 /// facts; this command owns only the caller check.
@@ -335,6 +362,43 @@ pub fn agent_stop_payload(reply: Result<Value, String>) -> Result<Value, String>
             "sessionId": stopped.get("sessionId").cloned().unwrap_or(Value::Null),
             "instanceId": stopped.get("instanceId").cloned().unwrap_or(Value::Null),
         }
+    }))
+}
+
+/// The `agent.insights` reply, forwarded by name: only identity, sample time,
+/// session file, context usage, token totals, and estimated cost cross into
+/// the WebView. Unknown fields stay null; no session content is forwarded.
+pub fn agent_insights_payload(reply: Result<Value, String>) -> Result<Value, String> {
+    let reply = reply?;
+    let workspace_id = reply
+        .get("workspaceId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "the daemon returned no runtime identity for insights".to_string())?;
+    let session_id = reply
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "the daemon returned no runtime identity for insights".to_string())?;
+    let instance_id = reply
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "the daemon returned no runtime identity for insights".to_string())?;
+    let sampled_at = reply
+        .get("sampledAt")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "the daemon returned no sample time for insights".to_string())?;
+    Ok(json!({
+        "workspaceId": workspace_id,
+        "sessionId": session_id,
+        "instanceId": instance_id,
+        "sampledAt": sampled_at,
+        "sessionFile": reply.get("sessionFile").cloned().unwrap_or(Value::Null),
+        "contextUsage": reply.get("contextUsage").cloned().unwrap_or(Value::Null),
+        "tokens": reply.get("tokens").cloned().unwrap_or(Value::Null),
+        "cost": reply.get("cost").cloned().unwrap_or(Value::Null),
+        "totalMessages": reply.get("totalMessages").cloned().unwrap_or(Value::Null),
+        "userMessages": reply.get("userMessages").cloned().unwrap_or(Value::Null),
+        "assistantMessages": reply.get("assistantMessages").cloned().unwrap_or(Value::Null),
+        "toolResults": reply.get("toolResults").cloned().unwrap_or(Value::Null),
     }))
 }
 
@@ -663,6 +727,45 @@ mod tests {
         let bare = agent_stop_payload(Ok(json!({"accepted": true})))
             .expect_err("an unconfirmed stop is a failure");
         assert!(bare.contains("did not confirm"), "{bare}");
+    }
+
+    #[test]
+    fn the_agent_insights_payload_forwards_only_safe_runtime_fields() {
+        let payload = agent_insights_payload(Ok(json!({
+            "workspaceId": "w1",
+            "sessionId": "s1",
+            "instanceId": "i1",
+            "sampledAt": 1_700_000_000_000u64,
+            "sessionFile": "/tmp/s1.jsonl",
+            "contextUsage": {"tokens": 80, "contextWindow": 1000, "percent": 8},
+            "tokens": {"input": 100, "output": 20, "cacheRead": 30, "cacheWrite": 10, "total": 160},
+            "cost": 0.5,
+            "totalMessages": 2,
+            "userMessages": 1,
+            "assistantMessages": 1,
+            "toolResults": 0,
+            // Never forwarded, whatever the daemon happens to add later.
+            "rawPrompt": "secret prompt",
+            "adminToken": "secret-token",
+        })))
+        .expect("an insights reply");
+        assert_eq!(payload["workspaceId"], "w1");
+        assert_eq!(payload["sessionId"], "s1");
+        assert_eq!(payload["instanceId"], "i1");
+        assert_eq!(payload["sampledAt"], 1_700_000_000_000u64);
+        assert_eq!(payload["tokens"]["total"], 160);
+        assert_eq!(payload["cost"], 0.5);
+        assert_eq!(payload["totalMessages"], 2);
+        assert_eq!(payload["assistantMessages"], 1);
+        let encoded = payload.to_string();
+        assert!(!encoded.contains("secret prompt"), "{encoded}");
+        assert!(!encoded.contains("secret-token"), "{encoded}");
+        assert!(!encoded.contains("rawPrompt"), "{encoded}");
+        assert!(!encoded.contains("adminToken"), "{encoded}");
+
+        // A reply without an identity or sample time is not a valid read.
+        assert!(agent_insights_payload(Ok(json!({"workspaceId": "w1"}))).is_err());
+        assert!(agent_insights_payload(Err("unknown agent".into())).is_err());
     }
 
     // ─── The relay payloads (plan T6 slice 2) ──────────────────────────────

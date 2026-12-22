@@ -1,7 +1,7 @@
 // ABOUTME: Verifies that manual context compaction has one lifecycle across every UI entry.
 // ABOUTME: Prevents an RPC acknowledgement from being mistaken for compaction completion.
 import { describe, expect, it, vi } from "vitest";
-import { createCompactCoordinator } from "./compact-coordinator.js";
+import { compactionEndOutcome, createCompactCoordinator } from "./compact-coordinator.js";
 
 describe("createCompactCoordinator", () => {
   it("keeps the request busy after acknowledgement until lifecycle completion", async () => {
@@ -54,5 +54,43 @@ describe("createCompactCoordinator", () => {
 
     expect(coordinator.state).toBe("running");
     expect(coordinator.busy).toBe(true);
+  });
+});
+
+describe("compactionEndOutcome", () => {
+  it("treats a Pi compaction_end with a result as success", () => {
+    expect(
+      compactionEndOutcome({
+        type: "compaction_end",
+        reason: "manual",
+        result: { summary: "compacted summary" },
+        aborted: false,
+        willRetry: false,
+      }),
+    ).toMatchObject({ succeeded: true, summary: "compacted summary", error: "" });
+  });
+
+  it("treats missing result, aborted, and errorMessage as failures", () => {
+    expect(
+      compactionEndOutcome({
+        type: "compaction_end",
+        result: undefined,
+        aborted: false,
+        errorMessage: "Compaction failed: boom",
+        // A stale/foreign success flag must not override Pi's contract.
+        success: true,
+      }),
+    ).toMatchObject({ succeeded: false, error: "Compaction failed: boom" });
+    expect(
+      compactionEndOutcome({
+        type: "compaction_end",
+        result: undefined,
+        aborted: true,
+      }),
+    ).toMatchObject({ succeeded: false, error: "Compaction aborted" });
+    expect(compactionEndOutcome({ type: "compaction_end", aborted: false })).toMatchObject({
+      succeeded: false,
+      error: "Compaction failed",
+    });
   });
 });

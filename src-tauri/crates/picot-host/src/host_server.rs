@@ -106,6 +106,8 @@ const MAX_CONCURRENT_SESSION_PAGE_READS: usize = 2;
 const SESSION_PAGE_WAIT_BUDGET: Duration = Duration::from_secs(2);
 const SESSION_PAGE_OPERATION: &str = "read_session_messages_page";
 const SESSION_TREE_META_OPERATION: &str = "read_session_tree_meta";
+/// Directed read budget for one runtime's context projection.
+const CONTEXT_PROJECTION_TIMEOUT: Duration = Duration::from_secs(10);
 /// Token typing re-requests on a 20ms debounce and a client abort does not stop
 /// host work, so mention walks need their own small gate: sharing the session
 /// scan permits would let keystrokes stall the sidebar.
@@ -1978,12 +1980,17 @@ pub(crate) async fn run_session<S, E>(
         Some("remote") => {
             // Only an owner-stamped pairing yields a device principal
             // (legacy LAN rows authenticate but carry no binding).
+            let credential_hash = device_token
+                .as_deref()
+                .map(crate::remote_auth::credential_hash)
+                .unwrap_or_default();
             let device = device_principal.and_then(|principal| {
                 principal
                     .owner_id
                     .map(|owner_id| crate::host_router::DevicePrincipal {
                         device_id: principal.device_id,
                         owner_id,
+                        credential_hash,
                     })
             });
             match device {
@@ -3391,6 +3398,79 @@ fn authorize_target(
     authority_scope(state, context).is_some_and(|binding| {
         binding.workspace_id == live.workspace_id && binding.generation == live.workspace_generation
     })
+}
+
+/// Re-check a paired device against this connection's original credential:
+/// the persisted row must be unrevoked and still hold that token hash, so a
+/// revoked or re-paired device id cannot extend an old connection's access.
+fn remote_device_record_active(state: &HostState, context: Option<&HostClientContext>) -> bool {
+    match context.map(|ctx| ctx.kind) {
+        Some(crate::host_router::ClientKind::Desktop) => true,
+        _ => context
+            .and_then(|ctx| ctx.device.as_ref())
+            .is_some_and(|device| {
+                state.auth.lock().ok().is_some_and(|auth| {
+                    auth.device_credential_active(&device.device_id, &device.credential_hash)
+                })
+            }),
+    }
+}
+
+fn resolve_authorized_context_target(
+    state: &HostState,
+    context: Option<&HostClientContext>,
+    workspace_id: &str,
+    frame: &Value,
+) -> Result<RuntimeTarget, (&'static str, String)> {
+    let session_id = frame
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or(("invalid_target", "sessionId is required".into()))?;
+    let instance_id = frame
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or(("invalid_target", "instanceId is required".into()))?;
+    let wire_target = RuntimeTarget::new(
+        workspace_id.to_string(),
+        session_id.to_string(),
+        instance_id.to_string(),
+    );
+    if !authorize_target(state, context, &wire_target)
+        || !runtime_target_is_live(state, &wire_target)
+        || !remote_device_record_active(state, context)
+    {
+        return Err((
+            "unauthorized_target",
+            "Runtime target is not authorized".into(),
+        ));
+    }
+    let live_target = state
+        .runtimes
+        .target_for_session_id(session_id)
+        .ok_or(("runtime_not_found", "Runtime session is not running".into()))?;
+    if live_target.workspace_id != workspace_id || live_target.instance_id != instance_id {
+        return Err((
+            "unauthorized_target",
+            "Runtime target is not authorized".into(),
+        ));
+    }
+    Ok(live_target)
+}
+
+fn context_target_still_authorized(
+    state: &HostState,
+    context: Option<&HostClientContext>,
+    live_target: &RuntimeTarget,
+) -> bool {
+    let after = state
+        .runtimes
+        .target_for_session_id(&live_target.session_id);
+    after.as_ref() == Some(live_target)
+        && remote_device_record_active(state, context)
+        && authorize_target(state, context, live_target)
+        && runtime_target_is_live(state, live_target)
 }
 
 /// Mirror subscription admission (design §7): the window a project was taken
@@ -6266,6 +6346,49 @@ async fn dispatch(
                         "requestId": request_id,
                         "operation": "session_history",
                         "entries": entries,
+                    }))
+                }
+                Some("context_projection") => {
+                    let live_target =
+                        resolve_authorized_context_target(state, context, workspace_id, &frame)?;
+                    let projection = state
+                        .runtimes
+                        .context_projection(&live_target, CONTEXT_PROJECTION_TIMEOUT)
+                        .await;
+                    if !context_target_still_authorized(state, context, &live_target) {
+                        return Err((
+                            "unauthorized_target",
+                            "Runtime target is not authorized".into(),
+                        ));
+                    }
+                    let projection =
+                        projection.map_err(|message| ("context_projection_failed", message))?;
+                    Ok(json!({
+                        "type": "data_response",
+                        "requestId": request_id,
+                        "operation": "context_projection",
+                        "projection": projection,
+                    }))
+                }
+                Some("session_stats") => {
+                    let live_target =
+                        resolve_authorized_context_target(state, context, workspace_id, &frame)?;
+                    let stats = state
+                        .runtimes
+                        .session_stats_with_budget(&live_target, CONTEXT_PROJECTION_TIMEOUT)
+                        .await;
+                    if !context_target_still_authorized(state, context, &live_target) {
+                        return Err((
+                            "unauthorized_target",
+                            "Runtime target is not authorized".into(),
+                        ));
+                    }
+                    let stats = stats.map_err(|message| ("session_stats_failed", message))?;
+                    Ok(json!({
+                        "type": "data_response",
+                        "requestId": request_id,
+                        "operation": "session_stats",
+                        "stats": stats,
                     }))
                 }
                 _ => Err((
@@ -12421,6 +12544,7 @@ mod tests {
         remote.device = Some(DevicePrincipal {
             device_id: "phone-1".into(),
             owner_id: owner.as_str().to_string(),
+            credential_hash: Vec::new(),
         });
 
         let fact = OwnerEvent {
@@ -12558,6 +12682,7 @@ mod tests {
             .as_str()
             .expect("device token")
             .to_owned();
+        let expected_credential_hash = crate::remote_auth::credential_hash(&device_token);
 
         // The remote hello authenticates with the device token and the
         // session context resolves the device principal (device + the owner
@@ -12595,6 +12720,7 @@ mod tests {
             Some(crate::host_router::DevicePrincipal {
                 device_id: "phone-1".into(),
                 owner_id: owner.as_str().to_owned(),
+                credential_hash: expected_credential_hash,
             })
         );
         // The management plane stays desktop-only regardless of the binding
@@ -13337,6 +13463,572 @@ mod tests {
             "cross-workspace prompt must be rejected"
         );
 
+        host.stop();
+        remove_temp_dir(&temp);
+    }
+
+    #[tokio::test]
+    async fn context_projection_reply_is_directed_and_rechecks_authorization() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("picot-host-context-projection-{nonce}"));
+        let public = temp.join("public");
+        fs::create_dir_all(&public).unwrap();
+        fs::create_dir_all(temp.join("ws")).unwrap();
+        fs::write(public.join("index.html"), "Picot").unwrap();
+        let metadata = Arc::new(Mutex::new(
+            MetadataStore::open(&temp.join("picot.sqlite3")).unwrap(),
+        ));
+        let auth = Arc::new(Mutex::new(RemoteAuth::new(Arc::clone(&metadata))));
+        let runtimes = NativePiManager::new(32);
+        let registry = Arc::new(crate::window_owner::WindowOwnerRegistry::default());
+        let (owner_a, capability_a) = registry
+            .create_owner_with_workspace(
+                "owner-a".into(),
+                temp.join("ws").canonicalize().unwrap(),
+                0,
+                "http://127.0.0.1:1".into(),
+                Some("workspace-a".into()),
+                crate::window_owner::TemporaryKind::DefaultStartup,
+            )
+            .unwrap();
+        let (owner_b, capability_b) = registry
+            .create_owner_with_workspace(
+                "owner-b".into(),
+                temp.join("ws").canonicalize().unwrap(),
+                0,
+                "http://127.0.0.1:1".into(),
+                Some("workspace-a".into()),
+                crate::window_owner::TemporaryKind::DefaultStartup,
+            )
+            .unwrap();
+        let target = RuntimeTarget::with_owner(
+            "workspace-a",
+            "session-a",
+            "instance-a",
+            owner_a.as_str(),
+            0,
+        );
+        let mut fake = runtimes.register_in_memory(target.clone()).unwrap();
+        let host = HostServer::start(public, runtimes, auth, metadata)
+            .await
+            .unwrap();
+        host.set_owner_registry(registry);
+        let ws_url = host.origin().replace("http://", "ws://") + "/v2/ws";
+        let (mut socket_a, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        let (mut socket_b, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        ws_send(
+            &mut socket_a,
+            json!({
+                "type": "hello", "protocolVersion": 2, "clientType": "desktop",
+                "clientId": "client-a", "desktopCapability": capability_a
+            }),
+        )
+        .await;
+        ws_send(
+            &mut socket_b,
+            json!({
+                "type": "hello", "protocolVersion": 2, "clientType": "desktop",
+                "clientId": "client-b", "desktopCapability": capability_b
+            }),
+        )
+        .await;
+        ws_next(&mut socket_a).await;
+        ws_next(&mut socket_b).await;
+        let wire_target = json!({
+            "workspaceId": "workspace-a",
+            "sessionId": "session-a",
+            "instanceId": "instance-a"
+        });
+        ws_send(
+            &mut socket_b,
+            json!({ "type": "runtime_subscribe", "requestId": "sub-b", "target": wire_target }),
+        )
+        .await;
+        assert_eq!(ws_next(&mut socket_b).await["type"], "runtime_subscribed");
+
+        // A second window that does not own the runtime cannot ask for it.
+        ws_send(
+            &mut socket_b,
+            json!({
+                "type": "data_request", "protocolVersion": 2, "requestId": "proj-b",
+                "operation": "context_projection",
+                "workspaceId": "workspace-a", "sessionId": "session-a", "instanceId": "instance-a"
+            }),
+        )
+        .await;
+        let refused = ws_next(&mut socket_b).await;
+        assert_eq!(refused["type"], "error", "{refused}");
+        assert_eq!(refused["error"]["code"], "unauthorized_target", "{refused}");
+
+        // The owner's request is answered on its own connection; the reply
+        // marker is consumed host-side and never broadcast to subscribers.
+        ws_send(
+            &mut socket_a,
+            json!({
+                "type": "data_request", "protocolVersion": 2, "requestId": "proj-a",
+                "operation": "context_projection",
+                "workspaceId": "workspace-a", "sessionId": "session-a", "instanceId": "instance-a"
+            }),
+        )
+        .await;
+        let outbound = tokio::time::timeout(Duration::from_secs(5), fake.read_request())
+            .await
+            .expect("prompt request deadline")
+            .expect("in-memory bridge open");
+        assert_eq!(outbound["type"], "prompt", "{outbound}");
+        let message = outbound["message"].as_str().expect("prompt message");
+        let request: Value = serde_json::from_str(
+            message
+                .strip_prefix("/picot-config ")
+                .expect("picot-config prefix"),
+        )
+        .expect("config request JSON");
+        assert_eq!(request["op"], "context_projection");
+        let token = request["id"].as_str().expect("token").to_string();
+        let rpc_id = outbound["id"].as_str().expect("rpc id").to_string();
+        fake.write_frame(json!({
+            "type": "extension_ui_request",
+            "id": "ui-proj-1",
+            "method": "notify",
+            "message": json!({
+                "__picotContextProjection": token,
+                "ok": true,
+                "data": { "sentinel": "SENSITIVE-PROJECTION" }
+            }).to_string()
+        }))
+        .await
+        .unwrap();
+        fake.write_frame(json!({
+            "id": rpc_id, "type": "response", "command": "prompt", "success": true
+        }))
+        .await
+        .unwrap();
+        let response = ws_next(&mut socket_a).await;
+        assert_eq!(response["type"], "data_response", "{response}");
+        assert_eq!(response["operation"], "context_projection");
+        assert_eq!(response["projection"]["sentinel"], "SENSITIVE-PROJECTION");
+        let leaked = tokio::time::timeout(Duration::from_millis(250), socket_b.next()).await;
+        assert!(
+            leaked.is_err(),
+            "the context projection reply must not broadcast to subscribers: {leaked:?}"
+        );
+
+        // The stats data op first asks the cheap Pi budget preflight, then
+        // dispatches native get_session_stats only when it allows the read.
+        ws_send(
+            &mut socket_a,
+            json!({
+                "type": "data_request", "protocolVersion": 2, "requestId": "stats-a",
+                "operation": "session_stats",
+                "workspaceId": "workspace-a", "sessionId": "session-a", "instanceId": "instance-a"
+            }),
+        )
+        .await;
+        let budget_out = tokio::time::timeout(Duration::from_secs(5), fake.read_request())
+            .await
+            .expect("budget prompt deadline")
+            .expect("in-memory bridge open");
+        assert_eq!(budget_out["type"], "prompt", "{budget_out}");
+        let budget_message = budget_out["message"].as_str().expect("prompt message");
+        let budget_request: Value = serde_json::from_str(
+            budget_message
+                .strip_prefix("/picot-config ")
+                .expect("picot-config prefix"),
+        )
+        .expect("budget request JSON");
+        assert_eq!(budget_request["op"], "context_budget");
+        let budget_token = budget_request["id"].as_str().expect("budget token");
+        let budget_rpc_id = budget_out["id"].as_str().expect("rpc id");
+        fake.write_frame(json!({
+            "type": "extension_ui_request",
+            "id": "ui-budget-ok",
+            "method": "notify",
+            "message": json!({
+                "__picotContextProjection": budget_token,
+                "ok": true,
+                "data": { "withinBudget": true }
+            }).to_string()
+        }))
+        .await
+        .unwrap();
+        fake.write_frame(json!({
+            "id": budget_rpc_id, "type": "response", "command": "prompt", "success": true
+        }))
+        .await
+        .unwrap();
+        let stats_out = tokio::time::timeout(Duration::from_secs(5), fake.read_request())
+            .await
+            .expect("stats request deadline")
+            .expect("in-memory bridge open");
+        assert_eq!(stats_out["type"], "get_session_stats", "{stats_out}");
+        let stats_rpc_id = stats_out["id"].as_str().expect("stats rpc id");
+        fake.write_frame(json!({
+            "id": stats_rpc_id, "type": "response", "command": "get_session_stats", "success": true,
+            "data": {
+                "sessionFile": "/tmp/s1.jsonl",
+                "tokens": {"input": 1, "output": 2, "cacheRead": 3, "cacheWrite": 4, "total": 10},
+                "cost": 0.5,
+                "totalMessages": 1,
+                "userMessages": 0,
+                "assistantMessages": 1,
+                "toolResults": 0,
+                "contextUsage": {"tokens": 5, "contextWindow": 100, "percent": 5}
+            }
+        }))
+        .await
+        .unwrap();
+        let stats_response = ws_next(&mut socket_a).await;
+        assert_eq!(stats_response["type"], "data_response", "{stats_response}");
+        assert_eq!(
+            stats_response["operation"], "session_stats",
+            "{stats_response}"
+        );
+        assert_eq!(stats_response["stats"]["tokens"]["total"], 10);
+        assert_eq!(stats_response["stats"]["totalMessages"], 1);
+
+        // Over-budget sessions return null stats without dispatching the native scan.
+        ws_send(
+            &mut socket_a,
+            json!({
+                "type": "data_request", "protocolVersion": 2, "requestId": "stats-over",
+                "operation": "session_stats",
+                "workspaceId": "workspace-a", "sessionId": "session-a", "instanceId": "instance-a"
+            }),
+        )
+        .await;
+        let budget_over = tokio::time::timeout(Duration::from_secs(5), fake.read_request())
+            .await
+            .expect("budget prompt deadline")
+            .expect("in-memory bridge open");
+        let message_over = budget_over["message"].as_str().expect("prompt message");
+        let request_over: Value = serde_json::from_str(
+            message_over
+                .strip_prefix("/picot-config ")
+                .expect("picot-config prefix"),
+        )
+        .expect("budget request JSON");
+        let token_over = request_over["id"].as_str().expect("budget token");
+        let rpc_over = budget_over["id"].as_str().expect("rpc id");
+        fake.write_frame(json!({
+            "type": "extension_ui_request",
+            "id": "ui-budget-over",
+            "method": "notify",
+            "message": json!({
+                "__picotContextProjection": token_over,
+                "ok": true,
+                "data": { "withinBudget": false }
+            }).to_string()
+        }))
+        .await
+        .unwrap();
+        fake.write_frame(json!({
+            "id": rpc_over, "type": "response", "command": "prompt", "success": true
+        }))
+        .await
+        .unwrap();
+        let over_response = ws_next(&mut socket_a).await;
+        assert_eq!(over_response["type"], "data_response", "{over_response}");
+        assert_eq!(over_response["stats"], Value::Null, "{over_response}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), fake.read_request())
+                .await
+                .is_err(),
+            "over-budget stats must not dispatch get_session_stats"
+        );
+
+        // Revoking the requester while Pi is still computing drops the result.
+        ws_send(
+            &mut socket_a,
+            json!({
+                "type": "data_request", "protocolVersion": 2, "requestId": "proj-revoke",
+                "operation": "context_projection",
+                "workspaceId": "workspace-a", "sessionId": "session-a", "instanceId": "instance-a"
+            }),
+        )
+        .await;
+        let outbound2 = tokio::time::timeout(Duration::from_secs(5), fake.read_request())
+            .await
+            .expect("prompt request deadline")
+            .expect("in-memory bridge open");
+        let message2 = outbound2["message"].as_str().expect("prompt message");
+        let request2: Value = serde_json::from_str(
+            message2
+                .strip_prefix("/picot-config ")
+                .expect("picot-config prefix"),
+        )
+        .expect("config request JSON");
+        let token2 = request2["id"].as_str().expect("token").to_string();
+        let rpc_id2 = outbound2["id"].as_str().expect("rpc id").to_string();
+        assert!(host.state.runtimes.take_over_runtime_owner(
+            owner_a.as_str(),
+            owner_b.as_str(),
+            "workspace-a",
+            "session-a",
+            0,
+        ));
+        fake.write_frame(json!({
+            "type": "extension_ui_request",
+            "id": "ui-proj-2",
+            "method": "notify",
+            "message": json!({
+                "__picotContextProjection": token2,
+                "ok": true,
+                "data": { "sentinel": "SENSITIVE-REVOKED" }
+            }).to_string()
+        }))
+        .await
+        .unwrap();
+        fake.write_frame(json!({
+            "id": rpc_id2, "type": "response", "command": "prompt", "success": true
+        }))
+        .await
+        .unwrap();
+        let revoked = ws_next(&mut socket_a).await;
+        assert_eq!(revoked["type"], "error", "{revoked}");
+        assert_eq!(revoked["error"]["code"], "unauthorized_target", "{revoked}");
+        assert!(
+            !revoked.to_string().contains("SENSITIVE-REVOKED"),
+            "{revoked}"
+        );
+        host.stop();
+        remove_temp_dir(&temp);
+    }
+
+    #[tokio::test]
+    async fn context_projection_rejects_revoked_remote_device_after_await() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("picot-host-context-remote-{nonce}"));
+        let public = temp.join("public");
+        fs::create_dir_all(&public).unwrap();
+        fs::create_dir_all(temp.join("ws")).unwrap();
+        fs::write(public.join("index.html"), "Picot").unwrap();
+        let metadata = Arc::new(Mutex::new(
+            MetadataStore::open(&temp.join("picot.sqlite3")).unwrap(),
+        ));
+        let auth = Arc::new(Mutex::new(RemoteAuth::new(Arc::clone(&metadata))));
+        let runtimes = NativePiManager::new(32);
+        let registry = Arc::new(crate::window_owner::WindowOwnerRegistry::default());
+        let (owner, _capability) = registry
+            .create_owner_with_workspace(
+                "owner-a".into(),
+                temp.join("ws").canonicalize().unwrap(),
+                0,
+                "http://127.0.0.1:1".into(),
+                Some("workspace-a".into()),
+                crate::window_owner::TemporaryKind::DefaultStartup,
+            )
+            .unwrap();
+        let target =
+            RuntimeTarget::with_owner("workspace-a", "session-a", "instance-a", owner.as_str(), 0);
+        let mut fake = runtimes.register_in_memory(target.clone()).unwrap();
+        let host = HostServer::start(public, runtimes, Arc::clone(&auth), metadata)
+            .await
+            .unwrap();
+        host.set_owner_registry(registry);
+        let pairing = auth.lock().unwrap().create_pairing(1, Some(owner.as_str()));
+        let device_token = auth
+            .lock()
+            .unwrap()
+            .exchange(&pairing.token, "phone-1", 2)
+            .expect("device token");
+        let ws_url = host.origin().replace("http://", "ws://") + "/v2/ws";
+        let (mut remote, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        ws_send(
+            &mut remote,
+            json!({
+                "type": "hello", "protocolVersion": 2, "clientType": "remote",
+                "clientId": "remote-phone", "deviceToken": device_token
+            }),
+        )
+        .await;
+        let ack = ws_next(&mut remote).await;
+        assert_eq!(ack["type"], "hello_ack", "{ack}");
+        ws_send(
+            &mut remote,
+            json!({
+                "type": "data_request", "protocolVersion": 2, "requestId": "proj-remote",
+                "operation": "context_projection",
+                "workspaceId": "workspace-a", "sessionId": "session-a", "instanceId": "instance-a"
+            }),
+        )
+        .await;
+        let outbound = tokio::time::timeout(Duration::from_secs(5), fake.read_request())
+            .await
+            .expect("prompt request deadline")
+            .expect("in-memory bridge open");
+        let message = outbound["message"].as_str().expect("prompt message");
+        let request: Value = serde_json::from_str(
+            message
+                .strip_prefix("/picot-config ")
+                .expect("picot-config prefix"),
+        )
+        .expect("config request JSON");
+        let token = request["id"].as_str().expect("token").to_string();
+        let rpc_id = outbound["id"].as_str().expect("rpc id").to_string();
+        // Revocation removes the device record and view while Pi is computing.
+        auth.lock().unwrap().revoke("phone-1").unwrap();
+        fake.write_frame(json!({
+            "type": "extension_ui_request",
+            "id": "ui-remote-1",
+            "method": "notify",
+            "message": json!({
+                "__picotContextProjection": token,
+                "ok": true,
+                "data": { "sentinel": "REVOKED-REMOTE-SECRET" }
+            }).to_string()
+        }))
+        .await
+        .unwrap();
+        fake.write_frame(json!({
+            "id": rpc_id, "type": "response", "command": "prompt", "success": true
+        }))
+        .await
+        .unwrap();
+        let reply = ws_next(&mut remote).await;
+        assert_eq!(reply["type"], "error", "{reply}");
+        assert_eq!(reply["error"]["code"], "unauthorized_target", "{reply}");
+        assert!(
+            !reply.to_string().contains("REVOKED-REMOTE-SECRET"),
+            "{reply}"
+        );
+        let _ = remote.close(None).await;
+        host.stop();
+        remove_temp_dir(&temp);
+    }
+
+    #[tokio::test]
+    async fn context_projection_rejects_old_remote_connection_after_re_paired_device_id() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("picot-host-context-repair-{nonce}"));
+        let public = temp.join("public");
+        fs::create_dir_all(&public).unwrap();
+        fs::create_dir_all(temp.join("ws")).unwrap();
+        fs::write(public.join("index.html"), "Picot").unwrap();
+        let metadata = Arc::new(Mutex::new(
+            MetadataStore::open(&temp.join("picot.sqlite3")).unwrap(),
+        ));
+        let auth = Arc::new(Mutex::new(RemoteAuth::new(Arc::clone(&metadata))));
+        let runtimes = NativePiManager::new(32);
+        let registry = Arc::new(crate::window_owner::WindowOwnerRegistry::default());
+        let (owner, _capability) = registry
+            .create_owner_with_workspace(
+                "owner-a".into(),
+                temp.join("ws").canonicalize().unwrap(),
+                0,
+                "http://127.0.0.1:1".into(),
+                Some("workspace-a".into()),
+                crate::window_owner::TemporaryKind::DefaultStartup,
+            )
+            .unwrap();
+        let target =
+            RuntimeTarget::with_owner("workspace-a", "session-a", "instance-a", owner.as_str(), 0);
+        let mut fake = runtimes.register_in_memory(target.clone()).unwrap();
+        let host = HostServer::start(public, runtimes, Arc::clone(&auth), metadata)
+            .await
+            .unwrap();
+        host.set_owner_registry(registry);
+        let pairing = auth.lock().unwrap().create_pairing(1, Some(owner.as_str()));
+        let device_token = auth
+            .lock()
+            .unwrap()
+            .exchange(&pairing.token, "phone-1", 2)
+            .expect("device token");
+        let ws_url = host.origin().replace("http://", "ws://") + "/v2/ws";
+        let (mut remote, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        ws_send(
+            &mut remote,
+            json!({
+                "type": "hello", "protocolVersion": 2, "clientType": "remote",
+                "clientId": "remote-phone", "deviceToken": device_token
+            }),
+        )
+        .await;
+        let ack = ws_next(&mut remote).await;
+        assert_eq!(ack["type"], "hello_ack", "{ack}");
+        ws_send(
+            &mut remote,
+            json!({
+                "type": "data_request", "protocolVersion": 2, "requestId": "proj-repair",
+                "operation": "context_projection",
+                "workspaceId": "workspace-a", "sessionId": "session-a", "instanceId": "instance-a"
+            }),
+        )
+        .await;
+        let outbound = tokio::time::timeout(Duration::from_secs(5), fake.read_request())
+            .await
+            .expect("prompt request deadline")
+            .expect("in-memory bridge open");
+        let message = outbound["message"].as_str().expect("prompt message");
+        let request: Value = serde_json::from_str(
+            message
+                .strip_prefix("/picot-config ")
+                .expect("picot-config prefix"),
+        )
+        .expect("config request JSON");
+        let token = request["id"].as_str().expect("token").to_string();
+        let rpc_id = outbound["id"].as_str().expect("rpc id").to_string();
+        // Re-pairing the same browser device id replaces the token while Pi is computing.
+        let new_pairing = auth.lock().unwrap().create_pairing(2, Some(owner.as_str()));
+        let _new_token = auth
+            .lock()
+            .unwrap()
+            .exchange(&new_pairing.token, "phone-1", 3)
+            .expect("new device token");
+        fake.write_frame(json!({
+            "type": "extension_ui_request",
+            "id": "ui-remote-repair",
+            "method": "notify",
+            "message": json!({
+                "__picotContextProjection": token,
+                "ok": true,
+                "data": { "sentinel": "REPAIRED-REMOTE-SECRET" }
+            }).to_string()
+        }))
+        .await
+        .unwrap();
+        fake.write_frame(json!({
+            "id": rpc_id, "type": "response", "command": "prompt", "success": true
+        }))
+        .await
+        .unwrap();
+        let reply = ws_next(&mut remote).await;
+        assert_eq!(reply["type"], "error", "{reply}");
+        assert_eq!(reply["error"]["code"], "unauthorized_target", "{reply}");
+        assert!(
+            !reply.to_string().contains("REPAIRED-REMOTE-SECRET"),
+            "{reply}"
+        );
+        ws_send(
+            &mut remote,
+            json!({
+                "type": "data_request", "protocolVersion": 2, "requestId": "proj-repair-next",
+                "operation": "context_projection",
+                "workspaceId": "workspace-a", "sessionId": "session-a", "instanceId": "instance-a"
+            }),
+        )
+        .await;
+        let next_reply = ws_next(&mut remote).await;
+        assert_eq!(next_reply["type"], "error", "{next_reply}");
+        assert_eq!(
+            next_reply["error"]["code"], "unauthorized_target",
+            "{next_reply}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), fake.read_request())
+                .await
+                .is_err(),
+            "old credential must be rejected before prompting Pi"
+        );
+        let _ = remote.close(None).await;
         host.stop();
         remove_temp_dir(&temp);
     }

@@ -1,4 +1,6 @@
 // ABOUTME: Unit tests for the Info panel view (session file row + session tree).
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, test, vi } from "vitest";
 import { InfoPanel } from "./info-panel.js";
 
@@ -23,6 +25,14 @@ const t = (key, params = {}) => {
     "infoPanel.statusError": "Error",
     "infoPanel.statusAborted": "Aborted",
     "infoPanel.imageMessage": "Image",
+    "infoPanel.sessionOverview": "This session",
+    "infoPanel.sessionTokens": "Session cumulative tokens",
+    "infoPanel.sessionCost": "Session cumulative cost estimate",
+    "infoPanel.unknown": "Unknown",
+    "infoPanel.sessionTotalsNote":
+      "Across recorded usage in this session; Compact does not clear it. Cost is an estimate.",
+    "infoPanel.sessionTotalsUnavailable":
+      "No live session summary is available for this session; cumulative totals are unknown.",
   };
   let out = dict[key] ?? key;
   for (const [name, value] of Object.entries(params)) {
@@ -861,5 +871,56 @@ describe("InfoPanel focus retention and truncated counts (F3/F5)", () => {
     info.updateTree({ entries, leafId: "a1", truncated: false });
     const full = panel.querySelector(".info-panel-branch-summary");
     expect(full.textContent).toContain("turns");
+  });
+});
+
+describe("InfoPanel session totals overview", () => {
+  test("shows unknown cumulative totals by default above the history section", () => {
+    const { info, panel } = makePanel();
+    const overview = panel.querySelector(".info-panel-overview");
+    const history = panel.querySelector(".info-panel-history");
+    expect(overview).toBeTruthy();
+    expect(overview.textContent).toContain("This session");
+    expect(overview.textContent).toContain("Session cumulative tokens");
+    expect(overview.textContent).toContain("Session cumulative cost estimate");
+    expect(overview.textContent.match(/Unknown/g)?.length).toBeGreaterThanOrEqual(2);
+    expect(
+      Boolean(overview.compareDocumentPosition(history) & Node.DOCUMENT_POSITION_FOLLOWING),
+    ).toBe(true);
+    expect(info).toBeTruthy();
+  });
+
+  test("renders known totals separately and notes the source", () => {
+    const { info, panel } = makePanel();
+    info.updateSessionFile("/tmp/s1.jsonl");
+    info.setSessionTotals({ totalTokens: 1_840_000, cost: 2.84 });
+    const overview = panel.querySelector(".info-panel-overview");
+    expect(overview.textContent).toContain("1.84M");
+    expect(overview.textContent).toContain("$2.84");
+    expect(overview.textContent).not.toContain("Unknown");
+    expect(overview.textContent).toContain("Compact does not clear it");
+  });
+
+  test("resets totals to unknown on a new session and when the confirmed file changes", () => {
+    const { info, panel } = makePanel();
+    info.updateSessionFile("/tmp/s1.jsonl");
+    info.setSessionTotals({ totalTokens: 1000, cost: 0.5 });
+    expect(panel.querySelector(".info-panel-overview").textContent).toContain("1k");
+    info.resetTreeForNewSession("/tmp/s2.jsonl");
+    let overview = panel.querySelector(".info-panel-overview");
+    expect(overview.textContent.match(/Unknown/g)?.length).toBeGreaterThanOrEqual(2);
+    info.setSessionTotals({ totalTokens: 2000, cost: 0.7 });
+    info.updateSessionFile("/tmp/s3.jsonl");
+    overview = panel.querySelector(".info-panel-overview");
+    expect(overview.textContent.match(/Unknown/g)?.length).toBeGreaterThanOrEqual(2);
+    expect(overview.textContent).toContain("No live session summary");
+  });
+});
+
+describe("InfoPanel history row spacing", () => {
+  test("history rows keep slightly more breathing room above and below", () => {
+    const css = readFileSync(resolve("public/info-panel.css"), "utf8");
+    const match = css.match(/\.info-panel-row,\s*\.info-panel-branch-summary\s*\{([^}]*)\}/);
+    expect(match?.[1]).toContain("padding: var(--space-1-5) var(--space-1)");
   });
 });

@@ -34,6 +34,9 @@ pub struct HostClientContext {
 pub struct DevicePrincipal {
     pub device_id: String,
     pub owner_id: String,
+    /// SHA-256 of the device token this connection authenticated with;
+    /// re-pairing or revoking the device stops matching it.
+    pub credential_hash: Vec<u8>,
 }
 
 impl HostClientContext {
@@ -499,6 +502,7 @@ mod admission_tests {
             DevicePrincipal {
                 device_id: "phone".into(),
                 owner_id: "owner".into(),
+                credential_hash: Vec::new(),
             },
         );
 

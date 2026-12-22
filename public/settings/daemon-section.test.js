@@ -141,6 +141,7 @@ function mountInvoke({
   setKeepRunning = null,
   restart = null,
   stopAgent = null,
+  insights = null,
 } = {}) {
   const calls = [];
   const invoke = vi.fn(async (command, args) => {
@@ -167,6 +168,22 @@ function mountInvoke({
     if (command === "daemon_agent_stop") {
       if (stopAgent instanceof Error) throw stopAgent;
       return typeof stopAgent === "function" ? stopAgent(args) : { stopped: args };
+    }
+    if (command === "daemon_agent_insights") {
+      if (insights instanceof Error) throw insights;
+      if (typeof insights === "function") return insights(args);
+      return (
+        insights ?? {
+          workspaceId: args?.workspaceId,
+          sessionId: args?.sessionId,
+          instanceId: args?.instanceId,
+          sampledAt: new Date(2026, 0, 2, 3, 4, 5).getTime(),
+          sessionFile: "/tmp/s1.jsonl",
+          tokens: { input: 100, output: 20, cacheRead: 30, cacheWrite: 10, total: 160 },
+          cost: 0.5,
+          contextUsage: { tokens: 80, contextWindow: 1000, percent: 8 },
+        }
+      );
     }
     throw new Error(`unexpected command ${command}`);
   });
@@ -305,7 +322,7 @@ describe("restart", () => {
     await flush();
     // A *fresh* status produced the count the user approves, and nothing was
     // restarted yet.
-    expect(commands()).toEqual(["daemon_status", "daemon_status"]);
+    expect(commands()).toEqual(["daemon_status", "daemon_agent_insights", "daemon_status"]);
     expect(confirm.hidden).toBe(false);
     // The confirm is a body-level modal overlay, not an inline row.
     expect(confirm.classList.contains("daemon-restart-dialog-overlay")).toBe(true);
@@ -336,11 +353,12 @@ describe("restart", () => {
     await flush();
     expect(commands()).toEqual([
       "daemon_status",
+      "daemon_agent_insights",
       "daemon_status",
       "daemon_restart",
       "daemon_status",
     ]);
-    expect(calls[2].args).toBeUndefined();
+    expect(calls.find((call) => call.command === "daemon_restart").args).toBeUndefined();
     const statusValue = document.getElementById("setting-daemon-status-value");
     expect(statusValue.textContent).toBe(`${EN.settings.daemon.running} · v0.6.0`);
     expect(document.getElementById("daemon-restart-confirm").hidden).toBe(true);
@@ -354,7 +372,7 @@ describe("restart", () => {
     document.getElementById("btn-daemon-restart-cancel").click();
     await flush();
     expect(document.getElementById("daemon-restart-confirm").hidden).toBe(true);
-    expect(commands()).toEqual(["daemon_status", "daemon_status"]);
+    expect(commands()).toEqual(["daemon_status", "daemon_agent_insights", "daemon_status"]);
   });
 
   it("closes the confirm on Escape without touching the daemon", async () => {
@@ -368,7 +386,7 @@ describe("restart", () => {
       new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
     );
     expect(overlay.hidden).toBe(true);
-    expect(commands()).toEqual(["daemon_status", "daemon_status"]);
+    expect(commands()).toEqual(["daemon_status", "daemon_agent_insights", "daemon_status"]);
   });
 
   it("ignores Escape while the restart transaction is in flight", async () => {
@@ -490,6 +508,7 @@ describe("running agents list", () => {
     // The list is re-read from the daemon, never updated optimistically.
     expect(calls.map((call) => call.command)).toEqual([
       "daemon_status",
+      "daemon_agent_insights",
       "daemon_agent_stop",
       "daemon_status",
     ]);
@@ -505,12 +524,12 @@ describe("running agents list", () => {
     // The decision is on screen; nothing has been sent yet.
     expect(stopConfirm.hidden).toBe(false);
     expect(stopTarget.textContent).toContain("s9");
-    expect(calls.map((call) => call.command)).toEqual(["daemon_status"]);
+    expect(calls.map((call) => call.command)).toEqual(["daemon_status", "daemon_agent_insights"]);
 
     stopCancelBtn.click();
     await flush();
     expect(stopConfirm.hidden).toBe(true);
-    expect(calls.map((call) => call.command)).toEqual(["daemon_status"]);
+    expect(calls.map((call) => call.command)).toEqual(["daemon_status", "daemon_agent_insights"]);
     expect(stopButtons()[0].textContent).toBe(EN.settings.daemon.stopAgent);
 
     // Only the confirm sends the stop.
@@ -525,6 +544,7 @@ describe("running agents list", () => {
     });
     expect(calls.map((call) => call.command)).toEqual([
       "daemon_status",
+      "daemon_agent_insights",
       "daemon_agent_stop",
       "daemon_status",
     ]);
@@ -1084,6 +1104,153 @@ describe("polling", () => {
   });
 });
 
+describe("runtime insights", () => {
+  const deferred = () => {
+    let resolve;
+    const promise = new Promise((res) => {
+      resolve = res;
+    });
+    return { promise, resolve };
+  };
+  const detailText = (key) => document.getElementById(`daemon-detail-${key}`)?.textContent;
+  const sampleInsights = (args, overrides = {}) => ({
+    workspaceId: args?.workspaceId,
+    sessionId: args?.sessionId,
+    instanceId: args?.instanceId,
+    sampledAt: new Date(2026, 0, 2, 3, 4, 5).getTime(),
+    sessionFile: "/tmp/s1.jsonl",
+    tokens: { input: 100, output: 20, cacheRead: 30, cacheWrite: 10, total: 160 },
+    cost: 0.5,
+    contextUsage: { tokens: 80, contextWindow: 1000, percent: 8 },
+    ...overrides,
+  });
+
+  it("loads insights for the selected runtime, not on status refreshes, and coalesces in-flight reads", async () => {
+    const pending = deferred();
+    const seen = [];
+    const { page } = setup({
+      status: status({
+        agents: [agent(), agent({ instanceId: "i2", sessionId: "s2", cwd: "/Users/x/other" })],
+      }),
+      insights: (args) => {
+        seen.push(args);
+        if (seen.length === 1) return pending.promise;
+        return sampleInsights(args);
+      },
+    });
+    await page.activate();
+    await flush();
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toEqual({ workspaceId: "w1", sessionId: "s1", instanceId: "i1" });
+    await page.refresh();
+    await flush();
+    expect(seen).toHaveLength(1);
+    pending.resolve(sampleInsights(seen[0]));
+    await flush();
+    expect(detailText("context")).toBe("80 / 1k");
+
+    agentRows()[1].click();
+    await flush();
+    expect(seen).toHaveLength(2);
+    expect(seen[1]).toEqual({ workspaceId: "w1", sessionId: "s2", instanceId: "i2" });
+    await page.refresh();
+    await flush();
+    expect(seen).toHaveLength(2);
+    page.leave();
+  });
+
+  it("renders current context, sample time, cumulative tokens and cost from the selected runtime", async () => {
+    const { page } = setup({
+      status: status({ agents: [agent()] }),
+      insights: (args) =>
+        sampleInsights(args, {
+          tokens: {
+            input: 900000,
+            output: 100000,
+            cacheRead: 800000,
+            cacheWrite: 40000,
+            total: 1840000,
+          },
+          cost: 2.84,
+          contextUsage: { tokens: 51400, contextWindow: 80000, percent: 64.3 },
+        }),
+    });
+    await page.activate();
+    await flush();
+    expect(detailText("context")).toBe("51.4k / 80k");
+    expect(detailText("context-sampled")).toBe("03:04:05");
+    expect(detailText("session-tokens")).toBe("1.84M");
+    expect(detailText("session-cost")).toBe("$2.84");
+    expect(detailText("insights-note")).toBe(EN.settings.daemon.insightsNote);
+    page.leave();
+  });
+
+  it("shows unknown cumulative values when zero totals accompany recorded messages", async () => {
+    const { page } = setup({
+      status: status({ agents: [agent()] }),
+      insights: (args) =>
+        sampleInsights(args, {
+          tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          cost: 0,
+          totalMessages: 2,
+          userMessages: 1,
+          assistantMessages: 1,
+          toolResults: 0,
+          contextUsage: null,
+        }),
+    });
+    await page.activate();
+    await flush();
+    expect(detailText("session-tokens")).toBe(EN.settings.daemon.unknown);
+    expect(detailText("session-cost")).toBe(EN.settings.daemon.unknown);
+    page.leave();
+  });
+
+  it("shows unknown values and the reason when insights cannot be read", async () => {
+    const { page } = setup({
+      status: status({ agents: [agent()] }),
+      insights: new Error("identity expired"),
+    });
+    await page.activate();
+    await flush();
+    expect(detailText("context")).toBe(EN.settings.daemon.unknown);
+    expect(detailText("context-sampled")).toBe(EN.settings.daemon.unknown);
+    expect(detailText("session-tokens")).toBe(EN.settings.daemon.unknown);
+    expect(detailText("session-cost")).toBe(EN.settings.daemon.unknown);
+    expect(detailText("insights-note")).toContain("identity expired");
+    page.leave();
+  });
+
+  it("explains an unavailable context window while keeping cumulative totals", async () => {
+    const { page } = setup({
+      status: status({ agents: [agent()] }),
+      insights: (args) => sampleInsights(args, { contextUsage: null }),
+    });
+    await page.activate();
+    await flush();
+    expect(detailText("context")).toBe(EN.settings.daemon.unknown);
+    expect(detailText("session-tokens")).toBe("160");
+    expect(detailText("session-cost")).toBe("$0.50");
+    expect(detailText("insights-note")).toBe(EN.settings.daemon.contextUnavailable);
+    page.leave();
+  });
+
+  it("drops a late insights response after leaving the section", async () => {
+    const pending = deferred();
+    const { page } = setup({
+      status: status({ agents: [agent()] }),
+      insights: () => pending.promise,
+    });
+    await page.activate();
+    await flush();
+    expect(detailText("context")).toBe(EN.settings.daemon.loadingInsights);
+    page.leave();
+    pending.resolve(sampleInsights({ workspaceId: "w1", sessionId: "s1", instanceId: "i1" }));
+    await flush();
+    expect(detailText("context")).toBe(EN.settings.daemon.loadingInsights);
+  });
+});
+
 // ── Locale coverage (mirrors subagents-locale-coverage.test.js) ──────────────
 //
 // Every key the section asks for must exist in all four locales, and every
@@ -1091,6 +1258,12 @@ describe("polling", () => {
 // an orphaned key is how a removed surface comes back half-alive.
 
 describe("locale coverage", () => {
+  it("uses the revised Simplified Chinese wording for the runtime session cost", () => {
+    expect(lookupValue(messagesFor("zh"), "settings.daemon.sessionCost")).toBe(
+      "会话累计成本（估算）",
+    );
+  });
+
   it("resolves every requested key in every locale, with no orphaned copy", async () => {
     // Every branch that renders copy, through the real module + real markup.
     await renderEveryBranch();
@@ -1165,6 +1338,7 @@ async function renderEveryBranch() {
   for (const failing of [
     { setKeepRunning: new Error("save failed") },
     { restart: new Error("restart failed") },
+    { insights: new Error("insights failed") },
   ]) {
     mountSection();
     mountInvoke({ status: status({ agents: [agent()] }), ...failing });

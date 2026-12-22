@@ -60,6 +60,8 @@ export function tauriDaemonTransport() {
     stopAgent: (args) => call("daemon_agent_stop", args),
     /** Authoritative occupancy (live + closing + claimed files) for close decisions. */
     occupancy: () => call("daemon_agent_occupancy"),
+    /** Read-only session/context insights for one exact live runtime. */
+    runtimeInsights: (args) => call("daemon_agent_insights", args),
   };
 }
 
@@ -171,6 +173,15 @@ export function setupDaemonSection({
     onStop: requestStop,
     onSelect: closeStopConfirm,
     loadWorkspaceSessions,
+    loadRuntimeInsights:
+      typeof transport.runtimeInsights === "function"
+        ? (agent) =>
+            transport.runtimeInsights({
+              workspaceId: agent.workspaceId,
+              sessionId: agent.sessionId,
+              instanceId: agent.instanceId,
+            })
+        : undefined,
   });
 
   // The Pair Device block lives in this same section (relay Phase 2, spec

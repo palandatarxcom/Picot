@@ -2265,6 +2265,236 @@ html.macos-overlay .header {
   transform: scale(0.98);
 }
 
+/* Context insight sections: Pi context estimate, classified text, last
+   request, and session cumulative totals. */
+.context-viz {
+  display: flex;
+  flex-direction: column;
+  width: min(370px, calc(100vw - 16px));
+  max-height: min(76vh, 560px);
+}
+
+.context-viz-body {
+  display: flex;
+  min-height: 0;
+  flex-direction: column;
+  gap: var(--space-3);
+  overflow-y: auto;
+  padding-right: var(--space-3);
+}
+
+.context-use-head,
+.composition-head,
+.context-session-row,
+.unknown-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.context-use-head {
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+.context-use-head strong {
+  color: var(--text-primary);
+  font-family: ui-monospace, "SF Mono", Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.context-capacity {
+  height: 9px;
+  overflow: hidden;
+  margin-top: var(--space-1-5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-glass);
+}
+
+.context-capacity-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 0.4s var(--ease);
+}
+
+.context-use-note,
+.composition-note,
+.context-method-note {
+  margin: var(--space-1-5) 0 0;
+  color: var(--text-dim);
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+}
+
+.context-unknown-state {
+  padding: var(--space-3) 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.context-unknown-state strong {
+  display: block;
+  color: var(--text-primary);
+  font-size: var(--font-size-md);
+}
+
+.context-unknown-state span {
+  display: block;
+  margin-top: var(--space-1);
+  color: var(--text-dim);
+  font-size: var(--font-size-sm);
+}
+
+.context-composition,
+.context-last-request,
+.context-session-total {
+  padding: var(--space-3) 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.composition-title,
+.context-section-title {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+}
+
+.composition-estimate {
+  color: var(--text-dim);
+  font-weight: 400;
+}
+
+.composition-subtotal {
+  margin: var(--space-1-5) 0 var(--space-1-5);
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.composition-bar {
+  display: flex;
+  width: 100%;
+  height: 13px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-glass);
+}
+
+.composition-bar-segment {
+  height: 100%;
+  transition: width 0.4s var(--ease);
+}
+
+.segment-system {
+  background: var(--thinking-accent-text);
+}
+
+.segment-tools {
+  background: var(--tool-accent-text);
+}
+
+.segment-history {
+  background: var(--warning);
+}
+
+.context-legend {
+  display: grid;
+  gap: var(--space-1-5);
+  margin-top: var(--space-2);
+}
+
+.context-legend-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: var(--space-2);
+  font-size: var(--font-size-sm);
+}
+
+.context-legend-dot.segment-system {
+  background: var(--thinking-accent-text);
+}
+
+.context-legend-dot.segment-tools {
+  background: var(--tool-accent-text);
+}
+
+.context-legend-dot.segment-history {
+  background: var(--warning);
+}
+
+.context-partial-marker {
+  color: var(--warning);
+  font-size: var(--font-size-sm);
+}
+
+.context-unknown {
+  display: grid;
+  gap: var(--space-1-5);
+  padding: var(--space-3) 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.unknown-row {
+  font-size: var(--font-size-sm);
+}
+
+.unknown-row span {
+  color: var(--text-secondary);
+}
+
+.unknown-row strong {
+  color: var(--text-dim);
+  font-weight: 500;
+  text-align: right;
+}
+
+.context-facts {
+  display: grid;
+  gap: var(--space-1);
+  margin: var(--space-2) 0 0;
+}
+
+.context-fact {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--font-size-sm);
+}
+
+.context-fact dt {
+  color: var(--text-secondary);
+}
+
+.context-fact dd {
+  margin: 0;
+  color: var(--text-primary);
+  font-family: ui-monospace, "SF Mono", Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.context-session-rows {
+  display: grid;
+  gap: var(--space-1-5);
+  margin-top: var(--space-2);
+}
+
+.context-session-row {
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+.context-session-row strong {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
 /* Compact button — appears at 80% context */
 /* Compaction system messages */
 .compaction-message {
@@ -12043,6 +12273,10 @@ html.macos-overlay .file-preview-tabs-bar {
   font-family: ui-monospace, "SF Mono", Consolas, monospace;
   font-size: var(--font-size-xs);
   white-space: nowrap;
+}
+
+.daemon-insights-note {
+  margin: 0 0 var(--space-3);
 }
 
 .pkg-manager-status-dot {

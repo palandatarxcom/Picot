@@ -91,6 +91,9 @@ pub const DEAD_ATTACHMENT_GRACE: Duration = Duration::from_secs(2);
 /// The daemon's `version` reported by `daemon.status` / `admin_welcome`.
 pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Read budget for the selected runtime's `get_session_stats` sample.
+pub const RUNTIME_INSIGHTS_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// `admin_hello` must carry this role; anything else is malformed.
 const MANAGER_ROLE: &str = "manager";
 
@@ -1110,6 +1113,49 @@ async fn run_op_inner(
             require_lease(inner, conn_id)?;
             Ok(json!({ "occupancy": state.runtimes.occupancy_snapshot()? }))
         }
+        // Read-only session/context insights for one exact live runtime
+        // (Settings → Daemon detail). The full triple is resolved anew and the
+        // Pi request goes to that exact target — never a session-id substitute.
+        "agent.insights" => {
+            require_lease(inner, conn_id)?;
+            let workspace_id = arg_str(&args, "workspaceId")?;
+            let session_id = arg_str(&args, "sessionId")?;
+            let instance_id = arg_str(&args, "instanceId")?;
+            let target = state
+                .runtimes
+                .running_targets()
+                .into_iter()
+                .find(|target| {
+                    target.workspace_id == workspace_id
+                        && target.session_id == session_id
+                        && target.instance_id == instance_id
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "unknown agent {workspace_id}/{session_id}/{instance_id}: \
+                         no running runtime matches the full identity"
+                    )
+                })?;
+            let stats = state
+                .runtimes
+                .session_stats_with_budget(&target, RUNTIME_INSIGHTS_TIMEOUT)
+                .await
+                .map_err(|error| format!("runtime insights failed: {error}"))?;
+            let sampled_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis() as u64)
+                .unwrap_or(0);
+            match stats {
+                Some(Value::Object(stats)) => {
+                    Ok(agent_insights_result(&target, sampled_at, &stats))
+                }
+                Some(_) => Err("runtime insights returned malformed session stats".to_string()),
+                None => {
+                    let over_budget = serde_json::Map::new();
+                    Ok(agent_insights_result(&target, sampled_at, &over_budget))
+                }
+            }
+        }
         "daemon.status" => Ok(json!({
             "version": DAEMON_VERSION,
             "buildId": crate::BUILD_ID,
@@ -1423,6 +1469,88 @@ fn arg_str(args: &Value, key: &str) -> Result<String, String> {
         .and_then(Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| format!("the op requires a string {key} argument"))
+}
+
+fn valid_number(value: Option<&Value>, positive: bool) -> Value {
+    match value {
+        Some(value) => match value.as_f64() {
+            Some(number)
+                if number.is_finite()
+                    && (if positive {
+                        number > 0.0
+                    } else {
+                        number >= 0.0
+                    }) =>
+            {
+                value.clone()
+            }
+            _ => Value::Null,
+        },
+        None => Value::Null,
+    }
+}
+
+/// Project the Pi session stats response down to the safe fields the Settings
+/// detail renders. Unknown/missing fields stay null; nothing from the session
+/// content is forwarded.
+fn agent_insights_result(
+    target: &crate::runtime_coordinator::RuntimeTarget,
+    sampled_at: u64,
+    stats: &serde_json::Map<String, Value>,
+) -> Value {
+    let tokens = stats
+        .get("tokens")
+        .and_then(Value::as_object)
+        .and_then(|tokens| {
+            let keys = ["input", "output", "cacheRead", "cacheWrite", "total"];
+            let valid = keys.iter().all(|key| {
+                tokens
+                    .get(*key)
+                    .and_then(Value::as_f64)
+                    .is_some_and(|number| number.is_finite() && number >= 0.0)
+            });
+            valid.then(|| {
+                json!({
+                    "input": tokens.get("input").cloned().unwrap_or(Value::Null),
+                    "output": tokens.get("output").cloned().unwrap_or(Value::Null),
+                    "cacheRead": tokens.get("cacheRead").cloned().unwrap_or(Value::Null),
+                    "cacheWrite": tokens.get("cacheWrite").cloned().unwrap_or(Value::Null),
+                    "total": tokens.get("total").cloned().unwrap_or(Value::Null),
+                })
+            })
+        })
+        .unwrap_or(Value::Null);
+    let context_usage = stats
+        .get("contextUsage")
+        .and_then(Value::as_object)
+        .map(|usage| {
+            json!({
+                "tokens": valid_number(usage.get("tokens"), false),
+                "contextWindow": valid_number(usage.get("contextWindow"), true),
+                "percent": valid_number(usage.get("percent"), false),
+            })
+        })
+        .unwrap_or(Value::Null);
+    let session_file = stats
+        .get("sessionFile")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .map(|path| Value::String(path.to_owned()))
+        .unwrap_or(Value::Null);
+    json!({
+        "workspaceId": target.workspace_id,
+        "sessionId": target.session_id,
+        "instanceId": target.instance_id,
+        "sampledAt": sampled_at,
+        "sessionFile": session_file,
+        "contextUsage": context_usage,
+        "tokens": tokens,
+        "cost": valid_number(stats.get("cost"), false),
+        "totalMessages": valid_number(stats.get("totalMessages"), false),
+        "userMessages": valid_number(stats.get("userMessages"), false),
+        "assistantMessages": valid_number(stats.get("assistantMessages"), false),
+        "toolResults": valid_number(stats.get("toolResults"), false),
+    })
 }
 
 /// The canonical root for an `owner.create` that carried no `cwd` (T9
