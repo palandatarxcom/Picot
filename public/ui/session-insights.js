@@ -368,13 +368,14 @@ export function createSessionInsights({
     const seenKey = state.stats?.identityKey ?? state.projection?.identityKey ?? null;
     if (!identity || (seenKey && seenKey !== identity.key)) {
       reset();
-      return;
+    } else {
+      version += 1;
+      state.stats = state.stats ? { ...state.stats, contextUsage: null } : null;
+      state.projection = null;
+      state.projectionError = null;
+      onChange();
     }
-    version += 1;
-    state.stats = state.stats ? { ...state.stats, contextUsage: null } : null;
-    state.projection = null;
-    state.projectionError = null;
-    onChange();
+    void refreshForVisible();
   }
 
   function refreshChat() {

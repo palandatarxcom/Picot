@@ -1,3 +1,5 @@
+// ABOUTME: Tests session insight formatting and identity-safe refresh behavior.
+// ABOUTME: Covers session switches, concurrent reads, and missing usage data.
 import { describe, expect, it, vi } from "vitest";
 import {
   createSessionInsights,
@@ -173,6 +175,37 @@ describe("session insight formatting", () => {
 });
 
 describe("session insights controller", () => {
+  it("refreshes visible session totals when a snapshot resets an in-flight read", async () => {
+    const first = deferred();
+    const { insights, requestStats, setVisibility } = make({
+      statsImpl: vi.fn().mockReturnValueOnce(first.promise).mockResolvedValueOnce(stats()),
+    });
+    setVisibility({ info: true });
+    const read = insights.refreshStats();
+    insights.handleSessionReset();
+    first.resolve(stats());
+    await read;
+    expect(requestStats).toHaveBeenCalledTimes(2);
+    expect(insights.getState().totals).toMatchObject({ totalTokens: 160, cost: 0.5 });
+  });
+
+  it("clears the previous session totals and refreshes the new visible session", async () => {
+    const next = deferred();
+    const { insights, setIdentity, setVisibility } = make({
+      statsImpl: vi.fn().mockResolvedValueOnce(stats()).mockReturnValueOnce(next.promise),
+    });
+    setVisibility({ info: true });
+    await insights.refreshStats();
+    setIdentity({
+      target: { workspaceId: "w1", sessionId: "s2", instanceId: "i2" },
+      sessionFile: "/tmp/s2.jsonl",
+    });
+    insights.handleSessionReset();
+    expect(insights.getState().totals).toBeNull();
+    next.resolve(stats({ sessionFile: "/tmp/s2.jsonl", cost: 1.25 }));
+    await vi.waitFor(() => expect(insights.getState().totals?.cost).toBe(1.25));
+  });
+
   it("coalesces in-flight stats requests for the same target and identity", async () => {
     const pending = deferred();
     const { insights, requestStats } = make({ statsImpl: () => pending.promise });
