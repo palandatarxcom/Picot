@@ -5419,27 +5419,36 @@ mod tests {
         // that is NOT NotFound, so the answer must stay unknown.
         let not_a_dir = present.join("child.jsonl");
         let outside = temp.path().join("outside.jsonl");
+        // A symlink is the Unix way to make the stat fail with something that
+        // is NOT NotFound; creating one on Windows needs privileges, so that
+        // case only runs on Unix.
+        #[cfg(unix)]
         let symlink = project.join("link.jsonl");
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&present, &symlink).unwrap();
 
-        let (data, _workspace_id) = test_data(&workspace);
-        let data = data.with_session_root(sessions);
-
-        let states = data.session_file_states(&[
+        let mut candidates = vec![
             present.to_string_lossy().into_owned(),
             missing.to_string_lossy().into_owned(),
             not_a_dir.to_string_lossy().into_owned(),
             outside.to_string_lossy().into_owned(),
-            symlink.to_string_lossy().into_owned(),
-            project.join("notes.txt").to_string_lossy().into_owned(),
-        ]);
+        ];
+        #[cfg(unix)]
+        candidates.push(symlink.to_string_lossy().into_owned());
+        candidates.push(project.join("notes.txt").to_string_lossy().into_owned());
+
+        let (data, _workspace_id) = test_data(&workspace);
+        let data = data.with_session_root(sessions);
+
+        let states = data.session_file_states(&candidates);
 
         assert_eq!(states[0]["state"], "present");
         assert_eq!(states[1]["state"], "absent");
         assert_eq!(states[2]["state"], "unknown");
         assert_eq!(states[3]["state"], "unknown");
+        #[cfg(unix)]
         assert_eq!(states[4]["state"], "unknown");
-        assert_eq!(states[5]["state"], "unknown");
+        assert_eq!(states[states.len() - 1]["state"], "unknown");
     }
 
     #[test]

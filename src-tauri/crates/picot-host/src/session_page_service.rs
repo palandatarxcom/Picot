@@ -208,6 +208,9 @@ struct FileVersion {
     ino: u64,
 }
 
+// The identity fields come from Unix metadata only; on other platforms the
+// parameter is unused, and clippy runs with -D warnings.
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn identity_of(metadata: &std::fs::Metadata) -> FileIdentity {
     #[cfg(unix)]
     {
