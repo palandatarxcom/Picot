@@ -580,7 +580,13 @@ const takenOver = (sessionId = "s1") => ({
   toOwner: "native-workspace-w1-uuid-2",
 });
 
+/** The launch-mode cookie the app samples once at boot (unknown defaults tabs). */
+const applyLaunchMode = (mode) => {
+  document.cookie = `picot-chat-interface-applied=${mode}; path=/`;
+};
+
 test("a classic window mirrors the session another window took over", async () => {
+  applyLaunchMode("classic");
   await import("./app.js?classic-mirror-flip");
   const ws = wsInstances.at(-1);
   await settle();
@@ -604,6 +610,7 @@ test("a classic window mirrors the session another window took over", async () =
 });
 
 test("a mirrored classic session keeps rendering its live stream", async () => {
+  applyLaunchMode("classic");
   await import("./app.js?classic-mirror-stream");
   const ws = wsInstances.at(-1);
   await settle();
@@ -638,6 +645,7 @@ test("a mirrored classic session keeps rendering its live stream", async () => {
 });
 
 test("the classic mirror's take-back re-selects the session and clears the banner", async () => {
+  applyLaunchMode("classic");
   await import("./app.js?classic-mirror-take-back");
   const ws = wsInstances.at(-1);
   await settle();
@@ -663,7 +671,143 @@ test("the classic mirror's take-back re-selects the session and clears the banne
   expect(document.getElementById("chat-form").classList.contains("hidden")).toBe(false);
 });
 
+const classicPrepares = (ws) =>
+  ws.sent.filter(
+    (frame) => frame.type === "host_request" && frame.operation === "workspace_target_prepare",
+  );
+
+test("focusing a mirrored classic window takes the session back", async () => {
+  applyLaunchMode("classic");
+  await import("./app.js?classic-mirror-focus-take-back");
+  const ws = wsInstances.at(-1);
+  await settle();
+  ws.reply(takenOver());
+  await vi.waitFor(() => expect(document.querySelector(".classic-mirror-banner")).not.toBeNull());
+  globalThis.__picotSessionView.setForegroundWorkspacePath("/w1");
+  const preparesBefore = classicPrepares(ws).length;
+
+  // Only the window's own focus triggers the take-back; it issues the same
+  // select as the manual button (design §6) and the adoption clears the mirror.
+  window.dispatchEvent(new Event("focus"));
+
+  await vi.waitFor(() => expect(classicPrepares(ws).length).toBeGreaterThan(preparesBefore));
+  await vi.waitFor(() => expect(document.querySelector(".classic-mirror-banner")).toBeNull(), {
+    timeout: 3000,
+  });
+  expect(classicPrepares(ws).at(-1).args?.sessionPath).toBe(S2);
+  expect(document.getElementById("chat-form").classList.contains("hidden")).toBe(false);
+  expect(document.getElementById("message-input").disabled).toBe(false);
+
+  // Once the mirror is gone, another focus changes nothing.
+  const preparesAfter = classicPrepares(ws).length;
+  window.dispatchEvent(new Event("focus"));
+  await settle(200);
+  expect(classicPrepares(ws).length).toBe(preparesAfter);
+});
+
+test("focusing a classic window that holds its session does not take back", async () => {
+  applyLaunchMode("classic");
+  await import("./app.js?classic-mirror-focus-not-mirrored");
+  const ws = wsInstances.at(-1);
+  await settle(200);
+  const preparesBefore = classicPrepares(ws).length;
+  const inputDisabledBefore = document.getElementById("message-input").disabled;
+
+  window.dispatchEvent(new Event("focus"));
+  await settle(200);
+
+  expect(classicPrepares(ws).length).toBe(preparesBefore);
+  expect(document.querySelector(".classic-mirror-banner")).toBeNull();
+  expect(document.getElementById("message-input").disabled).toBe(inputDisabledBefore);
+});
+
+test("a focus in a tabs window whose tab interface is not mounted yet does not take the classic take-back", async () => {
+  applyLaunchMode("tabs");
+  await import("./app.js?classic-mirror-focus-tabs-unmounted");
+  const ws = wsInstances.at(-1);
+  await settle();
+  // The launch mode is tabs, but project resolution never finished, so the
+  // tab interface is still unmounted while the control broadcast arrives.
+  ws.reply(takenOver());
+  await vi.waitFor(() => expect(document.querySelector(".classic-mirror-banner")).not.toBeNull());
+  globalThis.__picotSessionView.setForegroundWorkspacePath("/w1");
+  const preparesBefore = classicPrepares(ws).length;
+
+  window.dispatchEvent(new Event("focus"));
+  await settle(300);
+
+  expect(classicPrepares(ws).length).toBe(preparesBefore);
+});
+
+test("a second focus while the classic take-back is in flight does not queue another request", async () => {
+  applyLaunchMode("classic");
+  await import("./app.js?classic-mirror-focus-dedupe");
+  const ws = wsInstances.at(-1);
+  await settle();
+  ws.reply(takenOver());
+  await vi.waitFor(() => expect(document.querySelector(".classic-mirror-banner")).not.toBeNull());
+  globalThis.__picotSessionView.setForegroundWorkspacePath("/w1");
+  const preparesBefore = classicPrepares(ws).length;
+
+  const reply = ws.reply.bind(ws);
+  let releasePrepare = null;
+  vi.spyOn(ws, "reply").mockImplementation((frame) => {
+    const request = ws.sent.find((sent) => sent.requestId === frame.requestId);
+    if (frame.type === "host_response" && request?.operation === "workspace_target_prepare") {
+      releasePrepare = () => reply(frame);
+      return;
+    }
+    reply(frame);
+  });
+
+  window.dispatchEvent(new Event("focus"));
+  await vi.waitFor(() => expect(releasePrepare).toBeTypeOf("function"));
+  expect(classicPrepares(ws).length).toBe(preparesBefore + 1);
+  window.dispatchEvent(new Event("focus"));
+  await settle(200);
+  expect(classicPrepares(ws).length).toBe(preparesBefore + 1);
+
+  releasePrepare();
+  await vi.waitFor(() => expect(document.querySelector(".classic-mirror-banner")).toBeNull(), {
+    timeout: 3000,
+  });
+  expect(document.getElementById("message-input").disabled).toBe(false);
+});
+
+test("a failed focus take-back keeps the classic mirror read-only with its manual button", async () => {
+  applyLaunchMode("classic");
+  await import("./app.js?classic-mirror-focus-failure");
+  const ws = wsInstances.at(-1);
+  await settle();
+  ws.reply(takenOver());
+  await vi.waitFor(() => expect(document.querySelector(".classic-mirror-banner")).not.toBeNull());
+  globalThis.__picotSessionView.setForegroundWorkspacePath("/w1");
+  const preparesBefore = classicPrepares(ws).length;
+
+  commitFails = true;
+  try {
+    window.dispatchEvent(new Event("focus"));
+    await vi.waitFor(() => expect(classicPrepares(ws).length).toBeGreaterThan(preparesBefore));
+    await settle(200);
+    expect(document.querySelector(".classic-mirror-banner")).not.toBeNull();
+    expect(document.querySelector(".classic-take-back")).not.toBeNull();
+    expect(document.getElementById("message-input").disabled).toBe(true);
+    expect(document.getElementById("chat-form").classList.contains("hidden")).toBe(true);
+  } finally {
+    commitFails = false;
+  }
+
+  // The failed attempt released the in-flight guard: the next focus retries.
+  const preparesAfterFailure = classicPrepares(ws).length;
+  window.dispatchEvent(new Event("focus"));
+  await vi.waitFor(() => expect(document.querySelector(".classic-mirror-banner")).toBeNull(), {
+    timeout: 3000,
+  });
+  expect(classicPrepares(ws).length).toBeGreaterThan(preparesAfterFailure);
+});
+
 test("a mirrored classic session cannot send", async () => {
+  applyLaunchMode("classic");
   await import("./app.js?classic-mirror-send-guard");
   const ws = wsInstances.at(-1);
   await settle();

@@ -7475,6 +7475,28 @@ async function takeBackClassicControl() {
   }
 }
 
+// Focusing the window is the classic mirror's way back, aligned with the tabs
+// window's focus take-back. Only the window's own focus triggers it — a
+// background event never takes control back — and a focus arriving while a
+// take-back is in flight must not queue a second one. A refused take-back
+// leaves the mirror painted; the next focus tries again. The mode gate is the
+// loaded launch mode, not `tabsInterfaceMounted`: a tabs window whose project
+// is still resolving has not mounted yet, and an unknown mode reports the
+// tabs default, so neither may fall into the classic take-back.
+let classicFocusTakeBackInFlight = false;
+window.addEventListener("focus", () => {
+  if (chatInterfaceMode.current() !== "classic") return;
+  if (classicFocusTakeBackInFlight || classicTakeBackSessionId) return;
+  const sessionId = wsClient.getRuntimeTarget()?.sessionId;
+  if (!sessionId || !classicControlMirror.isMirrored(sessionId)) return;
+  classicFocusTakeBackInFlight = true;
+  void takeBackClassicControl()
+    .catch((error) => console.warn("[classic] focus take-back failed:", error))
+    .finally(() => {
+      classicFocusTakeBackInFlight = false;
+    });
+});
+
 // Public entry point: serializes selections so overlapping clicks don't
 // interleave their awaits and corrupt shared routing state.
 function handleSessionSelect(session, project, options = {}) {
