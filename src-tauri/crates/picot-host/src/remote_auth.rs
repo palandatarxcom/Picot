@@ -108,7 +108,7 @@ impl RemoteAuth {
         let token = format!("picot_pair_{}", Uuid::new_v4().simple());
         let expires_at = now + PAIRING_LIFETIME_SECONDS;
         self.pending.insert(
-            hash(&token),
+            credential_hash(&token),
             PendingPairing {
                 expires_at,
                 owner: owner.map(str::to_owned),
@@ -137,7 +137,7 @@ impl RemoteAuth {
         device_id: &str,
         now: u64,
     ) -> Result<String, PairingError> {
-        let token_hash = hash(pairing_token);
+        let token_hash = credential_hash(pairing_token);
         let pending = self
             .pending
             .remove(&token_hash)
@@ -199,6 +199,14 @@ impl RemoteAuth {
         serde_json::from_value(value)
             .map(Some)
             .map_err(|error| format!("device view for {device_id} holds invalid state: {error}"))
+    }
+
+    /// Whether the device's active pairing still uses this connection's
+    /// original credential. Re-pairing the same device id replaces the token
+    /// hash, so an old connection is rejected; no raw token is retained.
+    pub fn device_credential_active(&self, device_id: &str, credential_hash: &[u8]) -> bool {
+        self.with_store(|store| store.device_credential_active(device_id, credential_hash))
+            .unwrap_or(false)
     }
 
     /// Write the device's view (pairing seed here; device navigation in T5).
@@ -284,7 +292,7 @@ impl RemoteAuth {
     }
 }
 
-fn hash(token: &str) -> Vec<u8> {
+pub fn credential_hash(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 /// Trust boundary: `device_id` arrives in a pairing hello and becomes part of a

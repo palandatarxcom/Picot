@@ -1,6 +1,12 @@
 // ABOUTME: Renders Daemon runtime master-detail with stable runtime selection.
 // ABOUTME: Reads JSONL session names per workspace, rejecting stale or hidden-page results.
 
+import {
+  formatClockTime,
+  formatCostEstimate,
+  formatTokenCount,
+  normalizeSessionStats,
+} from "../ui/session-insights.js";
 import { displayNativePath, normalizeLocalPath } from "../workspace/path-utils.js";
 
 export const runtimeKey = (agent) =>
@@ -31,6 +37,7 @@ export function setupDaemonRuntimes({
   onStop,
   onSelect,
   loadWorkspaceSessions,
+  loadRuntimeInsights,
 }) {
   const groups = root.getElementById("daemon-agents");
   const empty = root.getElementById("daemon-agents-empty");
@@ -44,6 +51,9 @@ export function setupDaemonRuntimes({
   const generations = new Map();
   const pending = new Map();
   const nameNodes = new Map();
+  let lastStoppingId = null;
+  let insight = { key: null, status: "idle", data: null, error: null };
+  let insightGeneration = 0;
 
   const current = () => agents.find((agent) => runtimeKey(agent) === selected);
   const shortId = (agent) => String(agent.sessionId ?? "—").slice(0, 8);
@@ -68,7 +78,127 @@ export function setupDaemonRuntimes({
     if (agent) field("session-name").textContent = nameText(agent);
   }
 
-  function renderDetail(stoppingId) {
+  const finiteNonNegative = (value) =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+  const finitePositive = (value) =>
+    typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+
+  function contextValue(usage) {
+    const unknown = t("settings.daemon.unknown");
+    const tokens = finiteNonNegative(usage?.tokens);
+    const window = finitePositive(usage?.contextWindow);
+    if (tokens !== null && window !== null) {
+      return `${formatTokenCount(tokens)} / ${formatTokenCount(window)}`;
+    }
+    if (tokens !== null) return formatTokenCount(tokens);
+    if (window !== null) return `${unknown} / ${formatTokenCount(window)}`;
+    return unknown;
+  }
+
+  function renderInsight() {
+    const unknown = t("settings.daemon.unknown");
+    const loading = t("settings.daemon.loadingInsights");
+    const active = insight.key === selected ? insight : { status: "idle", data: null, error: null };
+    const data = active.status === "ready" ? active.data : null;
+    const isLoading = active.status === "loading";
+    const loadingOrUnknown = isLoading ? loading : unknown;
+    const contextEl = field("context");
+    if (contextEl) {
+      contextEl.textContent = isLoading
+        ? loading
+        : active.status === "ready" && data?.contextUsage
+          ? contextValue(data.contextUsage)
+          : unknown;
+    }
+    const sampledEl = field("context-sampled");
+    if (sampledEl) {
+      sampledEl.textContent = isLoading
+        ? loading
+        : data?.sampledAt != null
+          ? (formatClockTime(data.sampledAt) ?? unknown)
+          : unknown;
+    }
+    const tokensEl = field("session-tokens");
+    if (tokensEl) {
+      tokensEl.textContent =
+        !isLoading && data?.totalTokens != null
+          ? (formatTokenCount(data.totalTokens) ?? unknown)
+          : loadingOrUnknown;
+    }
+    const costEl = field("session-cost");
+    if (costEl) {
+      costEl.textContent =
+        !isLoading && data?.cost != null
+          ? (formatCostEstimate(data.cost) ?? unknown)
+          : loadingOrUnknown;
+    }
+    const noteEl = field("insights-note");
+    if (noteEl) {
+      const usage = data?.contextUsage;
+      const hasContext =
+        Boolean(usage) &&
+        finiteNonNegative(usage.tokens) !== null &&
+        finitePositive(usage.contextWindow) !== null &&
+        finiteNonNegative(usage.percent) !== null;
+      noteEl.textContent = isLoading
+        ? loading
+        : active.status === "error"
+          ? t("settings.daemon.insightsUnavailable", { reason: active.error })
+          : active.status === "ready" && !hasContext
+            ? t("settings.daemon.contextUnavailable")
+            : t("settings.daemon.insightsNote");
+    }
+  }
+
+  function normalizeRuntimeInsights(payload, agent) {
+    if (!payload || typeof payload !== "object") return null;
+    if (
+      payload.workspaceId !== agent.workspaceId ||
+      payload.sessionId !== agent.sessionId ||
+      payload.instanceId !== agent.instanceId
+    ) {
+      return null;
+    }
+    return normalizeSessionStats(payload, { sampledAt: payload.sampledAt });
+  }
+
+  function ensureInsights() {
+    const agent = current();
+    if (!agent) {
+      if (insight.key !== null) {
+        insightGeneration += 1;
+        insight = { key: null, status: "idle", data: null, error: null };
+      }
+      return;
+    }
+    const key = runtimeKey(agent);
+    if (insight.key === key && insight.status !== "idle") return;
+    if (typeof loadRuntimeInsights !== "function") return;
+    const generation = ++insightGeneration;
+    insight = { key, status: "loading", data: null, error: null };
+    renderDetail();
+    Promise.resolve()
+      .then(() => loadRuntimeInsights(agent))
+      .then((payload) => {
+        if (generation !== insightGeneration || selected !== key) return;
+        const normalized = normalizeRuntimeInsights(payload, agent);
+        if (!normalized) throw new Error("invalid runtime insights payload");
+        insight = { key, status: "ready", data: normalized, error: null };
+        renderDetail();
+      })
+      .catch((error) => {
+        if (generation !== insightGeneration || selected !== key) return;
+        insight = {
+          key,
+          status: "error",
+          data: null,
+          error: String(error?.message ?? error ?? "unavailable"),
+        };
+        renderDetail();
+      });
+  }
+
+  function renderDetail(stoppingId = lastStoppingId) {
     const agent = current();
     content.hidden = !agent;
     detailEmpty.hidden = !!agent;
@@ -89,6 +219,7 @@ export function setupDaemonRuntimes({
       field(key).textContent = value ?? "—";
     }
     field("state").dataset.tone = tone(agent.state);
+    renderInsight();
   }
 
   function tone(state) {
@@ -102,6 +233,7 @@ export function setupDaemonRuntimes({
 
   return {
     render(nextAgents, { busy, stoppingId }) {
+      lastStoppingId = stoppingId;
       const focused = root.activeElement?.closest(".daemon-runtime-row");
       const focusedKey = groups.contains(focused) ? focused.dataset.runtimeKey : null;
       agents = nextAgents;
@@ -149,13 +281,19 @@ export function setupDaemonRuntimes({
           meta.append(id, badge);
           row.append(name, meta);
           row.addEventListener("click", () => {
-            if (selected !== key) onSelect();
+            const changed = selected !== key;
+            if (changed) onSelect();
             selected = key;
+            if (!changed && insight.key === key && insight.status === "error") {
+              insightGeneration += 1;
+              insight = { key: null, status: "idle", data: null, error: null };
+            }
             for (const candidate of groups.querySelectorAll(".daemon-runtime-row")) {
               candidate.classList.toggle("is-selected", candidate === row);
               candidate.setAttribute("aria-pressed", String(candidate === row));
             }
             renderDetail(stoppingId);
+            ensureInsights();
           });
           nodes.push(row);
         }
@@ -170,6 +308,7 @@ export function setupDaemonRuntimes({
       stop.disabled = busy || stoppingId !== null;
       renderDetail(stoppingId);
       renderNames();
+      ensureInsights();
     },
     refreshNames() {
       // A malformed agent without a workspaceId must not trigger a whole-registry
@@ -205,6 +344,8 @@ export function setupDaemonRuntimes({
       }
     },
     invalidate() {
+      insightGeneration += 1;
+      insight = { key: null, status: "idle", data: null, error: null };
       for (const workspaceId of pending.keys()) {
         generations.set(workspaceId, (generations.get(workspaceId) ?? 0) + 1);
       }

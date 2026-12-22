@@ -1015,6 +1015,23 @@ impl MetadataStore {
             .map_err(|error| format!("Cannot verify paired device: {error}"))
     }
 
+    pub fn device_credential_active(
+        &self,
+        device_id: &str,
+        credential_hash: &[u8],
+    ) -> Result<bool, String> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM paired_devices
+                    WHERE device_id = ?1 AND token_hash = ?2 AND revoked_at IS NULL
+                )",
+                params![device_id, credential_hash],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("Cannot verify paired device: {error}"))
+    }
+
     /// The record a live device token resolves to: `(device_id, owner_id)`.
     /// `owner_id` is `None` for rows written before the Gate B binding
     /// existed (relay plan T9, spec §2.8).

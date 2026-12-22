@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createContextReceiptTracker } from "./context-projection";
 import { startOrphanWatchdog } from "./orphan-watchdog";
 import { handlePicotConfig } from "./picot-config";
 import { registerPicotLeaf } from "./picot-leaf";
@@ -33,6 +34,10 @@ export default function picotBridge(pi: ExtensionAPI) {
   projectTrust(pi);
   registerPicotLeaf(pi);
   registerAutomaticSessionTitle(pi);
+  const contextReceipts = createContextReceiptTracker();
+  pi.on("message_end", (event, ctx) => {
+    contextReceipts.observe(event?.message, ctx?.sessionManager);
+  });
   startOrphanWatchdog();
 
   pi.registerCommand("picot-capabilities", {
@@ -86,8 +91,12 @@ export default function picotBridge(pi: ExtensionAPI) {
       }
       const id = typeof request.id === "string" ? request.id : "";
       if (!id) return;
+      const responseKey =
+        request.op === "context_projection" || request.op === "context_budget"
+          ? "__picotContextProjection"
+          : "__picotConfig";
       const respond = (payload: Record<string, unknown>) => {
-        ctx.ui.notify(JSON.stringify({ __picotConfig: id, ...payload }), "info");
+        ctx.ui.notify(JSON.stringify({ [responseKey]: id, ...payload }), "info");
       };
       // OAuth login events stream over the same config channel: each frame
       // carries the initiating request id so only the requesting window's
@@ -98,7 +107,14 @@ export default function picotBridge(pi: ExtensionAPI) {
       const op = typeof request.op === "string" ? request.op : "";
       const params = request.params && typeof request.params === "object" ? request.params : {};
       try {
-        const result = await handlePicotConfig(op, params, { ...ctx, oauthNotify });
+        const result = await handlePicotConfig(op, params, {
+          ...ctx,
+          oauthNotify,
+          getSystemPrompt: () => ctx.getSystemPrompt(),
+          getActiveTools: () => pi.getActiveTools(),
+          getAllTools: () => pi.getAllTools(),
+          observedContextReceipts: contextReceipts.snapshot(),
+        });
         // SAFETY: handlePicotConfig returns PicotConfigResult ({ ok, data?,
         // error? }) — a plain JSON-serializable record by construction; the
         // cast only widens the discriminated union to its record shape.

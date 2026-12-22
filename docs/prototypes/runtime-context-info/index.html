@@ -336,7 +336,7 @@
             <h3 class="settings-section-heading">Running agents</h3>
             <div id="runtime-content">
               <div class="runtime-layout">
-                <div class="runtime-list" id="runtime-list" aria-label="Running agents"></div>
+                <section class="runtime-list" id="runtime-list" aria-label="Running agents"></section>
                 <section class="runtime-detail" id="runtime-detail" aria-label="Runtime details"></section>
               </div>
             </div>
@@ -386,7 +386,7 @@
             <section class="overview" aria-labelledby="overview-heading">
               <div class="overview-head"><h2 id="overview-heading">Session overview</h2><span class="path-state" id="path-state">Path available</span></div>
               <div class="overview-facts" id="overview-facts"><span><strong>12</strong> turns loaded</span><span><strong>2</strong> alternate branches</span></div>
-              <div class="session-totals" id="session-totals" aria-label="Session cumulative totals"><div class="session-total"><span>Session cumulative cost estimate</span><strong>$2.84</strong></div><div class="session-total"><span>Session cumulative tokens</span><strong>1.84M</strong></div></div>
+              <section class="session-totals" id="session-totals" aria-label="Session cumulative totals"><div class="session-total"><span>Session cumulative cost estimate</span><strong>$2.84</strong></div><div class="session-total"><span>Session cumulative tokens</span><strong>1.84M</strong></div></section>
               <p class="session-total-note" id="session-total-note">Across this session's recorded usage, not live process usage.</p>
             </section>
             <div class="info-history-head"><h2>Session history</h2><span class="active-path">● Active path</span></div>
@@ -449,7 +449,9 @@
           renderState();
         }
 
-        tabs.forEach((tab, index) => tab.addEventListener("click", () => showView(tab.dataset.view)));
+        tabs.forEach((tab, index) => {
+          tab.addEventListener("click", () => showView(tab.dataset.view));
+        });
         document.querySelector(".surface-tabs").addEventListener("keydown", (event) => {
           if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
           event.preventDefault();
@@ -493,11 +495,15 @@
             runtimeList.innerHTML = `<div class="runtime-group">~/work/picot</div><button class="runtime-row" type="button" data-runtime="alpha" aria-pressed="${selectedRuntime === "alpha"}"><span class="runtime-row-main"><span class="runtime-row-title">${demoRuntimes.alpha.name}</span><span class="runtime-row-id">817e9a54</span></span><span class="runtime-state">Working</span></button><button class="runtime-row" type="button" data-runtime="beta" aria-pressed="${selectedRuntime === "beta"}"><span class="runtime-row-main"><span class="runtime-row-title">${demoRuntimes.beta.name}</span><span class="runtime-row-id">ce27a61f</span></span><span class="runtime-state">Idle</span></button>`;
             runtimeDetail.hidden = false;
             runtimeDetails();
-            runtimeList.querySelectorAll(".runtime-row").forEach((button) => button.addEventListener("click", () => {
-              selectedRuntime = button.dataset.runtime;
-              runtimeList.querySelectorAll(".runtime-row").forEach((row) => row.setAttribute("aria-pressed", String(row.dataset.runtime === selectedRuntime)));
-              runtimeDetails();
-            }));
+            runtimeList.querySelectorAll(".runtime-row").forEach((button) => {
+              button.addEventListener("click", () => {
+                selectedRuntime = button.dataset.runtime;
+                runtimeList.querySelectorAll(".runtime-row").forEach((row) => {
+                  row.setAttribute("aria-pressed", String(row.dataset.runtime === selectedRuntime));
+                });
+                runtimeDetails();
+              });
+            });
           } else {
             runtimeList.innerHTML = `<div class="runtime-empty"><strong>${mode === "none" ? "No agents are running." : "Running agents are unavailable."}</strong><p>${mode === "none" ? "Runtime details will appear here when an agent is running." : "The daemon did not provide a runtime list. This is not an empty-runtime confirmation."}</p></div>`;
             runtimeDetail.hidden = true;
@@ -565,7 +571,9 @@
         ];
 
         function selectHistoryRow(button, label) {
-          infoList.querySelectorAll(".history-row").forEach((row) => row.classList.toggle("selected", row === button));
+          infoList.querySelectorAll(".history-row").forEach((row) => {
+            row.classList.toggle("selected", row === button);
+          });
           infoSelection.textContent = `Sample row selected: ${label}. Chat navigation was not performed.`;
         }
         function renderInfo(mode) {
@@ -609,13 +617,17 @@
             return `<button class="history-row" type="button" role="treeitem" aria-current="${index === 0 ? "location" : "false"}"><span class="history-role">${item.role}</span><span class="history-text"><span class="history-preview">${item.prompt}</span><span class="history-answer">${item.answer}</span></span></button>`;
           }).join("");
           infoList.innerHTML = historyItems;
-          infoList.querySelectorAll(".history-row").forEach((button) => button.addEventListener("click", () => selectHistoryRow(button, button.querySelector(".history-preview")?.textContent || "alternate sample row")));
-          infoList.querySelectorAll(".branch-row").forEach((button) => button.addEventListener("click", () => {
-            const open = button.getAttribute("aria-expanded") !== "true";
-            button.setAttribute("aria-expanded", String(open));
-            button.querySelector("span").textContent = open ? "▾" : "▸";
-            infoList.querySelector(`[data-branch-items="${button.dataset.branch}"]`).hidden = !open;
-          }));
+          infoList.querySelectorAll(".history-row").forEach((button) => {
+            button.addEventListener("click", () => selectHistoryRow(button, button.querySelector(".history-preview")?.textContent || "alternate sample row"));
+          });
+          infoList.querySelectorAll(".branch-row").forEach((button) => {
+            button.addEventListener("click", () => {
+              const open = button.getAttribute("aria-expanded") !== "true";
+              button.setAttribute("aria-expanded", String(open));
+              button.querySelector("span").textContent = open ? "▾" : "▸";
+              infoList.querySelector(`[data-branch-items="${button.dataset.branch}"]`).hidden = !open;
+            });
+          });
         }
 
         document.getElementById("refresh-info").addEventListener("click", () => {

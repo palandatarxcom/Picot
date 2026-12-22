@@ -1899,3 +1899,66 @@ describe("picot config MCP agent root", () => {
     expect(existsSync(join(projectRoot, ".pi", "mcp.json"))).toBe(false);
   });
 });
+
+describe("context projection operation", () => {
+  it("returns counts, status, identity, and revision without prompt or message text", async () => {
+    const { handlePicotConfig } = await loadConfigWithTempHome();
+    const promptSecret = "SYSTEM-PROMPT-SECRET";
+    const bodySecret = "USER-BODY-SECRET";
+    const result = await handlePicotConfig(
+      "context_projection",
+      {},
+      {
+        getSystemPrompt: () => promptSecret,
+        getActiveTools: () => [],
+        getAllTools: () => [],
+        sessionManager: {
+          getSessionFile: () => "/tmp/projection-session.jsonl",
+          getLeafId: () => "leaf-1",
+          getSessionId: () => "session-1",
+          buildSessionProjection: () => ({
+            entries: [
+              {
+                sourceEntry: { id: "e1", type: "message" },
+                messages: [{ role: "user", content: bodySecret }],
+              },
+            ],
+            messages: [],
+          }),
+        },
+        model: { provider: "acme", id: "m1" },
+      },
+    );
+    expect(result.ok).toBe(true);
+    const data = (result as { ok: true; data: Record<string, unknown> }).data;
+    expect(data).toMatchObject({
+      version: 1,
+      charsPerToken: 4,
+      sessionFile: "/tmp/projection-session.jsonl",
+      leafId: "leaf-1",
+      model: { provider: "acme", id: "m1" },
+      system: {
+        status: "ok",
+        chars: promptSecret.length,
+        tokens: Math.round(promptSecret.length / 4),
+      },
+      tools: { status: "ok", chars: 0, tokens: 0, activeCount: 0, missingCount: 0 },
+    });
+    expect((data.history as { chars: number }).chars).toBe(bodySecret.length);
+    expect(typeof data.revision).toBe("string");
+    const encoded = JSON.stringify(result);
+    expect(encoded).not.toContain(promptSecret);
+    expect(encoded).not.toContain(bodySecret);
+  });
+
+  it("reports context_budget from the session entry count", async () => {
+    const { handlePicotConfig } = await loadConfigWithTempHome();
+    const result = await handlePicotConfig("context_budget", {}, {
+      sessionManager: {
+        getEntryCount: () => 2,
+        getEntries: () => [],
+      },
+    } as never);
+    expect(result).toEqual({ ok: true, data: { withinBudget: true } });
+  });
+});

@@ -478,12 +478,7 @@
               <div class="context-viz-title" data-i18n="misc.contextWindow">
                 Context Window
               </div>
-              <div class="context-bar" id="context-bar"></div>
-              <div class="context-legend" id="context-legend"></div>
-              <div class="context-viz-footer">
-                <span id="context-viz-used"></span>
-                <span id="context-viz-total"></span>
-              </div>
+              <div class="context-viz-body" id="context-viz-body"></div>
               <button
                 type="button"
                 class="context-viz-compact"
@@ -1467,7 +1462,12 @@
                       <div class="pkg-manager-status-row"><span data-i18n="settings.daemon.workspace">Workspace</span><span class="is-wrap" id="daemon-detail-workspace"></span></div>
                       <div class="pkg-manager-status-row"><span data-i18n="settings.daemon.state">State</span><span class="is-wrap" id="daemon-detail-state"></span></div>
                       <div class="pkg-manager-status-row"><span data-i18n="settings.daemon.cwd">CWD</span><span class="is-wrap" id="daemon-detail-cwd"></span></div>
+                      <div class="pkg-manager-status-row"><span data-i18n="settings.daemon.currentContext">Current context</span><span class="is-wrap" id="daemon-detail-context"></span></div>
+                      <div class="pkg-manager-status-row"><span data-i18n="settings.daemon.contextSampled">Context sampled</span><span class="is-wrap" id="daemon-detail-context-sampled"></span></div>
+                      <div class="pkg-manager-status-row"><span data-i18n="settings.daemon.sessionTokens">Session cumulative tokens</span><span class="is-wrap" id="daemon-detail-session-tokens"></span></div>
+                      <div class="pkg-manager-status-row"><span data-i18n="settings.daemon.sessionCost">Session cumulative cost (estimate)</span><span class="is-wrap" id="daemon-detail-session-cost"></span></div>
                     </div>
+                    <p class="settings-help daemon-insights-note" id="daemon-detail-insights-note"></p>
                     <div class="pkg-manager-footer">
                       <button class="settings-value-btn is-danger daemon-agent-stop" id="btn-daemon-agent-stop" type="button" data-i18n="settings.daemon.stopAgent">Stop</button>
                     </div>

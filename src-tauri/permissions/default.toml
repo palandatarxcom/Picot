@@ -32,6 +32,11 @@ identifier = "allow-daemon-agent-stop"
 description = "Allow stopping one exact Pi runtime by its full identity (closing a session tab)"
 commands.allow = ["daemon_agent_stop"]
 
+[[permission]]
+identifier = "allow-daemon-agent-insights"
+description = "Allow reading current context and session cumulative usage for one exact live runtime (Settings → Daemon detail)"
+commands.allow = ["daemon_agent_insights"]
+
 # The Pair Device block's three relay commands (relay Phase 2, plan T6): the
 # same caller check as the daemon commands above gates each one.
 [[permission]]
@@ -102,6 +107,7 @@ commands.allow = ["set_menu_locale"]
 [default]
 description = "Default permissions bundle for Pi Desktop custom commands"
 permissions = [
+  "allow-daemon-agent-insights",
   "allow-daemon-status",
   "allow-daemon-set-keep-running",
   "allow-daemon-restart",

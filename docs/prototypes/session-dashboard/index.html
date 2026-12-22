@@ -1552,14 +1552,14 @@
     </style>
   </head>
   <body>
-    <div class="window-titlebar" aria-label="Picot settings preview">
+    <section class="window-titlebar" aria-label="Picot settings preview">
       <div class="window-titlebar-label">
         <span>Picot</span>
         <span>·</span>
         <span>设置</span>
         <span class="preview-mark">原型预览 · 假数据</span>
       </div>
-    </div>
+    </section>
     <main class="app-layout">
       <aside class="settings-nav" aria-label="设置导航">
         <div class="settings-nav-title">设置</div>
@@ -1599,7 +1599,7 @@
               <span class="toggle-preview" role="img" aria-label="已开启，仅展示状态"></span>
             </div>
             <h3 class="settings-section-title" style="margin-top: 12px">运行中的 agent</h3>
-            <div class="pkg-manager-layout" aria-label="运行中的 agent 列表与详情">
+            <section class="pkg-manager-layout" aria-label="运行中的 agent 列表与详情">
               <div class="pkg-manager-groups">
                 <div class="project-label">PICOT / V3</div>
                 <div class="runtime-row is-selected"><span class="runtime-row-name">迁移会话历史索引</span><span class="runtime-state">运行中</span></div>
@@ -1622,7 +1622,7 @@
                   <dt>当前工具</dt><dd><span class="tool-chip">bash</span> bun run test:focused</dd>
                 </dl>
               </section>
-            </div>
+            </section>
             <div class="daemon-footer">
               <span class="settings-label-stack">
                 <span class="settings-label-main">重启守护进程</span>
@@ -1637,7 +1637,7 @@
               <div class="dashboard-title-group">
                 <div class="dashboard-title-line">
                   <h2 id="dashboard-heading">会话看板</h2>
-                  <span class="attention-badge" aria-label="2 个会话需要关注">2</span>
+                  <span class="attention-badge" role="img" aria-label="2 个会话需要关注">2</span>
                 </div>
                 <p class="dashboard-description">会话状态、执行路线与用量概览 · 样例数据，不连接 daemon</p>
               </div>
@@ -1679,7 +1679,7 @@
               <button class="view-tab" id="tab-usage" type="button" role="tab" data-view="usage" aria-controls="view-panel" aria-selected="false" tabindex="-1"><span class="view-key">7</span><span class="view-tab-label">用量</span></button>
               <button class="view-tab" id="tab-analyze" type="button" role="tab" data-view="analyze" aria-controls="view-panel" aria-selected="false" tabindex="-1"><span class="view-key">8</span><span class="view-tab-label">复盘</span></button>
             </div>
-            <div id="view-panel" class="dashboard-content" role="tabpanel" aria-labelledby="tab-home" tabindex="0"></div>
+            <div id="view-panel" class="dashboard-content" role="tabpanel" aria-labelledby="tab-home"></div>
             <p class="feedback" id="prototype-feedback" role="status" aria-live="polite">原型演示：视图切换与状态预览为本地交互，不执行 agent 操作。</p>
           </section>
         </section>

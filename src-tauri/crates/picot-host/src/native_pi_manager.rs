@@ -309,6 +309,35 @@ pub struct RuntimeLeafAnchor {
 }
 
 const PICOT_LEAF_MARKER: &str = "__picotLeaf";
+const PICOT_CONTEXT_PROJECTION_MARKER: &str = "__picotContextProjection";
+
+/// Return the parsed notify envelope only when its top-level JSON object owns
+/// the directed marker key. A normal Settings reply whose body merely mentions
+/// the marker string is not intercepted.
+fn context_projection_envelope(event: &Value) -> Option<Value> {
+    if event.get("type").and_then(Value::as_str) != Some("extension_ui_request")
+        || event.get("method").and_then(Value::as_str) != Some("notify")
+    {
+        return None;
+    }
+    let message = event.get("message").and_then(Value::as_str)?;
+    let parsed: Value = serde_json::from_str(message).ok()?;
+    parsed
+        .as_object()
+        .is_some_and(|object| object.contains_key(PICOT_CONTEXT_PROJECTION_MARKER))
+        .then_some(parsed)
+}
+
+fn parse_context_projection_reply(mut parsed: Value) -> Option<(String, Value)> {
+    let token = parsed
+        .get(PICOT_CONTEXT_PROJECTION_MARKER)
+        .and_then(Value::as_str)?
+        .to_owned();
+    parsed
+        .as_object_mut()?
+        .remove(PICOT_CONTEXT_PROJECTION_MARKER);
+    Some((token, parsed))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MarkerLeaf {
@@ -481,6 +510,9 @@ struct NativePiManagerInner {
     runtimes: Mutex<HashMap<String, ManagedRuntime>>,
     events: broadcast::Sender<NativeRuntimeEvent>,
     pending_ui: Mutex<HashMap<String, Vec<NativeRuntimeEvent>>>,
+    /// Directed one-shot replies for the context projection read; consumed by
+    /// the event pump and never broadcast to subscribers.
+    context_projection_waiters: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Value>>>,
     /// Exact targets currently closing or already stopped. Retaining exact
     /// identity makes repeated stop a no-op without allowing stale stops to
     /// affect a replacement using the same instance id.
@@ -1231,6 +1263,7 @@ impl NativePiManager {
                 turn_operations: Mutex::new(HashMap::new()),
                 events,
                 pending_ui: Mutex::new(HashMap::new()),
+                context_projection_waiters: Mutex::new(HashMap::new()),
                 closing: Mutex::new(HashMap::new()),
                 admission: Mutex::new(()),
                 unproven_teardowns: Mutex::new(HashMap::new()),
@@ -1776,6 +1809,18 @@ impl NativePiManager {
                         return;
                     }
                 };
+                if let Some(envelope) = context_projection_envelope(&event) {
+                    if let Some((token, reply)) = parse_context_projection_reply(envelope) {
+                        if let Ok(mut waiters) = inner.context_projection_waiters.lock() {
+                            if let Some(sender) = waiters.remove(&token) {
+                                let _ = sender.send(reply);
+                            }
+                        }
+                    }
+                    // Directed replies are consumed here and never broadcast
+                    // to runtime subscribers (success, malformed, or late).
+                    continue;
+                }
                 // Task 3: the bridge extension reports Pi's authoritative
                 // leaf and proven persistence checkpoint over an internal
                 // notify marker. Consume it host-side, update the runtime's
@@ -2349,6 +2394,146 @@ impl NativePiManager {
                 .map_err(|error| format!("Cannot cache mutation result: {error:?}"))?;
         }
         Ok(response)
+    }
+
+    /// Directed read for one exact live runtime. The extension reply is
+    /// consumed by the event pump from a one-shot waiter and never enters the
+    /// broadcast event stream.
+    async fn directed_context_op(
+        &self,
+        target: &RuntimeTarget,
+        op: &str,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let token = format!("ctxproj-{}", uuid::Uuid::new_v4().simple());
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.inner
+            .context_projection_waiters
+            .lock()
+            .map_err(|_| "Context projection waiter lock poisoned".to_string())?
+            .insert(token.clone(), sender);
+        let cleanup = || {
+            if let Ok(mut waiters) = self.inner.context_projection_waiters.lock() {
+                waiters.remove(&token);
+            }
+        };
+        let message = format!(
+            "/picot-config {}",
+            serde_json::json!({
+                "id": token,
+                "op": op,
+                "params": {},
+            })
+        );
+        let started = tokio::time::Instant::now();
+        let prompt = match self
+            .request(
+                target,
+                serde_json::json!({ "type": "prompt", "message": message }),
+                Some(&format!("ctxproj-key-{token}")),
+                timeout,
+            )
+            .await
+        {
+            Ok(prompt) => prompt,
+            Err(error) => {
+                cleanup();
+                return Err(error);
+            }
+        };
+        if prompt.get("success").and_then(Value::as_bool) == Some(false) {
+            cleanup();
+            return Err(format!(
+                "{op} failed: {}",
+                prompt
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Pi returned an error")
+            ));
+        }
+        let wait = timeout
+            .saturating_sub(started.elapsed())
+            .max(Duration::from_secs(1));
+        let reply = match tokio::time::timeout(wait, receiver).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(_)) => {
+                cleanup();
+                return Err(format!("{op} reply channel closed"));
+            }
+            Err(_) => {
+                cleanup();
+                return Err(format!("{op} timed out"));
+            }
+        };
+        cleanup();
+        if reply.get("ok").and_then(Value::as_bool) == Some(false) {
+            return Err(format!(
+                "{op} failed: {}",
+                reply
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Pi returned an error")
+            ));
+        }
+        reply
+            .get("data")
+            .cloned()
+            .ok_or_else(|| format!("{op} returned no data"))
+    }
+
+    pub async fn context_projection(
+        &self,
+        target: &RuntimeTarget,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        self.directed_context_op(target, "context_projection", timeout)
+            .await
+    }
+
+    pub async fn context_budget(
+        &self,
+        target: &RuntimeTarget,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        self.directed_context_op(target, "context_budget", timeout)
+            .await
+    }
+
+    /// Budget-gated Pi native session stats for the new context/Info/Settings
+    /// entry points. `Ok(None)` means the cheap Pi preflight refused the work.
+    pub async fn session_stats_with_budget(
+        &self,
+        target: &RuntimeTarget,
+        timeout: Duration,
+    ) -> Result<Option<Value>, String> {
+        let budget = self.context_budget(target, timeout).await?;
+        match budget.get("withinBudget").and_then(Value::as_bool) {
+            Some(true) => {}
+            Some(false) => return Ok(None),
+            None => return Err("Context budget reply was invalid".into()),
+        }
+        let response = self
+            .request(
+                target,
+                serde_json::json!({ "type": "get_session_stats" }),
+                None,
+                timeout,
+            )
+            .await?;
+        if response.get("success").and_then(Value::as_bool) == Some(false) {
+            return Err(format!(
+                "Session stats failed: {}",
+                response
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Pi returned an error")
+            ));
+        }
+        let data = response
+            .get("data")
+            .cloned()
+            .ok_or_else(|| "Session stats returned no data".to_string())?;
+        Ok(Some(data))
     }
 
     /// Preserve Pi's stderr tail with its transport failure; otherwise a
@@ -5159,6 +5344,55 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(abort.await.unwrap().unwrap()["success"], true);
+    }
+
+    #[tokio::test]
+    async fn context_projection_marker_text_in_normal_notify_is_not_swallowed() {
+        let manager = NativePiManager::in_memory(8);
+        let target = RuntimeTarget::new("workspace-a", "session-a", "instance-a");
+        let mut events = manager.subscribe();
+        let mut fake = manager.register_in_memory(target).unwrap();
+        fake.write_frame(json!({
+            "type": "extension_ui_request",
+            "id": "cfg-read-1",
+            "method": "notify",
+            "message": json!({
+                "__picotConfig": "req-1",
+                "ok": true,
+                "data": { "content": "This AGENTS.md mentions __picotContextProjection in prose." }
+            }).to_string()
+        }))
+        .await
+        .unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+            .await
+            .expect("normal Settings reply must not be swallowed")
+            .unwrap();
+        assert_eq!(event.event["method"], "notify");
+        assert!(event.event["message"]
+            .as_str()
+            .unwrap()
+            .contains("__picotContextProjection"));
+
+        // A dedicated top-level envelope is consumed host-side, never broadcast.
+        fake.write_frame(json!({
+            "type": "extension_ui_request",
+            "id": "ui-directed-1",
+            "method": "notify",
+            "message": json!({
+                "__picotContextProjection": "unclaimed-token",
+                "ok": true,
+                "data": { "value": 1 }
+            }).to_string()
+        }))
+        .await
+        .unwrap();
+        let leaked =
+            tokio::time::timeout(std::time::Duration::from_millis(200), events.recv()).await;
+        assert!(
+            leaked.is_err(),
+            "directed envelope must not broadcast: {leaked:?}"
+        );
     }
 
     #[tokio::test]

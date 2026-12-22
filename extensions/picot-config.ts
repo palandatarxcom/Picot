@@ -21,6 +21,7 @@ import {
   readStoredCredential,
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
+import { collectContextBudget, collectContextProjection } from "./context-projection";
 import {
   buildModelsJsonProviderEntry,
   detectProviderProtocol,
@@ -149,9 +150,17 @@ type ConfigContext = {
   modelRegistry?: CatalogRegistry;
   cwd?: string;
   model?: unknown;
+  observedContextReceipts?: unknown;
+  getSystemPrompt?: () => string;
+  getActiveTools?: () => string[];
+  getAllTools?: () => unknown[];
   sessionManager?: {
     getSessionFile: () => string | undefined;
     getLeafId?: () => string | null | undefined;
+    getSessionId?: () => string | undefined;
+    getEntryCount?: () => number;
+    getEntries?: () => unknown[];
+    buildSessionProjection?: () => unknown;
   };
   navigateTree?: (
     targetId: string,
@@ -1591,6 +1600,26 @@ export async function handlePicotConfig(
               ? { leafId: null, leafState: "null" }
               : {};
         return { ok: true, data: { ...(result ?? { cancelled: false }), ...leafFields } };
+      }
+      case "context_projection": {
+        return {
+          ok: true,
+          data: collectContextProjection({
+            getSystemPrompt: ctx.getSystemPrompt,
+            getActiveTools: ctx.getActiveTools,
+            getAllTools: ctx.getAllTools,
+            sessionManager: ctx.sessionManager,
+            model: ctx.model,
+            now: Date.now(),
+            observedContextReceipts: ctx.observedContextReceipts,
+          }),
+        };
+      }
+      case "context_budget": {
+        return {
+          ok: true,
+          data: collectContextBudget({ sessionManager: ctx.sessionManager }),
+        };
       }
       case "rename_historical_session": {
         const result = await renameHistoricalSession(params.filePath, params.name);

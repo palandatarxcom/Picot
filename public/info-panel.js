@@ -22,6 +22,7 @@
 import { createIcon } from "./icons.js";
 import { buildSessionTree } from "./session-tree.js";
 import { scrollElementToVisibleTop } from "./ui/scroll-to-visible-top.js";
+import { formatCostEstimate, formatTokenCount } from "./ui/session-insights.js";
 import { displayLocalPath, displayNativePath } from "./workspace/path-utils.js";
 
 // Live appends keep the panel's cache current turn to turn, but entries can
@@ -63,6 +64,7 @@ export class InfoPanel {
     this.scrollHeaderEl = scrollHeaderEl;
     this.scrollOwner = scrollOwner;
     this.sessionFile = "";
+    this.sessionTotals = null;
     this.expandedBranches = new Set();
     this.tree = null;
     // Authoritative Pi entries + leafId cache. Full snapshots (pi's live
@@ -98,16 +100,22 @@ export class InfoPanel {
     this.sessionSection = document.createElement("section");
     this.sessionSection.className = "info-panel-session";
 
+    this.overviewSection = document.createElement("section");
+    this.overviewSection.className = "info-panel-overview";
+    this.overviewSection.setAttribute("aria-labelledby", "info-panel-overview-heading");
+
     this.historySection = document.createElement("section");
     this.historySection.className = "info-panel-history";
     this.historySection.setAttribute("aria-labelledby", "info-panel-history-heading");
 
     p.append(
       this.sessionSection,
+      this.overviewSection,
       ...[this.taskAnalysis?.element].filter(Boolean),
       this.historySection,
     );
     this._renderSessionFile();
+    this._renderSessionOverview();
     this._renderHistory();
   }
 
@@ -162,10 +170,81 @@ export class InfoPanel {
 
   /** Update the active session's jsonl path. */
   updateSessionFile(path) {
-    this.sessionFile = path || "";
+    const next = path || "";
+    const changed = next !== this.sessionFile;
+    this.sessionFile = next;
+    if (changed) this.sessionTotals = null;
     if (!this.pathEl) return;
     this.pathEl.textContent = displayLocalPath(this.sessionFile) || "—";
     this.pathEl.title = displayNativePath(this.sessionFile);
+    if (changed) this._renderSessionOverview();
+  }
+
+  // ── Session totals ──────────────────────────────────────────────────────
+
+  /** Render the cumulative session usage block above the history tree. */
+  setSessionTotals(totals = null) {
+    const source = totals && typeof totals === "object" ? totals : null;
+    this.sessionTotals =
+      source === null
+        ? null
+        : {
+            totalTokens:
+              typeof source.totalTokens === "number" &&
+              Number.isFinite(source.totalTokens) &&
+              source.totalTokens >= 0
+                ? source.totalTokens
+                : null,
+            cost:
+              typeof source.cost === "number" && Number.isFinite(source.cost) && source.cost >= 0
+                ? source.cost
+                : null,
+          };
+    this._renderSessionOverview();
+  }
+
+  _renderSessionOverview() {
+    const t = this.t;
+    const section = this.overviewSection;
+    if (!section) return;
+    section.replaceChildren();
+
+    const heading = document.createElement("h3");
+    heading.className = "info-panel-title";
+    heading.id = "info-panel-overview-heading";
+    heading.textContent = t("infoPanel.sessionOverview");
+
+    const unknown = t("infoPanel.unknown");
+    const tokensText =
+      this.sessionTotals?.totalTokens != null
+        ? formatTokenCount(this.sessionTotals.totalTokens)
+        : unknown;
+    const costText =
+      this.sessionTotals?.cost != null ? formatCostEstimate(this.sessionTotals.cost) : unknown;
+
+    const grid = document.createElement("div");
+    grid.className = "info-panel-session-totals";
+    const items = [
+      ["tokens", t("infoPanel.sessionTokens"), tokensText ?? unknown],
+      ["cost", t("infoPanel.sessionCost"), costText ?? unknown],
+    ];
+    for (const [key, label, value] of items) {
+      const item = document.createElement("div");
+      item.className = `info-panel-session-total info-panel-session-total-${key}`;
+      const labelEl = document.createElement("span");
+      labelEl.textContent = label;
+      const valueEl = document.createElement("strong");
+      valueEl.textContent = value;
+      item.append(labelEl, valueEl);
+      grid.append(item);
+    }
+
+    const note = document.createElement("p");
+    note.className = "info-panel-session-note";
+    note.textContent = this.sessionTotals
+      ? t("infoPanel.sessionTotalsNote")
+      : t("infoPanel.sessionTotalsUnavailable");
+    section.append(heading, grid, note);
   }
 
   // ── Session history ─────────────────────────────────────────────────────
@@ -260,7 +339,9 @@ export class InfoPanel {
     this.selectedEntryId = null;
     this._pendingSelectedScroll = false;
     this.expandedBranches.clear();
+    this.sessionTotals = null;
     this.updateSessionFile(sessionFile || "");
+    this._renderSessionOverview();
     this._rebuildTree();
   }
 

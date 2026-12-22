@@ -1,6 +1,25 @@
 // ABOUTME: Coordinates user-requested context compaction across independent UI entry points.
 // ABOUTME: Distinguishes request acknowledgement from Pi's actual lifecycle completion event.
 
+/** Interpret Pi's `compaction_end` contract: result/aborted/errorMessage. */
+export function compactionEndOutcome(event = {}) {
+  const result =
+    event?.result && typeof event.result === "object" && !Array.isArray(event.result)
+      ? event.result
+      : null;
+  const aborted = event?.aborted === true;
+  const errorMessage =
+    typeof event?.errorMessage === "string" && event.errorMessage.trim()
+      ? event.errorMessage.trim()
+      : "";
+  const succeeded = result !== null && !aborted && !errorMessage;
+  const summary = typeof result?.summary === "string" ? result.summary : "";
+  const error = succeeded
+    ? ""
+    : errorMessage || (aborted ? "Compaction aborted" : "Compaction failed");
+  return { succeeded, summary, error, aborted };
+}
+
 export function createCompactCoordinator({ send, onState = () => {} }) {
   let state = "idle";
 

@@ -43,7 +43,7 @@ import {
 } from "./appearance-preferences.js";
 import { createBackgroundSessionFiles } from "./background-session-files.js";
 import { setEditorHighlightTheme } from "./code-editor.js";
-import { createCompactCoordinator } from "./compact-coordinator.js";
+import { compactionEndOutcome, createCompactCoordinator } from "./compact-coordinator.js";
 import { setupComposerCommandMenu } from "./composer-command-menu.js";
 import { setupComposerFit } from "./composer-fit.js";
 import { planFollowUpSend, planSteeringSend } from "./composer-follow-up.js";
@@ -171,6 +171,7 @@ import {
 } from "./tabs/session-tab-store.js";
 import { activationReached } from "./tabs/session-tabs.js";
 import { createTaskStatus } from "./tabs/task-status.js";
+import { createSessionInsights } from "./ui/session-insights.js";
 
 // The tabbed interface's single task projection (tab lights, project rows,
 // toolbar). Module-level: activation/read bookkeeping below may run before the
@@ -1405,6 +1406,7 @@ let isScrolledUp = false;
 let lastSentMessage = null; // Track to avoid duplicate rendering in mirror mode
 let lastUsage = null; // Full usage object for context visualiser
 let contextVizController = null;
+let sessionInsights = null;
 const compactCoordinator = createCompactCoordinator({
   // An RPC acknowledgement only confirms dispatch. Keep status ownership with
   // the lifecycle coordinator rather than briefly reporting it as completed.
@@ -2598,7 +2600,10 @@ fileSidebarRefresh?.addEventListener("click", () => void fileBrowser.refresh());
 fileSidebarToggleHidden?.addEventListener("click", () => {
   void fileBrowser.setShowHidden(!fileBrowser.showHidden);
 });
-infoPanelRefresh?.addEventListener("click", () => void refreshInfoTree());
+infoPanelRefresh?.addEventListener("click", () => {
+  void refreshInfoTree();
+  void sessionInsights?.refreshStats();
+});
 gitPanelRefresh?.addEventListener("click", () => void gitPanel.refresh());
 
 // The open/close of either side panel moves the preview panel without
@@ -2696,6 +2701,7 @@ function setFileSidebarTab(tab) {
     // Info never fires a full get_entries read.
     if (historyModeForTarget(wsClient.getRuntimeTarget()) === "legacy") taskAnalysis?.refresh();
     void refreshInfoTree();
+    void sessionInsights?.refreshStats();
     infoPanel.scrollToSelectedEntry();
   }
   localStorage.setItem(FILE_SIDEBAR_TAB_STORAGE_KEY, resolved);
@@ -2967,6 +2973,7 @@ function beginInfoTreeForAdoptedSession(sessionFile) {
   if (infoPanelEl && !infoPanelEl.classList.contains("hidden")) {
     infoPanel.setTreeLoading(true);
     void refreshInfoTree();
+    void sessionInsights?.refreshStats();
   } else {
     infoPanel.setTreeLoading(false);
   }
@@ -4364,6 +4371,9 @@ function handleRPCEvent(event) {
     case "session_name":
       handleSessionNameEvent(event);
       break;
+    case "entry_appended":
+      if (!agentRunActive && !state.isStreaming) noteInsightsCommittedChange();
+      break;
     case "session_leaf":
       handlePagedLeafEvent(event);
       break;
@@ -4379,6 +4389,8 @@ function handleRPCEvent(event) {
         markLiveNavStaleDisk(identity);
         void reanchorAfterTreeNavigation(identity);
       }
+      sessionInsights?.invalidateContext();
+      sessionInsights?.refreshForVisible();
       break;
   }
 }
@@ -4477,26 +4489,28 @@ function handleCompactionStart() {
 }
 
 function handleCompactionEnd(event) {
-  const succeeded = event.success !== false && !event.error;
-  compactCoordinator.ended({ success: succeeded, error: event.error });
+  const outcome = compactionEndOutcome(event);
+  compactCoordinator.ended({ success: outcome.succeeded, error: outcome.error || undefined });
   const indicator = document.getElementById("compaction-indicator");
-  if (succeeded) {
+  if (outcome.succeeded) {
     if (indicator) {
-      indicator.textContent = event.summary
-        ? t("status.compactedWithSummary", { summary: event.summary })
+      indicator.textContent = outcome.summary
+        ? t("status.compactedWithSummary", { summary: outcome.summary })
         : t("status.compacted");
       indicator.classList.add("compaction-done");
     }
-    // Pi has replaced its context; until it supplies usage again, the old
-    // number is provably stale and must not remain visible.
+    // Pi has replaced its context. Clear stale legacy usage but keep the
+    // Context entry and an open popover: they display unknown and resample.
     lastInputTokens = 0;
     lastUsage = null;
     headerStatusBar?.sync({ currentUsage: null });
+    sessionInsights?.invalidateContext();
     updateTokenUsage();
+    sessionInsights?.refreshForVisible();
     return;
   }
 
-  const error = event.error || event.summary || t("errors.compactionFailed");
+  const error = outcome.error || t("errors.compactionFailed");
   if (indicator) {
     indicator.textContent = t("errors.compactionFailedDetail", { error });
     indicator.classList.add("compaction-done");
@@ -4788,6 +4802,8 @@ function handleAgentSettled(event = null) {
   // whichever path runs first renders the card and the second sees an empty
   // list and returns: the two paths are idempotent by construction.
   void appendTurnFilesCard();
+  // Committed session state changed: refresh visible context/session readers.
+  noteInsightsCommittedChange();
   // agent_settled is the authoritative "run fully done" signal (no retry,
   // compaction retry, or queued continuation remains): the local follow-up
   // queue drains here — never on the optimistic idle that abort applies.
@@ -6327,8 +6343,7 @@ function nativeRpcCommand(cmd) {
  * fresh-session inheritance path so both leave identical state behind.
  */
 function applySelectedComposerModel(selectedModel) {
-  currentModelProvider = selectedModel.provider || "";
-  currentModelId = selectedModel.id;
+  applyModelIdentity(selectedModel.provider, selectedModel.id);
   if (selectedModel.thinkingLevel) {
     currentThinkingLevel = selectedModel.thinkingLevel;
   }
@@ -6496,6 +6511,20 @@ function updateThinkingBtn() {
 }
 let currentModelProvider = "";
 let currentModelId = "";
+
+/** Adopt the active composer model identity and expire model-bound insights. */
+function applyModelIdentity(provider, id) {
+  const nextProvider = typeof provider === "string" ? provider : "";
+  const nextId = typeof id === "string" ? id : "";
+  const changed = nextProvider !== currentModelProvider || nextId !== currentModelId;
+  currentModelProvider = nextProvider;
+  currentModelId = nextId;
+  if (changed) {
+    sessionInsights?.invalidateContext();
+    sessionInsights?.refreshForVisible();
+  }
+  return changed;
+}
 // Every model the registry reports as runnable (credentials present). Used to
 // resolve a session's own model: pinning, restore and profile snapshots must
 // still find a model the user has not enabled, or a pinned session silently
@@ -6585,8 +6614,7 @@ async function fetchModelInfo() {
       }
     }
     if (stateData.success && stateData.data?.model) {
-      currentModelProvider = stateData.data.model.provider || "";
-      currentModelId = stateData.data.model.id || "";
+      applyModelIdentity(stateData.data.model.provider, stateData.data.model.id);
 
       const model = availableModels.find((entry) =>
         isSelectedModel(entry, {
@@ -6605,8 +6633,7 @@ async function fetchModelInfo() {
           modelId: fallbackModel.id,
         });
         if (resp?.success) {
-          currentModelProvider = fallbackModel.provider || "";
-          currentModelId = fallbackModel.id;
+          applyModelIdentity(fallbackModel.provider, fallbackModel.id);
           if (fallbackModel.contextWindow) {
             contextWindowSize = fallbackModel.contextWindow;
             updateTokenUsage();
@@ -7123,8 +7150,7 @@ async function applySessionUiProfile(sessionFile) {
   // abandon this restore so it cannot overwrite the now-active session's UI.
   if (generation !== uiSessionGeneration) return;
   if (modelResult?.success) {
-    currentModelProvider = profile.provider;
-    currentModelId = profile.modelId;
+    applyModelIdentity(profile.provider, profile.modelId);
     if (modelResult.data?.thinkingLevel) {
       currentThinkingLevel = modelResult.data.thinkingLevel;
     }
@@ -8140,8 +8166,7 @@ function handleMirrorSync(data) {
 
   // Update model display
   if (data.model) {
-    currentModelProvider = data.model.provider || "";
-    currentModelId = data.model.id || "";
+    applyModelIdentity(data.model.provider, data.model.id);
     updateModelLabel();
     if (data.model.contextWindow) {
       contextWindowSize = data.model.contextWindow;
@@ -10359,38 +10384,78 @@ function updateTokenUsage() {
   // adc78df, the markup only in b37e1dc): a missing element must degrade to a
   // no-op instead of throwing inside the RPC event path.
   if (!tokenUsageEl || !contextDonutArc || !contextDonutLabel) return;
-  if (lastInputTokens <= 0) {
-    tokenUsageEl.classList.remove("visible", "warning", "critical");
-    contextVizController?.invalidateUsage();
-    return;
-  }
+  const wasVisible = tokenUsageEl.classList.contains("visible");
+  const finite = (value) =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+  const insightUsage = sessionInsights?.getState?.().context?.usage ?? null;
+  const insightTokens = finite(insightUsage?.tokens);
+  const insightWindow =
+    typeof insightUsage?.contextWindow === "number" &&
+    Number.isFinite(insightUsage.contextWindow) &&
+    insightUsage.contextWindow > 0
+      ? insightUsage.contextWindow
+      : null;
+  const insightPercent = finite(insightUsage?.percent);
+  const hasInsightsContext = insightUsage !== null && insightWindow !== null;
 
-  if (contextWindowSize > 0) {
-    const pct = Math.min(100, Math.round((lastInputTokens / contextWindowSize) * 100));
-    contextDonutArc.style.strokeDasharray = String(CONTEXT_DONUT_CIRCUMFERENCE);
-    contextDonutArc.style.strokeDashoffset = String(CONTEXT_DONUT_CIRCUMFERENCE * (1 - pct / 100));
-    contextDonutLabel.textContent = pct;
-    tokenUsageEl.classList.add("visible");
-    tokenUsageEl.classList.remove("warning", "critical");
-    if (pct >= 80) {
-      tokenUsageEl.classList.add("critical");
-    } else if (pct >= 60) {
-      tokenUsageEl.classList.add("warning");
+  let pct = null;
+  let used = null;
+  let limit = null;
+  if (hasInsightsContext) {
+    limit = insightWindow;
+    if (insightTokens !== null && insightPercent !== null) {
+      pct = Math.min(100, Math.round(insightPercent));
+      used = insightTokens;
     }
-    tokenUsageEl.title = t("usage.contextTokens", {
-      used: (lastInputTokens / 1000).toFixed(1),
-      limit: (contextWindowSize / 1000).toFixed(0),
-    });
-    // Compact lives only in the context popover; thresholds just recolor
-    // the donut. Clicking it opens the popover with the action.
-  } else {
-    // No context window info yet, just show raw tokens and suppress the
-    // threshold-based action because no percentage can be computed.
+  } else if (lastInputTokens > 0) {
+    used = lastInputTokens;
+    if (contextWindowSize > 0) {
+      limit = contextWindowSize;
+      pct = Math.min(100, Math.round((lastInputTokens / contextWindowSize) * 100));
+    }
+  }
+  if (limit === null && used === null) {
+    if (!wasVisible) {
+      tokenUsageEl.classList.remove("visible", "warning", "critical");
+      contextVizController?.invalidateUsage();
+      return;
+    }
+    // Keep the entry and an open popover (e.g. after compact): show unknown
+    // instead of closing or presenting a stale/zero value while resampling.
     contextDonutArc.style.strokeDasharray = String(CONTEXT_DONUT_CIRCUMFERENCE);
     contextDonutArc.style.strokeDashoffset = String(CONTEXT_DONUT_CIRCUMFERENCE);
     contextDonutLabel.textContent = "–";
     tokenUsageEl.classList.add("visible");
     tokenUsageEl.classList.remove("warning", "critical");
+    tokenUsageEl.title = t("context.currentUnknown");
+    const popover = document.getElementById("context-viz");
+    if (popover && !popover.classList.contains("hidden")) contextVizController?.sync();
+    headerStatusBar?.sync({ currentUsage: null });
+    return;
+  }
+
+  contextDonutArc.style.strokeDasharray = String(CONTEXT_DONUT_CIRCUMFERENCE);
+  contextDonutArc.style.strokeDashoffset =
+    pct === null
+      ? String(CONTEXT_DONUT_CIRCUMFERENCE)
+      : String(CONTEXT_DONUT_CIRCUMFERENCE * (1 - pct / 100));
+  contextDonutLabel.textContent = pct === null ? "–" : String(pct);
+  tokenUsageEl.classList.add("visible");
+  tokenUsageEl.classList.remove("warning", "critical");
+  if (pct !== null) {
+    if (pct >= 80) {
+      tokenUsageEl.classList.add("critical");
+    } else if (pct >= 60) {
+      tokenUsageEl.classList.add("warning");
+    }
+  }
+  if (used !== null && limit !== null) {
+    tokenUsageEl.title = t("usage.contextTokens", {
+      used: (used / 1000).toFixed(1),
+      limit: (limit / 1000).toFixed(0),
+    });
+  } else {
+    tokenUsageEl.title = hasInsightsContext ? t("context.currentUnknown") : "";
   }
 
   // Keep an open context popover in sync with fresh usage so the breakdown
@@ -10399,7 +10464,9 @@ function updateTokenUsage() {
   if (popover && !popover.classList.contains("hidden")) contextVizController?.sync();
   // Mirror the current-context signal into the aggregate status bar so its
   // threshold classes (warning/critical) track the same usage value.
-  headerStatusBar?.sync({ currentUsage: lastUsage });
+  headerStatusBar?.sync({
+    currentUsage: hasInsightsContext && used !== null ? { input: used, cacheRead: 0 } : lastUsage,
+  });
 }
 
 function requestCompact() {
@@ -12715,6 +12782,7 @@ onLocaleChange(() => {
   renderQueuedMessages();
   updateUI();
   updateTokenUsage();
+  infoPanel?.setSessionTotals(sessionInsights?.getState()?.totals);
   refreshGitBranch();
   repaintContextViz();
   terminalSearch.applyLocale();
@@ -13077,15 +13145,57 @@ setupSkillsTabShell({
   },
 });
 
+const SESSION_INSIGHTS_TIMEOUT_MS = 15000;
+
+sessionInsights = createSessionInsights({
+  requestStats: async ({ target }) => {
+    const response = await wsClient.sendData(
+      "session_stats",
+      {
+        workspaceId: target.workspaceId,
+        sessionId: target.sessionId,
+        instanceId: target.instanceId,
+      },
+      { timeoutMs: SESSION_INSIGHTS_TIMEOUT_MS },
+    );
+    if (!response || response.stats == null) {
+      throw new Error("session stats unavailable");
+    }
+    return response.stats;
+  },
+  requestProjection: async ({ target }) => {
+    const response = await wsClient.sendData(
+      "context_projection",
+      {
+        workspaceId: target.workspaceId,
+        sessionId: target.sessionId,
+        instanceId: target.instanceId,
+      },
+      { timeoutMs: SESSION_INSIGHTS_TIMEOUT_MS },
+    );
+    return response?.projection ?? null;
+  },
+  getIdentity: () => ({
+    target: wsClient.getRuntimeTarget(),
+    sessionFile: activeSessionFilePath() || null,
+    model:
+      currentModelProvider && currentModelId
+        ? { provider: currentModelProvider, id: currentModelId }
+        : null,
+  }),
+  isChatOpen: () => {
+    const popover = document.getElementById("context-viz");
+    return Boolean(popover && !popover.classList.contains("hidden"));
+  },
+  isInfoVisible: () => Boolean(infoPanelEl && !infoPanelEl.classList.contains("hidden")),
+  onChange: () => renderSessionInsightsUI(),
+});
+
 contextVizController = setupContextViz({
   tokenUsageEl,
   contextViz: document.getElementById("context-viz"),
-  contextBar: document.getElementById("context-bar"),
-  contextLegend: document.getElementById("context-legend"),
-  contextVizUsed: document.getElementById("context-viz-used"),
-  contextVizTotal: document.getElementById("context-viz-total"),
-  getUsage: () => lastUsage,
-  getContextWindowSize: () => contextWindowSize,
+  getState: () => sessionInsights?.getState() ?? {},
+  requestRefresh: () => void sessionInsights?.refreshChat(),
   requestCompact,
   getCompactState: () => compactCoordinator.state,
 });
@@ -13100,12 +13210,28 @@ const headerStatusBar = createHeaderStatusBar({
   getContextWindowSize: () => contextWindowSize,
 });
 
-/** Monotonic generation for invalidating stale stats responses on switches. */
+function renderSessionInsightsUI() {
+  if (typeof document === "undefined") return;
+  const state = sessionInsights?.getState();
+  if (!state) return;
+  infoPanel?.setSessionTotals(state.totals);
+  updateTokenUsage();
+  const popover = document.getElementById("context-viz");
+  if (popover && !popover.classList.contains("hidden")) contextVizController?.sync();
+}
+
+function noteInsightsCommittedChange() {
+  if (!sessionInsights) return;
+  sessionInsights.committedChange();
+  sessionInsights.refreshForVisible();
+}
+
 let statsHydrationGeneration = 0;
 
 function resetHeaderStatusBar() {
   statsHydrationGeneration += 1;
   headerStatusBar?.reset();
+  sessionInsights?.handleSessionReset();
 }
 
 /** Current active session file, for aggregate-vs-session identity checks. */
