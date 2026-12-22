@@ -6351,6 +6351,12 @@ pre {
   box-sizing: border-box;
   border-radius: 0;
 }
+/* Prose fences (markdown/text drafts) wrap long lines; code fences keep the
+   clipped single line. */
+.code-block-wrapper.code-block-wrap pre {
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
 
 /* biome-ignore lint/style/noDescendingSpecificity: resets code styles inside pre; defined after .settings-help code intentionally */
 pre code {
@@ -7067,6 +7073,14 @@ body.hide-thinking .thinking-block {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: pre;
+}
+/* Markdown and plain-text previews wrap long lines instead of clipping them;
+   the marker and number columns keep their fixed widths. */
+.tool-preview-wrap .tool-preview-code {
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: break-word;
+  text-overflow: clip;
 }
 
 .tool-preview-word {

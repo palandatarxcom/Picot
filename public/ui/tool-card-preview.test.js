@@ -322,6 +322,33 @@ describe("ToolCardRenderer previews", () => {
     expect(legacy.querySelector(".tool-args").textContent).toContain('"oldText": "old"');
   });
 
+  it("wraps preview lines for markdown and txt, not for code files", () => {
+    const diff =
+      " 1 a very long markdown line that should wrap instead of ellipsizing\n-2 old\n+2 new";
+    const editResult = (d) => ({
+      content: [{ type: "text", text: "ok" }],
+      details: { diff: d },
+      isError: false,
+    });
+    const make = (id, toolName, args) =>
+      renderer.createToolCard({ toolCallId: id, toolName, args, status: "streaming" });
+
+    const md = make("edit-md", "edit", { path: "docs/readme.md" });
+    renderer.finalizeToolCard("edit-md", editResult(diff), false);
+    expect(md.querySelector(".tool-preview").classList.contains("tool-preview-wrap")).toBe(true);
+
+    const txt = make("write-txt", "write", {
+      path: "notes.txt",
+      content: "a long plain text line that should wrap",
+    });
+    renderer.finalizeToolCard("write-txt", result("Wrote file"), false);
+    expect(txt.querySelector(".tool-preview").classList.contains("tool-preview-wrap")).toBe(true);
+
+    const js = make("edit-js", "edit", { path: "src/app.js" });
+    renderer.finalizeToolCard("edit-js", editResult(diff), false);
+    expect(js.querySelector(".tool-preview").classList.contains("tool-preview-wrap")).toBe(false);
+  });
+
   it("caps preview rows at 16 and reports hidden lines, write empty content and bad formats honestly", () => {
     const diff = Array.from(
       { length: 20 },

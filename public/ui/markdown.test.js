@@ -79,6 +79,17 @@ describe("renderStreamingMarkdown", () => {
 });
 
 describe("renderMarkdown", () => {
+  it("marks markdown and text fences for wrapping but not code fences", () => {
+    const md = renderMarkdown("```markdown\n【周报】一段很长的中文总结文字。\n```");
+    expect(md).toContain('class="code-block-wrapper code-block-wrap"');
+    const txt = renderMarkdown("```text\nplain line\n```");
+    expect(txt).toContain('class="code-block-wrapper code-block-wrap"');
+    const js = renderMarkdown("```js\nconst a = 1;\n```");
+    expect(js).toContain('class="code-block-wrapper"');
+    const bare = renderMarkdown("```\nraw output\n```");
+    expect(bare).toContain('class="code-block-wrapper"');
+  });
+
   it("renders fenced code blocks whose language contains a hyphen", () => {
     const html = renderMarkdown('```acceptance-report\n{"criteriaSatisfied": []}\n```');
 

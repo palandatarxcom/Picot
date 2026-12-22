@@ -715,6 +715,7 @@ function buildCodePreview({ toolName, args, result, success }) {
       kind: "edit",
       available: true,
       path: extractPathFromArgs(args),
+      wrap: previewWrapsForPath(extractPathFromArgs(args)),
       rows: parsed.rows,
       totalRows: parsed.totalRows,
       hiddenCount: parsed.hiddenCount,
@@ -730,6 +731,7 @@ function buildCodePreview({ toolName, args, result, success }) {
       kind: "write",
       available: true,
       path: extractPathFromArgs(args),
+      wrap: previewWrapsForPath(extractPathFromArgs(args)),
       rows: parsed.rows,
       totalRows: parsed.totalRows,
       hiddenCount: parsed.hiddenCount,
@@ -739,6 +741,20 @@ function buildCodePreview({ toolName, args, result, success }) {
     };
   }
   return null;
+}
+/**
+ * Markdown and plain-text files wrap their preview lines; code files keep the
+ * single-line ellipsis because wrapped code reads worse than a clipped one.
+ * Keep the extension families aligned with file-language.js (not imported
+ * here: that module would pull the CodeMirror stack into every chat).
+ */
+const WRAP_PREVIEW_EXTENSIONS = new Set(["md", "markdown", "mdown", "mkd", "txt", "text"]);
+
+export function previewWrapsForPath(path) {
+  const source = typeof path === "string" ? path : "";
+  const dot = source.lastIndexOf(".");
+  const ext = dot >= 0 ? source.slice(dot + 1).toLowerCase() : "";
+  return WRAP_PREVIEW_EXTENSIONS.has(ext);
 }
 
 function stripBashTruncationFooters(text) {

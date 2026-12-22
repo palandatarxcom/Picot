@@ -736,7 +736,7 @@ export class ToolCardRenderer {
 
   _renderCodePreviewSummary(state, summary, codePreview) {
     const preview = document.createElement("div");
-    preview.className = "tool-preview";
+    preview.className = codePreview.wrap ? "tool-preview tool-preview-wrap" : "tool-preview";
     const rows = Array.isArray(codePreview.rows) ? codePreview.rows : [];
     state.previewCodeEls = [];
     for (let index = 0; index < rows.length; index += 1) {

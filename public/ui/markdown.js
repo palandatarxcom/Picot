@@ -8,6 +8,14 @@
 import { onLocaleChange, t } from "../i18n.js";
 import remend from "../vendor/remend.js";
 
+// Prose fence languages: their content is text the user reads (chat drafts,
+// notes), so the card wraps long lines instead of clipping them.
+const PROSE_FENCE_LANGS = new Set(["markdown", "md", "text", "txt", "plaintext", "plain"]);
+
+function proseFenceLang(lang) {
+  return typeof lang === "string" && PROSE_FENCE_LANGS.has(lang.toLowerCase());
+}
+
 /**
  * Streaming-tolerant renderer for partial markdown. remend closes unterminated
  * inline syntax (bold, italic, inline code, links, strikethrough) so mid-stream
@@ -108,7 +116,10 @@ export function renderMarkdown(text) {
       flushBlockquote();
       const block = codeBlocks[parseInt(codeMatch[1], 10)];
       const langLabel = block.lang || "code";
-      html += `<div class="code-block-wrapper">`;
+      // Prose fences (markdown/text drafts the model writes for the user)
+      // wrap their long lines; code fences stay clipped single lines.
+      const wrapClass = proseFenceLang(block.lang) ? " code-block-wrap" : "";
+      html += `<div class="code-block-wrapper${wrapClass}">`;
       html += `<div class="code-block-header"><span>${escapeHtml(langLabel)}</span><button class="copy-btn" data-copy-code>${escapeHtml(t("messages.copy"))}</button></div>`;
       html += `<pre><code>${escapeHtml(block.code)}</code></pre></div>`;
       continue;
