@@ -15,6 +15,7 @@ import { guardComposerArrowInsertion } from "./ui/composer-caret-guard.js";
 import { DialogHandler } from "./ui/dialogs.js";
 import { MessageRenderer } from "./ui/message-renderer.js";
 import { SafetyGuardDialog } from "./ui/safety-guard-dialog.js";
+import { setupThinkingEffortPopover } from "./ui/thinking-effort-popover.js";
 import { ToolCardRenderer } from "./ui/tool-card.js";
 import { createTurnSection } from "./ui/turn.js";
 import { summarizeTurnRail } from "./ui/turn-model.js";
@@ -151,6 +152,14 @@ export class EphemeralChatView {
     this._thinkingBtn.className = "thinking-tag off";
     this._thinkingBtn.dataset.role = "ephemeral-thinking";
     toolbarRight.appendChild(this._thinkingBtn);
+    this._thinkingPopover = setupThinkingEffortPopover({
+      doc,
+      trigger: this._thinkingBtn,
+      t,
+      getState: () => ({ level: this.runtime.thinkingLevel || "off" }),
+      loadLevels: () => this.runtime.getAvailableThinkingLevels(),
+      onSelect: (level) => void this._setThinkingLevel(level),
+    });
 
     this._micBtn = doc.createElement("button");
     this._micBtn.type = "button";
@@ -265,12 +274,10 @@ export class EphemeralChatView {
     };
     this._sendBtn.addEventListener("click", this._onSendClick);
     this._onModelClick = () => void this._toggleModelMenu();
-    this._onThinkingClick = () => this._cycleThinkingLevel();
     this._onDocumentClick = (event) => {
       if (!this._modelDropdown.contains(event.target)) this._closeModelMenu();
     };
     this._modelBtn.addEventListener("click", this._onModelClick);
-    this._thinkingBtn.addEventListener("click", this._onThinkingClick);
     this._doc.addEventListener("click", this._onDocumentClick);
     this._unsubscribeLocale = onLocaleChange(() => {
       this._commandHeader.textContent = t("input.commands");
@@ -312,6 +319,7 @@ export class EphemeralChatView {
     this._micBtn.disabled = this._interactionLocked;
     this._modelBtn.disabled = this._interactionLocked;
     this._thinkingBtn.disabled = this._interactionLocked;
+    if (this._interactionLocked) this._thinkingPopover?.close();
     this._attachBtn.disabled = this._interactionLocked;
     this._commandBtn.disabled = this._interactionLocked;
   }
@@ -324,7 +332,7 @@ export class EphemeralChatView {
     this._textarea.removeEventListener("keydown", this._onKeyDown);
     this._sendBtn.removeEventListener("click", this._onSendClick);
     this._modelBtn.removeEventListener("click", this._onModelClick);
-    this._thinkingBtn.removeEventListener("click", this._onThinkingClick);
+    this._thinkingPopover?.destroy();
     this._commandMenuController?.destroy();
     this._mentionController?.destroy();
     this._doc.removeEventListener("click", this._onDocumentClick);
@@ -589,10 +597,10 @@ export class EphemeralChatView {
     this._modelDropdown.classList.remove("open");
   }
 
-  async _cycleThinkingLevel() {
+  async _setThinkingLevel(level) {
     if (this._interactionLocked) return;
     try {
-      await this.runtime.cycleThinkingLevel();
+      await this.runtime.setThinkingLevel(level);
     } catch {
       // The runtime reports command failures through its normal failure event.
     }
@@ -616,6 +624,7 @@ export class EphemeralChatView {
     );
     this._thinkingBtn.classList.toggle("off", thinkingLevel === "off");
     this._thinkingBtn.dataset.availableLevels = thinkingLevels.join(",");
+    this._thinkingPopover?.refresh();
 
     const sendLabel = state?.isStreaming ? t("ephemeral.abort") : t("ephemeral.send");
     this._sendBtn.title = sendLabel;

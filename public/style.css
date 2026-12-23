@@ -7671,6 +7671,36 @@ body.hide-thinking .thinking-block {
   background: var(--bg-glass-hover);
 }
 
+/* Composer thinking popover: reuses the Settings segmented slider */
+.thinking-dropdown {
+  position: relative;
+  display: inline-flex;
+}
+
+.thinking-popover {
+  position: absolute;
+  bottom: calc(100% + var(--space-1-5));
+  right: 0;
+  z-index: 1001;
+  padding: var(--space-2);
+  background: var(--bg-solid);
+  border: 1px solid var(--border-hover);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
+  animation: dropdownInUp 0.15s var(--ease);
+}
+
+.thinking-popover-status {
+  width: 190px;
+  color: var(--text-dim);
+  font-size: var(--font-size-sm);
+  line-height: 1.4;
+}
+
+.thinking-popover-status.error {
+  color: var(--error);
+}
+
 /* Menus anchored in the composer open upward, right-aligned */
 .composer-toolbar .model-dropdown-menu {
   top: auto;

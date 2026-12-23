@@ -227,6 +227,7 @@ import { setupSkillSlashCommand } from "./ui/skill-slash-command.js";
 import { SubagentActivityPoller } from "./ui/subagent-activity-poller.js";
 import { SubagentAsyncMirrorPanel } from "./ui/subagent-async-mirror.js";
 import { createThinkingBlockTracker } from "./ui/thinking-blocks.js";
+import { setupThinkingEffortPopover } from "./ui/thinking-effort-popover.js";
 import { ToolCardRenderer } from "./ui/tool-card.js";
 import { createTurnSection } from "./ui/turn.js";
 import { mountTurnFilesCard, renderTurnFilesCard } from "./ui/turn-files-card.js";
@@ -6552,6 +6553,7 @@ if (modelDropdownChevron) {
 }
 const modelDropdownMenu = document.getElementById("model-dropdown-menu");
 const thinkingBtn = document.getElementById("thinking-btn");
+let thinkingPopover = null;
 function updateThinkingBtn() {
   // The button shows only the level word (upstream composer shape); the
   // template exists so a locale may still prepend a word if it ever needs one.
@@ -6564,6 +6566,7 @@ function updateThinkingBtn() {
     t("settings.thinkingAriaLabel", { level: currentThinkingLevel || t("settings.off") }),
   );
   thinkingBtn.classList.toggle("off", currentThinkingLevel === "off");
+  thinkingPopover?.refresh();
 }
 let currentModelProvider = "";
 let currentModelId = "";
@@ -6846,14 +6849,34 @@ document.addEventListener("click", (e) => {
   }
 });
 
-// Thinking level button — cycles through levels
-thinkingBtn.addEventListener("click", async () => {
-  const data = await rpcCommand({ type: "cycle_thinking_level" }, "Cycling thinking…");
-  if (data?.success && data.data?.level) {
-    currentThinkingLevel = data.data.level;
+// Thinking level button — opens a floating segmented slider. Selecting a dot
+// applies that level to the current session only (never the global default).
+async function loadComposerThinkingLevels() {
+  const data = await rpcCommand({ type: "get_available_thinking_levels" }, null, true);
+  if (!data?.success) throw new Error(data?.error || t("errors.requestFailed"));
+  const levels = data.data?.levels;
+  if (!Array.isArray(levels) || levels.length === 0) {
+    throw new Error(t("errors.requestFailed"));
+  }
+  return levels;
+}
+
+thinkingPopover = setupThinkingEffortPopover({
+  doc: document,
+  trigger: thinkingBtn,
+  t,
+  getState: () => ({ level: currentThinkingLevel || "off" }),
+  loadLevels: () => loadComposerThinkingLevels(),
+  onSelect: async (level) => {
+    const data = await rpcCommand({ type: "set_thinking_level", level }, null, true);
+    if (!data?.success) {
+      messageRenderer.renderError(t("errors.requestFailed"));
+      return;
+    }
+    currentThinkingLevel = data.data?.level || level;
     saveCurrentSessionProfile();
     updateThinkingBtn();
-  }
+  },
 });
 
 // ═══════════════════════════════════════
