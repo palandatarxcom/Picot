@@ -4,9 +4,10 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { initI18n } from "./i18n.js";
+import { initI18n, setMessages } from "./i18n.js";
 
 const enMessages = JSON.parse(readFileSync(join(process.cwd(), "public/locales/en.json"), "utf8"));
+const zhMessages = JSON.parse(readFileSync(join(process.cwd(), "public/locales/zh.json"), "utf8"));
 
 const wsInstances = [];
 let sequence = 0;
@@ -597,16 +598,43 @@ test("a classic window mirrors the session another window took over", async () =
   ws.reply(takenOver());
 
   await vi.waitFor(() => expect(document.querySelector(".classic-mirror-banner")).not.toBeNull());
-  expect(document.querySelector(".classic-mirror-banner").textContent).toContain(
-    enMessages.workspace.controlTakenOver,
-  );
-  // §8: the composer row gives way to the take-back button — a classic window
-  // has no tab bar, so the input area is where control comes back.
-  const takeBack = document.querySelector(".classic-take-back");
+  const banner = document.querySelector(".classic-mirror-banner");
+  const hint = banner.querySelector('[role="status"]');
+  expect(hint.textContent).toContain(enMessages.workspace.controlTakenOver);
+  // §8: the banner above the transcript carries the take-back button beside
+  // its hint; the status node holds text only and the composer row stays hidden.
+  const takeBack = banner.querySelector(".classic-take-back");
+  expect(takeBack).not.toBeNull();
+  expect(takeBack.tagName).toBe("BUTTON");
+  expect(takeBack.type).toBe("button");
   expect(takeBack.textContent).toBe(enMessages.workspace.takeBackControl);
+  expect(hint.contains(takeBack)).toBe(false);
+  expect(hint.compareDocumentPosition(takeBack) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(document.querySelector(".input-area .classic-take-back")).toBeNull();
   expect(document.getElementById("chat-form").classList.contains("hidden")).toBe(true);
   expect(document.getElementById("message-input").disabled).toBe(true);
   expect(document.getElementById("send-btn").disabled).toBe(true);
+});
+
+test("the classic mirror's take-back button uses the Chinese label", async () => {
+  applyLaunchMode("classic");
+  await import("./app.js?classic-mirror-zh");
+  const ws = wsInstances.at(-1);
+  await settle();
+  setMessages(zhMessages);
+  try {
+    ws.reply(takenOver());
+    await vi.waitFor(() => expect(document.querySelector(".classic-mirror-banner")).not.toBeNull());
+    const banner = document.querySelector(".classic-mirror-banner");
+    const hint = banner.querySelector('[role="status"]');
+    const takeBack = banner.querySelector(".classic-take-back");
+    expect(hint.textContent).toBe(zhMessages.workspace.controlTakenOver);
+    expect(takeBack.textContent).toBe("重新控制");
+    expect(hint.compareDocumentPosition(takeBack) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(document.querySelector(".input-area .classic-take-back")).toBeNull();
+  } finally {
+    setMessages(enMessages);
+  }
 });
 
 test("a mirrored classic session keeps rendering its live stream", async () => {

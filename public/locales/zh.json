@@ -2108,7 +2108,7 @@
     "showMore": "显示更多",
     "controlTakenOver": "控制权已由另一窗口接管，本窗口只读。",
     "focusToTakeBack": "聚焦本窗口即自动夺回。",
-    "takeBackControl": "夺回控制权",
+    "takeBackControl": "重新控制",
     "sessionStopped": "会话已停止",
     "sessionEnded": "会话已结束",
     "restoredNotice": {

@@ -13780,20 +13780,18 @@ body.chat-interface-tabs .sidebar-actions {
   font-size: var(--font-size-sm);
 }
 /* §8: a classic window has no tab bar — the same banner sits above the
-   transcript and the composer row gives way to the take-back button. */
+   transcript and carries the take-back button beside its hint; the composer
+   row stays hidden while mirrored. */
 .classic-mirror-banner {
   display: flex;
+  flex-wrap: wrap;
   justify-content: center;
   align-items: center;
   gap: var(--space-2);
   margin: var(--space-2) auto var(--space-1);
+  text-align: center;
   color: var(--text-secondary);
   font-size: var(--font-size-sm);
-}
-
-.classic-take-back {
-  display: block;
-  margin: 0 auto;
 }
 
 .chat-tab-action,
