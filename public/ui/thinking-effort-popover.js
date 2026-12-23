@@ -48,15 +48,33 @@ export function setupThinkingEffortPopover({ doc, trigger, getState, loadLevels,
   let loadedLevels = null;
   let loadToken = 0;
   let renderedKey = "";
+  let hoverLevel = null;
+  let focusLevel = null;
 
   const readLevel = () => {
     const state = getState?.() || {};
     return state.level || "off";
   };
 
+  const showLevelName = (level) => {
+    const levels = Array.isArray(loadedLevels) ? loadedLevels : [];
+    name.textContent = levels.includes(level) ? level : levels[0] || readLevel();
+  };
+
+  const updatePreview = () => {
+    showLevelName(hoverLevel || focusLevel || readLevel());
+  };
+
+  const isTrackDot = (node) => {
+    const dot = node?.closest?.(".thinking-effort-dot");
+    return Boolean(dot && track.contains(dot));
+  };
+
   const clearDots = () => {
     for (const dot of track.querySelectorAll(".thinking-effort-dot")) dot.remove();
     renderedKey = "";
+    hoverLevel = null;
+    focusLevel = null;
   };
 
   const showStatus = (message, { error = false } = {}) => {
@@ -86,6 +104,8 @@ export function setupThinkingEffortPopover({ doc, trigger, getState, loadLevels,
     const renderedLevels = dots.map((dot) => dot.dataset.level);
     if (renderedLevels.join(",") !== levels.join(",")) {
       for (const dot of dots) dot.remove();
+      hoverLevel = null;
+      focusLevel = null;
       for (const entry of levels) {
         const dot = doc.createElement("button");
         dot.type = "button";
@@ -99,6 +119,33 @@ export function setupThinkingEffortPopover({ doc, trigger, getState, loadLevels,
           event.stopPropagation();
           select(entry);
         });
+        dot.addEventListener("mouseenter", () => {
+          hoverLevel = dot.dataset.level;
+          updatePreview();
+        });
+        dot.addEventListener("mouseleave", (event) => {
+          if (isTrackDot(event.relatedTarget)) return;
+          hoverLevel = null;
+          updatePreview();
+        });
+        dot.addEventListener("mouseover", () => {
+          hoverLevel = dot.dataset.level;
+          updatePreview();
+        });
+        dot.addEventListener("mouseout", (event) => {
+          if (isTrackDot(event.relatedTarget)) return;
+          hoverLevel = null;
+          updatePreview();
+        });
+        dot.addEventListener("focusin", () => {
+          focusLevel = dot.dataset.level;
+          updatePreview();
+        });
+        dot.addEventListener("focusout", (event) => {
+          if (isTrackDot(event.relatedTarget)) return;
+          focusLevel = null;
+          updatePreview();
+        });
         track.appendChild(dot);
       }
     }
@@ -108,6 +155,7 @@ export function setupThinkingEffortPopover({ doc, trigger, getState, loadLevels,
       thinkingName: name,
       levels,
     });
+    updatePreview();
     if (opened && !track.contains(doc.activeElement)) {
       const active =
         track.querySelector(".thinking-effort-dot.active") ||

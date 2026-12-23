@@ -333,6 +333,32 @@ describe("WebSocketClient control commands", () => {
   });
 });
 
+describe("idempotency key uniqueness across page loads", () => {
+  test("two client instances never reuse a key for the same counter value", () => {
+    // A page reload restarts the request counter; without a per-instance
+    // epoch the new page re-submits the old page's `ui-req-N` keys and the
+    // host registry rejects them as Expired once the records age out.
+    const makeSent = () => {
+      const sent = [];
+      const client = new WebSocketClient("ws://127.0.0.1:49000/v2/ws");
+      client.ws = {
+        readyState: WebSocket.OPEN,
+        send: (message) => sent.push(JSON.parse(message)),
+      };
+      client.setRoutingContext({
+        workspaceId: "workspace:/tmp/project",
+        sessionId: "/tmp/project/session-a.jsonl",
+      });
+      client.send({ type: "mirror_sync_request" });
+      return { client, sent };
+    };
+    const first = makeSent();
+    const second = makeSent();
+    expect(first.sent[0].requestId).toBe(second.sent[0].requestId);
+    expect(first.sent[0].idempotencyKey).not.toBe(second.sent[0].idempotencyKey);
+  });
+});
+
 describe("WebSocketClient broker routing", () => {
   test("wraps commands with the current session route", () => {
     const sent = [];
@@ -359,7 +385,9 @@ describe("WebSocketClient broker routing", () => {
           instanceId: "primary",
         },
         command: { type: "mirror_sync_request" },
-        idempotencyKey: "ui-req-1",
+        // Keys carry a per-page epoch: a reloaded page must never reuse the
+        // previous page's keys (the host registry hard-rejects expired ones).
+        idempotencyKey: expect.stringMatching(/^ui-.+-req-1$/),
       },
     ]);
   });
@@ -823,7 +851,7 @@ describe("WebSocketClient broker routing", () => {
       target: { workspaceId: "workspace-a", sessionId: "session-a", instanceId: "47821" },
       command: { type: "set_model", provider: "p", modelId: "m" },
     });
-    expect(sent[0].idempotencyKey).toBe(`ui-${sent[0].requestId}`);
+    expect(sent[0].idempotencyKey).toBe(`ui-${client.requestEpoch}-${sent[0].requestId}`);
     client.handleMessage({
       type: "runtime_response",
       requestId: sent[0].requestId,

@@ -203,7 +203,7 @@
 .info-panel-role.user {
   color: var(--accent);
   /* Shrink only the dot glyph; the 12px flex box and row height stay intact. */
-  transform: scale(0.7);
+  transform: scale(0.6);
 }
 
 .info-panel-role.assistant {

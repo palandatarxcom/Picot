@@ -76,6 +76,11 @@ export class WebSocketClient extends EventTarget {
     this.sessionId = null;
     this.canonicalRoute = this._readCanonicalRoute();
     this.requestCounter = 0;
+    // Idempotency keys must stay unique across page reloads and app restarts:
+    // the host's operation registry hard-rejects a key whose record expired
+    // (TTL) and replays a completed one, so a restarted page reusing the old
+    // `ui-req-N` keys would collide with the previous page's records.
+    this.requestEpoch = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
     // Host capability state from authenticated hello_ack; consumers gate
     // native-only UI on it.
     this.capabilities = { native: false };
@@ -323,7 +328,7 @@ export class WebSocketClient extends EventTarget {
         requestId,
         target: this._wireTarget(),
         command: data,
-        idempotencyKey: `ui-${requestId}`,
+        idempotencyKey: `ui-${this.requestEpoch}-${requestId}`,
       };
       console.debug("[WS route] send", {
         command: payload.command?.type || payload.type,
@@ -656,7 +661,7 @@ export class WebSocketClient extends EventTarget {
           requestId,
           target,
           command,
-          idempotencyKey: idempotencyKey || `ui-${requestId}`,
+          idempotencyKey: idempotencyKey || `ui-${this.requestEpoch}-${requestId}`,
         };
       },
       {
@@ -690,7 +695,7 @@ export class WebSocketClient extends EventTarget {
         requestId,
         target,
         command,
-        idempotencyKey: idempotencyKey || `ui-${requestId}`,
+        idempotencyKey: idempotencyKey || `ui-${this.requestEpoch}-${requestId}`,
       }),
       {
         label: `Runtime command "${command?.type || "unknown"}"`,
@@ -801,7 +806,7 @@ export class WebSocketClient extends EventTarget {
       requestId,
       operation: command,
       args: args || {},
-      idempotencyKey: `ui-${requestId}`,
+      idempotencyKey: `ui-${this.requestEpoch}-${requestId}`,
     };
   }
 
