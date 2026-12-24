@@ -1483,6 +1483,8 @@
       "summary": "{enabled} enabled · {healthy} healthy · {issues} issues",
       "loadFailed": "Failed to load providers.",
       "toggleModels": "Toggle {provider} models",
+      "sessionModels": "Session models",
+      "decisionModels": "Decision models",
       "model": "Model",
       "selectAll": "Select all {provider} models",
       "deselectAll": "Deselect all {provider} models",

@@ -1483,6 +1483,8 @@
       "summary": "{enabled} habilitados · {healthy} saludables · {issues} problemas",
       "loadFailed": "Error al cargar proveedores.",
       "toggleModels": "Alternar modelos de {provider}",
+      "sessionModels": "Modelos de sesión",
+      "decisionModels": "Modelos de decisión",
       "model": "Modelo",
       "selectAll": "Seleccionar todos los modelos de {provider}",
       "deselectAll": "Deseleccionar todos los modelos de {provider}",

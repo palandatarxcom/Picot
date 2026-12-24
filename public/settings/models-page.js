@@ -78,6 +78,7 @@ export function setupModelsPage({
       : Promise.resolve({ success: false, error: "OAuth transport unavailable" });
   const apiKeysContainer = document.getElementById("settings-api-keys");
   const providerExpansionState = new Map();
+  const modelGroupExpansionState = new Map();
   let catalogProviders = [];
   let catalogLoaded = false;
 
@@ -86,6 +87,12 @@ export function setupModelsPage({
     rememberProviderExpansionState();
     const scrollContainer = options.preserveUi ? getSettingsScrollContainer() : null;
     const scrollTop = scrollContainer?.scrollTop ?? 0;
+    const detailTop = options.preserveUi
+      ? apiKeysContainer.querySelector(".models-config-main")?.scrollTop
+      : 0;
+    const sidebarTop = options.preserveUi
+      ? apiKeysContainer.querySelector(".models-provider-list")?.scrollTop
+      : 0;
     // Stamped before the read: a slower reply must not replace a newer one.
     const requestedAt = Date.now();
     const cached = readCatalogCache();
@@ -114,6 +121,12 @@ export function setupModelsPage({
     }
     writeCatalogCache(data.data.providers, { requestedAt });
     renderApiKeysPanel(data.data.providers);
+    if (options.preserveUi) {
+      const detail = apiKeysContainer.querySelector(".models-config-main");
+      const sidebar = apiKeysContainer.querySelector(".models-provider-list");
+      if (detail) detail.scrollTop = detailTop ?? 0;
+      if (sidebar) sidebar.scrollTop = sidebarTop ?? 0;
+    }
     restoreScroll(scrollContainer, scrollTop);
   }
 
@@ -532,6 +545,17 @@ export function setupModelsPage({
     return Array.isArray(provider.models) ? provider.models : [];
   }
 
+  function getProviderDecisionModels(provider) {
+    if (!Array.isArray(provider.decisionModels)) return [];
+    return provider.decisionModels
+      .map((entry) =>
+        typeof entry === "string"
+          ? { id: entry, health: { status: "unknown" } }
+          : { id: entry?.id, health: entry?.health || { status: "unknown" } },
+      )
+      .filter((entry) => entry.id);
+  }
+
   function buildApiKeyRow(p) {
     const row = document.createElement("div");
     row.className = "api-key-row";
@@ -580,12 +604,16 @@ export function setupModelsPage({
 
     const models = getProviderModels(p);
     const hasConfiguredModels = p.configured && models.length > 0;
-    if (hasConfiguredModels) {
+    const decisions = getProviderDecisionModels(p);
+    const hasConfiguredDecisions = p.configured && decisions.length > 0;
+    if (hasConfiguredModels || hasConfiguredDecisions) {
       const checkHealthBtn = document.createElement("button");
       checkHealthBtn.type = "button";
       checkHealthBtn.className = "api-model-check-visible";
       checkHealthBtn.textContent = t("settings.apiKeys.checkHealth");
-      checkHealthBtn.disabled = !models.some((model) => model.visible === true && model.available);
+      checkHealthBtn.disabled = !(
+        models.some((model) => model.visible === true && model.available) || hasConfiguredDecisions
+      );
       checkHealthBtn.addEventListener("click", () => checkModelHealth(p.provider));
       actions.appendChild(checkHealthBtn);
     }
@@ -599,7 +627,7 @@ export function setupModelsPage({
       actions.appendChild(removeBtn);
     }
 
-    const modelList = hasConfiguredModels ? buildModelList(p) : null;
+    const modelList = hasConfiguredModels || hasConfiguredDecisions ? buildModelList(p) : null;
     header.appendChild(toggle);
     header.appendChild(info);
     if (hasConfiguredModels) {
@@ -638,6 +666,7 @@ export function setupModelsPage({
         }
       });
       row.appendChild(modelList);
+      if (!hasConfiguredModels) toggle.hidden = true;
     } else {
       toggle.hidden = true;
     }
@@ -660,13 +689,13 @@ export function setupModelsPage({
     wrap.className = "api-model-list";
 
     const models = getProviderModels(p);
-    if (models.length === 0) return null;
+    const decisions = getProviderDecisionModels(p);
 
     const columnLabels = document.createElement("div");
     columnLabels.className = "api-model-list-heading";
     const statusColumn = document.createElement("span");
     const modelColumn = document.createElement("span");
-    modelColumn.textContent = t("settings.apiKeys.model");
+    modelColumn.textContent = "";
 
     const actions = document.createElement("div");
     actions.className = "api-model-list-heading-actions";
@@ -694,19 +723,77 @@ export function setupModelsPage({
       setProviderModelsVisibility(p.provider, visibilityToggle.checked),
     );
     visibilityColumn.appendChild(visibilityToggle);
-    columnLabels.append(statusColumn, modelColumn, actions, visibilityColumn);
-    wrap.appendChild(columnLabels);
-
-    for (const model of models) {
-      wrap.appendChild(buildModelRow(model));
+    columnLabels.append(statusColumn, modelColumn, actions);
+    function addGroup(kind, defaultExpanded, rows) {
+      const group = document.createElement("div");
+      group.className = "api-model-group";
+      group.dataset.modelGroup = kind;
+      const heading = document.createElement("div");
+      heading.className = "api-model-group-heading";
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "api-model-group-toggle";
+      button.textContent =
+        kind === "session"
+          ? t("settings.apiKeys.sessionModels")
+          : t("settings.apiKeys.decisionModels");
+      const body = document.createElement("div");
+      body.className = "api-model-group-body";
+      const key = `${p.provider}:${kind}`;
+      const setExpanded = (expanded) => {
+        button.setAttribute("aria-expanded", String(expanded));
+        body.hidden = !expanded;
+        body.classList.toggle("collapsed", !expanded);
+        modelGroupExpansionState.set(key, expanded);
+      };
+      setExpanded(modelGroupExpansionState.get(key) ?? defaultExpanded);
+      button.addEventListener("click", () => setExpanded(body.hidden));
+      heading.appendChild(button);
+      if (kind === "session") heading.appendChild(visibilityColumn);
+      group.append(heading, body);
+      for (const item of rows) body.appendChild(item);
+      wrap.appendChild(group);
+    }
+    if (models.length) addGroup("session", true, [columnLabels, ...models.map(buildModelRow)]);
+    if (decisions.length) {
+      addGroup(
+        "decision",
+        false,
+        decisions.map((decision) => buildDecisionModelRow(p.provider, decision)),
+      );
     }
     return wrap;
+  }
+
+  function buildDecisionModelRow(provider, decision) {
+    const row = document.createElement("div");
+    row.className = "decision-model-row";
+    row.dataset.provider = provider;
+    row.dataset.modelId = decision.id;
+    const health = decision.health || { status: "unknown" };
+    const dot = document.createElement("span");
+    dot.className = `api-model-health-dot ${health.status || "unknown"}`;
+    dot.title = describeModelHealth(health);
+    dot.setAttribute("aria-label", describeModelHealth(health));
+    const name = document.createElement("span");
+    name.className = "decision-model-name";
+    name.textContent = decision.id;
+    row.append(dot, name);
+    return row;
   }
 
   function getProviderModelRows(provider) {
     return [
       ...apiKeysContainer.querySelectorAll(
         `.api-model-row[data-provider="${escapeSelectorValue(provider)}"]`,
+      ),
+    ];
+  }
+
+  function getProviderDecisionRows(provider) {
+    return [
+      ...apiKeysContainer.querySelectorAll(
+        `.decision-model-row[data-provider="${escapeSelectorValue(provider)}"]`,
       ),
     ];
   }
@@ -857,8 +944,9 @@ export function setupModelsPage({
   }
 
   function applyHealthResult(result) {
+    const isClassifier = result.type === "classifier";
     const row = apiKeysContainer.querySelector(
-      `.api-model-row[data-provider="${escapeSelectorValue(result.provider)}"][data-model-id="${escapeSelectorValue(result.modelId)}"]`,
+      `${isClassifier ? ".decision-model-row" : ".api-model-row"}[data-provider="${escapeSelectorValue(result.provider)}"][data-model-id="${escapeSelectorValue(result.modelId)}"]`,
     );
     if (!row) return;
     const dot = row.querySelector(".api-model-health-dot");
@@ -867,6 +955,7 @@ export function setupModelsPage({
     if (dot) {
       dot.className = `api-model-health-dot ${result.status || "unknown"}`;
       dot.title = describeModelHealth(health);
+      if (isClassifier) dot.setAttribute("aria-label", describeModelHealth(health));
     }
     if (status) status.textContent = describeModelHealth(health);
   }
@@ -875,6 +964,9 @@ export function setupModelsPage({
     for (const modelRow of getProviderModelRows(provider)) {
       const toggle = modelRow.querySelector(".api-model-visibility-toggle");
       if (toggle?.checked && modelRow.dataset.available !== "false") setModelRowChecking(modelRow);
+    }
+    for (const decisionRow of getProviderDecisionRows(provider)) {
+      setModelRowChecking(decisionRow);
     }
     const resp = await call(
       "check_model_health",
@@ -890,6 +982,9 @@ export function setupModelsPage({
         if (toggle?.checked && modelRow.dataset.available !== "false") {
           setModelRowHealthError(modelRow, message);
         }
+      }
+      for (const decisionRow of getProviderDecisionRows(provider)) {
+        setModelRowHealthError(decisionRow, message);
       }
     }
   }

@@ -1,0 +1,326 @@
+<!-- ABOUTME: Source-styled Picot Settings → Models prototype for a read-only Decision models list. -->
+<!-- ABOUTME: Provider and model examples are fictional; no Picot data or APIs are read or changed. -->
+<!doctype html>
+<html lang="zh-CN" data-theme="night" class="macos-overlay">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Picot · 设置 · 模型</title>
+    <link rel="stylesheet" href="../../../../public/style-theme.css" />
+    <link rel="stylesheet" href="../../../../public/design-system.css" />
+    <link rel="stylesheet" href="../../../../public/style.css" />
+    <link rel="stylesheet" href="../../../../public/settings/settings-config.css" />
+    <style>
+      .demo-data-note {
+        color: var(--text-dim);
+        font-size: var(--font-size-sm);
+        font-weight: 400;
+        letter-spacing: normal;
+      }
+      .decision-model-row {
+        display: grid;
+        grid-template-columns: 14px minmax(0, 1fr);
+        align-items: center;
+        column-gap: var(--space-2);
+        min-height: 44px;
+        padding: var(--space-1-5) var(--space-3);
+        border-top: 1px solid var(--border);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="settings-panel" id="settings-panel">
+      <div class="settings-drag-region" aria-hidden="true"></div>
+      <aside class="settings-nav">
+        <div class="settings-nav-title">设置</div>
+        <button class="settings-nav-item" type="button">通用</button>
+        <button class="settings-nav-item" type="button">外观</button>
+        <hr class="settings-nav-divider" aria-hidden="true" />
+        <button class="settings-nav-item active" type="button" aria-current="page">模型</button>
+        <button class="settings-nav-item" type="button">扩展包</button>
+        <button class="settings-nav-item" type="button">技能</button>
+        <button class="settings-nav-item" type="button">MCP</button>
+        <button class="settings-nav-item" type="button">子代理</button>
+        <button class="settings-nav-item" type="button">高级配置</button>
+        <button class="settings-nav-item" type="button">守护进程</button>
+        <button class="settings-nav-item" type="button">会话管理</button>
+        <hr class="settings-nav-divider" aria-hidden="true" />
+        <button class="settings-nav-item" type="button">环境配置</button>
+        <button class="settings-nav-item" type="button">使用量</button>
+        <button class="settings-nav-back" type="button">
+          <span class="settings-nav-back-icon" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6" /></svg></span>
+          <span>返回聊天</span>
+        </button>
+      </aside>
+
+      <section class="settings-content">
+        <div class="settings-tab active" data-settings-panel="models">
+          <div class="settings-header"><h3>模型</h3></div>
+          <div class="settings-body">
+            <section class="settings-section">
+              <div class="settings-section-title">认证 <span class="demo-data-note">（虚构演示数据）</span></div>
+              <p class="settings-help">
+                密钥本地存储在 <code>~/.pi/agent/auth.json</code>（chmod 600）。从 Finder/Dock 启动时也会导入 login shell 中导出的 provider 环境变量。
+              </p>
+              <div class="settings-api-keys" id="settings-api-keys">
+                <div class="models-config-layout pkg-manager-layout">
+                  <aside class="models-config-sidebar pkg-manager-groups">
+                    <div class="models-provider-list" id="demo-provider-list" aria-label="已配置 Provider"></div>
+                  </aside>
+                  <section class="models-config-main pkg-manager-detail" id="demo-provider-detail" aria-live="polite"></section>
+                </div>
+              </div>
+            </section>
+
+            <section class="settings-section">
+              <div class="settings-section-title">LLM 提供者</div>
+              <p class="settings-help">
+                编辑 <code>~/.pi/agent/models.json</code> 添加自定义提供者（Ollama、vLLM、LM Studio、OpenAI 兼容代理、OpenRouter 路由覆盖等）。参见
+                <a href="https://github.com/earendil-works/pi-mono/blob/main/packages/coding-agent/docs/models.md">models.json 文档</a>
+                了解完整 schema。更改即时生效，无需重启。
+              </p>
+              <div class="models-config-layout pkg-manager-layout">
+                <aside class="models-config-sidebar pkg-manager-groups">
+                  <div class="models-provider-list"></div>
+                  <button class="models-provider-add" type="button">+ 添加提供商</button>
+                </aside>
+                <section class="models-config-main pkg-manager-detail">
+                  <h3>暂无提供商</h3>
+                  <p>添加提供商以配置自定义模型端点。</p>
+                </section>
+              </div>
+              <details class="models-config-source">
+                <summary>高级 JSON 编辑器</summary>
+                <div class="settings-config-meta">
+                  <span class="settings-label">Provider 文件</span>
+                  <span class="settings-static-value">~/.pi/agent/models.json</span>
+                </div>
+                <textarea
+                  class="config-editor-textarea settings-config-textarea"
+                  aria-label="models.json"
+                  spellcheck="false"
+                  autocomplete="off"
+                  autocorrect="off"
+                  autocapitalize="off"
+                  placeholder="{ &quot;providers&quot;: { ... } }"
+                ></textarea>
+                <div class="settings-config-actions">
+                  <div class="settings-config-button-group">
+                    <button class="settings-value-btn" type="button">插入示例</button>
+                    <button class="btn-primary" type="button">保存</button>
+                  </div>
+                </div>
+              </details>
+            </section>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <script>
+      const providers = [
+        {
+          id: "alpha-demo",
+          name: "Alpha Demo",
+          summary: "1 个已启用 · 2 个健康 · 0 个问题",
+          chats: [
+            { id: "demo-alpha-shared-01", visible: true, health: "健康（92ms）" },
+            { id: "demo-alpha-chat-02", visible: false, health: "健康（118ms）" },
+          ],
+          decisions: ["demo-alpha-shared-01", "demo-alpha-decision-03"],
+        },
+        {
+          id: "classifier-demo",
+          name: "Classifier Demo",
+          summary: "",
+          chats: [],
+          decisions: ["demo-classifier-only-01", "demo-classifier-only-02"],
+        },
+      ];
+      let selectedProviderId = providers[0].id;
+      const providerList = document.getElementById("demo-provider-list");
+      const providerDetail = document.getElementById("demo-provider-detail");
+
+      function renderProviderList() {
+        providerList.replaceChildren();
+        for (const provider of providers) {
+          const item = document.createElement("button");
+          item.type = "button";
+          item.className = "models-provider-item models-auth-provider-item";
+          item.classList.toggle("selected", provider.id === selectedProviderId);
+          item.setAttribute("aria-pressed", String(provider.id === selectedProviderId));
+          const icon = document.createElement("span");
+          icon.className = "models-provider-icon";
+          icon.setAttribute("aria-hidden", "true");
+          icon.textContent = provider.name.slice(0, 1);
+          const label = document.createElement("span");
+          label.textContent = provider.name;
+          item.append(icon, label);
+          item.addEventListener("click", () => {
+            selectedProviderId = provider.id;
+            renderProviderList();
+            renderProviderDetail();
+          });
+          providerList.appendChild(item);
+        }
+      }
+
+      function renderChatModel(model, provider) {
+        const row = document.createElement("div");
+        row.className = "api-model-row";
+        const healthDot = document.createElement("span");
+        healthDot.className = "api-model-health-dot healthy";
+        healthDot.title = model.health;
+        const label = document.createElement("div");
+        label.className = "api-model-label";
+        const name = document.createElement("div");
+        name.className = "api-model-name";
+        name.textContent = model.id;
+        const status = document.createElement("div");
+        status.className = "api-model-health-status";
+        status.textContent = model.health;
+        label.append(name, status);
+        const actions = document.createElement("div");
+        actions.className = "api-model-actions";
+        const visibility = document.createElement("label");
+        visibility.className = "api-model-visibility";
+        const toggle = document.createElement("input");
+        toggle.type = "checkbox";
+        toggle.className = "api-model-visibility-toggle";
+        toggle.checked = model.visible;
+        toggle.setAttribute("aria-label", `${provider.name}: ${model.id} 可见`);
+        visibility.appendChild(toggle);
+        actions.appendChild(visibility);
+        row.append(healthDot, label, actions);
+        return row;
+      }
+
+      function renderDecisionModel(id) {
+        const row = document.createElement("div");
+        row.className = "decision-model-row";
+        const spacer = document.createElement("span");
+        spacer.setAttribute("aria-hidden", "true");
+        const name = document.createElement("div");
+        name.className = "api-model-name";
+        name.textContent = id;
+        row.append(spacer, name);
+        return row;
+      }
+
+      function renderProviderDetail() {
+        const provider = providers.find((item) => item.id === selectedProviderId);
+        if (!provider) return;
+        const card = document.createElement("div");
+        card.className = "api-key-row provider-manager-card";
+        card.dataset.provider = provider.id;
+
+        const header = document.createElement("div");
+        header.className = "api-key-row-header provider-manager-card-header";
+        const toggle = document.createElement("button");
+        toggle.type = "button";
+        toggle.className = "api-provider-toggle";
+        toggle.textContent = "▼";
+        toggle.setAttribute("aria-expanded", "true");
+        toggle.setAttribute("aria-label", `折叠 ${provider.name} 模型列表`);
+        if (!provider.chats.length) toggle.hidden = true;
+        const info = document.createElement("div");
+        info.className = "api-key-row-info api-provider-title-toggle";
+        if (provider.chats.length) {
+          info.tabIndex = 0;
+          info.setAttribute("role", "button");
+          info.setAttribute("aria-label", `展开或折叠 ${provider.name} 模型列表`);
+        }
+        const providerName = document.createElement("div");
+        providerName.className = "api-key-row-name";
+        providerName.textContent = provider.name;
+        info.appendChild(providerName);
+        const summary = document.createElement("div");
+        summary.className = "api-key-row-summary";
+        summary.textContent = provider.summary;
+        if (provider.summary) header.append(toggle, info, summary);
+        else header.append(toggle, info);
+
+        const actions = document.createElement("div");
+        actions.className = "api-key-row-actions";
+        if (provider.chats.length) {
+          const check = document.createElement("button");
+          check.type = "button";
+          check.className = "api-model-check-visible";
+          check.textContent = "检查健康状态";
+          actions.appendChild(check);
+        }
+        const update = document.createElement("button");
+        update.type = "button";
+        update.textContent = "更新";
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "danger";
+        remove.textContent = "移除";
+        actions.append(update, remove);
+        header.appendChild(actions);
+        card.appendChild(header);
+
+        const modelList = document.createElement("div");
+        modelList.className = "api-model-list provider-manager-model-list";
+        if (provider.chats.length) {
+          const heading = document.createElement("div");
+          heading.className = "api-model-list-heading";
+          const statusColumn = document.createElement("span");
+          const modelColumn = document.createElement("span");
+          modelColumn.textContent = "模型";
+          const actionColumn = document.createElement("div");
+          actionColumn.className = "api-model-list-heading-actions";
+          const selectAll = document.createElement("label");
+          selectAll.className = "api-model-select-all";
+          const selectAllToggle = document.createElement("input");
+          selectAllToggle.type = "checkbox";
+          selectAllToggle.className = "api-model-select-all-toggle";
+          const enabledCount = provider.chats.filter((model) => model.visible).length;
+          const allEnabled = enabledCount === provider.chats.length;
+          const partiallyEnabled = enabledCount > 0 && !allEnabled;
+          selectAllToggle.checked = allEnabled;
+          selectAllToggle.indeterminate = partiallyEnabled;
+          selectAllToggle.setAttribute("aria-checked", partiallyEnabled ? "mixed" : String(allEnabled));
+          selectAllToggle.setAttribute("aria-label", `${provider.name}: 全选聊天模型`);
+          selectAll.appendChild(selectAllToggle);
+          heading.append(statusColumn, modelColumn, actionColumn, selectAll);
+          modelList.appendChild(heading);
+          for (const model of provider.chats) modelList.appendChild(renderChatModel(model, provider));
+        }
+
+        const decisionHeading = document.createElement("div");
+        decisionHeading.className = "api-model-list-heading";
+        const decisionSpacer = document.createElement("span");
+        const decisionTitle = document.createElement("span");
+        decisionTitle.textContent = "Decision models";
+        const emptyActions = document.createElement("span");
+        const emptyVisibility = document.createElement("span");
+        decisionHeading.append(decisionSpacer, decisionTitle, emptyActions, emptyVisibility);
+        modelList.appendChild(decisionHeading);
+        for (const id of provider.decisions) modelList.appendChild(renderDecisionModel(id));
+        card.appendChild(modelList);
+
+        const collapseModelList = () => {
+          if (!provider.chats.length) return;
+          const collapsed = modelList.classList.toggle("collapsed");
+          toggle.setAttribute("aria-expanded", String(!collapsed));
+        };
+        toggle.addEventListener("click", collapseModelList);
+        if (provider.chats.length) {
+          info.addEventListener("click", collapseModelList);
+          info.addEventListener("keydown", (event) => {
+            if (event.key === "Enter" || event.key === " ") {
+              event.preventDefault();
+              collapseModelList();
+            }
+          });
+        }
+        providerDetail.replaceChildren(card);
+      }
+
+      renderProviderList();
+      renderProviderDetail();
+    </script>
+  </body>
+</html>

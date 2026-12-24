@@ -1464,6 +1464,239 @@ describe("picot config model visibility opt-in migration", () => {
   });
 });
 
+describe("picot config decision model catalog", () => {
+  type CatalogProvider = {
+    provider: string;
+    configured: boolean;
+    models: { id: string; visible: boolean }[];
+    decisionModels: { id: string; health: { status: string } }[];
+  };
+
+  function providersOf(result: unknown): CatalogProvider[] {
+    return (result as { data: { providers: CatalogProvider[] } }).data.providers;
+  }
+
+  function registryWithDecisionModels() {
+    const chat = [
+      {
+        provider: "shared",
+        id: "shared-model",
+        api: "openai-completions",
+        baseUrl: "https://shared.example/v1",
+      },
+      {
+        provider: "chat-only",
+        id: "chat-1",
+        api: "openai-completions",
+        baseUrl: "https://chat.example/v1",
+      },
+    ];
+    const classifiers = [
+      { provider: "shared", id: "shared-model", type: "classifier", api: "pi-decision" },
+      { provider: "shared", id: "decision-only", type: "classifier", api: "pi-decision" },
+      { provider: "classifier-only", id: "cls-1", type: "classifier", api: "pi-decision" },
+      { provider: "unauthed", id: "cls-hidden", type: "classifier", api: "pi-decision" },
+    ];
+    const availableClassifiers = classifiers.filter((model) => model.provider !== "unauthed");
+    return {
+      getAll: () => chat,
+      getAvailable: vi.fn(async () => chat),
+      getAvailableOfType: vi.fn(async () => availableClassifiers),
+      getProviderAuthStatus: (provider: string) => ({ configured: provider !== "unauthed" }),
+      getProviderDisplayName: (provider: string) => provider,
+      refresh: vi.fn(async () => undefined),
+      getApiKeyForProvider: async () => "test-key",
+      classify: vi.fn(async () => ({ stopReason: "stop" })),
+    };
+  }
+
+  it("enumerates classifiers separately, honors authentication, and adds classifier-only providers", async () => {
+    const { handlePicotConfig } = await loadConfigWithTempHome();
+    const registry = registryWithDecisionModels();
+
+    const result = await handlePicotConfig(
+      "list_model_catalog",
+      {},
+      { modelRegistry: registry as never },
+    );
+
+    expect(result.ok).toBe(true);
+    const providers = providersOf(result);
+    expect(providers.map((provider) => provider.provider)).toEqual([
+      "chat-only",
+      "classifier-only",
+      "shared",
+    ]);
+    const shared = providers.find((provider) => provider.provider === "shared");
+    expect(shared?.models.map((model) => model.id)).toEqual(["shared-model"]);
+    expect(shared?.decisionModels.map((model) => model.id)).toEqual([
+      "decision-only",
+      "shared-model",
+    ]);
+    const classifierOnly = providers.find((provider) => provider.provider === "classifier-only");
+    expect(classifierOnly).toMatchObject({
+      configured: true,
+      models: [],
+      decisionModels: [expect.objectContaining({ id: "cls-1", health: { status: "unknown" } })],
+    });
+    const chatOnly = providers.find((provider) => provider.provider === "chat-only");
+    expect(chatOnly?.decisionModels).toEqual([]);
+    expect(registry.getAvailableOfType).toHaveBeenCalledWith("classifier");
+  });
+
+  it("keeps visibility and health checks on chat models when IDs collide", async () => {
+    const { handlePicotConfig } = await loadConfigWithTempHome();
+    const registry = registryWithDecisionModels();
+    const ctx = { modelRegistry: registry as never };
+
+    await handlePicotConfig(
+      "set_model_visibility",
+      { provider: "shared", modelId: "shared-model", visible: true },
+      ctx,
+    );
+    const afterEnable = await handlePicotConfig("list_model_catalog", {}, ctx);
+    const sharedAfterEnable = providersOf(afterEnable).find(
+      (provider) => provider.provider === "shared",
+    );
+    expect(sharedAfterEnable?.models).toEqual([
+      expect.objectContaining({ id: "shared-model", visible: true }),
+    ]);
+    expect(sharedAfterEnable?.decisionModels.map((model) => model.id)).toEqual([
+      "decision-only",
+      "shared-model",
+    ]);
+
+    await handlePicotConfig(
+      "set_model_visibility",
+      { provider: "shared", modelId: "shared-model", visible: false },
+      ctx,
+    );
+    const afterDisable = await handlePicotConfig("list_model_catalog", {}, ctx);
+    const sharedAfterDisable = providersOf(afterDisable).find(
+      (provider) => provider.provider === "shared",
+    );
+    expect(sharedAfterDisable?.models).toEqual([
+      expect.objectContaining({ id: "shared-model", visible: false }),
+    ]);
+    expect(sharedAfterDisable?.decisionModels.map((model) => model.id)).toEqual([
+      "decision-only",
+      "shared-model",
+    ]);
+  });
+
+  it("checks classifier models only on request and stores their health separately", async () => {
+    const { home, handlePicotConfig } = await loadConfigWithTempHome();
+    const registry = registryWithDecisionModels();
+    const ctx = { modelRegistry: registry as never };
+    const prefsDir = join(home, ".pi", "agent");
+    mkdirSync(prefsDir, { recursive: true });
+    const prefsPath = join(prefsDir, "picot-models.json");
+    writeFileSync(
+      prefsPath,
+      JSON.stringify({
+        visibility: {},
+        health: { "classifier-only/cls-1": { status: "unhealthy", error: "chat failure" } },
+        migratedOptIn: true,
+      }),
+      "utf8",
+    );
+
+    const before = await handlePicotConfig("list_model_catalog", {}, ctx);
+    expect(registry.classify).not.toHaveBeenCalled();
+    const beforeClassifier = providersOf(before)
+      .find((provider) => provider.provider === "classifier-only")
+      ?.decisionModels.find((model) => model.id === "cls-1");
+    expect(beforeClassifier?.health.status).toBe("unknown");
+
+    const health = await handlePicotConfig(
+      "check_model_health",
+      { provider: "classifier-only" },
+      ctx,
+    );
+    expect(health).toMatchObject({
+      ok: true,
+      data: {
+        results: [
+          expect.objectContaining({
+            provider: "classifier-only",
+            modelId: "cls-1",
+            type: "classifier",
+            status: "healthy",
+          }),
+        ],
+      },
+    });
+    expect(registry.classify).toHaveBeenCalledTimes(1);
+    const saved = JSON.parse(readFileSync(prefsPath, "utf8"));
+    expect(saved.health["classifier-only/cls-1"].status).toBe("unhealthy");
+    expect(saved.decisionHealth["classifier-only/cls-1"].status).toBe("healthy");
+
+    const after = await handlePicotConfig("list_model_catalog", {}, ctx);
+    const afterClassifier = providersOf(after)
+      .find((provider) => provider.provider === "classifier-only")
+      ?.decisionModels.find((model) => model.id === "cls-1");
+    expect(afterClassifier?.health.status).toBe("healthy");
+  });
+
+  it("sanitizes classifier health errors and marks failed checks unhealthy", async () => {
+    const { handlePicotConfig } = await loadConfigWithTempHome();
+    const registry = registryWithDecisionModels();
+    registry.classify.mockResolvedValue({
+      stopReason: "error",
+      errorMessage: "Authorization: Bearer secret-token failed?api_key=leaked",
+    } as never);
+    const health = await handlePicotConfig(
+      "check_model_health",
+      { provider: "classifier-only" },
+      { modelRegistry: registry as never },
+    );
+    expect(health).toMatchObject({
+      ok: true,
+      data: {
+        results: [expect.objectContaining({ type: "classifier", status: "unhealthy" })],
+      },
+    });
+    const error = (health as { data: { results: { error: string }[] } }).data.results[0].error;
+    expect(error).not.toContain("secret-token");
+    expect(error).not.toContain("leaked");
+  });
+
+  it("checks a provider's available chat and classifier models together", async () => {
+    const { handlePicotConfig } = await loadConfigWithTempHome();
+    const registry = registryWithDecisionModels();
+    const fetchImpl = vi.fn(async () => {
+      return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = fetchImpl as unknown as typeof fetch;
+    try {
+      const health = await handlePicotConfig(
+        "check_model_health",
+        { provider: "shared" },
+        { modelRegistry: registry as never },
+      );
+      expect(health.ok).toBe(true);
+      const results = (health as { data: { results: { modelId: string; type: string }[] } }).data
+        .results;
+      expect(results).toContainEqual(
+        expect.objectContaining({ provider: "shared", modelId: "shared-model", type: "chat" }),
+      );
+      expect(
+        results
+          .filter((result) => result.type === "classifier")
+          .map((result) => result.modelId)
+          .sort(),
+      ).toEqual(["decision-only", "shared-model"]);
+      expect(registry.classify).toHaveBeenCalledTimes(2);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
 describe("picot config oauth operations", () => {
   it("rejects oauth_logout for providers outside the codex whitelist (design §3)", async () => {
     const { handlePicotConfig } = await loadConfigWithTempHome();

@@ -4,8 +4,11 @@
 import { readFileSync } from "node:fs";
 import { JSDOM } from "jsdom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { setMessages } from "../i18n.js";
 import { readCatalogCache, writeCatalogCache } from "../models/catalog-cache.js";
 import { setupModelsPage } from "./models-page.js";
+
+const zhMessages = JSON.parse(readFileSync("public/locales/zh.json", "utf8"));
 
 describe("models provider editor", () => {
   let dom;
@@ -798,5 +801,375 @@ describe("models catalog first paint from cache", () => {
     live.resolve({ ok: true, data: { providers: LIVE_PROVIDERS } });
     await load;
     expect(container.querySelector(".settings-api-keys-loading")).toBeNull();
+  });
+});
+
+describe("decision model groups", () => {
+  function baseProviders() {
+    return [
+      {
+        provider: "shared",
+        displayName: "Shared",
+        configured: true,
+        source: "stored",
+        models: [
+          {
+            provider: "shared",
+            id: "shared-model",
+            available: true,
+            visible: true,
+            health: { status: "healthy", latencyMs: 10 },
+          },
+          {
+            provider: "shared",
+            id: "chat-two",
+            available: true,
+            visible: false,
+            health: { status: "unknown" },
+          },
+        ],
+        decisionModels: [
+          { id: "decision-only", health: { status: "healthy", latencyMs: 7 } },
+          { id: "shared-model", health: { status: "unknown" } },
+        ],
+      },
+      {
+        provider: "classifier-only",
+        displayName: "Classifier Only",
+        configured: true,
+        source: "stored",
+        models: [],
+        decisionModels: [{ id: "cls-1", health: { status: "unhealthy", error: "unreachable" } }],
+      },
+      {
+        provider: "chat-only",
+        displayName: "Chat Only",
+        configured: true,
+        source: "stored",
+        models: [
+          {
+            provider: "chat-only",
+            id: "chat-1",
+            available: true,
+            visible: true,
+            health: { status: "healthy" },
+          },
+        ],
+        decisionModels: [],
+      },
+    ];
+  }
+
+  let dom;
+  let providers;
+  let call;
+  let listCatalog;
+  let setModelVisibility;
+  let page;
+
+  beforeEach(() => {
+    setMessages(zhMessages);
+    providers = baseProviders();
+    dom = new JSDOM(`
+      <div class="settings-content">
+        <div id="settings-api-keys"></div>
+      </div>
+      <span id="inline-models-path"></span>
+      <textarea id="inline-models-textarea"></textarea>
+      <div id="inline-models-error" class="hidden"></div>
+      <button id="inline-models-save">Save</button>
+      <button id="inline-models-insert-example">Example</button>
+      <a id="models-config-docs-link"></a>
+    `);
+    globalThis.window = dom.window;
+    globalThis.document = dom.window.document;
+    listCatalog = vi.fn(async () => ({ ok: true, data: { providers } }));
+    setModelVisibility = vi.fn(async ({ provider, modelId, visible }) => {
+      const target = providers.find((item) => item.provider === provider);
+      const model = target?.models.find((item) => item.id === modelId);
+      if (model) model.visible = visible;
+      return { ok: true, data: {} };
+    });
+    call = vi.fn(async (operation, params) => {
+      if (operation === "list_model_catalog") return listCatalog();
+      if (operation === "read_models_config") {
+        return { ok: true, data: { path: "/a/models.json", content: '{"providers":{}}' } };
+      }
+      if (operation === "set_model_visibility") return setModelVisibility(params);
+      if (operation === "check_model_health") {
+        const results =
+          params.provider === "classifier-only"
+            ? [
+                {
+                  provider: "classifier-only",
+                  modelId: "cls-1",
+                  type: "classifier",
+                  status: "healthy",
+                  latencyMs: 4,
+                },
+              ]
+            : [
+                {
+                  provider: "shared",
+                  modelId: "shared-model",
+                  type: "chat",
+                  status: "healthy",
+                  latencyMs: 9,
+                },
+                {
+                  provider: "shared",
+                  modelId: "decision-only",
+                  type: "classifier",
+                  status: "healthy",
+                  latencyMs: 7,
+                },
+                {
+                  provider: "shared",
+                  modelId: "shared-model",
+                  type: "classifier",
+                  status: "unhealthy",
+                  error: "classifier failed",
+                },
+              ];
+        return { ok: true, data: { results } };
+      }
+      throw new Error(`Unexpected operation: ${operation}`);
+    });
+    page = setupModelsPage({
+      configGateway: { call },
+      oauthGateway: {
+        command: async () => ({ success: true, data: { providers: [] } }),
+        subscribe: () => () => {},
+      },
+      onModelConfigurationChanged: async () => {},
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    dom.window.close();
+    delete globalThis.window;
+    delete globalThis.document;
+  });
+
+  function selectProvider(name) {
+    const item = [...document.querySelectorAll(".models-provider-item")].find((el) =>
+      el.textContent.includes(name),
+    );
+    expect(item).toBeTruthy();
+    item.click();
+  }
+
+  test("labels both groups, defaults session open and decision closed, and toggles them independently", async () => {
+    await page.loadApiKeysPanel();
+    selectProvider("Shared");
+
+    const sessionGroup = document.querySelector('.api-model-group[data-model-group="session"]');
+    const decisionGroup = document.querySelector('.api-model-group[data-model-group="decision"]');
+    expect(sessionGroup).not.toBeNull();
+    expect(decisionGroup).not.toBeNull();
+    expect(sessionGroup.querySelector(".api-model-group-heading").textContent).toContain(
+      "会话模型",
+    );
+    expect(
+      sessionGroup.querySelector(".api-model-list-heading .api-model-group-toggle"),
+    ).toBeNull();
+    expect(decisionGroup.querySelector(".api-model-group-heading").textContent).toContain(
+      "决策模型",
+    );
+
+    const sessionToggle = sessionGroup.querySelector(".api-model-group-toggle");
+    const sessionBody = sessionGroup.querySelector(".api-model-group-body");
+    const decisionToggle = decisionGroup.querySelector(".api-model-group-toggle");
+    const decisionBody = decisionGroup.querySelector(".api-model-group-body");
+    expect(sessionToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(sessionBody.classList.contains("collapsed")).toBe(false);
+    expect(sessionBody.hidden).toBe(false);
+    expect(decisionToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(decisionBody.classList.contains("collapsed")).toBe(true);
+    expect(decisionBody.hidden).toBe(true);
+
+    expect(
+      [...decisionBody.querySelectorAll(".decision-model-row")].map((row) =>
+        row.textContent.trim(),
+      ),
+    ).toEqual(["decision-only", "shared-model"]);
+    expect(decisionBody.querySelectorAll("input, button, select, textarea")).toHaveLength(0);
+    expect(
+      decisionGroup.querySelectorAll(
+        ".api-model-select-all, .api-model-check-visible, .api-model-actions",
+      ),
+    ).toHaveLength(0);
+    expect(
+      sessionBody.querySelector('.api-model-row[data-model-id="shared-model"]'),
+    ).not.toBeNull();
+    expect(sessionBody.querySelectorAll(".api-model-visibility-toggle")).toHaveLength(2);
+
+    decisionToggle.click();
+    expect(decisionToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(decisionBody.classList.contains("collapsed")).toBe(false);
+    expect(decisionBody.hidden).toBe(false);
+    expect(sessionBody.classList.contains("collapsed")).toBe(false);
+
+    sessionToggle.click();
+    expect(sessionToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(sessionBody.classList.contains("collapsed")).toBe(true);
+    expect(sessionBody.hidden).toBe(true);
+    expect(decisionBody.classList.contains("collapsed")).toBe(false);
+  });
+
+  test("shows classifier-only providers with a read-only decision group and no chat controls", async () => {
+    await page.loadApiKeysPanel();
+    selectProvider("Classifier Only");
+
+    expect(document.querySelector('.api-model-group[data-model-group="session"]')).toBeNull();
+    const decisionGroup = document.querySelector('.api-model-group[data-model-group="decision"]');
+    expect(decisionGroup).not.toBeNull();
+    expect(decisionGroup.querySelector(".api-model-group-heading").textContent).toContain(
+      "决策模型",
+    );
+    const checkButton = document.querySelector(".api-model-check-visible");
+    expect(checkButton).not.toBeNull();
+    expect(checkButton.disabled).toBe(false);
+    expect(document.querySelector(".api-model-select-all-toggle")).toBeNull();
+    expect(document.querySelector(".api-key-row-header .api-provider-toggle").hidden).toBe(true);
+
+    const decisionToggle = decisionGroup.querySelector(".api-model-group-toggle");
+    expect(decisionToggle.getAttribute("aria-expanded")).toBe("false");
+    decisionToggle.click();
+    expect(
+      [...decisionGroup.querySelectorAll(".decision-model-row")].map((row) =>
+        row.textContent.trim(),
+      ),
+    ).toEqual(["cls-1"]);
+    expect(
+      decisionGroup.querySelector(".decision-model-row .api-model-health-dot")?.className,
+    ).toBe("api-model-health-dot unhealthy");
+  });
+
+  test("keeps chat visibility controls scoped while checking both model types on click", async () => {
+    await page.loadApiKeysPanel();
+    selectProvider("Shared");
+    const decisionToggle = document.querySelector(
+      '.api-model-group[data-model-group="decision"] .api-model-group-toggle',
+    );
+    decisionToggle.click();
+
+    const selectAll = document.querySelector(".api-model-select-all-toggle");
+    expect(selectAll.checked).toBe(false);
+    expect(selectAll.indeterminate).toBe(true);
+    expect(document.querySelectorAll(".api-model-visibility-toggle")).toHaveLength(2);
+
+    const toggle = document.querySelector(
+      '.api-model-row[data-model-id="shared-model"] .api-model-visibility-toggle',
+    );
+    const oldMain = document.querySelector(".models-config-main");
+    toggle.checked = false;
+    toggle.dispatchEvent(new dom.window.Event("change"));
+    await vi.waitFor(() => {
+      expect(setModelVisibility).toHaveBeenCalledWith({
+        provider: "shared",
+        modelId: "shared-model",
+        visible: false,
+      });
+    });
+    await vi.waitFor(() => {
+      expect(document.querySelector(".models-config-main")).not.toBe(oldMain);
+    });
+    await vi.waitFor(() => {
+      const current = document.querySelector(
+        '.api-model-row[data-model-id="shared-model"] .api-model-visibility-toggle',
+      );
+      expect(current.checked).toBe(false);
+    });
+    const decisionGroup = document.querySelector('.api-model-group[data-model-group="decision"]');
+    expect(
+      decisionGroup.querySelector(".api-model-group-body").classList.contains("collapsed"),
+    ).toBe(false);
+    expect(
+      [...decisionGroup.querySelectorAll(".decision-model-row")].map((row) =>
+        row.textContent.trim(),
+      ),
+    ).toEqual(["decision-only", "shared-model"]);
+    const decisionDots = [
+      ...decisionGroup.querySelectorAll(".decision-model-row .api-model-health-dot"),
+    ];
+    expect(decisionDots.map((dot) => dot.className)).toEqual([
+      "api-model-health-dot healthy",
+      "api-model-health-dot unknown",
+    ]);
+    expect(
+      decisionGroup.querySelector(
+        ".api-model-group-body input, .api-model-group-body button, .api-model-group-body .api-model-health-status",
+      ),
+    ).toBeNull();
+    expect(call.mock.calls.some(([operation]) => operation === "check_model_health")).toBe(false);
+
+    document.querySelector(".api-model-check-visible").click();
+    await vi.waitFor(() => {
+      expect(call).toHaveBeenCalledWith(
+        "check_model_health",
+        { provider: "shared" },
+        {
+          timeoutMs: 120000,
+        },
+      );
+    });
+    await vi.waitFor(() => {
+      const className = (modelId) =>
+        document.querySelector(
+          `.decision-model-row[data-model-id="${modelId}"] .api-model-health-dot`,
+        )?.className;
+      expect(className("decision-only")).toBe("api-model-health-dot healthy");
+      expect(className("shared-model")).toBe("api-model-health-dot unhealthy");
+      expect(
+        document.querySelector('.api-model-row[data-model-id="shared-model"] .api-model-health-dot')
+          ?.className,
+      ).toBe("api-model-health-dot healthy");
+    });
+  });
+
+  test("keeps the scrolled session model list at the same offset across an async visibility refresh", async () => {
+    let resolveReload;
+    const reload = new Promise((resolve) => {
+      resolveReload = resolve;
+    });
+    listCatalog.mockResolvedValueOnce({ ok: true, data: { providers } });
+    await page.loadApiKeysPanel();
+    selectProvider("Shared");
+    const oldMain = document.querySelector(".models-config-main");
+    const providerList = document.querySelector(".models-provider-list");
+    oldMain.scrollTop = 640;
+    providerList.scrollTop = 40;
+    document.querySelector(".settings-content").scrollTop = 120;
+
+    listCatalog.mockImplementationOnce(async () => {
+      await reload;
+      return { ok: true, data: { providers } };
+    });
+    const toggle = document.querySelector(
+      '.api-model-row[data-model-id="shared-model"] .api-model-visibility-toggle',
+    );
+    toggle.checked = false;
+    toggle.dispatchEvent(new dom.window.Event("change"));
+    await vi.waitFor(() => {
+      expect(listCatalog).toHaveBeenCalledTimes(2);
+    });
+    resolveReload();
+    await vi.waitFor(() => {
+      expect(document.querySelector(".models-config-main") !== oldMain).toBe(true);
+    });
+    await vi.waitFor(() => {
+      const current = document.querySelector(
+        '.api-model-row[data-model-id="shared-model"] .api-model-visibility-toggle',
+      );
+      expect(current).not.toBeNull();
+      expect(current.checked).toBe(false);
+    });
+    const newMain = document.querySelector(".models-config-main");
+    expect(newMain).not.toBe(oldMain);
+    expect(newMain.scrollTop).toBe(640);
+    expect(document.querySelector(".models-provider-list").scrollTop).toBe(40);
+    expect(document.querySelector(".settings-content").scrollTop).toBe(120);
   });
 });

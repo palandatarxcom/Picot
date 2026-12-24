@@ -90,6 +90,7 @@ type ModelHealth = {
 type ModelPreferencesFile = {
   visibility?: Record<string, boolean>;
   health?: Record<string, ModelHealth>;
+  decisionHealth?: Record<string, ModelHealth>;
   /**
    * One-time migration marker for the opt-in visibility flip: legacy files
    * predate "visible must be true", so their never-toggled models (which the
@@ -112,6 +113,14 @@ type CatalogModel = {
 type CatalogRegistry = {
   getAll: () => CatalogModel[];
   getAvailable: () => CatalogModel[] | Promise<CatalogModel[]>;
+  getAvailableOfType?: (type: "classifier", provider?: string) => Promise<readonly CatalogModel[]>;
+  classify?: (
+    model: CatalogModel,
+    context: {
+      state: Record<string, unknown>;
+      questions: Record<string, unknown>;
+    },
+  ) => Promise<{ stopReason?: string; errorMessage?: string } | undefined>;
   getProviderAuthStatus: (provider: string) => {
     configured?: boolean;
     source?: string;
@@ -470,6 +479,8 @@ function sanitizeHealthError(error: unknown): string {
   return raw
     .replace(/sk-[A-Za-z0-9_-]{6,}/g, "[REDACTED]")
     .replace(/\bbearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "bearer [REDACTED]")
+    .replace(/\b(token|key|secret|authorization|code)\s*[=:]\s*[^\s&]+/gi, "$1=[REDACTED]")
+    .replace(/\?[^\s]*/g, "?[REDACTED]")
     .slice(0, 240);
 }
 
@@ -485,7 +496,9 @@ class ModelPreferencesStore {
   }
 
   read(): Required<ModelPreferencesFile> {
-    if (!fs.existsSync(this.path)) return { visibility: {}, health: {}, migratedOptIn: false };
+    if (!fs.existsSync(this.path)) {
+      return { visibility: {}, health: {}, decisionHealth: {}, migratedOptIn: false };
+    }
     try {
       const parsed = JSON.parse(fs.readFileSync(this.path, "utf8")) as ModelPreferencesFile;
       return {
@@ -499,10 +512,16 @@ class ModelPreferencesStore {
           parsed.health && typeof parsed.health === "object" && !Array.isArray(parsed.health)
             ? parsed.health
             : {},
+        decisionHealth:
+          parsed.decisionHealth &&
+          typeof parsed.decisionHealth === "object" &&
+          !Array.isArray(parsed.decisionHealth)
+            ? parsed.decisionHealth
+            : {},
         migratedOptIn: parsed.migratedOptIn === true,
       };
     } catch {
-      return { visibility: {}, health: {}, migratedOptIn: false };
+      return { visibility: {}, health: {}, decisionHealth: {}, migratedOptIn: false };
     }
   }
 
@@ -539,9 +558,15 @@ class ModelPreferencesStore {
     this.write(prefs);
   }
 
-  setHealth(provider: string, modelId: string, health: ModelHealth): void {
+  setHealth(
+    provider: string,
+    modelId: string,
+    health: ModelHealth,
+    type: "chat" | "classifier" = "chat",
+  ): void {
     const prefs = this.read();
-    prefs.health[modelPreferenceKey(provider, modelId)] = normalizeModelHealth(health);
+    const target = type === "classifier" ? prefs.decisionHealth : prefs.health;
+    target[modelPreferenceKey(provider, modelId)] = normalizeModelHealth(health);
     this.write(prefs);
   }
 }
@@ -591,6 +616,7 @@ async function refreshModelRegistry(registry?: CatalogRegistry | null): Promise<
 async function buildModelCatalog(registry: CatalogRegistry, preferences: ModelPreferencesStore) {
   const allModels = registry.getAll();
   const availableModels = await registry.getAvailable();
+  const availableClassifierModels = (await registry.getAvailableOfType?.("classifier")) ?? [];
   // The one-time opt-in migration needs the available set; run it before any
   // isVisible read below so a legacy user's first catalog already carries
   // their pre-flip defaults.
@@ -613,7 +639,9 @@ async function buildModelCatalog(registry: CatalogRegistry, preferences: ModelPr
   // so the catalog TTL stays the only staleness window.
   const prefs = preferences.read();
   const providerNames = Array.from(
-    new Set(allModels.map((model) => model.provider).filter(Boolean)),
+    new Set(
+      [...allModels, ...availableClassifierModels].map((model) => model.provider).filter(Boolean),
+    ),
   ).sort() as string[];
 
   return {
@@ -650,6 +678,19 @@ async function buildModelCatalog(registry: CatalogRegistry, preferences: ModelPr
               health: normalizeModelHealth(prefs.health[key]),
             };
           }),
+        // Decision (classifier) models stay out of session visibility and
+        // chat health; their health is stored under the isolated decisionHealth map.
+        decisionModels: availableClassifierModels
+          .filter((model) => model.provider === providerName && model.id)
+          .map((model) => {
+            const modelId = model.id as string;
+            const key = modelPreferenceKey(providerName, modelId);
+            return {
+              id: modelId,
+              health: normalizeModelHealth(prefs.decisionHealth[key]),
+            };
+          })
+          .sort((a, b) => a.id.localeCompare(b.id)),
       };
     }),
   };
@@ -843,16 +884,17 @@ async function runModelHealthCheck(
   registry: CatalogRegistry,
   model: CatalogModel,
   preferences: ModelPreferencesStore,
-): Promise<{ provider: string; modelId: string } & ModelHealth> {
+): Promise<{ provider: string; modelId: string; type: "chat" } & ModelHealth> {
   const provider = model.provider as string;
   const modelId = model.id as string;
   const startedAt = Date.now();
   try {
     const httpProbe = await runHttpModelHealthCheck(registry, model);
     const probe = httpProbe ?? (await runSessionModelHealthCheck(model));
-    const result: { provider: string; modelId: string } & ModelHealth = {
+    const result: { provider: string; modelId: string; type: "chat" } & ModelHealth = {
       provider,
       modelId,
+      type: "chat",
       status: probe.ok ? "healthy" : "unhealthy",
       checkedAt: new Date().toISOString(),
       latencyMs: httpProbe?.latencyMs ?? Date.now() - startedAt,
@@ -862,9 +904,10 @@ async function runModelHealthCheck(
     invalidateModelCatalogCache();
     return result;
   } catch (e: unknown) {
-    const result: { provider: string; modelId: string } & ModelHealth = {
+    const result: { provider: string; modelId: string; type: "chat" } & ModelHealth = {
       provider,
       modelId,
+      type: "chat",
       status: "unhealthy",
       checkedAt: new Date().toISOString(),
       latencyMs: Date.now() - startedAt,
@@ -874,6 +917,50 @@ async function runModelHealthCheck(
     invalidateModelCatalogCache();
     return result;
   }
+}
+
+async function runClassifierHealthCheck(
+  registry: CatalogRegistry,
+  model: CatalogModel,
+  preferences: ModelPreferencesStore,
+): Promise<{ provider: string; modelId: string; type: "classifier" } & ModelHealth> {
+  const provider = model.provider as string;
+  const modelId = model.id as string;
+  const startedAt = Date.now();
+  let health: ModelHealth;
+  try {
+    if (typeof registry.classify !== "function") {
+      throw new Error("Decision model health check is unavailable");
+    }
+    const result = await registry.classify(model, {
+      state: { healthCheck: true },
+      questions: {
+        reachable: {
+          type: "bool",
+          instructions: "Is the classification service responding?",
+          criteria: { true: "Responding", false: "Not responding" },
+        },
+      },
+    });
+    const ok = result?.stopReason === "stop";
+    health = {
+      status: ok ? "healthy" : "unhealthy",
+      checkedAt: new Date().toISOString(),
+      latencyMs: Date.now() - startedAt,
+      error: ok ? undefined : sanitizeHealthError(result?.errorMessage || "Health check failed"),
+    };
+  } catch (e: unknown) {
+    health = {
+      status: "unhealthy",
+      checkedAt: new Date().toISOString(),
+      latencyMs: Date.now() - startedAt,
+      error: sanitizeHealthError(e),
+    };
+  }
+  const result = { provider, modelId, type: "classifier" as const, ...health };
+  preferences.setHealth(provider, modelId, health, "classifier");
+  invalidateModelCatalogCache();
+  return result;
 }
 
 function readConfigFile(filePath: string, fallback: string): { content: string; path: string } {
@@ -1731,11 +1818,21 @@ export async function handlePicotConfig(
           if (modelId) return model.id === modelId;
           return availableKeys.has(modelPreferenceKey(provider, model.id as string));
         });
-        if (models.length === 0) throw new Error("No matching models available for health check");
-        // Parallel: N models used to cost N x the probe latency in series.
-        const results = await Promise.all(
-          models.map((model) => runModelHealthCheck(reg, model, preferences)),
+        const classifiers = ((await reg.getAvailableOfType?.("classifier", provider)) ?? []).filter(
+          (model) => {
+            if (model.provider !== provider || !model.id) return false;
+            if (modelId) return model.id === modelId;
+            return true;
+          },
         );
+        if (models.length === 0 && classifiers.length === 0) {
+          throw new Error("No matching models available for health check");
+        }
+        // Parallel: N models used to cost N x the probe latency in series.
+        const results = await Promise.all([
+          ...models.map((model) => runModelHealthCheck(reg, model, preferences)),
+          ...classifiers.map((model) => runClassifierHealthCheck(reg, model, preferences)),
+        ]);
         return { ok: true, data: { results } };
       }
 

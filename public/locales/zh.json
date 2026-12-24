@@ -1483,6 +1483,8 @@
       "summary": "{enabled} 个已启用 · {healthy} 个健康 · {issues} 个问题",
       "loadFailed": "加载提供者失败。",
       "toggleModels": "切换 {provider} 模型",
+      "sessionModels": "会话模型",
+      "decisionModels": "决策模型",
       "model": "模型",
       "selectAll": "选择全部 {provider} 模型",
       "deselectAll": "取消选择全部 {provider} 模型",
