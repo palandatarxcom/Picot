@@ -17,7 +17,7 @@ function parseRoot(value) {
 }
 
 function normalizedParts(value) {
-  const slashPath = value.replaceAll("\\", "/");
+  const slashPath = stripWindowsVerbatimPrefix(value.replaceAll("\\", "/"));
   const { root, rest } = parseRoot(slashPath);
   const parts = [];
   for (const part of rest) {
@@ -41,7 +41,7 @@ function joinRoot(root, parts) {
 
 export function normalizeLocalPath(value) {
   if (typeof value !== "string") return "";
-  const { root, parts } = normalizedParts(stripWindowsVerbatimPrefix(value.trim()));
+  const { root, parts } = normalizedParts(value.trim());
   return joinRoot(root, parts);
 }
 
@@ -62,8 +62,8 @@ export function localPathKey(value) {
 // Windows verbatim paths (`\\?\C:\...`, from Rust `canonicalize`) must lose
 // their prefix before root parsing, mirroring pi_launch::strip_verbatim_prefix.
 function stripWindowsVerbatimPrefix(value) {
-  if (value.startsWith("\\\\?\\UNC\\")) return `\\\\${value.slice(8)}`;
-  if (value.startsWith("\\\\?\\")) return value.slice(4);
+  if (/^\/\/\?\/UNC\//i.test(value)) return `//${value.slice(8)}`;
+  if (/^\/\/\?\/[A-Za-z]:\//.test(value)) return value.slice(4);
   return value;
 }
 
@@ -106,12 +106,14 @@ export function relativeLocalPath(filePath, workspaceRoot) {
   const file = normalizeLocalPath(filePath);
   const root = normalizeLocalPath(workspaceRoot);
   if (!file || !root) return null;
-  if (sameLocalPath(file, root)) return "";
-  const windowsStyle = /^(?:[A-Za-z]:\/|\/\/)/.test(file) && /^(?:[A-Za-z]:\/|\/\/)/.test(root);
-  const cmpFile = windowsStyle ? file.toLowerCase() : file;
-  const cmpRoot = windowsStyle ? root.toLowerCase() : root;
+  const cmpFile = localPathKey(file);
+  const cmpRoot = localPathKey(root);
+  if (cmpFile === cmpRoot) return "";
   const prefix = cmpRoot.endsWith("/") ? cmpRoot : `${cmpRoot}/`;
-  return cmpFile.startsWith(prefix) ? file.slice(prefix.length) : null;
+  // A Unicode case fold can change length, but never the number of components.
+  return cmpFile.startsWith(prefix)
+    ? file.split("/").slice(root.replace(/\/$/, "").split("/").length).join("/")
+    : null;
 }
 
 export function basenameLocalPath(value) {

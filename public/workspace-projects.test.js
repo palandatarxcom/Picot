@@ -64,6 +64,33 @@ describe("mergeRegistryWorkspaces", () => {
     expect(stray.source).toBe("live");
   });
 
+  test("distinct registry ids keep separate rows, cached sessions, and live instances", () => {
+    const rows = ROWS.map((row, i) => ({
+      ...row,
+      canonicalPath: i === 0 ? "C:/Repo/App" : "C:/Repo/app",
+    }));
+    const instances = [
+      { cwd: "c:/repo/app", workspaceId: "uuid-b", port: 2 },
+      { cwd: "C:/Repo/App", port: 1 },
+    ];
+    const previous = rows.map((row) => ({
+      source: "registry",
+      registryId: row.workspaceId,
+      path: row.canonicalPath,
+      sessions: [{ filePath: `/sessions/${row.workspaceId}.jsonl` }],
+    }));
+    const { projects } = mergeRegistryWorkspaces(rows, instances, previous);
+    expect(projects.map((row) => row.registryId)).toEqual(["uuid-a", "uuid-b"]);
+    expect(projects.map((row) => row.runningInstances.map((item) => item.port))).toEqual([
+      [1],
+      [2],
+    ]);
+    expect(projects.map((row) => row.sessions[0].filePath)).toEqual([
+      "/sessions/uuid-a.jsonl",
+      "/sessions/uuid-b.jsonl",
+    ]);
+  });
+
   test("reconciles provisional ids to registered ones without duplicates", () => {
     const previous = [{ workspaceId: "path:/work/a", path: "/work/a", isProvisional: true }];
     const { projects, reconciliations } = mergeRegistryWorkspaces([ROWS[0]], [], previous);

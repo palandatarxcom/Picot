@@ -1431,6 +1431,65 @@ function fileSwitchSnapshot(socket, file, text, sequence) {
   });
 }
 
+test("Resume rejects the abandoned disk tip after a Windows file alias change", async () => {
+  const u1 = {
+    type: "message",
+    id: "u1",
+    parentId: null,
+    message: { role: "user", content: "root question" },
+  };
+  const reply = (id, text) => ({
+    type: "message",
+    id,
+    parentId: "u1",
+    message: { role: "assistant", content: [{ type: "text", text }] },
+  });
+  const tree = {
+    entries: [u1, reply("resume", "resumed answer"), reply("tip", "abandoned tip")],
+    leafId: "tip",
+  };
+  FakeWebSocket.getEntriesData = tree;
+  try {
+    await import("./app.js?resume-windows-alias");
+    const socket = FakeWebSocket.instances.at(-1);
+    FakeWebSocket.suppressSnapshot = true;
+    fileSwitchSnapshot(socket, String.raw`\\?\C:\Pi\Sessions\A.jsonl`, "before Resume", 43);
+    document.getElementById("file-sidebar-info-tab").click();
+    const branch = () => document.querySelector('#info-panel [data-branch-id="resume"]');
+    await vi.waitFor(() => expect(branch()).not.toBeNull());
+    branch().querySelector(".info-panel-branch-summary").click();
+    const resume = branch().querySelector(".info-panel-resume");
+    expect(resume.disabled).toBe(false);
+
+    FakeWebSocket.getEntriesData = "fail";
+    FakeWebSocket.treeData = tree;
+    FakeWebSocket.diskMessages = [{ role: "user", content: "wrong disk tip", entryId: "tip" }];
+    const count = (operation) =>
+      socket.sent.filter((frame) => frame.operation === operation).length;
+    const diskReads = count("read_session_messages");
+    const treeReads = count("read_session_tree");
+    const snapshots = () =>
+      socket.sent.filter((frame) => frame.type === "runtime_snapshot_request").length;
+    const before = snapshots();
+    resume.click();
+    await vi.waitFor(() => expect(snapshots()).toBeGreaterThan(before));
+
+    fileSwitchSnapshot(socket, "c:/pi/sessions/a.jsonl", "resumed snapshot", 44);
+    await vi.waitFor(() =>
+      expect(document.querySelector('#info-panel [role="alert"]')).not.toBeNull(),
+    );
+    expect(document.getElementById("messages").textContent).toContain("resumed snapshot");
+    expect(document.getElementById("messages").textContent).not.toContain("wrong disk tip");
+    expect(count("read_session_messages")).toBe(diskReads);
+    expect(count("read_session_tree")).toBe(treeReads);
+  } finally {
+    FakeWebSocket.suppressSnapshot = false;
+    FakeWebSocket.diskMessages = null;
+    FakeWebSocket.treeData = null;
+    FakeWebSocket.getEntriesData = null;
+  }
+});
+
 test("F1: a late Edit ack after A-B-A switches neither prefills nor re-anchors", async () => {
   FakeWebSocket.getEntriesData = {
     entries: [
@@ -1500,14 +1559,23 @@ test("F1: a late disk reply for the previous file never paints the switched tran
       expect(document.getElementById("messages").textContent).toContain("hello from snapshot");
     });
     await vi.waitFor(() => expect(FakeWebSocket.heldDisk.length).toBeGreaterThanOrEqual(1));
+    const repliesForA = FakeWebSocket.heldDisk.splice(0);
+    // The mock captures the reply at request time. Once B is confirmed, its
+    // own hydration must return B's history, even with the same routing id.
+    FakeWebSocket.diskMessages = [{ role: "user", entryId: "db1", content: "B question" }];
     fileSwitchSnapshot(socket, "/pi/sessions/--ws-1--/session-b.jsonl", "B question", 43);
     await vi.waitFor(() => {
       expect(document.getElementById("messages").textContent).toContain("B question");
     });
-    for (const release of FakeWebSocket.heldDisk.splice(0)) release();
+    await vi.waitFor(() => expect(FakeWebSocket.heldDisk).toHaveLength(1));
+    for (const release of repliesForA) release();
     await new Promise((resolve) => setTimeout(resolve, 80));
     expect(document.getElementById("messages").textContent).not.toContain("A DISK ONLY");
     expect(document.getElementById("messages").textContent).toContain("B question");
+    FakeWebSocket.heldDisk.shift()();
+    await vi.waitFor(() =>
+      expect(document.querySelector('#messages [data-entry-id="db1"]')).not.toBeNull(),
+    );
   } finally {
     FakeWebSocket.holdDisk = false;
     FakeWebSocket.heldDisk = [];

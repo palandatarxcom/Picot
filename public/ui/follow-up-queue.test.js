@@ -6,6 +6,10 @@ function stubStorage() {
   const map = new Map();
   return {
     getItem: (key) => map.get(key) ?? null,
+    get length() {
+      return map.size;
+    },
+    key: (index) => [...map.keys()][index] ?? null,
     setItem: (key, value) => map.set(key, String(value)),
     removeItem: (key) => map.delete(key),
     _map: map,
@@ -46,6 +50,60 @@ describe("createFollowUpQueue", () => {
     expect(reloaded.items("/pi/sessions/s1.jsonl").map((item) => item.text)).toEqual([
       "survives reload",
     ]);
+  });
+
+  test("merges old Windows spellings in FIFO order without duplicating message ids", () => {
+    const legacy = String.raw`C:\Users\Lin\S.jsonl`;
+    const verbatim = String.raw`\\?\C:\USERS\LIN\S.jsonl`;
+    const key = (file) => `pi-studio:followup-queue:${file}`;
+    const canonical = "c:/users/lin/s.jsonl";
+    const old = { id: "old", text: "old", createdAt: 1 };
+    const newer = { id: "new", text: "new", createdAt: 2 };
+    storage.setItem(key(legacy), JSON.stringify([old, newer]));
+    storage.setItem(key(verbatim), JSON.stringify([old]));
+    storage.setItem(key(canonical), JSON.stringify([newer]));
+
+    const queue = createFollowUpQueue({ storage });
+    expect(queue.items(canonical)).toEqual([old, newer]);
+    expect(JSON.parse(storage.getItem(key(canonical)))).toEqual([old, newer]);
+    expect(storage.getItem(key(legacy))).toBeNull();
+    expect(storage.getItem(key(verbatim))).toBeNull();
+    expect(createFollowUpQueue({ storage }).items(legacy)).toEqual([old, newer]);
+  });
+
+  test("a failed migration write leaves the old Windows queue intact", () => {
+    const file = String.raw`C:\Users\Lin\S.jsonl`;
+    const legacyKey = `pi-studio:followup-queue:${file}`;
+    const old = { id: "old", text: "old", createdAt: 1 };
+    storage.setItem(legacyKey, JSON.stringify([old]));
+    vi.spyOn(storage, "setItem").mockImplementationOnce(() => {
+      throw new DOMException("quota", "QuotaExceededError");
+    });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const queue = createFollowUpQueue({ storage });
+    expect(queue.items(file)).toEqual([old]);
+    expect(JSON.parse(storage.getItem(legacyKey))).toEqual([old]);
+    expect(queue.shift(file)).toEqual(old);
+    expect(storage.getItem(legacyKey)).toBeNull();
+    expect(createFollowUpQueue({ storage }).items(file)).toEqual([]);
+  });
+
+  test("retry does not overwrite a legacy queue changed by another window", () => {
+    const file = String.raw`C:\Users\Lin\S.jsonl`;
+    const legacyKey = `pi-studio:followup-queue:${file}`;
+    const old = { id: "old", text: "old", createdAt: 1 };
+    const added = { id: "added", text: "added", createdAt: 2 };
+    storage.setItem(legacyKey, JSON.stringify([old]));
+    vi.spyOn(storage, "setItem").mockImplementationOnce(() => {
+      throw new DOMException("quota", "QuotaExceededError");
+    });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const queue = createFollowUpQueue({ storage });
+    expect(queue.items(file)).toEqual([old]);
+    storage.setItem(legacyKey, JSON.stringify([old, added]));
+    expect(queue.shift(file)).toBeNull();
+    expect(JSON.parse(storage.getItem(legacyKey))).toEqual([old, added]);
+    expect(createFollowUpQueue({ storage }).items(file)).toEqual([old, added]);
   });
 
   test("remove deletes exactly one item and persists the rest", () => {

@@ -18,6 +18,17 @@ test("localPathKey folds case only for Windows drive/UNC paths", () => {
   expect(localPathKey("")).toBe("");
 });
 
+test("recognizes forward-slash and mixed-case extended UNC prefixes", () => {
+  expect(sameLocalPath("//?/UNC/Server/Share/Repo", "//server/share/repo")).toBe(true);
+  expect(sameLocalPath("\\\\?\\unc\\Server\\Share\\Repo", "//server/share/repo")).toBe(true);
+  expect(sameLocalPath("//?/C:/Repo", "c:/repo")).toBe(true);
+});
+
+test("a Unicode case fold cannot change the offset of the relative path", () => {
+  expect(relativeLocalPath("C:/İ/repo/File.ts", "c:/İ/repo")).toBe("File.ts");
+  expect(relativeLocalPath("C:/i\u0307/repo/File.ts", "c:/İ/repo")).toBe("File.ts");
+});
+
 test("relativeLocalPath compares Windows casing and separators", () => {
   expect(relativeLocalPath("c:\\work\\picot\\SRC\\app.ts", "C:/work/picot")).toBe("SRC/app.ts");
   expect(relativeLocalPath("/work/A.txt", "/work/a")).toBeNull();

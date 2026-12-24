@@ -19,6 +19,7 @@ export function createFollowUpQueue({
   maxPersistedTextChars = DEFAULT_MAX_PERSISTED_TEXT_CHARS,
 } = {}) {
   const sessions = new Map();
+  const legacyKeys = new Map();
   let warnedPersistence = false;
 
   // One bucket for null/undefined/"": callers mix `sessionKeyForDialogs()`'s
@@ -27,22 +28,55 @@ export function createFollowUpQueue({
   const normalized = (sessionFile) => localPathKey(sessionFile ?? "");
   const keyOf = (sessionFile) => `${KEY_PREFIX}${normalized(sessionFile)}`;
 
+  const validItem = (item) =>
+    item &&
+    typeof item.id === "string" &&
+    typeof item.text === "string" &&
+    typeof item.createdAt === "number";
+
   function load(rawSessionFile) {
     const sessionFile = normalized(rawSessionFile);
     const cached = sessions.get(sessionFile);
     if (cached) return cached;
     let items = [];
     try {
-      const raw = storage?.getItem(keyOf(sessionFile));
-      const parsed = raw ? JSON.parse(raw) : null;
-      if (Array.isArray(parsed)) {
-        items = parsed.filter(
-          (item) =>
-            item &&
-            typeof item.id === "string" &&
-            typeof item.text === "string" &&
-            typeof item.createdAt === "number",
-        );
+      const key = keyOf(sessionFile);
+      const raw = storage?.getItem(key) ?? null;
+      const stored = raw == null ? [] : JSON.parse(raw);
+      if (Array.isArray(stored)) items = stored.filter(validItem);
+      if (
+        /^(?:[a-z]:\/|\/\/)/.test(sessionFile) &&
+        Array.isArray(stored) &&
+        stored.every(validItem)
+      ) {
+        const aliases = new Map();
+        const byId = new Map(items.map((item) => [item.id, item]));
+        for (let i = 0; i < (storage?.length ?? 0); i++) {
+          const oldKey = storage.key(i);
+          if (
+            !oldKey?.startsWith(KEY_PREFIX) ||
+            oldKey === key ||
+            normalized(oldKey.slice(KEY_PREFIX.length)) !== sessionFile
+          )
+            continue;
+          try {
+            const oldRaw = storage.getItem(oldKey);
+            if (oldRaw == null) continue;
+            const old = JSON.parse(oldRaw);
+            if (!Array.isArray(old) || !old.every(validItem)) continue;
+            for (const item of old) {
+              if (!byId.has(item.id)) byId.set(item.id, item);
+            }
+            aliases.set(oldKey, oldRaw);
+          } catch {
+            // Leave an unreadable legacy key untouched.
+          }
+        }
+        if (aliases.size) {
+          items = [...byId.values()].sort((a, b) => a.createdAt - b.createdAt);
+          legacyKeys.set(sessionFile, { aliases, canonicalRaw: raw });
+          finishKeyMigration(sessionFile, items);
+        }
       }
     } catch {
       // Corrupt storage is an empty queue, not a crash: the queue is advisory
@@ -52,15 +86,56 @@ export function createFollowUpQueue({
     return items;
   }
 
-  function persist(sessionFile, items) {
-    const persistable = items.filter((item) => item.text.length <= maxPersistedTextChars);
+  function warnPersistence() {
+    if (!warnedPersistence) {
+      warnedPersistence = true;
+      console.error("[FollowUpQueue] Could not persist queue changes");
+    }
+  }
+
+  function finishKeyMigration(sessionFile, items) {
+    const migration = legacyKeys.get(sessionFile);
+    if (!migration) return true;
+    const { aliases } = migration;
+    const canonicalKey = keyOf(sessionFile);
     try {
-      storage?.setItem(keyOf(sessionFile), JSON.stringify(persistable));
-    } catch {
-      if (!warnedPersistence) {
-        warnedPersistence = true;
-        console.error("[FollowUpQueue] storage unavailable; queue is memory-only for this page");
+      // Do not overwrite a queue another window changed while migration was pending.
+      if (
+        storage.getItem(canonicalKey) !== migration.canonicalRaw ||
+        [...aliases].some(([key, raw]) => storage.getItem(key) !== raw)
+      ) {
+        warnPersistence();
+        return false;
       }
+      // Never delete the old copies before the full merged queue is durable.
+      const serialized = JSON.stringify(items);
+      storage.setItem(canonicalKey, serialized);
+      migration.canonicalRaw = serialized;
+      for (const [key, raw] of aliases) {
+        if (storage.getItem(key) !== raw) {
+          warnPersistence();
+          return false;
+        }
+        storage.removeItem(key);
+        aliases.delete(key);
+      }
+      legacyKeys.delete(sessionFile);
+      return true;
+    } catch {
+      warnPersistence();
+      return false;
+    }
+  }
+
+  function persist(sessionFile, items) {
+    if (!finishKeyMigration(normalized(sessionFile), items)) return false;
+    try {
+      const persistable = items.filter((item) => item.text.length <= maxPersistedTextChars);
+      storage?.setItem(keyOf(sessionFile), JSON.stringify(persistable));
+      return true;
+    } catch {
+      warnPersistence();
+      return false;
     }
   }
 
@@ -86,7 +161,8 @@ export function createFollowUpQueue({
     remove(sessionFile, id) {
       const items = load(sessionFile);
       const index = items.findIndex((item) => item.id === id);
-      if (index < 0) return null;
+      // Do not dispatch an item while a surviving legacy copy could replay it.
+      if (index < 0 || !finishKeyMigration(normalized(sessionFile), items)) return null;
       const [removed] = items.splice(index, 1);
       persist(sessionFile, items);
       return removed;
@@ -94,6 +170,7 @@ export function createFollowUpQueue({
     /** Remove and return the oldest item (drain sends one at a time). */
     shift(sessionFile) {
       const items = load(sessionFile);
+      if (!finishKeyMigration(normalized(sessionFile), items)) return null;
       const [head] = items.splice(0, 1);
       if (!head) return null;
       persist(sessionFile, items);
@@ -114,13 +191,13 @@ export function createFollowUpQueue({
      * the anonymous bucket and would otherwise never render or drain.
      */
     migrate(fromSessionFile, toSessionFile) {
+      if (normalized(fromSessionFile) === normalized(toSessionFile)) return;
       const moving = load(fromSessionFile);
       if (moving.length === 0) return;
       const target = load(toSessionFile);
       sessions.set(normalized(toSessionFile), [...moving, ...target]);
       sessions.set(normalized(fromSessionFile), []);
-      persist(toSessionFile, [...moving, ...target]);
-      persist(fromSessionFile, []);
+      if (persist(toSessionFile, [...moving, ...target])) persist(fromSessionFile, []);
     },
   };
 }

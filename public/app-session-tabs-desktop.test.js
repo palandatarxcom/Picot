@@ -1593,6 +1593,9 @@ test("a failed project session activation keeps the source project and its chat"
           ?.classList.contains("active"),
       ).toBe(true);
       expect(document.querySelector('.chat-tab-item[data-session-id="b1"]')).toBeNull();
+      expect(window.location.pathname).toBe(`/workspaces/${W1_ID}/sessions/s1`);
+      expect(document.querySelector(".tabs-current")?.dataset.workspaceId).toBe(`ws:${W1_ID}`);
+      expect(document.getElementById("workspace-indicator")?.textContent).toBe(W1);
     },
     { timeout: 3000 },
   );
@@ -5425,6 +5428,24 @@ test("classic: a failed select keeps the row unread and the previous row current
 function sidebarActiveRow() {
   return document.querySelector(".session-item.active")?.dataset.filePath ?? null;
 }
+
+test("classic: a Windows session row reads unread state saved under a path alias", async () => {
+  const file = "C:/Pi/Sessions/Second.jsonl";
+  localStorage.setItem(
+    "pi-studio-unread",
+    JSON.stringify([String.raw`\\?\c:\pi\sessions\second.jsonl`]),
+  );
+  harness.sessionsByWorkspace[W1_ID] = [
+    { id: "s1", filePath: S1, cwd: W1, name: "first", mtime: 2 },
+    { id: "s2", filePath: file, cwd: W1, name: "second", mtime: 1 },
+  ];
+  await bootClassic(() => import("./app.js?classic-windows-unread-alias"), {
+    tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
+    activeSessionId: "s1",
+  });
+  await expandClassicWorkspace();
+  await vi.waitFor(() => expect(classicRow(file)?.dataset.state).toBe("unread"));
+});
 
 test("classic: host task facts outrank a stale failed attention light", async () => {
   localStorage.setItem("pi-studio-unread", JSON.stringify([S2]));

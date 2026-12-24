@@ -868,11 +868,11 @@ describe("registry cache invalidation wiring", () => {
     await sidebar.setWorkspaceExpanded(beta, true);
     await settleFetches();
     await sidebar.setWorkspaceExpanded(beta, false);
-    expect(sidebar.workspaceSessionsCache.has("/work/beta")).toBe(true);
+    expect(sidebar.workspaceSessionsCache.has(beta.workspaceId)).toBe(true);
 
     await sidebar.refresh({ workspacePath: "/work/beta" });
 
-    expect(sidebar.workspaceSessionsCache.has("/work/beta")).toBe(false);
+    expect(sidebar.workspaceSessionsCache.has(beta.workspaceId)).toBe(false);
     expect(workspaceSessionsCalls().filter(([url]) => String(url).includes("beta"))).toHaveLength(
       1,
     );
@@ -899,8 +899,8 @@ describe("registry cache invalidation wiring", () => {
     expect(workspaceSessionsCalls().filter(([url]) => String(url).includes("beta"))).toHaveLength(
       1,
     );
-    expect(sidebar.workspaceSessionsCache.has("/work/beta")).toBe(true);
-    expect(sidebar.workspaceSessionsCache.has("/work/alpha")).toBe(true);
+    expect(sidebar.workspaceSessionsCache.has(beta.workspaceId)).toBe(true);
+    expect(sidebar.workspaceSessionsCache.has(alpha.workspaceId)).toBe(true);
   });
 });
 

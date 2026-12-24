@@ -128,22 +128,40 @@ export function mergeRegistryWorkspaces(
   runningInstances = [],
   previousProjects = [],
 ) {
-  const byKey = new Map();
-  const pathKeys = [];
+  const projects = [];
+  const registeredIds = new Set();
+  const registeredPaths = new Map();
+  for (const row of Array.isArray(registryRows) ? registryRows : []) {
+    const key = workspacePathKey(row?.canonicalPath);
+    if (!key) continue;
+    const ids = registeredPaths.get(key) || new Set();
+    ids.add(String(row.workspaceId));
+    registeredPaths.set(key, ids);
+  }
   const liveByPath = new Map();
+  const liveById = new Map();
   for (const instance of Array.isArray(runningInstances) ? runningInstances : []) {
     const path = normalizeWorkspacePath(instance?.cwd);
     const key = workspacePathKey(path);
     if (!key) continue;
+    if (instance.workspaceId) {
+      const id = String(instance.workspaceId);
+      const list = liveById.get(id) || [];
+      list.push({ ...instance, cwd: path });
+      liveById.set(id, list);
+    }
     const list = liveByPath.get(key) || [];
     list.push({ ...instance, cwd: path });
     liveByPath.set(key, list);
   }
 
-  const previousByPath = new Map(
+  const previousById = new Map(
     (Array.isArray(previousProjects) ? previousProjects : [])
       .filter((project) => project.source === "registry")
-      .map((project) => [workspacePathKey(project.path), project]),
+      .map((project) => [
+        String(project.registryId ?? stripIdPrefix(project.workspaceId)),
+        project,
+      ]),
   );
   for (const row of Array.isArray(registryRows) ? registryRows : []) {
     // The Rust layer serializes with rename_all = "camelCase"; no snake_case
@@ -151,8 +169,16 @@ export function mergeRegistryWorkspaces(
     const path = normalizeWorkspacePath(row?.canonicalPath);
     if (!path) continue;
     const key = workspacePathKey(path);
-    if (byKey.has(key)) continue;
-    const instances = liveByPath.get(key) || [];
+    const id = String(row.workspaceId);
+    if (registeredIds.has(id)) continue;
+    registeredIds.add(id);
+    const instances = [
+      ...(liveById.get(id) || []),
+      ...(liveByPath.get(key) || []).filter(
+        (instance) =>
+          !instance.workspaceId && (registeredPaths.get(key).size === 1 || instance.cwd === path),
+      ),
+    ];
     const lastOpenedMs = Number(row.lastOpenedAt ?? 0) * 1000;
     const activityAt = Math.max(
       Number.isFinite(lastOpenedMs) ? lastOpenedMs : 0,
@@ -162,7 +188,7 @@ export function mergeRegistryWorkspaces(
     // and cached session lists survive a refresh (the sidebar's "refresh"
     // button reloads rows server-side; without carry-over every badge would
     // flash to 0 and the one-shot warmup would never restore them).
-    const previousRow = previousByPath.get(key);
+    const previousRow = previousById.get(id);
     // Carry over cached sessions deduped by filePath: a previous page state
     // may already hold duplicate rows for the same file, and the remerge
     // contract collapses them instead of propagating both.
@@ -179,10 +205,10 @@ export function mergeRegistryWorkspaces(
       carriedSeen.add(fileKey);
       carriedSessions.push(session);
     }
-    byKey.set(key, {
+    const project = {
       // Registry identity is the DB UUID; stable across machines/renames.
-      workspaceId: `ws:${row.workspaceId}`,
-      registryId: String(row.workspaceId),
+      workspaceId: `ws:${id}`,
+      registryId: id,
       pinned: Boolean(row.pinned),
       path,
       folderName: row.displayName || folderName(path),
@@ -194,20 +220,18 @@ export function mergeRegistryWorkspaces(
       source: "registry",
       activityAt,
       lastActivityAt: activityAt,
-    });
-    attachLiveSessions(byKey.get(key));
-    pathKeys.push(key);
-  }
-
-  const projects = [];
-  for (const key of pathKeys) {
-    if (byKey.has(key)) projects.push(byKey.get(key));
+    };
+    attachLiveSessions(project);
+    projects.push(project);
   }
   // Unregistered live-only windows sort among themselves by activity.
   const provisional = [...liveByPath.keys()]
-    .filter((key) => !byKey.has(key))
+    .filter((key) => !registeredPaths.has(key))
     .map((key) => {
-      const instances = liveByPath.get(key) || [];
+      const instances = liveByPath
+        .get(key)
+        .filter((instance) => !registeredIds.has(String(instance.workspaceId)));
+      if (instances.length === 0) return null;
       const displayPath = instances[0]?.cwd || key;
       const activityAt = latestActivity([], instances);
       const row = {
@@ -225,22 +249,24 @@ export function mergeRegistryWorkspaces(
       attachLiveSessions(row);
       return row;
     })
+    .filter(Boolean)
     .sort((a, b) => b.activityAt - a.activityAt || a.workspaceId.localeCompare(b.workspaceId));
   projects.push(...provisional);
 
   // A provisional `path:` id resolves to its stable `ws:` id on this load;
   // the sidebar carries over expansion so rows do not snap back collapsed.
-  const previous = new Map(
-    (Array.isArray(previousProjects) ? previousProjects : []).map((project) => [
-      workspacePathKey(project.path),
-      project,
-    ]),
-  );
   const reconciliations = [];
-  for (const project of projects) {
-    if (project.source !== "registry") continue;
-    const old = previous.get(workspacePathKey(project.path));
-    if (old?.isProvisional && old.workspaceId !== project.workspaceId) {
+  for (const old of Array.isArray(previousProjects) ? previousProjects : []) {
+    if (!old.isProvisional) continue;
+    const key = workspacePathKey(old.path);
+    const candidates = projects.filter(
+      (project) => project.source === "registry" && workspacePathKey(project.path) === key,
+    );
+    const project =
+      candidates.length === 1
+        ? candidates[0]
+        : candidates.find((project) => project.path === normalizeWorkspacePath(old.path));
+    if (project && old.workspaceId !== project.workspaceId) {
       reconciliations.push({
         fromId: old.workspaceId,
         toId: project.workspaceId,

@@ -648,6 +648,11 @@ test("re-hides the Git tab when switching to a non-Git workspace while the panel
 
   await vi.waitFor(() => expect(gitTab.classList.contains("hidden")).toBe(true));
   expect(filesTab.getAttribute("aria-selected")).toBe("true");
+  const gitPill = document.getElementById("git-branch-indicator");
+  expect(gitPill.classList.contains("hidden")).toBe(true);
+  gitPill.querySelector("span").click();
+  expect(gitTab.getAttribute("aria-selected")).toBe("false");
+  expect(filesTab.getAttribute("aria-selected")).toBe("true");
 });
 
 test("hides the Git tab on entry to a non-Git workspace via the entry status probe even when workspace-info is unavailable", async () => {

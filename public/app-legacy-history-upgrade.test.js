@@ -503,6 +503,8 @@ async function importApp(query) {
   else if (query === "legacy-upgrade-a-b-a") await import("./app.js?legacy-upgrade-a-b-a");
   else if (query === "legacy-upgrade-file-identity")
     await import("./app.js?legacy-upgrade-file-identity");
+  else if (query === "legacy-disk-windows-alias")
+    await import("./app.js?legacy-disk-windows-alias");
   else if (query === "legacy-upgrade-switch-back")
     await import("./app.js?legacy-upgrade-switch-back");
   else if (query === "legacy-upgrade-meta-truncated")
@@ -912,8 +914,12 @@ test("a different file with the same session id does not inherit the paged overr
   });
   await waitFor(() => messages().textContent.includes("PAGED-FILE-S1"));
 
-  // Same workspace + session id, different confirmed file: this is a new
-  // history identity, so the host's legacy snapshot paints instead of paged.
+  // The adopted file must hydrate its own entry anchor, not reuse the paged
+  // override (or the transcript) from the previous file with the same id.
+  server.diskBySession.set(S1_ALT, {
+    messages: [{ role: "user", content: "ALT-FILE-DISK", entryId: "alt-u" }],
+    truncated: false,
+  });
   ws.reply(
     makeSnapshot(
       { workspaceId: "w1", sessionId: "s1", instanceId: "inst-one" },
@@ -925,9 +931,44 @@ test("a different file with the same session id does not inherit the paged overr
       },
     ),
   );
-  await waitFor(() => messages().textContent.includes("ALT-FILE-LEGACY-SNAPSHOT"));
+  await waitFor(() => messages().querySelector('[data-entry-id="alt-u"]'));
+  expect(messages().querySelector('[data-entry-id="alt-u"]').textContent).toContain(
+    "ALT-FILE-DISK",
+  );
+  expect(messages().textContent).not.toContain("PAGED-FILE-S1");
   expect(pageRequests()).toHaveLength(1);
-  expect(diskRequests()).toHaveLength(1);
+  expect(diskRequests().map((request) => request.sessionFile)).toEqual([S1, S1_ALT]);
+});
+
+test("legacy history coalesces Windows aliases in flight and retries after failure", async () => {
+  const ws = await boot("legacy-disk-windows-alias");
+  await waitFor(() => messages().querySelector('[data-entry-id="s1-u6"]'));
+  server.holdDisk = true;
+  const target = { workspaceId: "w1", sessionId: "s1", instanceId: "inst-one" };
+  const original = String.raw`\\?\C:\Pi\Sessions\Alt.jsonl`;
+  const alias = "c:/pi/sessions/alt.jsonl";
+  const snapshot = (sessionFile) => ws.reply(makeSnapshot(target, null, { sessionFile }));
+
+  snapshot(original);
+  await waitFor(() => server.pendingDisk.length === 1);
+  snapshot(alias);
+  await idle(80);
+  expect(server.pendingDisk.map((request) => request.sessionFile)).toEqual([original]);
+
+  ws.reply({ type: "error", requestId: server.pendingDisk[0].requestId, error: "temporary" });
+  await waitFor(() => globalThis.__picotSessionDebug.diskFetch?.status.startsWith("failed:"));
+  snapshot(alias);
+  await waitFor(() => server.pendingDisk.length === 2);
+  expect(server.pendingDisk[1].sessionFile).toBe(alias);
+  answerDisk(ws, server.pendingDisk[1], {
+    messages: [{ role: "user", content: "Retried Windows anchor", entryId: "retry-u" }],
+  });
+  await waitFor(() => messages().querySelector('[data-entry-id="retry-u"]'));
+  snapshot(original);
+  await idle(80);
+  expect(messages().querySelector('[data-entry-id="retry-u"]')).not.toBeNull();
+  expect(server.pendingDisk).toHaveLength(2);
+  expect(pageRequests()).toHaveLength(0);
 });
 
 test("an upgraded session stays paged after switching away and back despite legacy host mode", async () => {

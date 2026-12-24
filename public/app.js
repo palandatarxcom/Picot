@@ -795,7 +795,8 @@ const pagedHistoryOverrides = new Map();
 // New-host cold boot defers legacy disk hydration until the snapshot names
 // the session's historyMode; one hydration only (adoption handles switches).
 let canonicalBootHistoryPending = false;
-let diskHistoryStartKey = null;
+let diskHistoryLoad = null;
+let diskHistory = null;
 function normalizeHistoryMode(value) {
   return value === "paged" || value === "legacy" ? value : null;
 }
@@ -810,8 +811,7 @@ function rememberHistoryMode(target, mode) {
   historyModes.set(key, normalized);
 }
 function normalizeSessionIdentityFile(value) {
-  if (typeof value !== "string" || !value) return null;
-  return normalizeLocalPath(value) || value;
+  return typeof value === "string" && value ? value : null;
 }
 function pagedHistoryOverrideMatches(record, target, sessionFile, persistentSessionId) {
   if (!record || record.workspaceId !== target.workspaceId) return false;
@@ -848,7 +848,7 @@ function rememberPagedHistoryOverride(target, sessionFile = null, persistentSess
     persistentSessionId: normalizeSessionIdentityFile(persistentSessionId),
   };
   pagedHistoryOverrides.set(
-    `${record.workspaceId}\u0000${record.sessionId}\u0000${record.sessionFile || ""}\u0000${record.persistentSessionId || ""}`,
+    `${record.workspaceId}\u0000${record.sessionId}\u0000${localPathKey(record.sessionFile)}\u0000${record.persistentSessionId || ""}`,
     record,
   );
   return true;
@@ -965,7 +965,7 @@ if (wsClient.canonicalRoute) {
     // hydration. New hosts publish the per-session historyMode first: legacy
     // sessions then hydrate from disk and paged ones load pages on snapshot.
     const startCanonicalBootHistory = () => {
-      if (!historyPagingCapable()) void fetchDiskHistory(canonicalTarget);
+      if (!historyPagingCapable()) void maybeFetchLegacyDiskHistory(canonicalTarget);
       else canonicalBootHistoryPending = true;
     };
     if (wsClient.authenticated) startCanonicalBootHistory();
@@ -1146,6 +1146,10 @@ const sidebar = new SessionSidebar(
       void leaveClosedTabsProject(workspace);
     },
     isCurrentWorkspace: (project) => {
+      const id = wsClient.workspaceId;
+      if (project?.registryId && id && !/^(workspace|history|path):/.test(id)) {
+        return workspaceIdsMatch(project, id);
+      }
       const key = workspacePathKey(project?.path);
       return Boolean(key) && key === workspacePathKey(getCurrentWorkspacePath());
     },
@@ -1574,13 +1578,13 @@ function noteForegroundAdoption({ allowForkPrefill = false } = {}) {
 function markLiveNavStaleDisk(id) {
   treeNavSeq += 1;
   liveNavStaleDisk = {
-    key: `${foregroundTripleOf(id)}\n${normalizeSessionIdentityFile(id.sessionFile || mirrorActiveSessionFile || "") || ""}`,
+    key: `${foregroundTripleOf(id)}\n${localPathKey(id.sessionFile || mirrorActiveSessionFile)}`,
     seq: treeNavSeq,
   };
 }
 function isLiveNavStaleDiskActiveFor(id) {
   if (!liveNavStaleDisk) return false;
-  const file = normalizeSessionIdentityFile(id?.sessionFile || mirrorActiveSessionFile || "") || "";
+  const file = localPathKey(id?.sessionFile || mirrorActiveSessionFile);
   return liveNavStaleDisk.key === `${foregroundTripleOf(id)}\n${file}`;
 }
 let lastRenderedWelcomeWorkspacePath = null;
@@ -1617,7 +1621,7 @@ document
 
 function updateGitBranchIndicator(branch = "") {
   const name = typeof branch === "string" ? branch.trim() : "";
-  if (!name) {
+  if (!name || fileSidebarGitTab.classList.contains("hidden")) {
     gitBranchEl.classList.add("hidden");
     gitBranchLabel.textContent = "";
     return;
@@ -2457,10 +2461,10 @@ const gitResponseMatchesGeneration = (detail) =>
   detail?.workspaceGeneration != null && gitClient.generation === detail.workspaceGeneration;
 wsClient.addEventListener("gitStatus", (event) => {
   if (!gitResponseMatchesGeneration(event.detail)) return;
-  gitPanel.setSnapshot(event.detail.snapshot);
   // A successful status probe proves this workspace is a Git repository, so
   // the Git entry is usable even if the workspace-info probe was inconclusive.
   syncGitTabVisibility(true);
+  gitPanel.setSnapshot(event.detail.snapshot);
 });
 wsClient.addEventListener("gitAiCommitMessage", (event) => {
   if (!gitResponseMatchesGeneration(event.detail)) return;
@@ -2709,7 +2713,10 @@ function setSessionInfoTabAvailable(available) {
 }
 
 function setFileSidebarTab(tab) {
-  const resolved = tab === "info" && !sessionInfoTabAvailable ? "files" : tab;
+  const unavailable =
+    (tab === "info" && !sessionInfoTabAvailable) ||
+    (tab === "git" && fileSidebarGitTab.classList.contains("hidden"));
+  const resolved = unavailable ? "files" : tab;
   const showInfo = resolved === "info";
   const showGit = resolved === "git";
   fileSidebarInfoTab.classList.toggle("hidden", !sessionInfoTabAvailable);
@@ -2761,6 +2768,7 @@ function setFileSidebarTab(tab) {
 // tab on an explicit non-Git answer and never forces the tab visible.
 function syncGitTabVisibility(show) {
   fileSidebarGitTab?.classList.toggle("hidden", !show);
+  if (!show) updateGitBranchIndicator("");
   // Bounce out of the Git tab when hiding it, so a non-Git workspace never
   // leaves the user staring at the empty panel.
   if (!show && fileSidebarGitTab?.getAttribute("aria-selected") === "true") {
@@ -2803,6 +2811,7 @@ async function syncGitEntryForWorkspace(workspaceId) {
  * and flash the tab so the click is acknowledged rather than feeling inert.
  */
 function openFileSidebarTab(tab) {
+  if (tab === "git" && fileSidebarGitTab.classList.contains("hidden")) return;
   fileSidebar.classList.remove("collapsed");
   fileSidebarToggle.setAttribute("aria-pressed", "true");
   localStorage.setItem("pi-studio-file-sidebar", "open");
@@ -3029,7 +3038,8 @@ async function refreshInfoTree() {
   if (!target?.workspaceId || !target?.sessionId) return;
   const identity = captureForegroundIdentity();
   const seq = ++infoTreeSeq;
-  const sessionKey = `${target.sessionId}\n${mirrorActiveSessionFile || ""}`;
+  const navSeq = treeNavSeq;
+  const sessionKey = `${foregroundTripleOf(identity)}\n${localPathKey(identity.sessionFile)}`;
   if (infoTreeSessionKey !== sessionKey) {
     infoTreeSessionKey = sessionKey;
     // The tree on screen belongs to the previous session: clear it before
@@ -3049,7 +3059,8 @@ async function refreshInfoTree() {
   // A response paints only while its request still owns the panel: no newer
   // refresh started, and the frozen foreground identity is still current.
   // A stale completion neither paints nor touches loading/failure state.
-  const isCurrent = () => seq === infoTreeSeq && isForegroundIdentityCurrent(identity);
+  const isCurrent = () =>
+    seq === infoTreeSeq && navSeq === treeNavSeq && isForegroundIdentityCurrent(identity);
   // A legacy tree cut by the host's budget cannot show the full session tree;
   // upgrade this foreground session to paged and let the metadata op reload.
   const upgradeIfTruncated = () => {
@@ -3109,7 +3120,7 @@ async function refreshInfoTree() {
     // A session whose tree once exceeded a frame limit skips the runtime
     // get_entries attempt (a timeout-sized wait per refresh) and goes
     // straight to the budget-windowed disk source (Dr. Lin 2026-12-07).
-    if (!oversizedTreeSessions.has(target.sessionId)) {
+    if (!oversizedTreeSessions.has(target.sessionId) || isLiveNavStaleDiskActiveFor(identity)) {
       try {
         const data = await wsRequest({ type: "get_entries" });
         if (!isCurrent()) return;
@@ -3140,6 +3151,12 @@ async function refreshInfoTree() {
       }
     }
     if (!isCurrent()) return;
+    if (isLiveNavStaleDiskActiveFor(identity)) {
+      // Pi's branch moved, but the disk tip may still be on the abandoned branch.
+      infoPanel.updateTree({ entries: [], leafId: null });
+      infoPanel.setTreeLoadFailed(true);
+      return;
+    }
     try {
       const response = await wsClient.sendData("read_session_tree", {
         workspaceId: target.workspaceId,
@@ -3255,13 +3272,14 @@ async function reanchorAfterTreeNavigation(identity = captureForegroundIdentity(
     return;
   }
   diskHistory = null;
+  const navSeq = treeNavSeq;
   try {
     const live = await wsRequest({ type: "get_entries" }, 15000, {
       workspaceId: identity.workspaceId,
       sessionId: identity.sessionId,
       instanceId: identity.instanceId,
     });
-    if (!isForegroundIdentityCurrent(identity)) return;
+    if (!isForegroundIdentityCurrent(identity) || navSeq !== treeNavSeq) return;
     const entries = Array.isArray(live?.entries) ? live.entries : [];
     const leafId = typeof live?.leafId === "string" ? live.leafId : null;
     // leafId null is the valid root-before empty path, not a failure.
@@ -3275,10 +3293,8 @@ async function reanchorAfterTreeNavigation(identity = captureForegroundIdentity(
       }
       const pathEntries = entries.filter((e) => activeIds.has(e?.id));
       diskHistory = {
-        sessionId: target.sessionId,
-        sessionFile: identity.sessionFile || mirrorActiveSessionFile || null,
-        navSeq: treeNavSeq,
-        liveNavSeq: treeNavSeq,
+        key: legacyDiskHistoryKey(identity, identity.sessionFile || mirrorActiveSessionFile),
+        liveNavSeq: navSeq,
         messages: pathEntries
           .filter((e) => e.type === "message" && e.message)
           .map((e) => ({ ...e.message, entryId: e.id })),
@@ -3293,7 +3309,7 @@ async function reanchorAfterTreeNavigation(identity = captureForegroundIdentity(
     // Live entries unavailable (e.g. temporary runtime): the plain snapshot
     // below still renders the correct branch, just without anchors.
   }
-  if (isForegroundIdentityCurrent(identity)) wsClient.requestSnapshot();
+  if (isForegroundIdentityCurrent(identity) && navSeq === treeNavSeq) wsClient.requestSnapshot();
 }
 
 /** Resume an inactive branch: explicit Pi-native leaf switch, never a scroll. */
@@ -3603,6 +3619,25 @@ function ensureEntryMounted(entryId) {
   if (typeof entryId !== "string" || !entryId) return null;
   if (pageHistoryActiveForForeground()) {
     return locatePagedEntry(entryId).then((element) => element && { element, scrolled: true });
+  }
+  const existing = findLegacyEntryAnchor(entryId);
+  if (existing) return existing;
+  const target = wsClient.getRuntimeTarget();
+  const identity = captureForegroundIdentity();
+  if (!identity.sessionFile || historyModeForTarget(target) !== "legacy") return null;
+  const loading = maybeFetchLegacyDiskHistory(target, identity.sessionFile);
+  return loading?.then(() =>
+    isForegroundIdentityCurrent(identity) ? findLegacyEntryAnchor(entryId) : null,
+  );
+}
+
+function findLegacyEntryAnchor(entryId) {
+  if (!sameLocalPath(renderedTranscriptFile, mirrorActiveSessionFile)) return null;
+  if (
+    isLiveNavStaleDiskActiveFor(captureForegroundIdentity()) &&
+    diskHistory?.liveNavSeq !== treeNavSeq
+  ) {
+    return null;
   }
   const existing = findTranscriptEntryAnchor(entryId);
   if (existing) return existing;
@@ -6067,7 +6102,7 @@ function followUpQueueRow(item) {
     actions.appendChild(button);
   };
   action("pencil", "queue.edit", () => {
-    followUpQueue.remove(sessionKeyForDialogs(), item.id);
+    if (!followUpQueue.remove(sessionKeyForDialogs(), item.id)) return;
     // Restore convention shared with clear_queue's refill: empty composer
     // takes the text as-is, a draft keeps its position and the item appends.
     if (!messageInput.value.trim()) messageInput.value = item.text;
@@ -6094,7 +6129,7 @@ function followUpQueueRow(item) {
     // One correlated send at a time (same contract as Enter): a delivery
     // still awaiting Pi's reply owns the composer's send slot.
     if (promptDelivery.hasAwaiting(composerIdentity())) return;
-    followUpQueue.remove(sessionKeyForDialogs(), item.id);
+    if (!followUpQueue.remove(sessionKeyForDialogs(), item.id)) return;
     dispatchFollowUpItem(item);
     renderQueuedMessages();
   });
@@ -7188,13 +7223,12 @@ function activeSessionFilePath() {
   return mirrorActiveSessionFile || sidebar.activeSessionFile || "";
 }
 
-function restoreSessionUiState(sessionFile) {
+function restoreSessionUiState(sessionFile, previousIdentity = composerIdentity()) {
   const next = sessionFile || null;
   // Bump the guard token only when the bound session actually changes, so
   // repeated restores of the same session don't needlessly invalidate an
   // in-flight profile restore.
   if (!sameLocalPath(next, activeUiSessionFile)) {
-    const previousIdentity = composerIdentity();
     activeUiSessionFile = next;
     taskAnalysis?.resetHistory();
     uiSessionGeneration += 1;
@@ -7557,11 +7591,12 @@ function handleSessionSelect(session, project, options = {}) {
   // identity is kept aside and restored when the target never moved.
   const previousActivation = activatedSession;
   const selectedFile = session?.filePath || "";
+  const selectedKey = localPathKey(selectedFile);
   const previousActiveFile = sidebar.activeSessionFile;
   const previousRead = selectedFile
     ? {
-        unread: sidebar.unread.has(selectedFile),
-        attention: sidebar.attention.get(selectedFile) ?? null,
+        unread: sidebar.isUnread(selectedFile),
+        attention: sidebar.attentionFor(selectedFile),
       }
     : null;
   clearActivatedSession();
@@ -7584,12 +7619,12 @@ function handleSessionSelect(session, project, options = {}) {
     ) {
       sidebar.activeSessionFile = previousActiveFile;
     }
-    if (previousRead.unread && !sidebar.unread.has(selectedFile)) {
-      sidebar.unread.add(selectedFile);
+    if (previousRead.unread && !sidebar.isUnread(selectedFile)) {
+      sidebar.unread.add(selectedKey);
       sidebar.saveUnread?.();
     }
-    if (previousRead.attention && sidebar.attention.get(selectedFile) !== previousRead.attention) {
-      sidebar.attention.set(selectedFile, previousRead.attention);
+    if (previousRead.attention && sidebar.attentionFor(selectedFile) !== previousRead.attention) {
+      sidebar.attention.set(selectedKey, previousRead.attention);
     }
     sidebar.render();
     return result;
@@ -7631,41 +7666,27 @@ async function handleSessionSelectImpl(session, project, options = {}) {
   filePreviewFollow.clear();
   cancelFileBrowserRefresh();
   const selectedWorkspacePath = session?.cwd || project?.path || "";
-  // The current-project highlight (and every other workspace-scoped surface)
-  // reads foregroundWorkspacePath. Move it BEFORE setActive's render and
-  // repaint explicitly when it changed: setActive early-returns on the same
-  // session file, leaving the previous project highlighted on a project
-  // switch.
   const workspaceChanged =
-    Boolean(selectedWorkspacePath) &&
-    workspacePathKey(selectedWorkspacePath) !== workspacePathKey(foregroundWorkspacePath);
-  if (workspaceChanged) {
-    foregroundWorkspacePath = selectedWorkspacePath;
-    updateWorkspaceIndicator(selectedWorkspacePath);
-  }
-  sidebar.setActive(session.filePath);
-  if (workspaceChanged) sidebar.render();
-  setSessionInfoTabAvailable(true);
-  restoreSessionUiState(session.filePath);
-  resolveAndApplyFocus();
+    project?.registryId && wsClient.workspaceId
+      ? !workspaceIdsMatch(project, wsClient.workspaceId)
+      : !sameLocalPath(selectedWorkspacePath, foregroundWorkspacePath);
   const targetLiveInstance =
     wsClient.getRuntimeTarget()?.sessionId === session.filePath
       ? wsClient.getRuntimeTarget()
       : null;
-  // Record the deferred target BEFORE touching the workspace indicator. The
-  // mirror_sync handler consumes this token to fire the authoritative file-tree
-  // load once the new server's session_start confirms the switch.
-  pendingFileBrowserWorkspace = deferFileBrowserWorkspace(
+  // Block file loads until the committed target can confirm its workspace.
+  const deferredWorkspace = deferFileBrowserWorkspace(
     session.filePath,
     selectedWorkspacePath,
     fileBrowserWorkspacePath,
   );
+  pendingFileBrowserWorkspace = deferredWorkspace;
   // Cross-workspace select: session's recorded cwd owns workspace label and
   // file tree, regardless of whether a runtime for it exists yet. The pending
   // token defers the file-tree load until mirror sync confirms target.
   if (
     selectedWorkspacePath &&
-    (workspaceChanged || selectedWorkspacePath !== fileBrowserWorkspacePath)
+    (workspaceChanged || !sameLocalPath(selectedWorkspacePath, fileBrowserWorkspacePath))
   ) {
     // When the target workspace has no persisted file tabs, collapse the
     // editor panel immediately instead of waiting ~2-3s for mirror_sync to
@@ -7679,6 +7700,7 @@ async function handleSessionSelectImpl(session, project, options = {}) {
     // same-workspace branch below: the workspace route shares this host's
     // origin, so prepare → commit → adopt in place replaces the navigation.
     let prepared = null;
+    let adopted = null;
     try {
       prepared = await transport.prepareWorkspaceTarget(selectedWorkspacePath, {
         sessionPath: session.filePath,
@@ -7698,7 +7720,7 @@ async function handleSessionSelectImpl(session, project, options = {}) {
       await beginTerminalTransition();
       commitTerminalTransition();
       const committed = await transport.commitWorkspaceTransition(prepared.transitionGeneration);
-      const adopted = await adoptPreparedRuntimeInDocument(prepared, {
+      adopted = await adoptPreparedRuntimeInDocument(prepared, {
         sessionFile: session.filePath,
         selectedWorkspacePath,
         workspaceGeneration: committed?.workspaceGeneration,
@@ -7719,9 +7741,11 @@ async function handleSessionSelectImpl(session, project, options = {}) {
       }
       messageRenderer.renderError(t("errors.failedToSwitchSession", { error }));
       return;
+    } finally {
+      if (!adopted && pendingFileBrowserWorkspace === deferredWorkspace) {
+        pendingFileBrowserWorkspace = null;
+      }
     }
-  } else {
-    updateWorkspaceIndicator(foregroundWorkspacePath);
   }
 
   // Native transitions above navigate to a host-origin workspace route. The
@@ -7733,10 +7757,15 @@ async function handleSessionSelectImpl(session, project, options = {}) {
   // call then died as "Runtime target changed before configuration was sent" or
   // burned the gateway's 30s timeout, leaving the model list empty.
   if (!nativeAvailable() && !tabbedRuntimeFlow() && session.filePath) {
+    const previousIdentity = composerIdentity();
     wsClient.setRoutingContext({
       workspaceId: `workspace:${selectedWorkspacePath || getCurrentWorkspacePath() || "unknown"}`,
       sessionId: session.filePath,
     });
+    sidebar.setActive(session.filePath);
+    setSessionInfoTabAvailable(true);
+    restoreSessionUiState(session.filePath, previousIdentity);
+    resolveAndApplyFocus();
   }
   logSessionRoute("select:routed", {
     selectedSession: session.filePath,
@@ -7843,7 +7872,21 @@ async function adoptPreparedRuntimeInDocument(
   // A foreground runtime exists again: the empty-tab gate must not outlive it,
   // no matter which entry (Open, New, landing restore) adopted it.
   tabsEmptyState = false;
+  const previousComposerIdentity = composerIdentity();
   wsClient.setRoutingContext(target);
+  const workspacePath =
+    sidebar.projects.find((project) => workspaceIdsMatch(project, target.workspaceId))?.path ||
+    selectedWorkspacePath;
+  if (workspacePath) {
+    foregroundWorkspacePath = workspacePath;
+    updateWorkspaceIndicator(workspacePath);
+  }
+  if (sessionFile) {
+    sidebar.setActive(sessionFile);
+    restoreSessionUiState(sessionFile, previousComposerIdentity);
+    resolveAndApplyFocus();
+  }
+  sidebar.render();
   // A committed select is this window's control again (§5/§6): the take-over
   // broadcast that mirrored the project (or, in classic mode, the session) ends
   // with the adoption.
@@ -7891,7 +7934,7 @@ async function adoptPreparedRuntimeInDocument(
   } else if (historyMode === "legacy") {
     leavePagedHistory();
     clearPendingSearchLocate();
-    if (sessionFile) void fetchDiskHistory(target, sessionFile);
+    if (sessionFile) void maybeFetchLegacyDiskHistory(target, sessionFile);
   }
   finishTerminalTransition({ reattach: true });
   return target;
@@ -7918,8 +7961,6 @@ async function adoptSpawnedSessionInPlace(prepared, { targetCwd, workspaceGenera
     workspaceId: prepared?.targetWorkspaceId,
     sessionId: prepared?.targetSessionId,
   });
-  if (targetCwd) foregroundWorkspacePath = targetCwd;
-  updateWorkspaceIndicator(targetCwd || foregroundWorkspacePath);
   if (targetCwd && !filePreviewPanel.hasPersistedTabs?.(targetCwd)) {
     filePreviewPanel.hidePanel();
   }
@@ -8466,8 +8507,7 @@ function handleMirrorSync(data) {
   // snapshot serves only when no disk history exists (brand-new session).
   const diskMatches =
     diskHistory &&
-    diskHistory.sessionId === authoritativeSessionId &&
-    (!diskHistory.sessionFile || sameLocalPath(diskHistory.sessionFile, receivedSessionFile)) &&
+    diskHistory.key === legacyDiskHistoryKey(captureForegroundIdentity(), receivedSessionFile) &&
     // After an accepted navigation the file tip still names the abandoned
     // branch: a disk-sourced cache must not arbitrate. The live-path cache
     // reanchor built from pi's entries (same navSeq) is pi-current, keep it.
@@ -9693,22 +9733,29 @@ globalThis.__picotPagedHistory = {
   active: () => pageHistoryActive,
 };
 
-let diskHistory = null; // { sessionId: string, messages: Array } | null
-
 function legacyDiskHistoryKey(identity, sessionFile) {
-  const file = normalizeSessionIdentityFile(sessionFile) || "";
+  const file = localPathKey(sessionFile);
   return `${identity.seq}\u0000${identity.workspaceId}\u0000${identity.sessionId}\u0000${identity.instanceId}\u0000${file}`;
 }
 
 /** Start one legacy disk hydration per foreground identity/file (cold boot
  * learns its legacy mode from the snapshot; adoption starts it directly). */
-function maybeFetchLegacyDiskHistory(target, sessionFile) {
-  if (!target?.workspaceId || !target?.sessionId || !sessionFile) return;
-  if (isPagedHistoryTarget(target, sessionFile)) return;
+function maybeFetchLegacyDiskHistory(target, sessionFile = null) {
+  if (!target?.workspaceId || !target?.sessionId) return;
   const identity = captureForegroundIdentity();
-  const key = legacyDiskHistoryKey(identity, sessionFile);
-  if (diskHistoryStartKey === key) return;
-  void fetchDiskHistory(target, sessionFile);
+  if (sessionFile) identity.sessionFile = sessionFile;
+  const modeFile = identity.sessionFile || null;
+  if (isPagedHistoryTarget(target, modeFile) || isLiveNavStaleDiskActiveFor(identity)) return;
+  const key = legacyDiskHistoryKey(identity, modeFile);
+  if (diskHistory?.key === key) return;
+  if (diskHistoryLoad?.key === key) return diskHistoryLoad.promise;
+  const navSeq = treeNavSeq;
+  const promise = fetchDiskHistory(target, sessionFile, identity, navSeq).finally(() => {
+    if (diskHistoryLoad === load) diskHistoryLoad = null;
+  });
+  const load = { key, promise };
+  diskHistoryLoad = load;
+  return promise;
 }
 
 /** Map the data plane's disk messages (entryId-bearing) to session-file
@@ -9742,24 +9789,23 @@ function renderTranscriptEntries(entries, { leafId = null } = {}) {
  * lands, and keep it as the per-session source the snapshot render chooses
  * against. Best-effort: a session whose file does not exist yet (brand-new
  * chat) keeps the snapshot as the only source. */
-async function fetchDiskHistory(target, sessionFile = null) {
-  if (isPagedHistoryTarget(target, sessionFile || mirrorActiveSessionFile)) return;
+async function fetchDiskHistory(target, sessionFile, identity, navSeq) {
   // F1: freeze the foreground identity BEFORE the read. The reply is
   // verified against it before anything is cached or painted — a disk
   // reply for a session the user has since left (even A->B->A, where ids
   // match again) must not overwrite the cache or the transcript.
-  const identity = captureForegroundIdentity();
-  if (sessionFile) identity.sessionFile = sessionFile;
   const modeFile = sessionFile || identity.sessionFile || mirrorActiveSessionFile || null;
-  if (isPagedHistoryTarget(target, modeFile)) return;
-  diskHistoryStartKey = legacyDiskHistoryKey(identity, sessionFile || identity.sessionFile || "");
   try {
     // Pass the sidebar's scanned JSONL path when known so the host skips its
     // bucket rescan; the host re-validates it and falls back to its own id
     // lookup, so a stale hint cannot fail the read.
     const data = await transport.readSessionMessages(target, sessionFile);
     const messages = Array.isArray(data?.messages) ? data.messages : [];
-    if (!isForegroundIdentityCurrent(identity) || isLiveNavStaleDiskActiveFor(identity)) {
+    if (
+      !isForegroundIdentityCurrent(identity) ||
+      navSeq !== treeNavSeq ||
+      isLiveNavStaleDiskActiveFor(identity)
+    ) {
       sessionDebug.diskFetch = {
         status: "stale-skipped",
         messages: messages.length,
@@ -9803,8 +9849,7 @@ async function fetchDiskHistory(target, sessionFile = null) {
     // the whole session would silently hide the earlier history, so the
     // snapshot stays the source of truth for such sessions.
     diskHistory = {
-      sessionId: target.sessionId,
-      sessionFile: identity.sessionFile || mirrorActiveSessionFile || null,
+      key: legacyDiskHistoryKey(identity, identity.sessionFile || mirrorActiveSessionFile),
       messages,
       truncated: Boolean(data?.truncated),
     };
@@ -9838,7 +9883,7 @@ async function fetchDiskHistory(target, sessionFile = null) {
 // Mark sessions in the sidebar with a green dot only when actively streaming
 function updateMirrorLiveIndicator() {
   document.querySelectorAll(".session-item").forEach((el) => {
-    el.classList.toggle("mirror-live", sidebar.streamingFiles.has(el.dataset.filePath));
+    el.classList.toggle("mirror-live", sidebar.isStreaming(el.dataset.filePath));
   });
 }
 
@@ -13315,15 +13360,15 @@ function classicSessionRowProjection(session, project) {
     (sessionId || sessionFile) && (opened || taskStatus.hasSessionFacts(taskIdentity))
       ? taskStatus.sessionState(taskIdentity)
       : null;
-  const attention = sidebar.attention.get(session?.filePath) ?? null;
+  const attention = sidebar.attentionFor(session?.filePath);
   const legacyState =
     attention === "waiting"
       ? "waiting"
       : attention === "failed"
         ? "failed"
-        : opened && sidebar.streamingFiles.has(session?.filePath)
+        : opened && sidebar.isStreaming(session?.filePath)
           ? "working"
-          : sidebar.unread.has(session?.filePath)
+          : sidebar.isUnread(session?.filePath)
             ? "unread"
             : null;
   const target = wsClient.getRuntimeTarget();
@@ -13346,7 +13391,7 @@ function classicSessionRowProjection(session, project) {
     core.isSnapshotKnown() &&
       instance &&
       instance.streaming !== true &&
-      !sidebar.streamingFiles.has(localPathKey(openTab.sessionFile || sessionFile)),
+      !sidebar.isStreaming(openTab.sessionFile || sessionFile),
   );
   const projection = projectSessionRow({
     session: { ...session, id: session?.id ?? openTab?.sessionId },

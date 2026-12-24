@@ -411,7 +411,7 @@ export class SessionSidebar {
     // expanded rows do not flash empty while the network round-trip runs.
     for (const project of merged.projects) {
       if (project.source !== "registry") continue;
-      const cached = this.workspaceSessionsCache.get(workspacePathKey(project.path));
+      const cached = this.workspaceSessionsCache.get(project.workspaceId);
       if (cached) project.sessions = cached;
     }
 
@@ -437,7 +437,7 @@ export class SessionSidebar {
         project.source === "registry" &&
         this.isWorkspaceExpanded(project) &&
         !this._registryBusyRows.has(project.workspaceId) &&
-        !this.workspaceSessionsCache.has(workspacePathKey(project.path))
+        !this.workspaceSessionsCache.has(project.workspaceId)
       ) {
         void this.ensureWorkspaceSessions(project);
       }
@@ -473,14 +473,14 @@ export class SessionSidebar {
 
   /**
    * Lazily load one registry workspace's sessions on first expand.
-   * Cache key is the canonical path; invalidation clears exactly that path.
+   * Cache by registry identity: two distinct workspace paths can fold to the same key.
    */
   async ensureWorkspaceSessions(project, { force = false, countOnly = false } = {}) {
     // Tabbed interface: history is loaded on demand by the Open dialog instead.
     if (this.tabsMode) return;
     if (project?.source !== "registry") return;
     const loadGeneration = this._registrySessionLoadGeneration;
-    const cacheKey = workspacePathKey(project.path);
+    const cacheKey = project.workspaceId;
     if (!cacheKey) return;
     // Host-bound identity is the raw DB uuid (registryId). The merged display
     // id carries a `ws:` prefix for UI identity; sending it to the host makes
@@ -612,8 +612,9 @@ export class SessionSidebar {
    */
   applyOpenedSessionRows(project) {
     if (!project || !Array.isArray(project.sessions) || this.tabsMode) return;
-    const key = workspacePathKey(project.path);
-    if (project.source === "registry" && !this.workspaceSessionsCache.has(key)) return;
+    if (project.source === "registry" && !this.workspaceSessionsCache.has(project.workspaceId)) {
+      return;
+    }
     const rows = project.sessions.filter((session) => !session?.openSynthetic);
     const liveTabs = this.openedTabsFor?.(project);
     const tabs = Array.isArray(liveTabs)
@@ -654,9 +655,10 @@ export class SessionSidebar {
   /** Drop the cached history of one workspace; next expand refetches it. */
   invalidateWorkspaceSessions(path) {
     const key = workspacePathKey(path);
-    if (key) this.workspaceSessionsCache.delete(key);
+    if (!key) return;
     for (const project of this.projects) {
       if (project.source === "registry" && workspacePathKey(project.path) === key) {
+        this.workspaceSessionsCache.delete(project.workspaceId);
         project.sessions = [];
       }
     }
@@ -721,7 +723,7 @@ export class SessionSidebar {
         shouldRefreshProject(project) &&
         (!targetKey || workspacePathKey(project.path) === targetKey)
       ) {
-        this.workspaceSessionsCache.delete(workspacePathKey(project.path));
+        this.workspaceSessionsCache.delete(project.workspaceId);
       }
     }
     // A newly persisted session can belong to a collapsed row. Invalidate its
