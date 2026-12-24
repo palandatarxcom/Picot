@@ -4,6 +4,7 @@
 // ABOUTME: Session cost lives on each turn's own footer, never in the chrome.
 
 import { createIcon } from "../icons.js";
+import { localPathKey } from "../workspace/path-utils.js";
 
 const DEFAULT_CONTEXT_THRESHOLDS = { warning: 0.6, critical: 0.8 };
 
@@ -108,9 +109,10 @@ export function createHeaderStatusBar({
     // (never accumulates) so repeated mirror syncs cannot double-count.
     // A missing identity is not safe to apply because it could belong to a
     // previous session after an in-place switch.
-    if (!sessionFile) return false;
-    if (hydratedSessionFile && sessionFile !== hydratedSessionFile) return false;
-    hydratedSessionFile = sessionFile;
+    const fileKey = localPathKey(sessionFile);
+    if (!fileKey) return false;
+    if (hydratedSessionFile && fileKey !== hydratedSessionFile) return false;
+    hydratedSessionFile = fileKey;
     hasHydrated = true;
     // `tokens: null` is the authoritative zero state for a session with no
     // assistant usage yet; it must not leave stale totals on screen.
@@ -127,7 +129,8 @@ export function createHeaderStatusBar({
     // authoritatively hydrated. Unknown identities and the reset-to-hydration
     // race are deliberately dropped; the caller requests a fresh hydration
     // instead of risking cross-session or replay double-counting.
-    if (!sessionFile || !hasHydrated || sessionFile !== hydratedSessionFile) return false;
+    const fileKey = localPathKey(sessionFile);
+    if (!fileKey || !hasHydrated || fileKey !== hydratedSessionFile) return false;
     totals.input = sum(totals.input, finiteAmount(input));
     totals.output = sum(totals.output, finiteAmount(output));
     totals.cacheRead = sum(totals.cacheRead, finiteAmount(cacheRead));

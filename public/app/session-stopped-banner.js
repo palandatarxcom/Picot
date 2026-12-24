@@ -1,6 +1,7 @@
 // ABOUTME: B′ in-place stopped-session state — per-session stop banner keyed
 // ABOUTME: by session file, cleared when a fresh runtime spawns for it.
 import { t } from "../i18n.js";
+import { localPathKey } from "../workspace/path-utils.js";
 
 const BANNER_ID = "session-stopped-banner";
 
@@ -16,6 +17,7 @@ const BANNER_ID = "session-stopped-banner";
  */
 export function createSessionStoppedBanner({ chatEl } = {}) {
   const stopped = new Map(); // sessionFile | null -> "stopped" | "crashed"
+  const keyOf = (sessionFile) => (sessionFile == null ? null : localPathKey(sessionFile));
   const restored = new Map(); // sessionFile | null -> restore notice kind
 
   const RESTORED_KINDS = new Set(["interrupted", "unknown", "reconnected"]);
@@ -31,24 +33,24 @@ export function createSessionStoppedBanner({ chatEl } = {}) {
       // join the stopped map, or the composer would be disabled for a session
       // whose runtime is alive (a reconnected task could not be typed into).
       if (kind !== "stopped" && kind !== "crashed") return;
-      stopped.set(sessionFile ?? null, kind);
+      stopped.set(keyOf(sessionFile), kind);
     },
     /** Post-relaunch notice: shown, but never a send gate. */
     markRestored(sessionFile, kind) {
       if (!RESTORED_KINDS.has(kind)) return;
-      restored.set(sessionFile ?? null, kind);
+      restored.set(keyOf(sessionFile), kind);
     },
     clear(sessionFile) {
-      stopped.delete(sessionFile ?? null);
-      restored.delete(sessionFile ?? null);
+      stopped.delete(keyOf(sessionFile));
+      restored.delete(keyOf(sessionFile));
     },
     isStopped(sessionFile) {
-      return stopped.has(sessionFile ?? null);
+      return stopped.has(keyOf(sessionFile));
     },
     sync(activeSessionFile) {
       // A real stop wins over a restore notice: only it can disable sending.
-      const kind =
-        stopped.get(activeSessionFile ?? null) ?? restored.get(activeSessionFile ?? null);
+      const activeKey = keyOf(activeSessionFile);
+      const kind = stopped.get(activeKey) ?? restored.get(activeKey);
       const existing = chatEl?.querySelector(`#${BANNER_ID}`);
       if (!kind) {
         existing?.remove();

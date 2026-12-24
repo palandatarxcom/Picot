@@ -11,7 +11,7 @@ import { isMacOSRuntime } from "../platform.js";
 import { buildSidebarSection, buildSidebarWorkspaceGroup } from "../sidebar-workspace-group.js";
 import { findOpenTab, resolveRowState } from "../tabs/session-row-projection.js";
 import { cacheSidebarProjects } from "../workspace/nav-state-cache.js";
-import { basenameLocalPath } from "../workspace/path-utils.js";
+import { basenameLocalPath, localPathKey, sameLocalPath } from "../workspace/path-utils.js";
 import {
   mergeRegistryWorkspaces,
   registryPinsFromProjects,
@@ -35,6 +35,9 @@ function readJsonArray(key) {
   } catch {
     return [];
   }
+}
+function sameSessionFile(left, right) {
+  return Boolean(left) && Boolean(right) && sameLocalPath(left, right);
 }
 
 function createActionIcon(kind, options = {}) {
@@ -156,7 +159,7 @@ export class SessionSidebar {
     // dialog, so a row can never act on the project it is not.
     this.onOpenProjectSession = options.onOpenProjectSession || null;
     this.onNewProjectSession = options.onNewProjectSession || null;
-    this.unread = new Set(readJsonArray("pi-studio-unread"));
+    this.unread = new Set(readJsonArray("pi-studio-unread").map(localPathKey).filter(Boolean));
     // Pending-view states that outlive a run: "failed" (the run ended in an
     // error) and "waiting" (a blocking request needs this session). Cleared by
     // the same act as unread — viewing the session. Dr. Lin 2026-11-30 scheme.
@@ -237,14 +240,16 @@ export class SessionSidebar {
     }
     if (!filePath || typeof name !== "string" || !name.trim()) return;
     const title = name.trim();
-    if (this.provisionalSession?.filePath === filePath) this.provisionalSession.name = title;
+    if (sameSessionFile(this.provisionalSession?.filePath, filePath)) {
+      this.provisionalSession.name = title;
+    }
     for (const project of this.projects) {
       for (const session of project.sessions || []) {
-        if (session.filePath === filePath) session.name = title;
+        if (sameSessionFile(session.filePath, filePath)) session.name = title;
       }
     }
     this.container.querySelectorAll(".session-item").forEach((row) => {
-      if (row.dataset.filePath !== filePath) return;
+      if (!sameSessionFile(row.dataset.filePath, filePath)) return;
       row.dataset.name = title.toLowerCase();
       const label = row.querySelector(".session-title");
       if (label) {
@@ -255,45 +260,50 @@ export class SessionSidebar {
   }
 
   isUnread(filePath) {
-    return this.unread.has(filePath);
+    return this.unread.has(localPathKey(filePath));
   }
 
   attentionFor(filePath) {
-    return this.attention.get(filePath) ?? null;
+    return this.attention.get(localPathKey(filePath)) ?? null;
   }
 
   setAttention(filePath, kind) {
-    if (!filePath || filePath === this.activeSessionFile) return;
-    if (this.attention.get(filePath) === kind) return;
-    this.attention.set(filePath, kind);
+    if (!filePath || sameSessionFile(filePath, this.activeSessionFile)) return;
+    const key = localPathKey(filePath);
+    if (!key || this.attention.get(key) === kind) return;
+    this.attention.set(key, kind);
     this.applyStatusToItem(filePath);
   }
 
   clearAttention(filePath) {
-    if (!filePath || !this.attention.delete(filePath)) return;
+    const key = localPathKey(filePath);
+    if (!key || !this.attention.delete(key)) return;
     this.applyStatusToItem(filePath);
   }
 
   isStreaming(filePath) {
-    return this.streamingFiles.has(filePath);
+    return this.streamingFiles.has(localPathKey(filePath));
   }
 
   markUnread(filePath) {
     if (!filePath) return;
-    if (filePath === this.activeSessionFile) return;
-    if (this.unread.has(filePath)) return;
-    this.unread.add(filePath);
+    if (sameSessionFile(filePath, this.activeSessionFile)) return;
+    const key = localPathKey(filePath);
+    if (!key || this.unread.has(key)) return;
+    this.unread.add(key);
     this.saveUnread();
     this.applyStatusToItem(filePath);
   }
 
   markRead(filePath) {
     if (!filePath) return;
-    const hadUnread = this.unread.delete(filePath);
+    const key = localPathKey(filePath);
+    if (!key) return;
+    const hadUnread = this.unread.delete(key);
     // Tabs mode: looking at a session reads its results; it does not answer a
     // request that still waits for the user (spec §2.2.1).
-    const keepsWaiting = this.tabsMode && this.attention.get(filePath) === "waiting";
-    const hadAttention = keepsWaiting ? false : this.attention.delete(filePath);
+    const keepsWaiting = this.tabsMode && this.attention.get(key) === "waiting";
+    const hadAttention = keepsWaiting ? false : this.attention.delete(key);
     if (!hadUnread && !hadAttention) return;
     if (hadUnread) this.saveUnread();
     this.applyStatusToItem(filePath);
@@ -301,11 +311,13 @@ export class SessionSidebar {
 
   setStreaming(filePath, streaming) {
     if (!filePath) return;
-    const had = this.streamingFiles.has(filePath);
+    const key = localPathKey(filePath);
+    if (!key) return;
+    const had = this.streamingFiles.has(key);
     if (streaming && !had) {
-      this.streamingFiles.add(filePath);
+      this.streamingFiles.add(key);
     } else if (!streaming && had) {
-      this.streamingFiles.delete(filePath);
+      this.streamingFiles.delete(key);
     } else {
       return;
     }
@@ -325,29 +337,34 @@ export class SessionSidebar {
     this.statusItemsByPath = new Map();
     for (const item of this.container.querySelectorAll(".session-item[data-file-path]")) {
       const filePath = item.dataset.filePath;
-      if (!filePath) continue;
-      const items = this.statusItemsByPath.get(filePath) || new Set();
+      const key = localPathKey(filePath);
+      if (!key) continue;
+      const items = this.statusItemsByPath.get(key) || new Set();
       items.add(item);
-      this.statusItemsByPath.set(filePath, items);
+      this.statusItemsByPath.set(key, items);
     }
   }
 
   applyStatusToItem(filePath) {
-    const items = this.statusItemsByPath?.get(filePath) || [];
+    const key = localPathKey(filePath);
+    if (!key) return;
+    const items = this.statusItemsByPath?.get(key) || [];
     let rowProjection = null;
     for (const project of this.projects) {
-      const session = (project?.sessions || []).find((row) => row?.filePath === filePath);
+      const session = (project?.sessions || []).find((row) =>
+        sameSessionFile(row?.filePath, filePath),
+      );
       if (!session) continue;
       rowProjection = this.rowProjectionFor(session, project);
       break;
     }
     items.forEach((el) => {
       if (!el.isConnected) return;
-      el.classList.toggle("unread", this.unread.has(filePath));
-      el.classList.toggle("streaming", this.streamingFiles.has(filePath));
-      el.classList.toggle("mirror-live", this.streamingFiles.has(filePath));
-      el.classList.toggle("failed", this.attention.get(filePath) === "failed");
-      el.classList.toggle("waiting", this.attention.get(filePath) === "waiting");
+      el.classList.toggle("unread", this.unread.has(key));
+      el.classList.toggle("streaming", this.streamingFiles.has(key));
+      el.classList.toggle("mirror-live", this.streamingFiles.has(key));
+      el.classList.toggle("failed", this.attention.get(key) === "failed");
+      el.classList.toggle("waiting", this.attention.get(key) === "waiting");
       applySessionItemProjection(el, rowProjection);
     });
     // Streaming/live flips re-evaluate the action gate on the rendered row,
@@ -610,14 +627,15 @@ export class SessionSidebar {
       if (
         rows.some(
           (session) =>
-            session?.filePath === file || (tab.sessionId && session?.id === tab.sessionId),
+            sameSessionFile(session?.filePath, file) ||
+            (tab.sessionId && session?.id === tab.sessionId),
         )
       ) {
         continue;
       }
       if (
         provisional &&
-        (provisional.filePath === file || provisional.sessionId === tab.sessionId)
+        (sameSessionFile(provisional.filePath, file) || provisional.sessionId === tab.sessionId)
       ) {
         continue;
       }
@@ -778,7 +796,7 @@ export class SessionSidebar {
       sessions.some(
         (session) =>
           !session?.provisional &&
-          (session?.filePath === pending.filePath ||
+          (sameSessionFile(session?.filePath, pending.filePath) ||
             session?.id === pending.sessionId ||
             // A restart reloads the route for an already-persisted session.
             // The placeholder is keyed by the runtime session id, which never
@@ -807,7 +825,12 @@ export class SessionSidebar {
    * placeholder converges away on the spot. */
   rebindProvisionalSession(filePath) {
     const pending = this.provisionalSession;
-    if (!pending || typeof filePath !== "string" || !filePath || pending.filePath === filePath) {
+    if (
+      !pending ||
+      typeof filePath !== "string" ||
+      !filePath ||
+      sameSessionFile(pending.filePath, filePath)
+    ) {
       return;
     }
     for (const project of this.projects) {
@@ -826,7 +849,7 @@ export class SessionSidebar {
     for (const project of this.projects) {
       if (!Array.isArray(project?.sessions)) continue;
       project.sessions = project.sessions.filter(
-        (session) => session?.filePath !== pending.filePath,
+        (session) => !sameSessionFile(session?.filePath, pending.filePath),
       );
     }
   }
@@ -988,7 +1011,7 @@ export class SessionSidebar {
       item.dataset.firstMessage = String(result.firstMessage || "").toLowerCase();
       if (entryId) item.dataset.entryId = entryId;
 
-      if (result.filePath === this.activeSessionFile) {
+      if (sameSessionFile(result.filePath, this.activeSessionFile)) {
         item.classList.add("active");
       }
 
@@ -1057,13 +1080,13 @@ export class SessionSidebar {
         for (const project of this.projects) {
           const session = project.sessions.find(
             (s) =>
-              s.filePath === result.filePath ||
+              sameSessionFile(s.filePath, result.filePath) ||
               (result.sessionId &&
                 (s.id === result.sessionId || s.sessionId === result.sessionId)) ||
               (typeof result.fileName === "string" &&
                 result.fileName &&
                 typeof s.filePath === "string" &&
-                (s.filePath === result.fileName || s.filePath.endsWith(`/${result.fileName}`))),
+                basenameLocalPath(s.filePath) === basenameLocalPath(result.fileName)),
           );
           if (session) {
             this.revealSessionInWorkspace(project, session);
@@ -1128,18 +1151,21 @@ export class SessionSidebar {
   }
 
   setActive(filePath) {
-    if (this.activeSessionFile === filePath) return;
+    if (this.activeSessionFile === filePath || sameSessionFile(this.activeSessionFile, filePath)) {
+      return;
+    }
     this.activeSessionFile = filePath;
-    if (filePath && this.unread.has(filePath)) {
-      this.unread.delete(filePath);
+    const key = localPathKey(filePath);
+    if (key && this.unread.has(key)) {
+      this.unread.delete(key);
       this.saveUnread();
     }
     // Opening a session is reading it: a failure or a waiting request it was
     // flagged for is now in front of the user.
     // In tabs mode only the results are read: a request that still waits for
     // an answer keeps its light until it is answered or cancelled.
-    if (filePath && !(this.tabsMode && this.attention.get(filePath) === "waiting")) {
-      this.attention.delete(filePath);
+    if (key && !(this.tabsMode && this.attention.get(key) === "waiting")) {
+      this.attention.delete(key);
     }
     // Workspace header actions depend on which project owns the active
     // session. Render through the keyed row cache so the Focus button appears
@@ -1519,8 +1545,9 @@ export class SessionSidebar {
    * renaming appends one `session_info` name event instead of rewriting the
    * transcript. */
   renameBlockedReason(filePath) {
-    if (filePath === this.activeSessionFile) return t("sidebar.renameDisabledActive");
-    if (this.streamingFiles.has(filePath)) return t("sidebar.renameDisabledStreaming");
+    if (sameSessionFile(filePath, this.activeSessionFile)) return t("sidebar.renameDisabledActive");
+    if (this.streamingFiles.has(localPathKey(filePath)))
+      return t("sidebar.renameDisabledStreaming");
     return null;
   }
 
@@ -1570,7 +1597,7 @@ export class SessionSidebar {
     const project =
       options.project ||
       this.projects.find((candidate) =>
-        (candidate.sessions || []).some((row) => row.filePath === session.filePath),
+        (candidate.sessions || []).some((row) => sameSessionFile(row.filePath, session.filePath)),
       ) ||
       null;
     // Menu eligibility is decided separately from rename permission: the
@@ -1597,7 +1624,7 @@ export class SessionSidebar {
         clickEvent.stopPropagation();
         this.closeContextMenu();
         const owner = this.projects.find((candidate) =>
-          (candidate.sessions || []).some((row) => row.filePath === session.filePath),
+          (candidate.sessions || []).some((row) => sameSessionFile(row.filePath, session.filePath)),
         );
         const cwd = owner?.path || session?.cwd || "";
         try {
@@ -1656,8 +1683,8 @@ export class SessionSidebar {
   renameSession(filePath, session, itemEl) {
     const targetItem =
       itemEl ||
-      Array.from(this.container.querySelectorAll(".session-item")).find(
-        (item) => item.dataset.filePath === filePath,
+      Array.from(this.container.querySelectorAll(".session-item")).find((item) =>
+        sameSessionFile(item.dataset.filePath, filePath),
       );
     if (targetItem) this.startRename(targetItem, { ...session, filePath });
   }
@@ -1670,7 +1697,7 @@ export class SessionSidebar {
     const target = session ||
       this.projects
         .flatMap((project) => project.sessions || [])
-        .find((candidate) => candidate.filePath === itemEl.dataset.filePath) || {
+        .find((candidate) => sameSessionFile(candidate.filePath, itemEl.dataset.filePath)) || {
         filePath: itemEl.dataset.filePath,
         name: itemEl.dataset.name || "",
         firstMessage: itemEl.dataset.firstMessage || "",
@@ -1736,11 +1763,11 @@ export class SessionSidebar {
         target.name = newName;
         for (const project of this.projects) {
           for (const candidate of project.sessions || []) {
-            if (candidate.filePath === target.filePath) candidate.name = newName;
+            if (sameSessionFile(candidate.filePath, target.filePath)) candidate.name = newName;
           }
         }
         this.container.querySelectorAll(".session-item").forEach((row) => {
-          if (row.dataset.filePath !== target.filePath) return;
+          if (!sameSessionFile(row.dataset.filePath, target.filePath)) return;
           row.dataset.name = newName.toLowerCase();
           const title = row.querySelector(".session-title");
           if (title) {
@@ -1832,16 +1859,17 @@ export class SessionSidebar {
         : null;
     const rowProjection = options.rowProjection ?? this.rowProjectionFor(session, project);
     const closeEligible = this.closeEligible(session, project, rowProjection);
+    const fileKey = localPathKey(session?.filePath);
     return buildSessionItemNode({
       session,
       project,
       isActive:
         session?.provisional === true ||
-        session.filePath === this.activeSessionFile ||
+        sameSessionFile(session.filePath, this.activeSessionFile) ||
         Boolean(rowProjection?.current),
-      isUnread: this.unread.has(session.filePath),
-      isStreaming: this.streamingFiles.has(session.filePath),
-      attention: this.attention.get(session.filePath) ?? null,
+      isUnread: this.unread.has(fileKey),
+      isStreaming: this.streamingFiles.has(fileKey),
+      attention: this.attention.get(fileKey) ?? null,
       rowProjection,
       showPinButton: false,
       renameBlockedReason: renameBlockedReason ?? this.renameBlockedReason(session.filePath),
@@ -1864,7 +1892,7 @@ export class SessionSidebar {
   }
 
   getProjectVisibilityKey(project) {
-    return project?.path || project?.dirName || "";
+    return workspacePathKey(project?.path) || project?.dirName || "";
   }
 
   /**
@@ -1976,20 +2004,21 @@ export class SessionSidebar {
       if (projection) return projection;
     }
     const file = session.filePath || "";
+    const fileKey = localPathKey(file);
     const openSet = this.tabsProjectMeta.openSets?.get(project?.workspaceId || "") ?? null;
     const opened = Boolean(findOpenTab(openSet?.tabs || [], session));
-    const attention = this.attention.get(file) ?? null;
+    const attention = this.attention.get(fileKey) ?? null;
     const legacyState =
       attention === "waiting"
         ? "waiting"
         : attention === "failed"
           ? "failed"
-          : opened && this.streamingFiles.has(file)
+          : opened && this.streamingFiles.has(fileKey)
             ? "working"
-            : this.unread.has(file)
+            : this.unread.has(fileKey)
               ? "unread"
               : null;
-    const current = opened && file === this.activeSessionFile;
+    const current = opened && sameSessionFile(file, this.activeSessionFile);
     return {
       open: opened,
       current,
@@ -2166,7 +2195,7 @@ export class SessionSidebar {
           const pinnedActive =
             !pinned.unavailable &&
             Array.isArray(pinned.sessions) &&
-            pinned.sessions.some((s) => s?.filePath === this.activeSessionFile);
+            pinned.sessions.some((s) => sameSessionFile(s?.filePath, this.activeSessionFile));
           const pinnedCurrent = !pinned.unavailable && this.isCurrentWorkspace?.(workspace);
           const focusEnabled = this._workspaceFocusEnabled(
             workspace,
@@ -2304,9 +2333,9 @@ export class SessionSidebar {
         row.ancestorKey,
         Boolean(row.session.isRunning),
         row.session.port ?? null,
-        this.unread.has(row.session.filePath),
-        this.streamingFiles?.has(row.session.filePath) || false,
-        row.session.filePath === this.activeSessionFile,
+        this.unread.has(localPathKey(row.session.filePath)),
+        this.streamingFiles?.has(localPathKey(row.session.filePath)) || false,
+        sameSessionFile(row.session.filePath, this.activeSessionFile),
         this.rowProjectionKey(row.session, project),
       ]),
     ]);
@@ -2321,7 +2350,7 @@ export class SessionSidebar {
 
     const sessionsToRender = this.searchQuery ? visibleRows : visibleRows.slice(0, visibleCount);
     const projectActive = Array.isArray(project.sessions)
-      ? project.sessions.some((s) => s?.filePath === this.activeSessionFile)
+      ? project.sessions.some((s) => sameSessionFile(s?.filePath, this.activeSessionFile))
       : false;
     const focusEnabled = this._workspaceFocusEnabled(
       project,
@@ -2394,7 +2423,8 @@ export class SessionSidebar {
     const cache = this._sessionItemNodes;
     const liveKeys = new Set();
     for (const row of sessionsToRender) {
-      const itemKey = `${project.workspaceId}::${row.session.filePath}`;
+      const fileKey = localPathKey(row.session.filePath);
+      const itemKey = `${project.workspaceId}::${fileKey}`;
       const signature = JSON.stringify([
         row.session.filePath,
         row.session.name ?? null,
@@ -2404,9 +2434,9 @@ export class SessionSidebar {
         row.ancestorKey,
         Boolean(row.session.isRunning),
         row.session.port ?? null,
-        this.unread.has(row.session.filePath),
-        this.streamingFiles?.has(row.session.filePath) || false,
-        row.session.filePath === this.activeSessionFile,
+        this.unread.has(fileKey),
+        this.streamingFiles?.has(fileKey) || false,
+        sameSessionFile(row.session.filePath, this.activeSessionFile),
         this.rowProjectionKey(row.session, project),
       ]);
       liveKeys.add(itemKey);

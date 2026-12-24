@@ -3,6 +3,7 @@
 // ABOUTME: Live connection state, browser sign-in, and sign-out come from the host `pi mcp` ops.
 
 import { onLocaleChange, t } from "../i18n.js";
+import { basenameLocalPath, sameLocalPath } from "../workspace/path-utils.js";
 import { createMcpLoginDialog } from "./mcp-login-dialog.js";
 import { renderMcpOverrideDetail } from "./mcp-override-detail.js";
 
@@ -220,8 +221,8 @@ export function setupMcpPage({
           (report) =>
             report.name === item.name &&
             scopeOf(report.scope) === "piGlobal" &&
-            report.source === identity.source &&
-            report.override === identity.override,
+            sameLocalPath(report.source, identity.source) &&
+            sameLocalPath(report.override, identity.override),
         ) ?? null
       );
     }
@@ -230,7 +231,7 @@ export function setupMcpPage({
       reports.find(
         (report) =>
           report.name === item.name &&
-          report.source === item.sourceFile &&
+          sameLocalPath(report.source, item.sourceFile) &&
           scopeOf(report.scope) === activeTab,
       ) ?? null
     );
@@ -522,7 +523,7 @@ export function setupMcpPage({
       dot.className = `pkg-manager-status-dot ${dotClassFor(item, live)}`;
       meta.appendChild(dot);
       const src = document.createElement("span");
-      src.textContent = basename(item.sourceFile);
+      src.textContent = basenameLocalPath(item.sourceFile);
       src.title = item.sourceFile;
       meta.appendChild(src);
       // A disabled entry shows the config chip, never a live report: the host
@@ -590,11 +591,6 @@ export function setupMcpPage({
       notice.append(text, action);
       (migrationsEl ?? document.getElementById("mcp-migrations") ?? masterEl).appendChild(notice);
     }
-  }
-
-  function basename(filePath) {
-    const idx = filePath.lastIndexOf("/");
-    return idx === -1 ? filePath : filePath.slice(idx + 1);
   }
 
   /**

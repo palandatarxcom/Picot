@@ -1,6 +1,7 @@
 /**
  * State Manager - Manages chat state
  */
+import { localPathKey } from "../workspace/path-utils.js";
 
 export class StateManager {
   constructor() {
@@ -60,7 +61,8 @@ export class StateManager {
   addTurnWrite(filePath) {
     const normalized = String(filePath || "").trim();
     if (!normalized) return;
-    if (this.turnWrites.some((entry) => entry.filePath === normalized)) return;
+    const key = localPathKey(normalized);
+    if (this.turnWrites.some((entry) => localPathKey(entry.filePath) === key)) return;
     this.turnWrites.push({ toolCallId: null, filePath: normalized });
   }
 

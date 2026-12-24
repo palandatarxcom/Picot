@@ -2042,17 +2042,27 @@ fn workspace_relative_spec(
     if trimmed.is_empty() {
         return None;
     }
-    let path = Path::new(trimmed);
+    let path = PathBuf::from(crate::pi_launch::strip_verbatim_prefix(trimmed));
     let relative = if path.is_absolute() {
         // The same workspace reaches us both canonicalized (`/private/var/…` on
         // macOS) and as the caller spelled it (`/var/…`); accept either spelling
         // so a canonical write path is not misread as an escape. The canonical
-        // root is resolved once per call, not once per path.
-        path.strip_prefix(root)
-            .ok()
-            .or_else(|| canonical_root.and_then(|canonical| path.strip_prefix(canonical).ok()))?
+        // root is resolved once per call, not once per path. On Windows the
+        // root may carry a `\\?\` verbatim prefix while the tool's path does
+        // not (or the reverse), so normalize all three before comparing.
+        let plain_root = PathBuf::from(crate::pi_launch::strip_verbatim_prefix(
+            &root.to_string_lossy(),
+        ));
+        path.strip_prefix(&plain_root).ok().or_else(|| {
+            canonical_root.and_then(|canonical| {
+                let plain_canonical = PathBuf::from(crate::pi_launch::strip_verbatim_prefix(
+                    &canonical.to_string_lossy(),
+                ));
+                path.strip_prefix(&plain_canonical).ok()
+            })
+        })?
     } else {
-        path
+        path.as_path()
     };
     let mut parts: Vec<String> = Vec::new();
     for component in relative.components() {

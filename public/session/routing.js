@@ -1,8 +1,20 @@
+import { sameLocalPath } from "../workspace/path-utils.js";
+import { workspacePathKey } from "../workspace-projects.js";
+
 // ABOUTME: Pure helpers for session-port routing, mirror-sync scoping, and workspace transitions.
 // ABOUTME: Gating predicates determine when cross-workspace file loads and UI updates must be deferred.
 
+function sameWorkspacePath(left, right) {
+  const key = workspacePathKey(left);
+  return key ? key === workspacePathKey(right) : left === right;
+}
+
 export function deferFileBrowserWorkspace(sessionFile, projectPath, currentWorkspacePath) {
-  if (typeof projectPath !== "string" || !projectPath || projectPath === currentWorkspacePath) {
+  if (
+    typeof projectPath !== "string" ||
+    !projectPath ||
+    sameWorkspacePath(projectPath, currentWorkspacePath)
+  ) {
     return null;
   }
   // sessionFile may be null for a brand-new session whose file isn't assigned
@@ -21,7 +33,10 @@ export function confirmDeferredFileBrowserWorkspace(pendingWorkspace, sessionFil
   // any foreground mirror_sync — handleMirrorSync only reaches here after the
   // foreground-port gate, so the snapshot belongs to the activation's process.
   if (pendingWorkspace.sessionFile !== null) {
-    if (typeof sessionFile !== "string" || pendingWorkspace.sessionFile !== sessionFile) {
+    if (
+      typeof sessionFile !== "string" ||
+      !sameLocalPath(pendingWorkspace.sessionFile, sessionFile)
+    ) {
       return null;
     }
   }
@@ -59,7 +74,11 @@ export function shouldSuppressFileBrowserRefresh({
     typeof currentWorkspacePath === "string" ? currentWorkspacePath.trim() : "";
   const loadedNormalized =
     typeof fileBrowserWorkspacePath === "string" ? fileBrowserWorkspacePath.trim() : "";
-  if (loadedNormalized && currentNormalized && loadedNormalized !== currentNormalized) {
+  if (
+    loadedNormalized &&
+    currentNormalized &&
+    !sameWorkspacePath(loadedNormalized, currentNormalized)
+  ) {
     return true;
   }
   return false;

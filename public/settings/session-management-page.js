@@ -5,6 +5,7 @@ import { t } from "../i18n.js";
 import { guardComposerArrowInsertion } from "../ui/composer-caret-guard.js";
 import { formatFileSize } from "../ui/file-size.js";
 import { showContextMenu } from "../workspace/file-context-menu.js";
+import { localPathKey } from "../workspace/path-utils.js";
 
 const DAY_MS = 86_400_000;
 
@@ -198,9 +199,10 @@ export function setupSessionManagementPage({ container, transport }) {
       for (const session of project.sessions) {
         const entry = { project, session };
         all.push(entry);
-        if (!byPath.has(session.path)) byPath.set(session.path, entry);
-        if (session.parentPath != null && state.protectedPaths.has(session.path)) {
-          blockedParents.add(session.parentPath);
+        const pathKey = localPathKey(session.path);
+        if (!byPath.has(pathKey)) byPath.set(pathKey, entry);
+        if (session.parentPath != null && state.protectedPaths.has(pathKey)) {
+          blockedParents.add(localPathKey(session.parentPath));
         }
       }
     }
@@ -210,12 +212,12 @@ export function setupSessionManagementPage({ container, transport }) {
 
   const allSessions = () => getSessionIndex().all;
 
-  const findSession = (path) => getSessionIndex().byPath.get(path);
+  const findSession = (path) => getSessionIndex().byPath.get(localPathKey(path));
 
-  const isProtected = (session) => state.protectedPaths.has(session.path);
+  const isProtected = (session) => state.protectedPaths.has(localPathKey(session.path));
 
   const isGroupBlocked = (session) =>
-    session.kind === "main" && getSessionIndex().blockedParents.has(session.path);
+    session.kind === "main" && getSessionIndex().blockedParents.has(localPathKey(session.path));
 
   const isArchivable = (session) => !isProtected(session) && !isGroupBlocked(session);
 
@@ -309,7 +311,7 @@ export function setupSessionManagementPage({ container, transport }) {
   function projectMarkup(project) {
     const visible = project.sessions.filter((session) => matches(project, session));
     if (visible.length === 0) return "";
-    const visiblePaths = new Set(visible.map((session) => session.path));
+    const visiblePaths = new Set(visible.map((session) => localPathKey(session.path)));
     const mains = [];
     const orphanRows = [];
     const looseChildren = [];
@@ -320,11 +322,12 @@ export function setupSessionManagementPage({ container, transport }) {
       } else if (session.kind === "orphan") {
         orphanRows.push(session);
       } else if (session.kind === "child") {
-        if (session.parentPath && visiblePaths.has(session.parentPath)) {
-          let siblings = visibleChildrenByParent.get(session.parentPath);
+        const parentKey = session.parentPath ? localPathKey(session.parentPath) : "";
+        if (parentKey && visiblePaths.has(parentKey)) {
+          let siblings = visibleChildrenByParent.get(parentKey);
           if (!siblings) {
             siblings = [];
-            visibleChildrenByParent.set(session.parentPath, siblings);
+            visibleChildrenByParent.set(parentKey, siblings);
           }
           siblings.push(session);
         } else {
@@ -347,7 +350,7 @@ export function setupSessionManagementPage({ container, transport }) {
       project.dirStatus === "available"
         ? ""
         : `<span class="sm-project-status">${escapeHtml(t(`settings.sessions.directoryStatus.${project.dirStatus}`))}</span>`;
-    const childrenFor = (main) => visibleChildrenByParent.get(main.path) ?? [];
+    const childrenFor = (main) => visibleChildrenByParent.get(localPathKey(main.path)) ?? [];
     const childList = (main) => {
       const children = childrenFor(main);
       if (children.length === 0 || !state.expandedSessions.has(main.path)) return "";
@@ -503,7 +506,7 @@ export function setupSessionManagementPage({ container, transport }) {
     try {
       const result = await transport.sessionManagementCatalog();
       state.projects = Array.isArray(result?.projects) ? result.projects : [];
-      state.protectedPaths = new Set(result?.protectedPaths ?? []);
+      state.protectedPaths = new Set((result?.protectedPaths ?? []).map(localPathKey));
       state.protectionUnknown = Number(result?.protectionUnknown ?? 0);
       state.loaded = true;
       invalidateSessionIndex();
@@ -607,7 +610,7 @@ export function setupSessionManagementPage({ container, transport }) {
       state.projects.flatMap((project) =>
         project.sessions
           .filter((session) => matches(project, session))
-          .map((session) => session.path),
+          .map((session) => localPathKey(session.path)),
       ),
     );
 
@@ -635,7 +638,7 @@ export function setupSessionManagementPage({ container, transport }) {
       const visible = visiblePaths();
       const count = (kind) => items.filter((item) => item.kind === kind).length;
       const cascaded = items.filter((item) => item.cascadedFrom);
-      const hidden = cascaded.filter((item) => !visible.has(item.path));
+      const hidden = cascaded.filter((item) => !visible.has(localPathKey(item.path)));
       $("archive-content").innerHTML = `
         <p>${escapeHtml(
           t("settings.sessions.archiveSummary", {
@@ -650,7 +653,7 @@ export function setupSessionManagementPage({ container, transport }) {
               `<li><span>${escapeHtml(item.name ?? t("settings.sessions.untitled"))}</span><span class="sm-kind">${escapeHtml(kindLabel(item.kind))}</span>${
                 item.cascadedFrom
                   ? `<span class="sm-cascade">${escapeHtml(
-                      visible.has(item.path)
+                      visible.has(localPathKey(item.path))
                         ? t("settings.sessions.archiveCascaded")
                         : t("settings.sessions.archiveCascadedHidden"),
                     )}</span>`
@@ -759,8 +762,10 @@ export function setupSessionManagementPage({ container, transport }) {
       ];
       // Only successful items leave the selection; failures stay selected so a
       // retry does not require re-picking them.
-      const failedPaths = new Set(failures.map((entry) => entry.path));
-      state.selection = new Set([...state.selection].filter((path) => failedPaths.has(path)));
+      const failedPaths = new Set(failures.map((entry) => localPathKey(entry.path)));
+      state.selection = new Set(
+        [...state.selection].filter((path) => failedPaths.has(localPathKey(path))),
+      );
       state.archiveRunning = false;
       setArchiveRunning(false);
       state.busy = false;

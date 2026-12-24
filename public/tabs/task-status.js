@@ -1,3 +1,5 @@
+import { localPathKey, sameLocalPath } from "../workspace/path-utils.js";
+
 // ABOUTME: The one task-state projection behind tab lights, project rollups and the toolbar.
 // ABOUTME: Four states (waiting > failed > working > unread), unknown never fakes idle.
 
@@ -46,7 +48,7 @@ export function createTaskStatus() {
    */
   function resolveRecord(identity = {}) {
     const keys = [];
-    if (identity.sessionFile) keys.push(`file:${identity.sessionFile}`);
+    if (identity.sessionFile) keys.push(`file:${localPathKey(identity.sessionFile)}`);
     if (identity.workspaceId && identity.sessionId) {
       keys.push(`id:${idKey(identity.workspaceId, identity.sessionId)}`);
     }
@@ -394,7 +396,7 @@ export function createTaskStatus() {
       // A record aliased by workspace+session only: the file still names the
       // same session for the painter.
       for (const candidate of uniqueRecords()) {
-        if (candidate.sessionFile && candidate.sessionFile === identity.sessionFile) {
+        if (candidate.sessionFile && sameLocalPath(candidate.sessionFile, identity.sessionFile)) {
           record = candidate;
           break;
         }

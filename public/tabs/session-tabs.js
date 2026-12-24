@@ -1,3 +1,5 @@
+import { localPathKey, sameLocalPath } from "../workspace/path-utils.js";
+
 // ABOUTME: Pure open/activate/close rules for one workspace's session tab set.
 
 export function emptyTabState() {
@@ -30,12 +32,13 @@ export function normalizeTabState(source) {
     if (!tab || seen.has(tab.sessionId)) continue;
     // One session file is one tab; the active id follows the kept record when
     // the dropped duplicate was the active one.
-    if (tab.sessionFile && byFile.has(tab.sessionFile)) {
-      if (activeSource === tab.sessionId) active = byFile.get(tab.sessionFile);
+    const fileKey = tab.sessionFile ? localPathKey(tab.sessionFile) : "";
+    if (fileKey && byFile.has(fileKey)) {
+      if (activeSource === tab.sessionId) active = byFile.get(fileKey);
       continue;
     }
     seen.add(tab.sessionId);
-    if (tab.sessionFile) byFile.set(tab.sessionFile, tab.sessionId);
+    if (fileKey) byFile.set(fileKey, tab.sessionId);
     tabs.push(tab);
   }
   return { tabs, activeSessionId: active && seen.has(active) ? active : null };
@@ -57,7 +60,7 @@ export function openTab(state, tab) {
   const existing =
     findTab(current, entry.sessionId) ??
     (entry.sessionFile
-      ? current.tabs.find((item) => item.sessionFile === entry.sessionFile)
+      ? current.tabs.find((item) => sameLocalPath(item.sessionFile, entry.sessionFile))
       : null);
   if (existing) {
     return {

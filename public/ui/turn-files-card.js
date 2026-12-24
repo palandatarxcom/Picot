@@ -2,6 +2,7 @@
 // ABOUTME: frozen git status badges and +N -M stats (2026-09-19 spec).
 import { createFileTypeIcon } from "../file-type-icons.js";
 import { t } from "../i18n.js";
+import { basenameLocalPath } from "../workspace/path-utils.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -12,8 +13,7 @@ const BADGE_LABEL_KEYS = {
 };
 
 function fileNameOf(filePath) {
-  const parts = String(filePath).split("/");
-  return parts[parts.length - 1] || String(filePath);
+  return basenameLocalPath(filePath) || String(filePath);
 }
 
 /**

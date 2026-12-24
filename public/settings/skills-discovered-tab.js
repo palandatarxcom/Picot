@@ -3,6 +3,7 @@
 
 import { onLocaleChange, t } from "../i18n.js";
 import { createIcon } from "../icons.js";
+import { basenameLocalPath } from "../workspace/path-utils.js";
 import { manageModalDialog } from "./skills-modal.js";
 
 /**
@@ -303,7 +304,7 @@ export function setupDiscoveredSkillsTab({
   }
 
   function renderRoot(root, rootDisabled) {
-    const rootBasename = root.sourceRoot.split("/").pop() || root.sourceRoot;
+    const rootBasename = basenameLocalPath(root.sourceRoot) || root.sourceRoot;
     return el("section", { class: "skills-root", dataset: { skillRoot: root.sourceRoot } }, [
       el("div", { class: "skills-root-header" }, [
         el("div", {}, [

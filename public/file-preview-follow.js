@@ -1,7 +1,12 @@
 // ABOUTME: Opens or refreshes the file preview when the agent writes a file.
 // ABOUTME: Maps write-tool arguments onto workspace-relative preview paths.
 
-import { normalizeLocalPath } from "./workspace/path-utils.js";
+import {
+  localPathKey,
+  normalizeLocalPath,
+  relativeLocalPath,
+  sameLocalPath,
+} from "./workspace/path-utils.js";
 
 const WRITE_TOOLS = new Set(["write", "edit", "apply_patch", "str_replace", "search_replace"]);
 
@@ -33,9 +38,14 @@ export function pathFromToolArgs(args) {
 export function writePathsFromToolCall(args, result) {
   if (result?.isError) return [];
   const paths = [];
+  const seen = new Set();
   for (const file of Array.isArray(result?.details?.files) ? result.details.files : []) {
     const path = typeof file?.path === "string" ? file.path.trim() : "";
-    if (path && !paths.includes(path)) paths.push(path);
+    const key = localPathKey(path);
+    if (path && !seen.has(key)) {
+      seen.add(key);
+      paths.push(path);
+    }
   }
   if (!paths.length) {
     const single = pathFromToolArgs(args);
@@ -61,15 +71,20 @@ export function subagentChangedFiles(result, subagentCwd, workspaceRoot) {
   if (result?.isError) return [];
   const cwd = normalizeLocalPath(subagentCwd);
   const root = normalizeLocalPath(workspaceRoot);
-  const elsewhere = Boolean(cwd && root && cwd !== root);
+  const elsewhere = Boolean(cwd && root && !sameLocalPath(cwd, root));
   const paths = [];
+  const seen = new Set();
   for (const entry of Array.isArray(result?.details?.results) ? result.details.results : []) {
     if (entry?.exitCode !== 0) continue;
     const changed = entry?.acceptance?.childReport?.changedFiles;
     for (const raw of Array.isArray(changed) ? changed : []) {
       const path = typeof raw === "string" ? raw.trim() : "";
       if (!path || (elsewhere && !ABSOLUTE_PATH.test(path))) continue;
-      if (!paths.includes(path)) paths.push(path);
+      const key = localPathKey(path);
+      if (!seen.has(key)) {
+        seen.add(key);
+        paths.push(path);
+      }
     }
   }
   return paths;
@@ -87,27 +102,15 @@ export function toPreviewPath(rawPath, workspaceRoot = "") {
   const normalized = normalizeLocalPath(rawPath);
   if (!normalized) return "";
   const root = normalizeLocalPath(workspaceRoot);
+  const absolute =
+    normalized.startsWith("/") || /^[A-Za-z]:\//.test(normalized) || normalized.startsWith("//");
   if (root) {
-    if (normalized === root) return "";
-    const prefix = root.endsWith("/") ? root : `${root}/`;
-    if (normalized.startsWith(prefix)) return normalized;
-    if (
-      normalized.startsWith("/") ||
-      /^[A-Za-z]:\//.test(normalized) ||
-      normalized.startsWith("//")
-    ) {
-      return "";
-    }
+    const relative = relativeLocalPath(normalized, root);
+    if (relative !== null) return relative ? normalized : "";
+    if (absolute) return "";
     return `${root}/${normalized}`;
   }
-  if (
-    normalized.startsWith("/") ||
-    /^[A-Za-z]:\//.test(normalized) ||
-    normalized.startsWith("//")
-  ) {
-    return "";
-  }
-  return normalized;
+  return absolute ? "" : normalized;
 }
 
 export function shouldFollowWrite(event, pendingPath = "") {
@@ -184,7 +187,7 @@ export function createFilePreviewFollow({ panel, getWorkspacePath, onWriteApplie
         // pane attach), and the turn's files card settles on agent_end: a
         // write that only lands after that drain silently loses its card.
         if (typeof onWriteApplied === "function") onWriteApplied(path, previewPath);
-        if (path === revealTarget && !revealPath) revealPath = previewPath;
+        if (sameLocalPath(path, revealTarget) && !revealPath) revealPath = previewPath;
       }
       if (!revealPath) return null;
       return panel ? panel.revealWrite(revealPath) : null;

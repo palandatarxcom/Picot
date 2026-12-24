@@ -1,3 +1,5 @@
+import { sameLocalPath } from "../workspace/path-utils.js";
+
 // ABOUTME: Coordinates one workspace's session tabs: persistence, activation, close.
 // ABOUTME: Close stops the exact runtime; a running turn is refused, never interrupted.
 
@@ -137,7 +139,7 @@ export function createSessionTabController({
       const other = a.tabs[index];
       return (
         other.sessionId === tab.sessionId &&
-        (other.sessionFile ?? "") === (tab.sessionFile ?? "") &&
+        sameLocalPath(other.sessionFile, tab.sessionFile) &&
         (other.title ?? "") === (tab.title ?? "")
       );
     });
@@ -258,7 +260,7 @@ export function createSessionTabController({
     async noteSessionFile(sessionId, sessionFile) {
       if (!current || !sessionId || !sessionFile) return view();
       const tab = findTab(current.doc, sessionId);
-      if (!tab || tab.sessionFile === sessionFile) return view();
+      if (!tab || sameLocalPath(tab.sessionFile, sessionFile)) return view();
       apply({
         tabs: current.doc.tabs.map((entry) =>
           entry.sessionId === sessionId ? { ...entry, sessionFile } : entry,

@@ -5,11 +5,23 @@ import {
   basenameLocalPath,
   displayLocalPath,
   displayNativePath,
+  localPathKey,
   normalizeLocalPath,
   parentLocalPath,
   relativeLocalPath,
   sameLocalPath,
 } from "./path-utils.js";
+
+test("localPathKey folds case only for Windows drive/UNC paths", () => {
+  expect(localPathKey("\\\\?\\C:\\Users\\Lin\\s.jsonl")).toBe("c:/users/lin/s.jsonl");
+  expect(localPathKey("/Users/Lin/s.jsonl")).toBe("/Users/Lin/s.jsonl");
+  expect(localPathKey("")).toBe("");
+});
+
+test("relativeLocalPath compares Windows casing and separators", () => {
+  expect(relativeLocalPath("c:\\work\\picot\\SRC\\app.ts", "C:/work/picot")).toBe("SRC/app.ts");
+  expect(relativeLocalPath("/work/A.txt", "/work/a")).toBeNull();
+});
 
 test("compares Windows paths across verbatim, separator and case differences", () => {
   expect(sameLocalPath("\\\\?\\C:\\Users\\Lin\\s.jsonl", "c:/users/lin/s.jsonl")).toBe(true);

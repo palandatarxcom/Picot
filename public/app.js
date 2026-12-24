@@ -252,7 +252,12 @@ import {
   consumeNavState,
   readCachedSidebarProjects,
 } from "./workspace/nav-state-cache.js";
-import { displayNativePath, normalizeLocalPath, sameLocalPath } from "./workspace/path-utils.js";
+import {
+  displayNativePath,
+  localPathKey,
+  normalizeLocalPath,
+  sameLocalPath,
+} from "./workspace/path-utils.js";
 import {
   createWorkspaceActionsController,
   populateAppLogo as sharedPopulateAppLogo,
@@ -817,7 +822,7 @@ function pagedHistoryOverrideMatches(record, target, sessionFile, persistentSess
   }
   // A known file on both sides is the strongest identity: a different file
   // with the same session id is another history, never this override.
-  if (record.sessionFile && file) return record.sessionFile === file;
+  if (record.sessionFile && file) return sameLocalPath(record.sessionFile, file);
   if (record.sessionId === target.sessionId) return true;
   if (record.persistentSessionId && record.persistentSessionId === target.sessionId) return true;
   return Boolean(
@@ -1356,7 +1361,7 @@ wsClient.addEventListener("runtimeStarted", (event) => {
         event.detail.instanceId === current.instanceId);
     if (ownsForeground) sessionStoppedBanner.clear(sessionFile || null);
     else if (sessionFile) sessionStoppedBanner.clear(sessionFile);
-    if (sessionFile && sessionFile === activeUiSessionFile) {
+    if (sessionFile && sameLocalPath(sessionFile, activeUiSessionFile)) {
       renderPiQueue(null);
       sessionStoppedBanner.sync(activeUiSessionFile);
       updateUI();
@@ -3704,7 +3709,8 @@ messagesContainer.addEventListener("messagefork", async (e) => {
   // F1: buttons in a stale transcript (painted for another file than the
   // foreground one) must never dispatch into the new route.
   const identity = captureForegroundIdentity();
-  if (identity.renderedFile && identity.renderedFile !== mirrorActiveSessionFile) return;
+  if (identity.renderedFile && !sameLocalPath(identity.renderedFile, mirrorActiveSessionFile))
+    return;
   const btn = e.target.closest(".message-fork-btn");
   if (btn) {
     btn.disabled = true;
@@ -3756,7 +3762,8 @@ messagesContainer.addEventListener("messageedit", async (e) => {
     return;
   }
   const identity = captureForegroundIdentity();
-  if (identity.renderedFile && identity.renderedFile !== mirrorActiveSessionFile) return;
+  if (identity.renderedFile && !sameLocalPath(identity.renderedFile, mirrorActiveSessionFile))
+    return;
   const btn = e.target.closest(".message-edit-btn");
   if (btn) btn.disabled = true;
   try {
@@ -4093,7 +4100,8 @@ function noteTaskSettled(identity, event) {
   // on a run the user did not abort. An abort fails nothing.
   const aborted = event?.aborted === true;
   const failed =
-    !aborted && Boolean(identity.sessionFile && runErroredFiles.has(identity.sessionFile));
+    !aborted &&
+    Boolean(identity.sessionFile && runErroredFiles.has(localPathKey(identity.sessionFile)));
   taskStatus.noteFinished(identity, { failed, aborted, instanceId: identity.instanceId });
 }
 
@@ -4390,7 +4398,7 @@ function handleRPCEvent(event) {
           );
         }
       }
-      if (eventSessionFile === activeUiSessionFile) {
+      if (sameLocalPath(eventSessionFile, activeUiSessionFile)) {
         if (state.isStreaming) {
           state.setStreaming(false);
           showTypingIndicator(false);
@@ -4455,7 +4463,7 @@ function handleBackgroundRPCEvent(sessionFile, event, runtimeId) {
   switch (event.type) {
     case "agent_start":
       // A fresh run supersedes the row's pending-view flag: it is running now.
-      runErroredFiles.delete(sessionFile);
+      runErroredFiles.delete(localPathKey(sessionFile));
       sidebar.clearAttention(sessionFile);
       sidebar.setStreaming(sessionFile, true);
       sessionTabsUi?.render();
@@ -4477,8 +4485,9 @@ function handleBackgroundRPCEvent(sessionFile, event, runtimeId) {
       // Latch only. This handler is the one place a background failure shows
       // up; the dot is written at the settle, never mid-run.
       if (event.message?.role === "assistant" && sessionFile) {
-        if (event.message.stopReason === "error") runErroredFiles.add(sessionFile);
-        else runErroredFiles.delete(sessionFile);
+        const key = localPathKey(sessionFile);
+        if (event.message.stopReason === "error") runErroredFiles.add(key);
+        else runErroredFiles.delete(key);
       }
       break;
     case "queue_update":
@@ -4611,7 +4620,7 @@ async function refreshSidebarForNewSession(event = null, attempt = 0) {
     // the provisional row and their streaming indicator stays orphaned.
     const found = (projects || sidebar.projects)
       .flatMap((project) => project.sessions || [])
-      .find((session) => session.filePath === liveFile || session.id === liveFile);
+      .find((session) => sameLocalPath(session.filePath, liveFile) || session.id === liveFile);
     if (found?.filePath) {
       if (sidebar.isStreaming(liveFile)) {
         sidebar.setStreaming(liveFile, false);
@@ -4831,9 +4840,10 @@ function demoteAnswerSegmentIntoRail() {
  * user abort does not (Dr. Lin 2026-11-30).
  */
 function noteRunSettled(filePath, event) {
-  if (!filePath) return;
-  const failed = event?.aborted !== true && runErroredFiles.has(filePath);
-  runErroredFiles.delete(filePath);
+  const key = localPathKey(filePath);
+  if (!key) return;
+  const failed = event?.aborted !== true && runErroredFiles.has(key);
+  runErroredFiles.delete(key);
   if (failed) sidebar.setAttention(filePath, "failed");
   sidebar.markUnread(filePath);
 }
@@ -4887,7 +4897,7 @@ function handleAgentStart(event = null) {
   if (live) {
     // A fresh run supersedes whatever the row was flagged for: it is running
     // now, and a failure the user retried must not stay red.
-    runErroredFiles.delete(live);
+    runErroredFiles.delete(localPathKey(live));
     sidebar.clearAttention(live);
     sidebar.setStreaming(live, true);
   }
@@ -5161,7 +5171,11 @@ function handleMessageEnd(message, eventSessionFile = null, entryId = null) {
   // A live persisted message lands on pi's live leaf: the file tip now
   // represents the current branch again, so disk reads may paint once
   // more for this identity (F1 stale-disk marker retirement).
-  if (liveNavStaleDisk && eventSessionFile && eventSessionFile === mirrorActiveSessionFile) {
+  if (
+    liveNavStaleDisk &&
+    eventSessionFile &&
+    sameLocalPath(eventSessionFile, mirrorActiveSessionFile)
+  ) {
     liveNavStaleDisk = null;
   }
   if (message?.role === "user" && entryId) {
@@ -5194,8 +5208,9 @@ function handleMessageEnd(message, eventSessionFile = null, entryId = null) {
   }
   if (message?.role === "assistant" && eventSessionFile) {
     // Same latch, keyed by the session the sidebar and tab bar know.
-    if (message?.stopReason === "error") runErroredFiles.add(eventSessionFile);
-    else runErroredFiles.delete(eventSessionFile);
+    const key = localPathKey(eventSessionFile);
+    if (message?.stopReason === "error") runErroredFiles.add(key);
+    else runErroredFiles.delete(key);
   }
   if (!currentStreamingElement && message?.role === "assistant") {
     ensureStreamingAssistantElement(message);
@@ -5521,7 +5536,7 @@ composerCard.addEventListener(
     // handled by mainImageAttachments already; this listener only intercepts
     // text/plain path mentions before the helper runs.
     const rawPath = e.dataTransfer.getData("text/plain");
-    if (rawPath?.startsWith("/")) {
+    if (rawPath && /^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(rawPath)) {
       if (fileBrowser.insertFileMention(rawPath)) {
         e.stopPropagation();
       }
@@ -7134,7 +7149,9 @@ setupSessionSearchDialog({
   onSelect: (session) => {
     if (!session?.id) return;
     for (const project of sidebar?.projects ?? []) {
-      const target = (project.sessions ?? []).find((item) => item.filePath === session.id);
+      const target = (project.sessions ?? []).find((item) =>
+        sameLocalPath(item.filePath, session.id),
+      );
       if (target) {
         // A collapsed workspace group hides the row the search jumps to:
         // expand the group and center the row before the select lands.
@@ -7554,8 +7571,8 @@ function handleSessionSelect(session, project, options = {}) {
     // A failed/cancelled route never adopted the session: the previous row
     // stays current and an unread/attention mark is not cleared by the try.
     if (
-      sidebar.activeSessionFile === selectedFile &&
-      sidebar.activeSessionFile !== previousActiveFile
+      sameLocalPath(sidebar.activeSessionFile, selectedFile) &&
+      !sameLocalPath(sidebar.activeSessionFile, previousActiveFile)
     ) {
       sidebar.activeSessionFile = previousActiveFile;
     }
@@ -8148,7 +8165,7 @@ function handleMirrorSync(data) {
     // at adoption + the post-render refresh) — never before it, where the
     // read would capture the previous session's target.
     if (
-      previousMirrorFile !== receivedSessionFile &&
+      !sameLocalPath(previousMirrorFile, receivedSessionFile) &&
       infoPanel &&
       !infoPanelEl.classList.contains("hidden")
     ) {
@@ -8263,13 +8280,8 @@ function handleMirrorSync(data) {
   // file still the fork source); user adoption already invalidated it.
   noteForegroundAdoption({
     allowForkPrefill:
-      pendingPostSyncComposer?.previousSessionFile === fileBeforeSync &&
-      pendingPostSyncComposer.previousSessionFile !== receivedSessionFile,
-  });
-  noteForegroundAdoption({
-    allowForkPrefill:
-      pendingPostSyncComposer?.previousSessionFile === fileBeforeSync &&
-      pendingPostSyncComposer.previousSessionFile !== receivedSessionFile,
+      sameLocalPath(pendingPostSyncComposer?.previousSessionFile, fileBeforeSync) &&
+      !sameLocalPath(pendingPostSyncComposer?.previousSessionFile, receivedSessionFile),
   });
   // Apply the host's per-session historyMode for this foreground identity:
   // legacy keeps the full-history/disk path; paged starts the initial page
@@ -8303,7 +8315,7 @@ function handleMirrorSync(data) {
   }
   // F2: a confirmed-file change ends the previous session's tree ownership
   // now (the post-render refresh below then re-reads for the new file).
-  if (fileBeforeSync !== receivedSessionFile) {
+  if (!sameLocalPath(fileBeforeSync, receivedSessionFile)) {
     beginInfoTreeForAdoptedSession(receivedSessionFile);
   }
   widgetMirrorRegistry.handleRuntimeChange(runtimeIdForTarget(wsClient.getRuntimeTarget()));
@@ -8708,7 +8720,9 @@ function takePendingSearchLocate(sessionFile) {
   const pending = pendingSearchLocate;
   pendingSearchLocate = null;
   if (!pending) return null;
-  if (pending.sessionFile && sessionFile && pending.sessionFile !== sessionFile) return null;
+  if (pending.sessionFile && sessionFile && !sameLocalPath(pending.sessionFile, sessionFile)) {
+    return null;
+  }
   return pending;
 }
 
@@ -8841,7 +8855,11 @@ function pagedLocateIdentityCurrent(intent) {
   if (!saved || saved.uiGeneration !== identity.uiGeneration) return false;
   if (saved.workspaceId !== identity.workspaceId) return false;
   if (saved.sessionId !== identity.sessionId) return false;
-  if (saved.sessionFile && identity.sessionFile && saved.sessionFile !== identity.sessionFile) {
+  if (
+    saved.sessionFile &&
+    identity.sessionFile &&
+    !sameLocalPath(saved.sessionFile, identity.sessionFile)
+  ) {
     return false;
   }
   if (saved.runtimeInstanceId !== identity.runtimeInstanceId) return false;
@@ -9406,7 +9424,7 @@ function handlePagedLeafEvent(event) {
   if (
     event.reason === "session_tree" ||
     (previous !== pageHistory.identity &&
-      (previous.sessionFile !== pageHistory.identity.sessionFile ||
+      (!sameLocalPath(previous.sessionFile, pageHistory.identity.sessionFile) ||
         previous.branchGeneration !== null))
   ) {
     clearNavigationIndex();
@@ -11972,7 +11990,7 @@ function tabsRuntimeInstance(sessionId, sessionFile = "") {
   // that was spawned under the provisional id: the session FILE is the shared
   // identity across that migration.
   if (!sessionFile) return null;
-  return instances.find((item) => item?.sessionFile === sessionFile) || null;
+  return instances.find((item) => sameLocalPath(item?.sessionFile, sessionFile)) || null;
 }
 
 /** Messages arrive as an i18n key, optionally with `:detail` after the key. */
@@ -12381,7 +12399,7 @@ function createSessionTabsCore({ project, store, canManage, onEmptyActive }) {
       activeTab?.sessionId &&
       target?.sessionId === activeTab.sessionId &&
       mirrorActiveSessionFile &&
-      activeTab.sessionFile === mirrorActiveSessionFile &&
+      sameLocalPath(activeTab.sessionFile, mirrorActiveSessionFile) &&
       (!workspaceId || !target.workspaceId || target.workspaceId === workspaceId)
     ) {
       if (!activatedSession || activatedSession.sessionId !== activeTab.sessionId) {
@@ -12442,14 +12460,14 @@ function createSessionTabsCore({ project, store, canManage, onEmptyActive }) {
   const noteSpawnDraft = ({ workspaceId, sessionId, sessionFile } = {}) => {
     if (workspaceId && sessionId) spawnDraftKeys.add(adoptedKey(workspaceId, sessionId));
     if (sessionId) spawnDraftIds.add(sessionId);
-    if (sessionFile) spawnDraftFiles.add(sessionFile);
+    if (sessionFile) spawnDraftFiles.add(localPathKey(sessionFile));
   };
   const isSpawnDraft = (workspaceId, sessionId, sessionFile = "") =>
     (workspaceId && sessionId && spawnDraftKeys.has(adoptedKey(workspaceId, sessionId))) ||
     (sessionId && spawnDraftIds.has(sessionId)) ||
-    Boolean(sessionFile && spawnDraftFiles.has(sessionFile));
+    Boolean(sessionFile && spawnDraftFiles.has(localPathKey(sessionFile)));
   const evidenceKey = (workspaceId, kind, value) =>
-    `${String(workspaceId || "").replace(/^(ws|workspace|history|path):/, "")}\u0000${kind}:${value}`;
+    `${String(workspaceId || "").replace(/^(ws|workspace|history|path):/, "")}\u0000${kind}:${kind === "file" ? localPathKey(value) : value}`;
   const recordPersistedTrace = (tab, workspaceId) => {
     if (tab.sessionId) {
       persistedTraceKeys.add(evidenceKey(workspaceId, "id", tab.sessionId));
@@ -12480,7 +12498,7 @@ function createSessionTabsCore({ project, store, canManage, onEmptyActive }) {
         // injections are derived from the open set itself.
         if (!session || session.provisional || session.openSynthetic) continue;
         if (
-          (tab.sessionFile && session.filePath === tab.sessionFile) ||
+          (tab.sessionFile && sameLocalPath(session.filePath, tab.sessionFile)) ||
           (tab.sessionId && (session.id === tab.sessionId || session.sessionId === tab.sessionId))
         ) {
           return true;
@@ -12497,7 +12515,7 @@ function createSessionTabsCore({ project, store, canManage, onEmptyActive }) {
     const keepFiles = new Set();
     for (const tab of keepTabs || []) {
       if (tab?.sessionId) keepIds.add(String(tab.sessionId));
-      if (tab?.sessionFile) keepFiles.add(String(tab.sessionFile));
+      if (tab?.sessionFile) keepFiles.add(localPathKey(tab.sessionFile));
     }
     for (const key of [...persistedTraceKeys]) {
       if (!key.startsWith(prefix)) continue;
@@ -12523,7 +12541,7 @@ function createSessionTabsCore({ project, store, canManage, onEmptyActive }) {
     const isDraft = (tab) => {
       if (
         adoptedNotDraftKeys.has(adoptedKey(workspaceId, tab.sessionId)) ||
-        (tab.sessionFile && adoptedNotDraftFiles.has(tab.sessionFile))
+        (tab.sessionFile && adoptedNotDraftFiles.has(localPathKey(tab.sessionFile)))
       ) {
         return false;
       }
@@ -12562,7 +12580,7 @@ function createSessionTabsCore({ project, store, canManage, onEmptyActive }) {
           filePaths: withFile.map((tab) => tab.sessionFile),
         });
         for (const entry of reply?.statuses ?? []) {
-          if (entry?.state === "absent" && entry?.path) absent.add(entry.path);
+          if (entry?.state === "absent" && entry?.path) absent.add(localPathKey(entry.path));
           if (entry?.state === "present" && entry?.path) {
             if (workspaceId) {
               persistedTraceKeys.add(evidenceKey(workspaceId, "file", entry.path));
@@ -12577,7 +12595,7 @@ function createSessionTabsCore({ project, store, canManage, onEmptyActive }) {
     }
     return new Set(
       tabs
-        .filter((tab) => !tab.sessionFile || absent.has(tab.sessionFile))
+        .filter((tab) => !tab.sessionFile || absent.has(localPathKey(tab.sessionFile)))
         .map((tab) => tab.sessionId),
     );
   };
@@ -12647,8 +12665,8 @@ function createSessionTabsCore({ project, store, canManage, onEmptyActive }) {
         const shownFile = sidebar.activeSessionFile;
         if (
           shownFile &&
-          shownFile === (tab.sessionFile || tab.sessionId) &&
-          initialSidebarFile !== shownFile
+          sameLocalPath(shownFile, tab.sessionFile || tab.sessionId) &&
+          !sameLocalPath(initialSidebarFile, shownFile)
         ) {
           return false;
         }
@@ -12719,8 +12737,8 @@ function createSessionTabsCore({ project, store, canManage, onEmptyActive }) {
       if (
         sidebar.provisionalSession &&
         (sidebar.provisionalSession.sessionId === tab.sessionId ||
-          sidebar.provisionalSession.filePath === tab.sessionId ||
-          (tab.sessionFile && sidebar.provisionalSession.filePath === tab.sessionFile))
+          sameLocalPath(sidebar.provisionalSession.filePath, tab.sessionId) ||
+          (tab.sessionFile && sameLocalPath(sidebar.provisionalSession.filePath, tab.sessionFile)))
       ) {
         sidebar.retireProvisionalSession();
       }
@@ -12808,7 +12826,7 @@ function createSessionTabsCore({ project, store, canManage, onEmptyActive }) {
           if (
             !current ||
             current.title ||
-            current.sessionFile !== tab.sessionFile ||
+            !sameLocalPath(current.sessionFile, tab.sessionFile) ||
             !result?.title
           )
             continue;
@@ -12832,7 +12850,7 @@ function createSessionTabsCore({ project, store, canManage, onEmptyActive }) {
       // A spawn draft's announced path is recorded so its provenance survives
       // until the first JSONL is actually written.
       if (isSpawnDraft(controller.currentWorkspaceId(), sessionId, "")) {
-        spawnDraftFiles.add(sessionFile);
+        spawnDraftFiles.add(localPathKey(sessionFile));
         spawnDraftIds.add(sessionId);
       }
       await controller.noteSessionFile(sessionId, sessionFile);
@@ -12843,12 +12861,14 @@ function createSessionTabsCore({ project, store, canManage, onEmptyActive }) {
         .view()
         .tabs.find(
           (tab) =>
-            tab.sessionFile && tab.sessionFile === sessionFile && tab.sessionId !== sessionId,
+            tab.sessionFile &&
+            sameLocalPath(tab.sessionFile, sessionFile) &&
+            tab.sessionId !== sessionId,
         );
       if (stale) {
         if (isSpawnDraft(controller.currentWorkspaceId(), stale.sessionId, "")) {
           spawnDraftIds.add(sessionId);
-          if (sessionFile) spawnDraftFiles.add(sessionFile);
+          if (sessionFile) spawnDraftFiles.add(localPathKey(sessionFile));
         }
         await controller.rebindSession(stale.sessionId, { sessionId, sessionFile });
       }
@@ -12862,7 +12882,8 @@ function createSessionTabsCore({ project, store, canManage, onEmptyActive }) {
               .view()
               .tabs.find(
                 (item) =>
-                  item.sessionId === sessionId || (sessionFile && item.sessionFile === sessionFile),
+                  item.sessionId === sessionId ||
+                  (sessionFile && sameLocalPath(item.sessionFile, sessionFile)),
               );
             if (tab) {
               await controller.noteTitle(tab.sessionId, title);
@@ -12875,7 +12896,8 @@ function createSessionTabsCore({ project, store, canManage, onEmptyActive }) {
           if (controller.currentWorkspaceId() === workspaceId) continue;
           const tab = doc.tabs.find(
             (item) =>
-              item.sessionId === sessionId || (sessionFile && item.sessionFile === sessionFile),
+              item.sessionId === sessionId ||
+              (sessionFile && sameLocalPath(item.sessionFile, sessionFile)),
           );
           if (!tab || tab.title === title) return;
           const result = await store.saveProject(workspaceId, {
@@ -12897,7 +12919,7 @@ function createSessionTabsCore({ project, store, canManage, onEmptyActive }) {
       for (const project of sidebar.projects) {
         if (Array.isArray(project?.sessions)) cached.push(...project.sessions);
       }
-      const match = cached.find((session) => session?.filePath === sessionFile);
+      const match = cached.find((session) => sameLocalPath(session?.filePath, sessionFile));
       if (match) controller.noteTitle(sessionId, sessionTitle(match));
     },
     render: () => renderView(),
@@ -12932,7 +12954,7 @@ function createSessionTabsCore({ project, store, canManage, onEmptyActive }) {
       if (!workspaceId || !sessionId) return;
       if (isSpawnDraft(workspaceId, sessionId, sessionFile || "")) return;
       adoptedNotDraftKeys.add(adoptedKey(workspaceId, sessionId));
-      if (sessionFile) adoptedNotDraftFiles.add(sessionFile);
+      if (sessionFile) adoptedNotDraftFiles.add(localPathKey(sessionFile));
     },
     isSnapshotKnown: () => runtimeSnapshotKnown,
   };
@@ -13316,7 +13338,7 @@ function classicSessionRowProjection(session, project) {
     core.isSnapshotKnown() &&
       instance &&
       instance.streaming !== true &&
-      !sidebar.streamingFiles.has(openTab.sessionFile || sessionFile),
+      !sidebar.streamingFiles.has(localPathKey(openTab.sessionFile || sessionFile)),
   );
   const projection = projectSessionRow({
     session: { ...session, id: session?.id ?? openTab?.sessionId },
@@ -13399,7 +13421,7 @@ async function openClassicSession(session, project, options = {}) {
   const owner =
     project ||
     sidebar.projects.find((item) =>
-      (item?.sessions || []).some((row) => row?.filePath === session.filePath),
+      (item?.sessions || []).some((row) => sameLocalPath(row?.filePath, session.filePath)),
     ) ||
     null;
   const workspaceId =
@@ -13469,7 +13491,7 @@ async function openClassicSession(session, project, options = {}) {
       normalizedWorkspaceId(routeTarget.workspaceId) === normalizedWorkspaceId(workspaceId) &&
       routeTarget.sessionId === activeTab.sessionId &&
       (activeTab.sessionId === sessionId ||
-        activeTab.sessionFile === session.filePath ||
+        sameLocalPath(activeTab.sessionFile, session.filePath) ||
         findOpenTab([activeTab], session)),
   );
   if (!adopted) {
@@ -13549,7 +13571,7 @@ async function closeClassicSession(session, project) {
   const owner =
     project ||
     sidebar.projects.find((item) =>
-      (item?.sessions || []).some((row) => row?.filePath === session.filePath),
+      (item?.sessions || []).some((row) => sameLocalPath(row?.filePath, session.filePath)),
     ) ||
     null;
   const workspaceId =
@@ -13560,7 +13582,9 @@ async function closeClassicSession(session, project) {
     const tab =
       findOpenTab(view.tabs, session) ||
       view.tabs.find(
-        (entry) => entry.sessionId === session.sessionId || entry.sessionFile === session.filePath,
+        (entry) =>
+          entry.sessionId === session.sessionId ||
+          sameLocalPath(entry.sessionFile, session.filePath),
       );
     if (!tab) return;
     await core.refreshLiveInstances();
@@ -14595,7 +14619,7 @@ async function hydrateHeaderSessionStats() {
     if (generation !== statsHydrationGeneration) return;
     if (!data.data.sessionFile) return;
     const activeSessionFile = activeSessionFileForStatusBar();
-    if (!activeSessionFile || data.data.sessionFile !== activeSessionFile) return;
+    if (!activeSessionFile || !sameLocalPath(data.data.sessionFile, activeSessionFile)) return;
     headerStatusBar?.hydrateSessionStats({
       sessionFile: data.data.sessionFile,
       tokens: data.data.tokens,
