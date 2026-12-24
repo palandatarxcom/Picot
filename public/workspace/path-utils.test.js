@@ -8,7 +8,15 @@ import {
   normalizeLocalPath,
   parentLocalPath,
   relativeLocalPath,
+  sameLocalPath,
 } from "./path-utils.js";
+
+test("compares Windows paths across verbatim, separator and case differences", () => {
+  expect(sameLocalPath("\\\\?\\C:\\Users\\Lin\\s.jsonl", "c:/users/lin/s.jsonl")).toBe(true);
+  expect(sameLocalPath("C:\\Users\\Lin\\a.jsonl", "C:\\Users\\Lin\\b.jsonl")).toBe(false);
+  expect(sameLocalPath("/Users/Lin/A.jsonl", "/Users/Lin/a.jsonl")).toBe(false);
+  expect(sameLocalPath(null, "")).toBe(true);
+});
 
 test("normalizes Windows separators while preserving a drive root", () => {
   expect(normalizeLocalPath("C:\\Users\\Lin\\repo\\..\\picot\\")).toBe("C:/Users/Lin/picot");
