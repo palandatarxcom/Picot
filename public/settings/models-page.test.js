@@ -248,11 +248,11 @@ describe("models provider editor", () => {
     });
     await page.activate();
 
-    // Configured Codex keeps its model list and the connected badge; the
-    // OAuth sidebar entry and the API-key remove button are not shown.
+    // Configured Codex keeps its model list and Logout action; the OAuth
+    // sidebar entry, connected badge and API-key remove button are not shown.
     expect(document.querySelector(".models-oauth-provider-item")).toBeNull();
     expect(document.querySelector(".api-model-name")?.textContent).toBe("GPT-5.5");
-    expect(document.querySelector(".models-oauth-connected-status")).not.toBeNull();
+    expect(document.querySelector(".models-oauth-connected-status")).toBeNull();
     const actions = document.querySelector(".api-key-row-actions");
     expect(actions).not.toBeNull();
     expect(actions.querySelector(".api-model-check-visible")).not.toBeNull();
@@ -387,7 +387,7 @@ describe("models provider editor", () => {
     expect(document.querySelector(".oauth-login-cta")).toBeNull();
     expect(document.querySelector(".api-key-row-oauth-action")).not.toBeNull();
     expect(document.querySelector(".api-model-name")?.textContent).toBe("GPT-5.5");
-    expect(document.querySelector(".models-oauth-connected-status")).not.toBeNull();
+    expect(document.querySelector(".models-oauth-connected-status")).toBeNull();
   });
 
   test("splits API-key providers and custom providers into separate panels", async () => {
@@ -990,7 +990,7 @@ describe("decision model groups", () => {
     expect(decisionBody.hidden).toBe(true);
 
     expect(
-      [...decisionBody.querySelectorAll(".decision-model-row")].map((row) =>
+      [...decisionBody.querySelectorAll(".decision-model-row .api-model-name")].map((row) =>
         row.textContent.trim(),
       ),
     ).toEqual(["decision-only", "shared-model"]);
@@ -1032,19 +1032,22 @@ describe("decision model groups", () => {
     expect(checkButton).not.toBeNull();
     expect(checkButton.disabled).toBe(false);
     expect(document.querySelector(".api-model-select-all-toggle")).toBeNull();
-    expect(document.querySelector(".api-key-row-header .api-provider-toggle").hidden).toBe(true);
+    expect(document.querySelector(".api-key-row-header .api-provider-toggle")).toBeNull();
 
     const decisionToggle = decisionGroup.querySelector(".api-model-group-toggle");
     expect(decisionToggle.getAttribute("aria-expanded")).toBe("false");
     decisionToggle.click();
     expect(
-      [...decisionGroup.querySelectorAll(".decision-model-row")].map((row) =>
+      [...decisionGroup.querySelectorAll(".decision-model-row .api-model-name")].map((row) =>
         row.textContent.trim(),
       ),
     ).toEqual(["cls-1"]);
     expect(
       decisionGroup.querySelector(".decision-model-row .api-model-health-dot")?.className,
     ).toBe("api-model-health-dot unhealthy");
+    expect(
+      decisionGroup.querySelector(".decision-model-row .api-model-health-status")?.textContent,
+    ).toBe("失败：unreachable");
   });
 
   test("keeps chat visibility controls scoped while checking both model types on click", async () => {
@@ -1087,7 +1090,7 @@ describe("decision model groups", () => {
       decisionGroup.querySelector(".api-model-group-body").classList.contains("collapsed"),
     ).toBe(false);
     expect(
-      [...decisionGroup.querySelectorAll(".decision-model-row")].map((row) =>
+      [...decisionGroup.querySelectorAll(".decision-model-row .api-model-name")].map((row) =>
         row.textContent.trim(),
       ),
     ).toEqual(["decision-only", "shared-model"]);
@@ -1099,9 +1102,12 @@ describe("decision model groups", () => {
       "api-model-health-dot unknown",
     ]);
     expect(
-      decisionGroup.querySelector(
-        ".api-model-group-body input, .api-model-group-body button, .api-model-group-body .api-model-health-status",
+      [...decisionGroup.querySelectorAll(".decision-model-row .api-model-health-status")].map(
+        (status) => status.textContent,
       ),
+    ).toEqual(["健康（7ms）", "健康状态未知"]);
+    expect(
+      decisionGroup.querySelector(".api-model-group-body input, .api-model-group-body button"),
     ).toBeNull();
     expect(call.mock.calls.some(([operation]) => operation === "check_model_health")).toBe(false);
 
@@ -1122,6 +1128,11 @@ describe("decision model groups", () => {
         )?.className;
       expect(className("decision-only")).toBe("api-model-health-dot healthy");
       expect(className("shared-model")).toBe("api-model-health-dot unhealthy");
+      expect(
+        document.querySelector(
+          '.decision-model-row[data-model-id="shared-model"] .api-model-health-status',
+        )?.textContent,
+      ).toBe("失败：classifier failed");
       expect(
         document.querySelector('.api-model-row[data-model-id="shared-model"] .api-model-health-dot')
           ?.className,

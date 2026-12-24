@@ -77,14 +77,12 @@ export function setupModelsPage({
       ? oauthGateway.command({ type: op, ...params }, options)
       : Promise.resolve({ success: false, error: "OAuth transport unavailable" });
   const apiKeysContainer = document.getElementById("settings-api-keys");
-  const providerExpansionState = new Map();
   const modelGroupExpansionState = new Map();
   let catalogProviders = [];
   let catalogLoaded = false;
 
   async function loadApiKeysPanel(options = {}) {
     if (!apiKeysContainer) return;
-    rememberProviderExpansionState();
     const scrollContainer = options.preserveUi ? getSettingsScrollContainer() : null;
     const scrollTop = scrollContainer?.scrollTop ?? 0;
     const detailTop = options.preserveUi
@@ -159,19 +157,6 @@ export function setupModelsPage({
       list.appendChild(row);
     }
     apiKeysContainer.appendChild(list);
-  }
-
-  function rememberProviderExpansionState() {
-    if (!apiKeysContainer) return;
-    for (const row of apiKeysContainer.querySelectorAll(".api-key-row[data-provider]")) {
-      const modelList = row.querySelector(".api-model-list");
-      if (modelList) {
-        providerExpansionState.set(
-          row.dataset.provider,
-          !modelList.classList.contains("collapsed"),
-        );
-      }
-    }
   }
 
   function getSettingsScrollContainer() {
@@ -299,10 +284,7 @@ export function setupModelsPage({
       card.appendChild(loginBtn);
       main.appendChild(card);
     } else if (selected) {
-      const card =
-        selectedAuthProvider === "openai-codex" && codexOAuthCapability?.configured
-          ? buildConfiguredCodexRow(selected)
-          : buildApiKeyRow(selected);
+      const card = buildApiKeyRow(selected);
       card.classList.add("provider-manager-card");
       card.querySelector(".api-key-row-header")?.classList.add("provider-manager-card-header");
       card.querySelector(".api-model-list")?.classList.add("provider-manager-model-list");
@@ -564,16 +546,6 @@ export function setupModelsPage({
     const header = document.createElement("div");
     header.className = "api-key-row-header";
 
-    const toggle = document.createElement("button");
-    toggle.type = "button";
-    toggle.className = "api-provider-toggle";
-    toggle.setAttribute(
-      "aria-label",
-      t("settings.apiKeys.toggleModels", { provider: p.displayName || p.provider }),
-    );
-    toggle.setAttribute("aria-expanded", "false");
-    toggle.textContent = "▼";
-
     const info = document.createElement("div");
     info.className = "api-key-row-info";
     const name = document.createElement("div");
@@ -628,7 +600,6 @@ export function setupModelsPage({
     }
 
     const modelList = hasConfiguredModels || hasConfiguredDecisions ? buildModelList(p) : null;
-    header.appendChild(toggle);
     header.appendChild(info);
     if (hasConfiguredModels) {
       const summary = document.createElement("div");
@@ -638,49 +609,7 @@ export function setupModelsPage({
     }
     header.appendChild(actions);
     row.appendChild(header);
-    if (modelList) {
-      const isExpanded = providerExpansionState.get(p.provider) ?? true;
-      modelList.classList.toggle("collapsed", !isExpanded);
-      toggle.setAttribute("aria-expanded", String(isExpanded));
-      const toggleModelList = () => {
-        modelList.classList.toggle("collapsed");
-        const expanded = !modelList.classList.contains("collapsed");
-        toggle.setAttribute("aria-expanded", String(expanded));
-        providerExpansionState.set(p.provider, expanded);
-      };
-      header.addEventListener("click", (event) => {
-        if (event.target.closest?.(".api-key-row-actions")) return;
-        toggleModelList();
-      });
-      info.classList.add("api-provider-title-toggle");
-      info.tabIndex = 0;
-      info.setAttribute("role", "button");
-      info.setAttribute(
-        "aria-label",
-        t("settings.apiKeys.toggleModels", { provider: p.displayName || p.provider }),
-      );
-      info.addEventListener("keydown", (event) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          toggleModelList();
-        }
-      });
-      row.appendChild(modelList);
-      if (!hasConfiguredModels) toggle.hidden = true;
-    } else {
-      toggle.hidden = true;
-    }
-    return row;
-  }
-
-  function buildConfiguredCodexRow(provider) {
-    const row = buildApiKeyRow(provider);
-    const status = document.createElement("p");
-    status.className = "models-oauth-connected-status";
-    status.textContent = t("settings.models.oauth.connected");
-    const modelList = row.querySelector(".api-model-list");
-    if (modelList) row.insertBefore(status, modelList);
-    else row.appendChild(status);
+    if (modelList) row.appendChild(modelList);
     return row;
   }
 
@@ -775,10 +704,16 @@ export function setupModelsPage({
     dot.className = `api-model-health-dot ${health.status || "unknown"}`;
     dot.title = describeModelHealth(health);
     dot.setAttribute("aria-label", describeModelHealth(health));
-    const name = document.createElement("span");
-    name.className = "decision-model-name";
+    const label = document.createElement("div");
+    label.className = "api-model-label";
+    const name = document.createElement("div");
+    name.className = "api-model-name";
     name.textContent = decision.id;
-    row.append(dot, name);
+    const status = document.createElement("div");
+    status.className = "api-model-health-status";
+    status.textContent = describeModelHealth(health);
+    label.append(name, status);
+    row.append(dot, label);
     return row;
   }
 
