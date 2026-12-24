@@ -1,3 +1,5 @@
+import { sameLocalPath } from "../workspace/path-utils.js";
+
 // ABOUTME: Read-only classic sidebar row projection shared by shell, landing and Focus.
 // ABOUTME: Decides the open tint and the six-state light from one snapshot.
 
@@ -14,7 +16,12 @@ export function findOpenTab(tabs, session) {
   }
   const file = session.filePath || "";
   if (file) {
-    return tabs.find((tab) => tab && (tab.sessionFile === file || tab.sessionId === file)) ?? null;
+    return (
+      tabs.find(
+        (tab) =>
+          tab && (sameLocalPath(tab.sessionFile, file) || sameLocalPath(tab.sessionId, file)),
+      ) ?? null
+    );
   }
   return null;
 }

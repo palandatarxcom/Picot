@@ -105,7 +105,12 @@ import {
   readCachedSidebarProjects,
   snapshotNavState,
 } from "./workspace/nav-state-cache.js";
-import { registryPinsFromProjects, workspaceIdsMatch } from "./workspace-projects.js";
+import { sameLocalPath } from "./workspace/path-utils.js";
+import {
+  registryPinsFromProjects,
+  workspaceIdsMatch,
+  workspacePathKey,
+} from "./workspace-projects.js";
 
 // Theme + locale must exist before any component renders its chrome.
 applyTheme(getCurrentTheme());
@@ -306,7 +311,9 @@ async function enterWorkspace(path, { sessionPath, forceNewSession } = {}) {
       sessionPath &&
         Array.isArray(live?.instances) &&
         live.instances.some(
-          (instance) => instance.sessionFile === sessionPath && instance.cwd === path,
+          (instance) =>
+            sameLocalPath(instance.sessionFile, sessionPath) &&
+            workspacePathKey(instance.cwd) === workspacePathKey(path),
         ),
     );
     prepared = await transport.prepareWorkspaceTarget(path, {
@@ -631,7 +638,7 @@ async function closeLandingSession(session, project) {
   const owner =
     project ||
     sidebar.projects.find((item) =>
-      (item?.sessions || []).some((row) => row?.filePath === session.filePath),
+      (item?.sessions || []).some((row) => sameLocalPath(row?.filePath, session.filePath)),
     ) ||
     null;
   const workspaceId = String(
@@ -650,7 +657,7 @@ async function closeLandingSession(session, project) {
     const byId = (instances || []).find((item) => item?.sessionId === sessionId);
     if (byId) return byId;
     if (!file) return null;
-    return (instances || []).find((item) => item?.sessionFile === file) || null;
+    return (instances || []).find((item) => sameLocalPath(item?.sessionFile, file)) || null;
   };
   const runtimeStateFor = (sessionId) => {
     const file = fileOf(sessionId);

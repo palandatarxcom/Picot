@@ -1,5 +1,6 @@
 // ABOUTME: Parks pi's reported steer/followUp queue per session file while that session is backgrounded.
 // ABOUTME: pi only emits queue_update on mutation, so a switch-back has no other way to repaint the pills.
+import { localPathKey } from "../workspace/path-utils.js";
 
 /**
  * Per-session parking lot for the queue pi reports through `queue_update`.
@@ -21,18 +22,21 @@ export function createPiQueuePark() {
   return {
     /** Record the queue pi last reported for a session. Returns false when unresolved. */
     set(sessionFile, queue) {
-      if (!sessionFile) return false;
-      entries.set(sessionFile, queue);
+      const key = localPathKey(sessionFile);
+      if (!key) return false;
+      entries.set(key, queue);
       return true;
     },
     /** The session's last reported queue, or null when nothing was reported. */
     get(sessionFile) {
-      if (!sessionFile) return null;
-      return entries.get(sessionFile) ?? null;
+      const key = localPathKey(sessionFile);
+      if (!key) return null;
+      return entries.get(key) ?? null;
     },
     /** Drop a session's entry: its runtime is gone, so its queue is gone too. */
     forget(sessionFile) {
-      if (sessionFile) entries.delete(sessionFile);
+      const key = localPathKey(sessionFile);
+      if (key) entries.delete(key);
     },
   };
 }

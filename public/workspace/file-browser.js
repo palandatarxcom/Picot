@@ -16,7 +16,13 @@ import {
   ROOT_PATH,
   trimExpandedForStorage,
 } from "./file-tree.js";
-import { displayLocalPath, displayNativePath, normalizeLocalPath } from "./path-utils.js";
+import {
+  basenameLocalPath,
+  displayLocalPath,
+  displayNativePath,
+  normalizeLocalPath,
+  sameLocalPath,
+} from "./path-utils.js";
 
 /** Movement that turns a mousedown into a drag rather than a click. */
 const DRAG_THRESHOLD_PX = 4;
@@ -41,11 +47,6 @@ function joinLocalPath(base, relative) {
 
 function joinRelativePath(parentPath, name) {
   return parentPath && parentPath !== ROOT_PATH ? `${parentPath}/${name}` : name;
-}
-
-function basenameOf(relativePath) {
-  const normalized = normalizeLocalPath(relativePath);
-  return normalized.slice(normalized.lastIndexOf("/") + 1);
 }
 
 function storage() {
@@ -111,7 +112,7 @@ export class FileBrowser {
     this.showHidden = false;
     if (hadShownHidden) this.notifyShowHiddenChange();
     const normalized = normalizeLocalPath(path);
-    const changed = normalized !== this.workspaceRoot;
+    const changed = !sameLocalPath(normalized, this.workspaceRoot);
     this.workspaceRoot = normalized;
     // Invalidate any in-flight listing so a stale reply cannot repopulate the
     // tree we just reset.
@@ -538,7 +539,7 @@ export class FileBrowser {
   beginRename(relativePath) {
     if (!this.canMutate()) return;
     const row = this.findRow(relativePath);
-    const name = row?.dataset.name ?? basenameOf(relativePath);
+    const name = row?.dataset.name ?? basenameLocalPath(relativePath);
     this.pendingEdit = {
       kind: "rename",
       path: relativePath,
@@ -693,7 +694,7 @@ export class FileBrowser {
 
   async deletePath(relativePath, isDirectory) {
     if (!this.canMutate()) return;
-    const name = basenameOf(relativePath);
+    const name = basenameLocalPath(relativePath);
     if (!(await showDomConfirm(t("files.deleteConfirm", { name }), { danger: true }))) return;
     this.setMutationInFlight(true);
     try {
@@ -1097,21 +1098,19 @@ export class FileBrowser {
   toMentionPath(filePath, { isDirectory = false } = {}) {
     if (!this.workspaceRoot || typeof filePath !== "string" || filePath === "") return null;
 
-    const segs = (p) =>
-      p
-        .replace(/\\/g, "/")
-        .split("/")
-        .filter((s) => s !== "" && s !== ".");
-    const rootSegs = segs(this.workspaceRoot);
-    const fileSegs = segs(filePath);
+    if (filePath.split(/[\\/]/).includes("..") || this.workspaceRoot.split(/[\\/]/).includes(".."))
+      return null;
+    const normalizedRootPath = normalizeLocalPath(this.workspaceRoot);
+    const normalizedFilePath = normalizeLocalPath(filePath);
+    if (!normalizedRootPath || !normalizedFilePath) return null;
+    const segs = (p) => p.split("/").filter(Boolean);
+    const rootSegs = segs(normalizedRootPath);
+    const fileSegs = segs(normalizedFilePath);
 
     if (rootSegs.length === 0) return null;
-    if (fileSegs.includes("..") || rootSegs.includes("..")) return null;
 
     // Reject cross-drive Windows paths (e.g. root C: vs file D:)
     const isDriveSeg = (s) => /^[A-Za-z]:$/.test(s);
-    const normalizedRootPath = this.workspaceRoot.replace(/\\/g, "/");
-    const normalizedFilePath = filePath.replace(/\\/g, "/");
     const isUncRoot = normalizedRootPath.startsWith("//");
     const isUncFile = normalizedFilePath.startsWith("//");
     const isWindowsPath =

@@ -24,7 +24,12 @@ import { createFileTypeIcon } from "./file-type-icons.js";
 import { createGitDiffRenderer } from "./git-diff-renderer.js";
 import { onLocaleChange, t } from "./i18n.js";
 import { createIcon, setButtonIcon } from "./icons.js";
-import { normalizeLocalPath, relativeLocalPath } from "./workspace/path-utils.js";
+import {
+  localPathKey,
+  normalizeLocalPath,
+  relativeLocalPath,
+  sameLocalPath,
+} from "./workspace/path-utils.js";
 
 /** Full-window host overlays (all toggle a `hidden` class on themselves).
  * Native panes must hide while any of them is up — z-index cannot lift
@@ -165,7 +170,7 @@ export class FilePreviewPanel {
 
   async setWorkspaceRoot(root) {
     const normalized = normalizeLocalPath(root) || "/";
-    if (normalized === this.workspaceRoot) return true;
+    if (sameLocalPath(normalized, this.workspaceRoot)) return true;
 
     this._captureActiveRenderer();
     const dirtyTabs = this.state.getTabs().filter((tab) => tab.dirty);
@@ -198,9 +203,9 @@ export class FilePreviewPanel {
     // successful load that is still the current workspace.
     if (activeTab) {
       const loaded = await this._loadTabContent(activeTab);
-      if (loaded && this.workspaceRoot === normalized) {
+      if (loaded && sameLocalPath(this.workspaceRoot, normalized)) {
         this._openPanel();
-      } else if (this.workspaceRoot === normalized) {
+      } else if (sameLocalPath(this.workspaceRoot, normalized)) {
         this.activeContent = null;
       }
     }
@@ -209,7 +214,9 @@ export class FilePreviewPanel {
 
   async openFile(filePath, metadata = {}) {
     const normalizedPath = normalizeLocalPath(filePath);
-    const existing = this.state.getTabs().find((tab) => tab.filePath === normalizedPath);
+    const existing = this.state
+      .getTabs()
+      .find((tab) => sameLocalPath(tab.filePath, normalizedPath));
     const currentTab = this.state.getActiveTab();
     if (this.activeContent?.kind === "transient") this._deactivateCurrent();
 
@@ -261,9 +268,15 @@ export class FilePreviewPanel {
    * workspace file so their watch server lifecycle follows the tab.
    */
   async openBrowserTab(url, opts = {}) {
+    const file = typeof opts.file === "string" && opts.file ? normalizeLocalPath(opts.file) : "";
+    const options = file ? { ...opts, file } : opts;
     const existing = this.state
       .getTabs()
-      .find((tab) => tab.kind === "browser" && tab.id === `browser:${opts.file || url}`);
+      .find(
+        (tab) =>
+          tab.kind === "browser" &&
+          (file ? sameLocalPath(tab.filePath, file) : tab.id === `browser:${url}`),
+      );
     if (this.activeContent?.kind === "transient") this._deactivateCurrent();
     if (existing && existing.id === this.state.activeTabId && this.currentRenderer) {
       this._openPanel();
@@ -271,7 +284,7 @@ export class FilePreviewPanel {
       return existing;
     }
     this._captureActiveRenderer();
-    const tab = this.state.openBrowserTab(url, opts);
+    const tab = this.state.openBrowserTab(url, options);
     this._openPanel();
     this._renderTabBar();
     await this._mountRenderer(tab);
@@ -288,7 +301,9 @@ export class FilePreviewPanel {
   async revealWrite(filePath) {
     const normalizedPath = normalizeLocalPath(filePath);
     if (!normalizedPath) return null;
-    const existing = this.state.getTabs().find((tab) => tab.filePath === normalizedPath);
+    const existing = this.state
+      .getTabs()
+      .find((tab) => sameLocalPath(tab.filePath, normalizedPath));
     if (!existing) {
       // New file: the turn-end chips row under the assistant message is the
       // entry point; writes never force the preview panel open.
@@ -396,8 +411,9 @@ export class FilePreviewPanel {
     for (const tab of this.state.getTabs()) {
       if (tab.kind !== "browser") continue;
       closePane(tab.id, this.transport);
-      if (tab.filePath && tab.filePath !== tab.url && !stoppedWatches.has(tab.filePath)) {
-        stoppedWatches.add(tab.filePath);
+      const watchKey = tab.filePath ? localPathKey(tab.filePath) : "";
+      if (tab.filePath && tab.filePath !== tab.url && !stoppedWatches.has(watchKey)) {
+        stoppedWatches.add(watchKey);
         this.transport?.officecliWatchStop?.({ file: tab.filePath }).catch(() => {});
       }
     }
@@ -1116,10 +1132,7 @@ export class FilePreviewPanel {
     if (!prefix) return;
     const doomed = this.state
       .getTabs()
-      .filter(
-        (tab) =>
-          tab.kind === "file" && (tab.filePath === prefix || tab.filePath.startsWith(`${prefix}/`)),
-      );
+      .filter((tab) => tab.kind === "file" && relativeLocalPath(tab.filePath, prefix) !== null);
     for (const tab of doomed) {
       if (tab.dirty) this.state.updateTab(tab.id, { dirty: false });
       await this._closeTab(tab.id);
@@ -1211,9 +1224,16 @@ export class FilePreviewPanel {
   _teardownBrowserTab(tab) {
     closePane(tab.id, this.transport);
     if (tab.filePath && tab.filePath !== tab.url) {
+      const watchKey = localPathKey(tab.filePath);
       const watchStillUsed = this.state
         .getTabs()
-        .some((t) => t.id !== tab.id && t.kind === "browser" && t.filePath === tab.filePath);
+        .some(
+          (t) =>
+            t.id !== tab.id &&
+            t.kind === "browser" &&
+            t.filePath &&
+            localPathKey(t.filePath) === watchKey,
+        );
       if (!watchStillUsed) {
         this.transport?.officecliWatchStop?.({ file: tab.filePath }).catch(() => {});
       }

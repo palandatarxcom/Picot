@@ -1,5 +1,6 @@
 // ABOUTME: Normalizes Pi session stats and coordinates on-demand context projections.
 // ABOUTME: One active-session controller serves chat, Info totals, and tests with identity guards.
+import { localPathKey } from "../workspace/path-utils.js";
 
 export const CONTEXT_PROJECTION_VERSION = 1;
 export const CHARS_PER_TOKEN = 4;
@@ -100,7 +101,9 @@ export function normalizeSessionStats(raw, options = {}) {
   }
 
   const sessionFile =
-    typeof raw.sessionFile === "string" && raw.sessionFile ? raw.sessionFile : null;
+    typeof raw.sessionFile === "string" && raw.sessionFile
+      ? localPathKey(raw.sessionFile) || null
+      : null;
   const sessionId = typeof raw.sessionId === "string" && raw.sessionId ? raw.sessionId : null;
   const sampledAt =
     typeof options.sampledAt === "number" && Number.isFinite(options.sampledAt)
@@ -139,7 +142,9 @@ function normalizeProjectionSnapshot(raw, identity, version) {
   const projectionModelKey = modelKeyOf(projectionModel);
   if (identity.modelKey !== null && projectionModelKey !== identity.modelKey) return null;
   const sessionFile =
-    typeof raw.sessionFile === "string" && raw.sessionFile ? raw.sessionFile : null;
+    typeof raw.sessionFile === "string" && raw.sessionFile
+      ? localPathKey(raw.sessionFile) || null
+      : null;
   if (identity.sessionFile === null || sessionFile !== identity.sessionFile) return null;
   if (typeof raw.capturedAt !== "number" || !Number.isFinite(raw.capturedAt)) return null;
   if (!raw.system || typeof raw.system !== "object") return null;
@@ -189,7 +194,9 @@ export function createSessionInsights({
       instanceId: target.instanceId ?? "",
     };
     const sessionFile =
-      typeof raw.sessionFile === "string" && raw.sessionFile ? raw.sessionFile : null;
+      typeof raw.sessionFile === "string" && raw.sessionFile
+        ? localPathKey(raw.sessionFile) || null
+        : null;
     const model =
       raw.model &&
       typeof raw.model.provider === "string" &&

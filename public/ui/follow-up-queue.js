@@ -1,6 +1,7 @@
 // ABOUTME: Picot-owned follow-up queue, persisted per session file in localStorage.
 // ABOUTME: Pi's queue protocol is all-or-nothing (clear_queue), so per-item edit/delete
 // needs a client-side truth; see docs/superpowers/specs/2026-09-26-local-follow-up-queue-design.md.
+import { localPathKey } from "../workspace/path-utils.js";
 
 const KEY_PREFIX = "pi-studio:followup-queue:";
 // localStorage is shared by every session of one origin; one huge paste must not
@@ -23,7 +24,7 @@ export function createFollowUpQueue({
   // One bucket for null/undefined/"": callers mix `sessionKeyForDialogs()`'s
   // null (pre-snapshot) with its `?? ""` fallback, and two cache entries for
   // the same storage key would drift.
-  const normalized = (sessionFile) => sessionFile ?? "";
+  const normalized = (sessionFile) => localPathKey(sessionFile ?? "");
   const keyOf = (sessionFile) => `${KEY_PREFIX}${normalized(sessionFile)}`;
 
   function load(rawSessionFile) {

@@ -48,12 +48,15 @@ export function normalizeLocalPath(value) {
 /** Same local file? Windows drive/UNC paths compare case-insensitively
  *  after normalization (verbatim prefix, separators, dot segments). */
 export function sameLocalPath(left, right) {
-  const a = normalizeLocalPath(left);
-  const b = normalizeLocalPath(right);
-  if (a === b) return true;
-  if (!a || !b) return false;
-  const windowsStyle = /^(?:[A-Za-z]:\/|\/\/)/;
-  return windowsStyle.test(a) && windowsStyle.test(b) && a.toLowerCase() === b.toLowerCase();
+  return localPathKey(left) === localPathKey(right);
+}
+
+/** Stable Map/Set/cache key for a local path. Windows drive/UNC paths fold
+ *  case; POSIX paths stay case-sensitive. Empty/invalid -> "". */
+export function localPathKey(value) {
+  const normalized = normalizeLocalPath(value);
+  if (!normalized) return "";
+  return /^(?:[A-Za-z]:\/|\/\/)/.test(normalized) ? normalized.toLowerCase() : normalized;
 }
 
 // Windows verbatim paths (`\\?\C:\...`, from Rust `canonicalize`) must lose
@@ -103,9 +106,12 @@ export function relativeLocalPath(filePath, workspaceRoot) {
   const file = normalizeLocalPath(filePath);
   const root = normalizeLocalPath(workspaceRoot);
   if (!file || !root) return null;
-  if (file === root) return "";
-  const prefix = root.endsWith("/") ? root : `${root}/`;
-  return file.startsWith(prefix) ? file.slice(prefix.length) : null;
+  if (sameLocalPath(file, root)) return "";
+  const windowsStyle = /^(?:[A-Za-z]:\/|\/\/)/.test(file) && /^(?:[A-Za-z]:\/|\/\/)/.test(root);
+  const cmpFile = windowsStyle ? file.toLowerCase() : file;
+  const cmpRoot = windowsStyle ? root.toLowerCase() : root;
+  const prefix = cmpRoot.endsWith("/") ? cmpRoot : `${cmpRoot}/`;
+  return cmpFile.startsWith(prefix) ? file.slice(prefix.length) : null;
 }
 
 export function basenameLocalPath(value) {

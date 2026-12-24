@@ -1212,7 +1212,7 @@ async fn compat_workspace_sessions(
     Query(query): Query<WorkspaceSessionsQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let workspace_id = compat_owner_workspace(&state, &headers, None)?;
-    if !query.path.starts_with('/') {
+    if !Path::new(&query.path).is_absolute() {
         return Err(api_error(StatusCode::BAD_REQUEST, "invalid_path"));
     }
     let root = state

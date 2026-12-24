@@ -1,3 +1,5 @@
+import { sameLocalPath } from "../workspace/path-utils.js";
+
 // ABOUTME: Matches a session against the daemon's authoritative runtime occupancy.
 // ABOUTME: Absent-from-list is never "stopped"; a host file claim never authorizes removal.
 
@@ -22,7 +24,7 @@ export function createOccupancyFor({ canManage, occupancy }) {
       const wantedProject = stripProjectId(workspaceId);
       const matchesTarget = (row) =>
         (row?.sessionId && row.sessionId === sessionId) ||
-        (sessionFile && row?.sessionFile === sessionFile);
+        (sessionFile && sameLocalPath(row?.sessionFile, sessionFile));
       // A project-qualified row wins: same-session-id collisions across
       // projects are real, so it must belong to this close's project.
       const projectMatch = rows.find((row) => {
@@ -45,7 +47,10 @@ export function createOccupancyFor({ canManage, occupancy }) {
       // provably absent; it can never authorize a stop, only refuse removal.
       const claimMatch = rows.find(
         (row) =>
-          !row?.workspaceId && row?.sessionFile && sessionFile && row.sessionFile === sessionFile,
+          !row?.workspaceId &&
+          row?.sessionFile &&
+          sessionFile &&
+          sameLocalPath(row.sessionFile, sessionFile),
       );
       if (claimMatch) {
         return {

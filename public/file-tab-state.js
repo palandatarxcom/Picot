@@ -1,4 +1,9 @@
-import { basenameLocalPath, normalizeLocalPath } from "./workspace/path-utils.js";
+import {
+  basenameLocalPath,
+  normalizeLocalPath,
+  relativeLocalPath,
+  sameLocalPath,
+} from "./workspace/path-utils.js";
 
 export class FileTabState {
   /**
@@ -38,34 +43,43 @@ export class FileTabState {
     const rootState = snapshot.byRoot?.[normalized];
     if (!rootState) return;
 
+    const idMap = new Map();
     this.tabs = (rootState.tabs || [])
       .filter((tab) => tab && typeof tab.id === "string" && typeof tab.filePath === "string")
-      .map((tab) => ({
-        id: tab.id,
-        kind: tab.kind || "file",
-        ...(tab.url ? { url: tab.url } : {}),
-        filePath: tab.filePath,
-        fileName: tab.fileName || basenameLocalPath(tab.filePath) || tab.filePath,
-        mode: tab.mode || "preview",
-        content: null,
-        originalContent: null,
-        dirty: false,
-        loading: false,
-        saving: false,
-        conflict: false,
-        error: null,
-        mtimeMs: null,
-        editable: null,
-        renderAs: null,
-        truncated: false,
-        isBinary: false,
-        mimeType: null,
-        size: null,
-        saveError: null,
-        errorDetail: null,
-      }));
-    this.activeTabId = this.tabs.some((tab) => tab.id === rootState.activeTabId)
-      ? rootState.activeTabId
+      .map((tab) => {
+        const kind = tab.kind || "file";
+        const isUrl = kind === "browser" && /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(tab.filePath);
+        const filePath = isUrl ? tab.filePath : normalizeLocalPath(tab.filePath) || tab.filePath;
+        const id = isUrl ? tab.id : kind === "browser" ? `browser:${filePath}` : `file:${filePath}`;
+        idMap.set(tab.id, id);
+        return {
+          id,
+          kind,
+          ...(tab.url ? { url: tab.url } : {}),
+          filePath,
+          fileName: tab.fileName || basenameLocalPath(filePath) || filePath,
+          mode: tab.mode || "preview",
+          content: null,
+          originalContent: null,
+          dirty: false,
+          loading: false,
+          saving: false,
+          conflict: false,
+          error: null,
+          mtimeMs: null,
+          editable: null,
+          renderAs: null,
+          truncated: false,
+          isBinary: false,
+          mimeType: null,
+          size: null,
+          saveError: null,
+          errorDetail: null,
+        };
+      });
+    const mappedActiveTabId = idMap.get(rootState.activeTabId) ?? rootState.activeTabId;
+    this.activeTabId = this.tabs.some((tab) => tab.id === mappedActiveTabId)
+      ? mappedActiveTabId
       : (this.tabs[0]?.id ?? null);
   }
 
@@ -77,9 +91,12 @@ export class FileTabState {
     const normalizedPath = this._normalizePath(filePath);
     const tabId = `file:${normalizedPath}`;
 
-    const existing = this.tabs.find((tab) => tab.id === tabId);
+    const existing = this.tabs.find(
+      (tab) =>
+        tab.id === tabId || (tab.kind === "file" && sameLocalPath(tab.filePath, normalizedPath)),
+    );
     if (existing) {
-      this.activeTabId = tabId;
+      this.activeTabId = existing.id;
       this.persist();
       this._notify();
       return existing;
@@ -205,12 +222,14 @@ export class FileTabState {
   renamePathPrefix(oldPath, newPath) {
     const from = this._normalizePath(oldPath);
     const to = this._normalizePath(newPath);
-    if (!from || !to || from === to) return 0;
+    if (!from || !to || sameLocalPath(from, to)) return 0;
+    const base = to.endsWith("/") ? to : `${to}/`;
     const rewrittenIds = new Map();
     this.tabs = this.tabs.map((tab) => {
       if (tab.kind !== "file") return tab;
-      if (tab.filePath !== from && !tab.filePath.startsWith(`${from}/`)) return tab;
-      const nextPath = `${to}${tab.filePath.slice(from.length)}`;
+      const relative = relativeLocalPath(tab.filePath, from);
+      if (relative === null) return tab;
+      const nextPath = relative ? `${base}${relative}` : to;
       const nextId = `file:${nextPath}`;
       rewrittenIds.set(tab.id, nextId);
       return {
@@ -235,8 +254,7 @@ export class FileTabState {
     const prefix = this._normalizePath(path);
     if (!prefix) return 0;
     const doomed = this.tabs.filter(
-      (tab) =>
-        tab.kind === "file" && (tab.filePath === prefix || tab.filePath.startsWith(`${prefix}/`)),
+      (tab) => tab.kind === "file" && relativeLocalPath(tab.filePath, prefix) !== null,
     );
     for (const tab of doomed) this.closeTab(tab.id);
     return doomed.length;
@@ -248,21 +266,26 @@ export class FileTabState {
    * then refreshes when the tab is reopened via the office entry point.
    */
   openBrowserTab(url, { file, fileName } = {}) {
-    const tabId = `browser:${file || url}`;
-    const existing = this.tabs.find((tab) => tab.id === tabId);
+    const filePath = typeof file === "string" && file ? normalizeLocalPath(file) || file : "";
+    const tabId = `browser:${filePath || url}`;
+    const existing = this.tabs.find(
+      (tab) =>
+        tab.id === tabId ||
+        (filePath && tab.kind === "browser" && sameLocalPath(tab.filePath, filePath)),
+    );
     if (existing) {
-      if (url !== existing.url) this.updateTab(tabId, { url });
-      this.activeTabId = tabId;
+      if (url !== existing.url) this.updateTab(existing.id, { url });
+      this.activeTabId = existing.id;
       this.persist();
       this._notify();
       // updateTab replaces the tab object; return the fresh instance.
-      return this.getTab(tabId);
+      return this.getTab(existing.id);
     }
     const tab = {
       id: tabId,
       kind: "browser",
       url,
-      filePath: file || url,
+      filePath: filePath || url,
       fileName: fileName || hostOf(url) || url,
       mode: "preview",
       content: null,

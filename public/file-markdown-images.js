@@ -43,7 +43,10 @@ export function resolveMarkdownImagePath(src, { markdownPath, workspaceRoot } = 
   // (`%2e%2e%2f` has to collapse to `../` before it is judged).
   let value;
   try {
-    value = decodeURIComponent((src || "").trim().split(URL_SUFFIX)[0]);
+    const raw = (src || "").trim();
+    // Keep the `?` of a Windows verbatim prefix out of the query split.
+    const prefix = raw.startsWith("\\\\?\\") ? raw.slice(0, 4) : "";
+    value = decodeURIComponent(prefix + raw.slice(prefix.length).split(URL_SUFFIX)[0]);
   } catch {
     return null; // malformed percent-escape: not a readable local file
   }
@@ -56,14 +59,18 @@ export function resolveMarkdownImagePath(src, { markdownPath, workspaceRoot } = 
   }
   if (!WINDOWS_DRIVE.test(value) && /^[a-z][a-z0-9+.-]*:/i.test(value)) return undefined;
 
-  const target =
-    value.startsWith("/") || WINDOWS_DRIVE.test(value)
-      ? value
-      : value.startsWith("~/")
-        ? `${workspaceRoot}/${value.slice(2)}`
-        : `${parentLocalPath(markdownPath || workspaceRoot)}/${value}`;
+  const normalizedValue = normalizeLocalPath(value);
+  const absolute =
+    normalizedValue.startsWith("/") ||
+    /^[A-Za-z]:\//.test(normalizedValue) ||
+    normalizedValue.startsWith("//");
+  const target = absolute
+    ? normalizedValue
+    : normalizedValue.startsWith("~/")
+      ? `${normalizeLocalPath(workspaceRoot)}/${normalizedValue.slice(2)}`
+      : `${parentLocalPath(markdownPath || workspaceRoot)}/${normalizedValue}`;
 
-  return relativeLocalPath(normalizeLocalPath(target), workspaceRoot) || null;
+  return relativeLocalPath(target, workspaceRoot) || null;
 }
 
 // A gallery otherwise fires one `fileRaw` per image at once.

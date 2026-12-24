@@ -1,7 +1,7 @@
 // ABOUTME: Builds stable workspace identities and merges Pi history with live instances.
 // ABOUTME: Resolves ordered workspace groups for workspace Pins.
 
-import { basenameLocalPath, normalizeLocalPath } from "./workspace/path-utils.js";
+import { basenameLocalPath, localPathKey, normalizeLocalPath } from "./workspace/path-utils.js";
 
 export function normalizeWorkspacePath(value) {
   const normalized = normalizeLocalPath(value);
@@ -66,7 +66,7 @@ function folderName(path) {
 // "" when no parent segment exists.
 function sessionFileBucketName(sessionFile) {
   if (typeof sessionFile !== "string" || !sessionFile) return "";
-  const normalized = sessionFile.replace(/\\/g, "/");
+  const normalized = normalizeLocalPath(sessionFile);
   const slash = normalized.lastIndexOf("/");
   if (slash < 0) return "";
   const parent = normalized.slice(0, slash);
@@ -81,8 +81,7 @@ function runningInstanceSessions(instances) {
   for (const instance of Array.isArray(instances) ? instances : []) {
     const sessionFile = instance?.sessionFile;
     if (typeof sessionFile !== "string" || !sessionFile) continue;
-    const normalized = sessionFile.replace(/\\/g, "/");
-    const file = normalized.slice(normalized.lastIndexOf("/") + 1);
+    const file = basenameLocalPath(sessionFile);
     const startedMs = instance.startedAt ? new Date(instance.startedAt).getTime() : Date.now();
     const stamp = Number.isFinite(startedMs) ? startedMs : Date.now();
     sessions.push({
@@ -111,10 +110,16 @@ function attachLiveSessions(row) {
   if (live.length === 0) return;
   const known = new Set(
     (Array.isArray(row.sessions) ? row.sessions : [])
-      .map((session) => session?.filePath)
+      .map((session) => localPathKey(session?.filePath))
       .filter(Boolean),
   );
-  row.sessions = [...live.filter((session) => !known.has(session.filePath)), ...row.sessions];
+  row.sessions = [
+    ...live.filter((session) => {
+      const key = localPathKey(session.filePath);
+      return !key || !known.has(key);
+    }),
+    ...row.sessions,
+  ];
   if (!row.dirName) row.dirName = sessionFileBucketName(live[0].filePath) || row.dirName;
 }
 
@@ -164,13 +169,14 @@ export function mergeRegistryWorkspaces(
     const carriedSessions = [];
     const carriedSeen = new Set();
     for (const session of Array.isArray(previousRow?.sessions) ? previousRow.sessions : []) {
-      const key = session?.filePath;
-      if (!key) {
+      const filePath = session?.filePath;
+      const fileKey = localPathKey(filePath);
+      if (!filePath || !fileKey) {
         carriedSessions.push(session);
         continue;
       }
-      if (carriedSeen.has(key)) continue;
-      carriedSeen.add(key);
+      if (carriedSeen.has(fileKey)) continue;
+      carriedSeen.add(fileKey);
       carriedSessions.push(session);
     }
     byKey.set(key, {

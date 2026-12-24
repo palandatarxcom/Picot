@@ -2,10 +2,13 @@
 // ABOUTME: The focusWorkspaceId query parameter is the only cross-port channel;
 // ABOUTME: it carries the workspace identifier (`workspace:<path>`) as an
 // ABOUTME: untrusted string and is never used as a filesystem path.
+import { sameLocalPath } from "../workspace/path-utils.js";
+import { workspacePathKey } from "../workspace-projects.js";
+
 export const FOCUS_WORKSPACE_PARAM = "focusWorkspaceId";
 
 export function workspaceFocusId(project) {
-  return `workspace:${project?.path ?? ""}`;
+  return `workspace:${workspacePathKey(project?.path)}`;
 }
 
 // Returns a URL that carries focusWorkspaceId only when the navigation target
@@ -14,8 +17,11 @@ export function workspaceFocusId(project) {
 export function withFocusParam(targetCwd, focusProject, url) {
   const result = new URL(url, "http://localhost");
   result.searchParams.delete(FOCUS_WORKSPACE_PARAM);
-  if (focusProject && typeof focusProject.path === "string" && targetCwd === focusProject.path) {
-    result.searchParams.set(FOCUS_WORKSPACE_PARAM, workspaceFocusId(focusProject));
+  if (focusProject && typeof focusProject.path === "string") {
+    const projectKey = workspacePathKey(focusProject.path);
+    if (projectKey && projectKey === workspacePathKey(targetCwd)) {
+      result.searchParams.set(FOCUS_WORKSPACE_PARAM, workspaceFocusId(focusProject));
+    }
   }
   return result;
 }
@@ -32,7 +38,7 @@ function findActiveProject(projects, activeSessionFile, runtimeWorkspaceId) {
     const sessionProject = projects.find(
       (project) =>
         Array.isArray(project?.sessions) &&
-        project.sessions.some((session) => session?.filePath === activeSessionFile),
+        project.sessions.some((session) => sameLocalPath(session?.filePath, activeSessionFile)),
     );
     if (sessionProject) return sessionProject;
   }
