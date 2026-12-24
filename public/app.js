@@ -1311,7 +1311,15 @@ const settingsDragRegion = document.getElementById("settings-drag-region");
 
 function startWindowDrag(e) {
   if (e.button !== 0) return;
-  if (e.target.closest("button, a, input, select, textarea, [role=button]")) return;
+  // The workspace-path and git-branch header pills open sidebar tabs on click.
+  // They are divs, so startDragging on their mousedown would swallow the
+  // click on Windows WebView2 before the click handler ever runs.
+  if (
+    e.target.closest(
+      "button, a, input, select, textarea, [role=button], .workspace-indicator, .git-branch-indicator",
+    )
+  )
+    return;
   window.__TAURI__?.window?.getCurrentWindow().startDragging();
 }
 
