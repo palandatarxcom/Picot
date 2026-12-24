@@ -357,11 +357,10 @@ fn to_posix(path: &str) -> String {
 }
 
 fn normalize_exact_pattern(pattern: &str) -> String {
-    let p = pattern
+    pattern
         .strip_prefix("./")
         .unwrap_or(pattern)
-        .replace('\\', "/");
-    p
+        .replace('\\', "/")
 }
 
 struct MatchContext {

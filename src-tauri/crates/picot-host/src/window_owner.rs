@@ -1374,7 +1374,7 @@ mod tests {
                 TemporaryKind::DefaultStartup,
             )
             .unwrap();
-        let gen = reg
+        let generation = reg
             .prepare_navigation(
                 &owner,
                 3002,
@@ -1383,7 +1383,7 @@ mod tests {
                 Duration::from_secs(5),
             )
             .expect("prepare");
-        assert_eq!(gen, 0);
+        assert_eq!(generation, 0);
         assert!(reg.authorize_navigation(&owner, &url("http://127.0.0.1:3002/x")));
         // A pending destination is a one-shot bearer permit.
         assert!(!reg.authorize_navigation(&owner, &url("http://127.0.0.1:3002/again")));
@@ -1411,7 +1411,7 @@ mod tests {
     fn permit_is_consumed_by_commit_and_old_origin_becomes_unauthorized() {
         let reg = WindowOwnerRegistry::default();
         let (owner, _) = new_owner(&reg, "w1", 3001);
-        let gen = reg
+        let generation = reg
             .prepare_navigation(
                 &owner,
                 3002,
@@ -1422,7 +1422,7 @@ mod tests {
             .unwrap();
         assert!(reg.authorize_navigation(&owner, &url("http://127.0.0.1:3002/x")));
 
-        reg.commit_workspace_transition(&owner, gen, "http://127.0.0.1:3002".to_string())
+        reg.commit_workspace_transition(&owner, generation, "http://127.0.0.1:3002".to_string())
             .unwrap();
 
         // New origin is now current; a redirect back to the old origin is rejected.
@@ -1505,7 +1505,7 @@ mod tests {
     fn workspace_transition_updates_cwd_and_port_on_commit() {
         let reg = WindowOwnerRegistry::default();
         let (owner, _) = new_owner(&reg, "w1", 3001);
-        let gen = reg
+        let generation = reg
             .begin_workspace_transition(&owner, PathBuf::from("/ws-b"), 3002)
             .unwrap();
         reg.prepare_navigation(
@@ -1516,7 +1516,7 @@ mod tests {
             Duration::from_secs(5),
         )
         .unwrap();
-        reg.commit_workspace_transition(&owner, gen, "http://127.0.0.1:3002".to_string())
+        reg.commit_workspace_transition(&owner, generation, "http://127.0.0.1:3002".to_string())
             .unwrap();
         let (cwd, port) = reg.current_workspace(&owner).unwrap();
         assert_eq!(cwd, PathBuf::from("/ws-b"));
@@ -1632,7 +1632,7 @@ mod tests {
             reg.pending_target_origin(&owner).as_deref(),
             Some("http://127.0.0.1:3002")
         );
-        let gen = reg
+        let generation = reg
             .begin_workspace_transition(&owner, PathBuf::from("/ws-b"), 3002)
             .unwrap();
         // prepare during an active transition reuses that generation.
@@ -1645,8 +1645,8 @@ mod tests {
                 Duration::from_secs(5),
             )
             .unwrap();
-        assert_eq!(prepare_gen, gen);
-        reg.commit_workspace_transition(&owner, gen, "http://127.0.0.1:3002".to_string())
+        assert_eq!(prepare_gen, generation);
+        reg.commit_workspace_transition(&owner, generation, "http://127.0.0.1:3002".to_string())
             .unwrap();
         assert_eq!(reg.pending_target_origin(&owner), None);
     }
@@ -1655,7 +1655,7 @@ mod tests {
     fn cancel_workspace_transition_retains_old_binding() {
         let reg = WindowOwnerRegistry::default();
         let (owner, _) = new_owner(&reg, "w1", 3001);
-        let gen = reg
+        let generation = reg
             .begin_workspace_transition(&owner, PathBuf::from("/ws-b"), 3002)
             .unwrap();
         reg.prepare_navigation(
@@ -1667,7 +1667,7 @@ mod tests {
         )
         .unwrap();
 
-        reg.cancel_workspace_transition(&owner, gen).unwrap();
+        reg.cancel_workspace_transition(&owner, generation).unwrap();
         // Old binding retained: cwd/port/origin unchanged, no pending/transition.
         let (cwd, port) = reg.current_workspace(&owner).unwrap();
         assert_eq!(cwd, PathBuf::from("/workspace"));
@@ -1698,10 +1698,12 @@ mod tests {
     fn cancel_workspace_transition_rejects_mismatched_generation() {
         let reg = WindowOwnerRegistry::default();
         let (owner, _) = new_owner(&reg, "w1", 3001);
-        let gen = reg
+        let generation = reg
             .begin_workspace_transition(&owner, PathBuf::from("/ws-b"), 3002)
             .unwrap();
-        assert!(reg.cancel_workspace_transition(&owner, gen + 999).is_err());
+        assert!(reg
+            .cancel_workspace_transition(&owner, generation + 999)
+            .is_err());
         // The transition is still in progress.
         assert!(reg
             .begin_workspace_transition(&owner, PathBuf::from("/ws-c"), 3003)
@@ -1755,10 +1757,13 @@ mod tests {
         // transition must still be cross — begin_workspace_transition always
         // increments, and prepare_navigation must reuse the transition
         // generation instead of retaining generation 0 via cwd equality.
-        let gen = reg
+        let generation = reg
             .begin_workspace_transition(&owner, PathBuf::from("/home"), 3002)
             .unwrap();
-        assert_eq!(gen, 1, "landing entry always increments the generation");
+        assert_eq!(
+            generation, 1,
+            "landing entry always increments the generation"
+        );
         reg.prepare_navigation(
             &owner,
             3002,
@@ -1770,7 +1775,7 @@ mod tests {
         // Commit at the transition generation must not mismatch.
         reg.commit_workspace_transition_with_workspace(
             &owner,
-            gen,
+            generation,
             "http://127.0.0.1:3002".to_string(),
             Some("home-wid".to_string()),
             TemporaryKind::DefaultStartup,
@@ -1781,7 +1786,7 @@ mod tests {
             OwnerWorkspaceSnapshot::Registered {
                 wid: "home-wid".to_string(),
                 root: PathBuf::from("/home"),
-                generation: gen,
+                generation,
             }
         );
         // The label never changed; the binding did.
@@ -1806,7 +1811,7 @@ mod tests {
                 TemporaryKind::DefaultStartup,
             )
             .unwrap();
-        let gen = reg
+        let generation = reg
             .prepare_navigation(
                 &owner,
                 3002,
@@ -1815,7 +1820,10 @@ mod tests {
                 Duration::from_secs(5),
             )
             .unwrap();
-        assert_eq!(gen, 0, "same registered workspace retains its generation");
+        assert_eq!(
+            generation, 0,
+            "same registered workspace retains its generation"
+        );
     }
 }
 

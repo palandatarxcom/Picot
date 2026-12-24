@@ -1,6 +1,7 @@
 // ABOUTME: Task 4 process-level suite: the real picot-daemon binary under signals, the single-instance
 // ABOUTME: lock race, the kill -9 orphan evidence, the sweep on re-run, and the live admin handshake.
 #![cfg(unix)]
+#![allow(clippy::collapsible_if)]
 
 //! Plan Task 4 Step 1's process row, plus the Step 2/Step 4 behaviour that only
 //! a **real binary** can show:

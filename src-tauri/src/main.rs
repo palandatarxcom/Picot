@@ -1,3 +1,4 @@
+#![allow(clippy::collapsible_if)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 // ABOUTME: Picot Tauri host entry point: spawns per-workspace Pi processes and
 // ABOUTME: owns windows, HostServer v2, ephemeral chats, and native close lifecycle.

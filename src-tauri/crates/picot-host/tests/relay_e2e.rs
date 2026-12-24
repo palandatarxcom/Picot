@@ -10,6 +10,7 @@
 //! frames from the spec tables. Device tokens are seeded straight through
 //! `RemoteAuth`'s exchange machinery; the hello-embedded pairing path is
 //! plan T7's deliverable.
+#![allow(clippy::collapsible_if)]
 
 #[path = "support/e2ee_client.rs"]
 mod e2ee_client;
@@ -994,7 +995,9 @@ impl EnvGuard {
         let mut saved = Vec::new();
         for (key, value) in vars {
             saved.push((key, std::env::var(key).ok()));
-            std::env::set_var(key, value);
+            unsafe {
+                std::env::set_var(key, value);
+            }
         }
         Self { saved }
     }
@@ -1004,8 +1007,8 @@ impl Drop for EnvGuard {
     fn drop(&mut self) {
         for (key, value) in self.saved.drain(..) {
             match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
+                Some(value) => unsafe { std::env::set_var(key, value) },
+                None => unsafe { std::env::remove_var(key) },
             }
         }
     }

@@ -2406,7 +2406,7 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                         std::time::Duration::from_secs(30),
                                     )?
                                 } else {
-                                    let gen = owner_registry.begin_workspace_transition(
+                                    let generation = owner_registry.begin_workspace_transition(
                                         &owner,
                                         canonical_target.clone(),
                                         0,
@@ -2418,11 +2418,11 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                         target_url.clone(),
                                         std::time::Duration::from_secs(30),
                                     ) {
-                                        let _ =
-                                            owner_registry.cancel_workspace_transition(&owner, gen);
+                                        let _ = owner_registry
+                                            .cancel_workspace_transition(&owner, generation);
                                         return Err(error);
                                     }
-                                    gen
+                                    generation
                                 };
                                 // The runtime changes hands — owner *and*
                                 // generation move together, or the reused
@@ -2505,7 +2505,7 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                         std::time::Duration::from_secs(30),
                                     )?
                                 } else {
-                                    let gen = owner_registry.begin_workspace_transition(
+                                    let generation = owner_registry.begin_workspace_transition(
                                         &owner,
                                         canonical_target.clone(),
                                         0,
@@ -2517,11 +2517,11 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                         target_url.clone(),
                                         std::time::Duration::from_secs(30),
                                     ) {
-                                        let _ =
-                                            owner_registry.cancel_workspace_transition(&owner, gen);
+                                        let _ = owner_registry
+                                            .cancel_workspace_transition(&owner, generation);
                                         return Err(error);
                                     }
-                                    gen
+                                    generation
                                 };
                                 let launch = match pi_launch::native_launch_spec(
                                     &static_dir,
@@ -2600,7 +2600,7 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         let Some(owner) = ctx.owner_id.clone() else {
                             return Err("workspace navigation requires a native owner".to_string());
                         };
-                        let gen = arg("transitionGeneration")
+                        let generation = arg("transitionGeneration")
                             .as_u64()
                             .ok_or("transitionGeneration is required")?;
                         let permit = arg_str("permitId");
@@ -2628,14 +2628,14 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                 // generation, freshness and the prepared binding.
                                 let committed = owner_registry.commit_pending_navigation(
                                     &owner,
-                                    gen,
+                                    generation,
                                     permit.as_deref(),
                                 )?;
                                 (committed, target_workspace)
                             };
                             owner_registry.commit_workspace_transition_with_workspace(
                                 &owner,
-                                gen,
+                                generation,
                                 committed.target_origin.clone(),
                                 Some(target_workspace.clone()),
                                 window_owner::TemporaryKind::DefaultStartup,
@@ -2643,11 +2643,12 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                             let _ = app_surface.menu_state_changed().await;
                             return Ok(serde_json::json!({
                                 "bindOnly": true,
-                                "workspaceGeneration": gen,
+                                "workspaceGeneration": generation,
                                 "workspaceId": target_workspace,
                             }));
                         }
-                        owner_registry.validate_workspace_transition_generation(&owner, gen)?;
+                        owner_registry
+                            .validate_workspace_transition_generation(&owner, generation)?;
                         // A same-workspace session select moves this WebView to a
                         // fresh runtime without invalidating the prior one: it may
                         // have an active turn. Cross-workspace transitions revoke
@@ -2669,7 +2670,7 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                             // M4: export grants die with the old generation.
                             host.revoke_session_exports(owner.as_str());
                             ephemeral_hub.cleanup_chat_and_config_for_transition(
-                                &runtimes, &owner, gen, gen,
+                                &runtimes, &owner, generation, generation,
                             );
                         }
                         let prior_generation = owner_registry
@@ -2685,7 +2686,7 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         });
                         owner_registry.commit_workspace_transition_with_workspace(
                             &owner,
-                            gen,
+                            generation,
                             target_origin.clone(),
                             target_workspace_id,
                             window_owner::TemporaryKind::DefaultStartup,
@@ -2698,17 +2699,18 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         git_service.clear_workspace_state(owner.as_str());
                         Ok(serde_json::json!({
                             "targetOrigin": target_origin,
-                            "workspaceGeneration": gen
+                            "workspaceGeneration": generation
                         }))
                     }
                     "workspace_transition_cancel" => {
                         let Some(owner) = ctx.owner_id.clone() else {
                             return Err("workspace navigation requires a native owner".to_string());
                         };
-                        let gen = arg("transitionGeneration")
+                        let generation = arg("transitionGeneration")
                             .as_u64()
                             .ok_or("transitionGeneration is required")?;
-                        owner_registry.validate_workspace_transition_generation(&owner, gen)?;
+                        owner_registry
+                            .validate_workspace_transition_generation(&owner, generation)?;
                         if owner_registry.pending_kind(&owner)
                             == Some(window_owner::PendingKind::WorkspaceOnly)
                             && arg_str("permitId").is_none()
@@ -2743,7 +2745,7 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                 }
                             }
                         }
-                        owner_registry.cancel_workspace_transition(&owner, gen)?;
+                        owner_registry.cancel_workspace_transition(&owner, generation)?;
                         git_service.clear_workspace_state(owner.as_str());
                         Ok(Value::Null)
                     }

@@ -1,3 +1,4 @@
+#![allow(clippy::collapsible_if)]
 // ABOUTME: Relay boot persistence (plan T6 slice 1): a persisted `relay.enabled`
 // ABOUTME: true auto-starts the transport at daemon boot with the same identity.
 
@@ -8,6 +9,7 @@
 //! race parallel tests; a dedicated process cannot.
 
 use std::sync::Arc;
+
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -240,8 +242,10 @@ async fn a_persisted_enabled_flag_auto_starts_the_transport_at_boot() {
     // proving boot reads the persisted flag and auto-starts.
     let saved_endpoint = std::env::var("PICOT_RELAY_ENDPOINT").ok();
     let saved_tls = std::env::var("PICOT_RELAY_TLS").ok();
-    std::env::set_var("PICOT_RELAY_ENDPOINT", relay.addr().to_string());
-    std::env::set_var("PICOT_RELAY_TLS", "0");
+    unsafe {
+        std::env::set_var("PICOT_RELAY_ENDPOINT", relay.addr().to_string());
+        std::env::set_var("PICOT_RELAY_TLS", "0");
+    }
     let second = boot(&data_dir).await;
     let mut socket = attach(&second).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -271,11 +275,11 @@ async fn a_persisted_enabled_flag_auto_starts_the_transport_at_boot() {
     drop(socket);
     drop(second);
     match saved_endpoint {
-        Some(value) => std::env::set_var("PICOT_RELAY_ENDPOINT", value),
-        None => std::env::remove_var("PICOT_RELAY_ENDPOINT"),
+        Some(value) => unsafe { std::env::set_var("PICOT_RELAY_ENDPOINT", value) },
+        None => unsafe { std::env::remove_var("PICOT_RELAY_ENDPOINT") },
     }
     match saved_tls {
-        Some(value) => std::env::set_var("PICOT_RELAY_TLS", value),
-        None => std::env::remove_var("PICOT_RELAY_TLS"),
+        Some(value) => unsafe { std::env::set_var("PICOT_RELAY_TLS", value) },
+        None => unsafe { std::env::remove_var("PICOT_RELAY_TLS") },
     }
 }

@@ -439,7 +439,9 @@ async fn relay_status_defaults_to_disabled_and_offline() {
     // PICOT_RELAY_ENDPOINT; pin the env so the assertion cannot drift with
     // the developer's shell.
     let saved = std::env::var("PICOT_RELAY_ENDPOINT").ok();
-    std::env::remove_var("PICOT_RELAY_ENDPOINT");
+    unsafe {
+        std::env::remove_var("PICOT_RELAY_ENDPOINT");
+    }
     let fixture = Fixture::boot(MIRROR_ACK_TIMEOUT).await;
     let (mut socket, _) = fixture.attach().await;
     let response = request(&mut socket, "r1", "relay.status", json!({})).await;
@@ -456,7 +458,9 @@ async fn relay_status_defaults_to_disabled_and_offline() {
     );
     drop(fixture);
     if let Some(saved) = saved {
-        std::env::set_var("PICOT_RELAY_ENDPOINT", saved);
+        unsafe {
+            std::env::set_var("PICOT_RELAY_ENDPOINT", saved);
+        }
     }
 }
 

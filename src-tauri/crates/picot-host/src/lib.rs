@@ -9,7 +9,10 @@
 #![allow(
     clippy::should_implement_trait,
     clippy::new_without_default,
-    clippy::len_without_is_empty
+    clippy::len_without_is_empty,
+    // Edition 2024 enables let-chains; collapsing every existing nested if
+    // would be a broad unrelated style rewrite, so keep current control flow.
+    clippy::collapsible_if
 )]
 
 // Host runtime modules are compiled into one native transport path.

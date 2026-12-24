@@ -3,7 +3,7 @@ name = "picot-host"
 version = "0.7.0-rc.5"
 description = "Picot host stack (host server, Pi runtimes, metadata, terminals) with zero Tauri coupling"
 authors = ["Pi Desktop"]
-edition = "2021"
+edition = "2024"
 
 [features]
 # Test seams this crate shares with the app package's tests (and, from T2 on,

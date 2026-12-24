@@ -135,7 +135,7 @@ pub fn update_json_locked(
     let lock = PathBuf::from(format!("{}.lock", path.display()));
     acquire_lock_retrying(&lock, LOCK_STALE_AFTER, Duration::from_secs(2))?;
     let _guard = LockGuard(&lock);
-    let result = (|| {
+    (|| {
         let canonical_root = root.canonicalize().map_err(io_error)?;
         reject_symlink_ancestry(path, &canonical_root)?;
         let bytes = read_bounded(path)?;
@@ -209,8 +209,7 @@ pub fn update_json_locked(
             return Err(error);
         }
         Ok(format!("{:x}", Sha256::digest(&encoded)))
-    })();
-    result
+    })()
 }
 
 /// RAII release of the proper-lockfile directory: a panic inside the

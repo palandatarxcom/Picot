@@ -300,11 +300,9 @@ pub fn native_launch_spec(
 /// between admission and launch the already-resolved absolute cwd is used and
 /// the bridge's own realpath comparison still decides.
 fn canonical_project_root(cwd: &Path) -> PathBuf {
-    let resolved = cwd
-        .canonicalize()
+    cwd.canonicalize()
         .map(|path| PathBuf::from(strip_verbatim_prefix(&path.to_string_lossy())))
-        .unwrap_or_else(|_| PathBuf::from(strip_verbatim_prefix(&cwd.to_string_lossy())));
-    resolved
+        .unwrap_or_else(|_| PathBuf::from(strip_verbatim_prefix(&cwd.to_string_lossy())))
 }
 /// Build native launch inputs for a specific runtime type.
 ///
