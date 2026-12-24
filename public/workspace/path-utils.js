@@ -45,6 +45,17 @@ export function normalizeLocalPath(value) {
   return joinRoot(root, parts);
 }
 
+/** Same local file? Windows drive/UNC paths compare case-insensitively
+ *  after normalization (verbatim prefix, separators, dot segments). */
+export function sameLocalPath(left, right) {
+  const a = normalizeLocalPath(left);
+  const b = normalizeLocalPath(right);
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const windowsStyle = /^(?:[A-Za-z]:\/|\/\/)/;
+  return windowsStyle.test(a) && windowsStyle.test(b) && a.toLowerCase() === b.toLowerCase();
+}
+
 // Windows verbatim paths (`\\?\C:\...`, from Rust `canonicalize`) must lose
 // their prefix before root parsing, mirroring pi_launch::strip_verbatim_prefix.
 function stripWindowsVerbatimPrefix(value) {

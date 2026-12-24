@@ -252,7 +252,7 @@ import {
   consumeNavState,
   readCachedSidebarProjects,
 } from "./workspace/nav-state-cache.js";
-import { displayNativePath, normalizeLocalPath } from "./workspace/path-utils.js";
+import { displayNativePath, normalizeLocalPath, sameLocalPath } from "./workspace/path-utils.js";
 import {
   createWorkspaceActionsController,
   populateAppLogo as sharedPopulateAppLogo,
@@ -805,7 +805,8 @@ function rememberHistoryMode(target, mode) {
   historyModes.set(key, normalized);
 }
 function normalizeSessionIdentityFile(value) {
-  return typeof value === "string" && value ? value : null;
+  if (typeof value !== "string" || !value) return null;
+  return normalizeLocalPath(value) || value;
 }
 function pagedHistoryOverrideMatches(record, target, sessionFile, persistentSessionId) {
   if (!record || record.workspaceId !== target.workspaceId) return false;
@@ -1139,7 +1140,10 @@ const sidebar = new SessionSidebar(
     onProjectClosed: (workspace) => {
       void leaveClosedTabsProject(workspace);
     },
-    isCurrentWorkspace: (project) => project?.path === getCurrentWorkspacePath(),
+    isCurrentWorkspace: (project) => {
+      const key = workspacePathKey(project?.path);
+      return Boolean(key) && key === workspacePathKey(getCurrentWorkspacePath());
+    },
     onSessionNotice: (message) => {
       if (typeof messageRenderer?.renderSystemMessage === "function") {
         messageRenderer.renderSystemMessage(message);
@@ -1534,7 +1538,7 @@ function isForegroundIdentityCurrent(id) {
   }
   // A file unknown at dispatch may be confirmed later for the same route
   // (cold start); a known file must still be the foreground file.
-  if (id.sessionFile && mirrorActiveSessionFile !== id.sessionFile) return false;
+  if (id.sessionFile && !sameLocalPath(mirrorActiveSessionFile, id.sessionFile)) return false;
   return true;
 }
 function noteForegroundAdoption({ allowForkPrefill = false } = {}) {
@@ -1542,7 +1546,7 @@ function noteForegroundAdoption({ allowForkPrefill = false } = {}) {
   const file = mirrorActiveSessionFile || "";
   const changed =
     (lastForegroundTriple && triple && triple !== lastForegroundTriple) ||
-    (lastForegroundFile && file && file !== lastForegroundFile);
+    (lastForegroundFile && file && !sameLocalPath(file, lastForegroundFile));
   if (changed) {
     foregroundSeq += 1;
     clearNavigationIndex();
@@ -1557,13 +1561,13 @@ function noteForegroundAdoption({ allowForkPrefill = false } = {}) {
 function markLiveNavStaleDisk(id) {
   treeNavSeq += 1;
   liveNavStaleDisk = {
-    key: `${foregroundTripleOf(id)}\n${id.sessionFile || mirrorActiveSessionFile || ""}`,
+    key: `${foregroundTripleOf(id)}\n${normalizeSessionIdentityFile(id.sessionFile || mirrorActiveSessionFile || "") || ""}`,
     seq: treeNavSeq,
   };
 }
 function isLiveNavStaleDiskActiveFor(id) {
   if (!liveNavStaleDisk) return false;
-  const file = id?.sessionFile || mirrorActiveSessionFile || "";
+  const file = normalizeSessionIdentityFile(id?.sessionFile || mirrorActiveSessionFile || "") || "";
   return liveNavStaleDisk.key === `${foregroundTripleOf(id)}\n${file}`;
 }
 let lastRenderedWelcomeWorkspacePath = null;
@@ -7164,7 +7168,7 @@ function restoreSessionUiState(sessionFile) {
   // Bump the guard token only when the bound session actually changes, so
   // repeated restores of the same session don't needlessly invalidate an
   // in-flight profile restore.
-  if (next !== activeUiSessionFile) {
+  if (!sameLocalPath(next, activeUiSessionFile)) {
     const previousIdentity = composerIdentity();
     activeUiSessionFile = next;
     taskAnalysis?.resetHistory();
@@ -7601,7 +7605,21 @@ async function handleSessionSelectImpl(session, project, options = {}) {
   // let a stale toolCallId surface another session's file.
   filePreviewFollow.clear();
   cancelFileBrowserRefresh();
+  const selectedWorkspacePath = session?.cwd || project?.path || "";
+  // The current-project highlight (and every other workspace-scoped surface)
+  // reads foregroundWorkspacePath. Move it BEFORE setActive's render and
+  // repaint explicitly when it changed: setActive early-returns on the same
+  // session file, leaving the previous project highlighted on a project
+  // switch.
+  const workspaceChanged =
+    Boolean(selectedWorkspacePath) &&
+    workspacePathKey(selectedWorkspacePath) !== workspacePathKey(foregroundWorkspacePath);
+  if (workspaceChanged) {
+    foregroundWorkspacePath = selectedWorkspacePath;
+    updateWorkspaceIndicator(selectedWorkspacePath);
+  }
   sidebar.setActive(session.filePath);
+  if (workspaceChanged) sidebar.render();
   setSessionInfoTabAvailable(true);
   restoreSessionUiState(session.filePath);
   resolveAndApplyFocus();
@@ -7612,7 +7630,6 @@ async function handleSessionSelectImpl(session, project, options = {}) {
   // Record the deferred target BEFORE touching the workspace indicator. The
   // mirror_sync handler consumes this token to fire the authoritative file-tree
   // load once the new server's session_start confirms the switch.
-  const selectedWorkspacePath = session?.cwd || project?.path || "";
   pendingFileBrowserWorkspace = deferFileBrowserWorkspace(
     session.filePath,
     selectedWorkspacePath,
@@ -7621,9 +7638,10 @@ async function handleSessionSelectImpl(session, project, options = {}) {
   // Cross-workspace select: session's recorded cwd owns workspace label and
   // file tree, regardless of whether a runtime for it exists yet. The pending
   // token defers the file-tree load until mirror sync confirms target.
-  if (selectedWorkspacePath && selectedWorkspacePath !== fileBrowserWorkspacePath) {
-    foregroundWorkspacePath = selectedWorkspacePath;
-    updateWorkspaceIndicator(selectedWorkspacePath);
+  if (
+    selectedWorkspacePath &&
+    (workspaceChanged || selectedWorkspacePath !== fileBrowserWorkspacePath)
+  ) {
     // When the target workspace has no persisted file tabs, collapse the
     // editor panel immediately instead of waiting ~2-3s for mirror_sync to
     // drive setWorkspaceRoot. hasPersistedTabs peeks storage without
@@ -8099,7 +8117,7 @@ function handleMirrorSync(data) {
     data.runtimeSessionId === currentTarget?.sessionId &&
     (!data.runtimeInstanceId || data.runtimeInstanceId === currentTarget?.instanceId);
   const pendingSessionMatches =
-    pendingMirrorSessionFile && pendingMirrorSessionFile === receivedSessionFile;
+    pendingMirrorSessionFile && sameLocalPath(pendingMirrorSessionFile, receivedSessionFile);
   const appliedForegroundSession =
     // A promoted mirror frame is this project's own session by construction
     // (`mirrorSnapshotForActiveTab` checked it), so it paints here too.
@@ -8166,7 +8184,7 @@ function handleMirrorSync(data) {
 
   if (
     pendingMirrorSessionFile &&
-    (pendingMirrorSessionFile === receivedSessionFile ||
+    (sameLocalPath(pendingMirrorSessionFile, receivedSessionFile) ||
       pendingMirrorSessionFile === data.sessionId)
   ) {
     pendingMirrorSessionFile = null;
@@ -8197,9 +8215,15 @@ function handleMirrorSync(data) {
     pendingWorkspace?.path ||
     "";
   if (syncWorkspacePath) {
+    const workspaceChanged =
+      workspacePathKey(syncWorkspacePath) !== workspacePathKey(foregroundWorkspacePath);
     foregroundWorkspacePath = syncWorkspacePath;
     updateWorkspaceIndicator(syncWorkspacePath);
     infoPanel?.updateSessionFile(receivedSessionFile || "");
+    // The path is painted into the sidebar's current-project highlight; a
+    // render that ran before this assignment (sidebar.setActive above) must
+    // not leave the old project highlighted after the foreground moved.
+    if (workspaceChanged) sidebar.render();
   }
   if (pendingWorkspace) {
     pendingFileBrowserWorkspace = null;
@@ -8423,7 +8447,7 @@ function handleMirrorSync(data) {
   const diskMatches =
     diskHistory &&
     diskHistory.sessionId === authoritativeSessionId &&
-    (!diskHistory.sessionFile || diskHistory.sessionFile === receivedSessionFile) &&
+    (!diskHistory.sessionFile || sameLocalPath(diskHistory.sessionFile, receivedSessionFile)) &&
     // After an accepted navigation the file tip still names the abandoned
     // branch: a disk-sourced cache must not arbitrate. The live-path cache
     // reanchor built from pi's entries (same navSeq) is pi-current, keep it.
@@ -8474,6 +8498,16 @@ function handleMirrorSync(data) {
     // manually selected model instead of falling back to pi's default.
     // Sessions with history keep whatever pi restored from their own record.
     void inheritLastModel();
+  }
+
+  // Snapshot entries are pi get_messages (no entry ids), so an anchor-less
+  // snapshot paint would leave the Info panel unable to locate rows until a
+  // disk render (diskHistoryEntries carries entryId) lands. When the adopted
+  // session's disk hydration did not own this paint, start one for the
+  // snapshot-confirmed file; legacyDiskHistoryKey makes it a no-op when the
+  // same identity is already cached or in flight.
+  if (!pagedMainChat && !useDisk && snapshotEntries.length > 0) {
+    maybeFetchLegacyDiskHistory(wsClient.getRuntimeTarget(), receivedSessionFile);
   }
 
   // Snapshot messages carry no entry ids — they cannot build the session
@@ -9636,7 +9670,8 @@ globalThis.__picotPagedHistory = {
 let diskHistory = null; // { sessionId: string, messages: Array } | null
 
 function legacyDiskHistoryKey(identity, sessionFile) {
-  return `${identity.seq}\u0000${identity.workspaceId}\u0000${identity.sessionId}\u0000${identity.instanceId}\u0000${sessionFile || ""}`;
+  const file = normalizeSessionIdentityFile(sessionFile) || "";
+  return `${identity.seq}\u0000${identity.workspaceId}\u0000${identity.sessionId}\u0000${identity.instanceId}\u0000${file}`;
 }
 
 /** Start one legacy disk hydration per foreground identity/file (cold boot
