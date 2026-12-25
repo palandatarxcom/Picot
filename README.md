@@ -4,7 +4,7 @@
 
 A local desktop GUI for the [Pi](https://github.com/badlogic/pi-mono) coding agent. No cloud, no account — runs entirely on your machine.
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+[![License: MITNC-1.1](https://img.shields.io/badge/license-MITNC--1.1-blue.svg)](./LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/palandatarxcom/Picot?include_prereleases&label=release)](https://github.com/palandatarxcom/Picot/releases)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)](#install)
 
@@ -409,4 +409,4 @@ Picot is a maintained fork of **Tau**, adapted for Pi-first, local development w
 
 ## License
 
-MIT
+Picot is source-available under [MITNC-1.1](./LICENSE), not an OSI open-source license. Third-party components retain their own licenses.
