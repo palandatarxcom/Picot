@@ -236,6 +236,9 @@ pub(crate) struct HostState {
     /// Native Office preview permits: at most two candidate conversions may
     /// hold input bytes, read, detect, or parse at once (spec 2026-09-17).
     preview_permits: Arc<Semaphore>,
+    /// Open chunked preview reads: each handle holds one fd until close or
+    /// connection teardown releases it.
+    file_streams: crate::file_stream::FileStreamRegistry,
     index_html: Mutex<String>,
     control_handler: Mutex<Option<ControlHandler>>,
     git_service: Mutex<Option<Arc<GitService>>>,
@@ -454,6 +457,7 @@ impl HostServer {
             session_scan_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_SESSION_SCANS)),
             session_page_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_SESSION_PAGE_READS)),
             preview_permits: Arc::new(Semaphore::new(2)),
+            file_streams: crate::file_stream::FileStreamRegistry::default(),
             index_html: Mutex::new(String::new()),
             control_handler: Mutex::new(None),
             git_service: Mutex::new(None),
@@ -1163,22 +1167,7 @@ async fn raw_file_stream(
         .map_err(host_data_error_response)?;
     let content = crate::host_files::read(&root, &query.path)
         .map_err(|error| api_error(StatusCode::NOT_FOUND, error.code()))?;
-    let mime = match Path::new(&query.path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| ext.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("pdf") => "application/pdf",
-        Some("png") => "image/png",
-        Some("jpg") | Some("jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("svg") => "image/svg+xml",
-        Some("ico") => "image/x-icon",
-        Some("bmp") => "image/bmp",
-        _ => "application/octet-stream",
-    };
+    let mime = preview_mime_type(&query.path).unwrap_or("application/octet-stream");
     Ok(Response::builder()
         .header(CONTENT_TYPE, mime)
         .header(CACHE_CONTROL, "no-store")
@@ -2604,6 +2593,9 @@ pub(crate) async fn run_session<S, E>(
     if let Ok(mut router) = state.router.lock() {
         router.disconnect(&registration_key);
     }
+    // Every preview stream opened on this connection drops its fd here when
+    // the socket goes away without an explicit close.
+    state.file_streams.close_client(&registration_key);
 }
 
 /// Sink-error marker for the relay session socket; the pipeline discards
@@ -3034,13 +3026,13 @@ fn owner_currently_registered_to(
 /// workspace binding may be revoked (transition committed) while the request
 /// waits for a permit or converts.
 #[derive(Clone)]
-struct PreviewScope {
-    owner: crate::window_owner::OwnerId,
-    workspace_id: String,
-    generation: u64,
+pub(crate) struct PreviewScope {
+    pub(crate) owner: crate::window_owner::OwnerId,
+    pub(crate) workspace_id: String,
+    pub(crate) generation: u64,
     /// `Some` iff the scope came from a device view (contract 1): a device
     /// scope is validated against its own persisted view, never the registry.
-    device_id: Option<String>,
+    pub(crate) device_id: Option<String>,
 }
 
 fn preview_scope_from(context: &HostClientContext) -> Option<PreviewScope> {
@@ -3076,6 +3068,27 @@ fn preview_scope_valid(state: &HostState, scope: &PreviewScope) -> bool {
                 } if wid == scope.workspace_id && generation == scope.generation
             )
         })
+}
+
+/// Preview MIME type by extension (images and PDF only); everything else is
+/// treated as UTF-8 text by the `file_read` / stream `read` branches.
+fn preview_mime_type(path: &str) -> Option<&'static str> {
+    match Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg") | Some("jpeg") => Some("image/jpeg"),
+        Some("gif") => Some("image/gif"),
+        Some("webp") => Some("image/webp"),
+        Some("svg") => Some("image/svg+xml"),
+        Some("ico") => Some("image/x-icon"),
+        Some("bmp") => Some("image/bmp"),
+        Some("pdf") => Some("application/pdf"),
+        _ => None,
+    }
 }
 
 /// Native Office preview: the candidate branch of `file_read` (spec
@@ -6054,21 +6067,7 @@ async fn dispatch(
                     }
                     let content = crate::host_files::read(&root, path)
                         .map_err(|error| (error.code(), "File read failed".to_owned()))?;
-                    let content_type = Path::new(path)
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .map(|ext| ext.to_ascii_lowercase());
-                    let mime_type = match content_type.as_deref() {
-                        Some("png") => Some("image/png"),
-                        Some("jpg") | Some("jpeg") => Some("image/jpeg"),
-                        Some("gif") => Some("image/gif"),
-                        Some("webp") => Some("image/webp"),
-                        Some("svg") => Some("image/svg+xml"),
-                        Some("ico") => Some("image/x-icon"),
-                        Some("bmp") => Some("image/bmp"),
-                        Some("pdf") => Some("application/pdf"),
-                        _ => None,
-                    };
+                    let mime_type = preview_mime_type(path);
                     if let Some(mime_type) = mime_type {
                         return Ok(json!({
                             "type": "data_response",
@@ -6094,6 +6093,163 @@ async fn dispatch(
                         "isBinary": false,
                         "truncated": false,
                         "editable": true,
+                    }))
+                }
+                Some("file_stream_open") => {
+                    let context =
+                        context.ok_or(("unauthenticated", "Authentication required".to_owned()))?;
+                    let path = frame
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .ok_or(("invalid_path", "path is required".into()))?;
+                    let mode = match frame.get("mode").and_then(Value::as_str) {
+                        Some("raw") => crate::file_stream::StreamMode::Raw,
+                        Some("read") | None => crate::file_stream::StreamMode::Read,
+                        _ => {
+                            return Err((
+                                "invalid_operation",
+                                "mode must be \"read\" or \"raw\"".into(),
+                            ))
+                        }
+                    };
+                    let root = state
+                        .data
+                        .workspace_root(workspace_id)
+                        .map_err(host_data_error)?;
+                    if mode == crate::file_stream::StreamMode::Read
+                        && crate::anydoc_preview::is_candidate(path)
+                    {
+                        return convert_office_preview(
+                            state,
+                            Some(context),
+                            request_id.as_str(),
+                            &root,
+                            path,
+                        )
+                        .await;
+                    }
+                    let scope = authority_scope(state, context)
+                        .ok_or(("unauthorized_target", "Workspace is not authorized".into()))?;
+                    if scope.workspace_id != workspace_id || !preview_scope_valid(state, &scope) {
+                        return Err(("unauthorized_target", "Workspace is not authorized".into()));
+                    }
+                    let path_for_open = path.to_owned();
+                    let root_for_open = root.clone();
+                    let opened = tokio::task::spawn_blocking(move || {
+                        crate::host_files::open_with_cap(
+                            &root_for_open,
+                            &path_for_open,
+                            crate::host_files::PREVIEW_READ_BYTES,
+                        )
+                    })
+                    .await
+                    .map_err(|_| ("host_operation_failed", "File open task failed".to_owned()))?
+                    .map_err(|error| (error.code(), "File read failed".to_owned()))?;
+                    if mode == crate::file_stream::StreamMode::Read {
+                        if let Some(mime_type) = preview_mime_type(path) {
+                            // Image/PDF bytes come through the raw stream.
+                            return Ok(json!({
+                                "type": "data_response",
+                                "requestId": request_id,
+                                "operation": "file_stream_open",
+                                "path": opened.relative_path,
+                                "mtimeMs": opened.modified_at_ms,
+                                "size": opened.size,
+                                "mimeType": mime_type,
+                                "isBinary": true,
+                                "truncated": false,
+                                "editable": false,
+                            }));
+                        }
+                    }
+                    let handle_id = format!("fs-{}", uuid::Uuid::new_v4());
+                    let editable = mode == crate::file_stream::StreamMode::Read
+                        && opened.size <= crate::host_files::MAX_FILE_BYTES;
+                    let path_for_response = opened.relative_path.clone();
+                    let response = json!({
+                        "type": "data_response",
+                        "requestId": request_id,
+                        "operation": "file_stream_open",
+                        "handleId": handle_id,
+                        "path": path_for_response,
+                        "mtimeMs": opened.modified_at_ms,
+                        "size": opened.size,
+                        "isBinary": false,
+                        "truncated": false,
+                        "editable": editable,
+                    });
+                    state
+                        .file_streams
+                        .open(
+                            handle_id,
+                            crate::file_stream::FileStream::new(
+                                context.client_id.clone(),
+                                scope,
+                                workspace_id.to_owned(),
+                                mode,
+                                opened,
+                            ),
+                        )
+                        .map_err(|(code, message)| (code, message.to_owned()))?;
+                    Ok(response)
+                }
+                Some("file_stream_read") => {
+                    let context =
+                        context.ok_or(("unauthenticated", "Authentication required".to_owned()))?;
+                    let handle_id = frame
+                        .get("handleId")
+                        .and_then(Value::as_str)
+                        .ok_or(("invalid_handle", "handleId is required".into()))?
+                        .to_owned();
+                    let state_for_read = Arc::clone(state);
+                    let handle_for_read = handle_id.clone();
+                    let client_id = context.client_id.clone();
+                    let workspace_for_read = workspace_id.to_owned();
+                    let chunk = tokio::task::spawn_blocking(move || {
+                        state_for_read.file_streams.read(
+                            &handle_for_read,
+                            &client_id,
+                            &workspace_for_read,
+                            |scope| preview_scope_valid(&state_for_read, scope),
+                        )
+                    })
+                    .await
+                    .map_err(|_| ("host_operation_failed", "File read task failed".to_owned()))?
+                    .map_err(|(code, message)| (code, message.to_owned()))?;
+                    let mut reply = json!({
+                        "type": "data_response",
+                        "requestId": request_id,
+                        "operation": "file_stream_read",
+                        "handleId": handle_id,
+                    });
+                    match chunk {
+                        crate::file_stream::ReadChunk::Text { data, eof } => {
+                            reply["data"] = json!(data);
+                            reply["eof"] = json!(eof);
+                        }
+                        crate::file_stream::ReadChunk::Raw {
+                            content_base64,
+                            eof,
+                        } => {
+                            reply["contentBase64"] = json!(content_base64);
+                            reply["eof"] = json!(eof);
+                        }
+                    }
+                    Ok(reply)
+                }
+                Some("file_stream_close") => {
+                    let context =
+                        context.ok_or(("unauthenticated", "Authentication required".to_owned()))?;
+                    let handle_id = frame
+                        .get("handleId")
+                        .and_then(Value::as_str)
+                        .ok_or(("invalid_handle", "handleId is required".into()))?;
+                    state.file_streams.close(handle_id, &context.client_id);
+                    Ok(json!({
+                        "type": "data_response",
+                        "requestId": request_id,
+                        "operation": "file_stream_close",
+                        "handleId": handle_id,
                     }))
                 }
                 Some("file_write") => {
@@ -10757,7 +10913,7 @@ mod tests {
     #[tokio::test]
     async fn file_read_candidate_over_input_cap_is_conversion_failed() {
         let (_host, mut harness, temp) = desktop_harness("anydoc-cap", None).await;
-        let oversized = vec![0u8; 33 * 1024 * 1024];
+        let oversized = vec![0u8; 65 * 1024 * 1024];
         fs::write(temp.join("workspace/huge.docx"), &oversized).unwrap();
         let reply = send_data_request(&mut harness, "prev-5", "file_read", "huge.docx").await;
         assert_eq!(reply["previewStatus"], "conversionFailed", "{reply:?}");
@@ -10817,6 +10973,316 @@ mod tests {
         let reply = reply_task.await.unwrap();
         assert_eq!(reply["type"], "error", "{reply:?}");
         assert_eq!(reply["error"]["code"], "unauthorized_target");
+    }
+
+    async fn send_file_stream(
+        harness: &mut DesktopHarness,
+        request_id: &str,
+        operation: &str,
+        fields: Value,
+    ) -> Value {
+        let mut body = fields.as_object().cloned().unwrap_or_default();
+        body.insert("operation".into(), json!(operation));
+        body.insert("workspaceId".into(), json!(harness.workspace_id.clone()));
+        send_data_request_body(harness, request_id, body).await
+    }
+
+    async fn open_file_stream(
+        harness: &mut DesktopHarness,
+        request_id: &str,
+        path: &str,
+        mode: &str,
+    ) -> Value {
+        send_file_stream(
+            harness,
+            request_id,
+            "file_stream_open",
+            json!({ "path": path, "mode": mode }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn file_stream_reads_large_text_in_chunks_and_stays_read_only() {
+        let (_host, mut harness, temp) = desktop_harness("stream-text", None).await;
+        let text = format!("{}批量预览", "a".repeat(9 * 1024 * 1024));
+        fs::write(temp.join("workspace/big.txt"), &text).unwrap();
+        let opened = open_file_stream(&mut harness, "st-1", "big.txt", "read").await;
+        assert_eq!(opened["type"], "data_response", "{opened:?}");
+        assert_eq!(opened["isBinary"], false);
+        assert_eq!(
+            opened["editable"], false,
+            "9 MiB text cannot be written back under the 8 MiB write cap"
+        );
+        assert_eq!(opened["size"].as_u64(), Some(text.len() as u64));
+        let handle_id = opened["handleId"].as_str().expect("handleId").to_owned();
+        let mut assembled = String::new();
+        let mut chunks = 0;
+        loop {
+            let chunk = send_file_stream(
+                &mut harness,
+                &format!("st-1c{chunks}"),
+                "file_stream_read",
+                json!({ "handleId": handle_id }),
+            )
+            .await;
+            assert_eq!(chunk["type"], "data_response", "{chunk:?}");
+            assert!(
+                chunk.to_string().len() < crate::transport_limits::WS_PHYSICAL_FRAME_BYTES,
+                "chunk frame must stay under the 16 MiB frame cap"
+            );
+            assembled.push_str(chunk["data"].as_str().unwrap_or_default());
+            chunks += 1;
+            if chunk["eof"] == true {
+                break;
+            }
+            assert!(chunks < 20, "text should finish in a bounded chunk count");
+        }
+        assert!(chunks >= 5, "9 MiB text must span multiple frames");
+        assert_eq!(assembled, text);
+        let closed = send_file_stream(
+            &mut harness,
+            "st-1x",
+            "file_stream_close",
+            json!({ "handleId": handle_id }),
+        )
+        .await;
+        assert_eq!(closed["type"], "data_response", "{closed:?}");
+        let after_close = send_file_stream(
+            &mut harness,
+            "st-1y",
+            "file_stream_read",
+            json!({ "handleId": handle_id }),
+        )
+        .await;
+        assert_eq!(
+            after_close["error"]["code"], "invalid_handle",
+            "{after_close:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_stream_serves_pdf_and_image_metadata_then_raw_chunks() {
+        let (_host, mut harness, temp) = desktop_harness("stream-pdf", None).await;
+        let payload: Vec<u8> = (0..(9 * 1024 * 1024 + 5))
+            .map(|index| (index % 251) as u8)
+            .collect();
+        fs::write(temp.join("workspace/report.pdf"), &payload).unwrap();
+        fs::write(temp.join("workspace/photo.png"), b"\x89PNG\r\n").unwrap();
+        let pdf = open_file_stream(&mut harness, "pdf-1", "report.pdf", "read").await;
+        assert_eq!(pdf["isBinary"], true, "{pdf:?}");
+        assert_eq!(pdf["mimeType"], "application/pdf");
+        assert_eq!(pdf["editable"], false);
+        assert!(
+            pdf.get("handleId").is_none(),
+            "image/PDF metadata needs no open stream"
+        );
+        let png = open_file_stream(&mut harness, "png-1", "photo.png", "read").await;
+        assert_eq!(png["mimeType"], "image/png");
+        assert_eq!(png["isBinary"], true);
+
+        let raw = open_file_stream(&mut harness, "pdf-2", "report.pdf", "raw").await;
+        let handle_id = raw["handleId"].as_str().expect("handleId").to_owned();
+        let mut joined = String::new();
+        let mut chunks = 0;
+        loop {
+            let chunk = send_file_stream(
+                &mut harness,
+                &format!("pdf-2c{chunks}"),
+                "file_stream_read",
+                json!({ "handleId": handle_id }),
+            )
+            .await;
+            assert_eq!(chunk["type"], "data_response", "{chunk:?}");
+            assert!(
+                chunk.to_string().len() < crate::transport_limits::WS_PHYSICAL_FRAME_BYTES,
+                "raw chunk frame must stay under the 16 MiB frame cap"
+            );
+            joined.push_str(chunk["contentBase64"].as_str().unwrap_or_default());
+            chunks += 1;
+            if chunk["eof"] == true {
+                break;
+            }
+            assert!(chunks < 20);
+        }
+        assert!(chunks >= 5, "9 MiB PDF must span multiple frames");
+        use base64::Engine;
+        assert_eq!(
+            joined,
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&payload)
+        );
+        let closed = send_file_stream(
+            &mut harness,
+            "pdf-2x",
+            "file_stream_close",
+            json!({ "handleId": handle_id }),
+        )
+        .await;
+        assert_eq!(closed["type"], "data_response", "{closed:?}");
+    }
+
+    #[tokio::test]
+    async fn file_stream_enforces_path_safety_caps_and_per_chunk_workspace_scope() {
+        let (_host, mut harness, temp) = desktop_harness("stream-scope", None).await;
+        fs::write(temp.join("workspace/notes.txt"), "hello").unwrap();
+        let oversized = temp.join("workspace/over.bin");
+        fs::File::create(&oversized)
+            .unwrap()
+            .set_len(crate::host_files::PREVIEW_READ_BYTES + 1)
+            .unwrap();
+        let escape = open_file_stream(&mut harness, "sc-1", "../escape.txt", "read").await;
+        assert_eq!(escape["error"]["code"], "invalid_path", "{escape:?}");
+        let missing = open_file_stream(&mut harness, "sc-2", "ghost.txt", "read").await;
+        assert_eq!(missing["error"]["code"], "file_not_found", "{missing:?}");
+        let too_big = open_file_stream(&mut harness, "sc-3", "over.bin", "raw").await;
+        assert_eq!(too_big["error"]["code"], "file_too_large", "{too_big:?}");
+
+        let opened = open_file_stream(&mut harness, "sc-4", "notes.txt", "read").await;
+        let handle_id = opened["handleId"].as_str().expect("handleId").to_owned();
+        assert_eq!(opened["editable"], true);
+        let foreign_reply = send_data_request_body(
+            &mut harness,
+            "sc-5",
+            json!({
+                "operation": "file_stream_read",
+                "handleId": handle_id,
+                "workspaceId": "someone-else",
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            foreign_reply["error"]["code"], "unauthorized_target",
+            "{foreign_reply:?}"
+        );
+        let bogus = send_file_stream(
+            &mut harness,
+            "sc-6",
+            "file_stream_read",
+            json!({ "handleId": "fs-missing" }),
+        )
+        .await;
+        assert_eq!(bogus["error"]["code"], "invalid_handle", "{bogus:?}");
+        let closed = send_file_stream(
+            &mut harness,
+            "sc-7",
+            "file_stream_close",
+            json!({ "handleId": handle_id }),
+        )
+        .await;
+        assert_eq!(closed["type"], "data_response", "{closed:?}");
+    }
+
+    #[tokio::test]
+    async fn file_stream_chunks_are_rejected_after_workspace_transition() {
+        let (host, mut harness, temp) = desktop_harness("stream-transition", None).await;
+        fs::write(temp.join("workspace/notes.txt"), "hello").unwrap();
+        let opened = open_file_stream(&mut harness, "tr-1", "notes.txt", "read").await;
+        let handle_id = opened["handleId"].as_str().expect("handleId").to_owned();
+        let registry = host.owner_registry_for_tests().expect("registry set");
+        let owner = crate::window_owner::OwnerId::from_string(harness.owner_id.clone());
+        let generation = registry
+            .begin_workspace_transition(&owner, temp.join("workspace-b"), 3011)
+            .expect("transition begins");
+        registry
+            .prepare_navigation(
+                &owner,
+                3011,
+                temp.join("workspace-b"),
+                "http://127.0.0.1:3011".to_string(),
+                Duration::from_secs(30),
+            )
+            .expect("navigation permit");
+        registry
+            .commit_workspace_transition(&owner, generation, "http://127.0.0.1:3011".to_string())
+            .expect("transition commits");
+        let reply = send_file_stream(
+            &mut harness,
+            "tr-2",
+            "file_stream_read",
+            json!({ "handleId": handle_id }),
+        )
+        .await;
+        assert_eq!(reply["type"], "error", "{reply:?}");
+        assert_eq!(reply["error"]["code"], "unauthorized_target");
+    }
+
+    #[tokio::test]
+    async fn file_stream_open_converts_office_candidates_to_markdown() {
+        let (_host, mut harness, temp) = desktop_harness("stream-office", None).await;
+        fs::copy(
+            anydoc_fixture("text.docx"),
+            temp.join("workspace/report.docx"),
+        )
+        .unwrap();
+        let reply = open_file_stream(&mut harness, "of-1", "report.docx", "read").await;
+        assert_eq!(reply["type"], "data_response", "{reply:?}");
+        assert_eq!(reply["previewStatus"], "ready");
+        assert_eq!(reply["renderAs"], "markdown");
+        assert_eq!(reply["editable"], false);
+        assert!(!reply["content"].as_str().unwrap().trim().is_empty());
+    }
+
+    /// Real-PDF smoke: stream a real PDF larger than the former 8 MiB read
+    /// cap through the chunked preview path and compare the reassembled bytes.
+    /// Env-gated: set PICOT_SMOKE_PDF to the PDF path.
+    #[tokio::test]
+    #[ignore = "real PDF preview smoke; set PICOT_SMOKE_PDF"]
+    async fn file_stream_real_pdf_preview_smoke() {
+        let source = std::env::var("PICOT_SMOKE_PDF").expect("set PICOT_SMOKE_PDF");
+        let expected = fs::read(&source).unwrap();
+        assert!(
+            expected.len() as u64 > crate::host_files::MAX_FILE_BYTES,
+            "smoke PDF must exceed the former 8 MiB read cap"
+        );
+        let (_host, mut harness, temp) = desktop_harness("stream-real-pdf", None).await;
+        fs::copy(&source, temp.join("workspace/report.pdf")).unwrap();
+        let opened = open_file_stream(&mut harness, "rp-2", "report.pdf", "raw").await;
+        let handle_id = opened["handleId"].as_str().expect("handleId").to_owned();
+        let mut base64 = String::new();
+        let mut frames = 0;
+        loop {
+            let chunk = send_file_stream(
+                &mut harness,
+                &format!("rp-2c{frames}"),
+                "file_stream_read",
+                json!({ "handleId": handle_id }),
+            )
+            .await;
+            assert_eq!(chunk["type"], "data_response", "{chunk:?}");
+            assert!(
+                chunk.to_string().len() < crate::transport_limits::WS_PHYSICAL_FRAME_BYTES,
+                "raw chunk frame must stay under the 16 MiB frame cap"
+            );
+            base64.push_str(chunk["contentBase64"].as_str().unwrap_or_default());
+            frames += 1;
+            if chunk["eof"] == true {
+                break;
+            }
+            let max_frames = (crate::host_files::PREVIEW_READ_BYTES as usize)
+                .div_ceil(crate::file_stream::FILE_CHUNK_BYTES);
+            assert!(
+                frames < max_frames,
+                "real PDF should finish in a bounded chunk count"
+            );
+        }
+        use base64::Engine;
+        assert_eq!(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(&base64)
+                .unwrap(),
+            expected
+        );
+        let closed = send_file_stream(
+            &mut harness,
+            "rp-2x",
+            "file_stream_close",
+            json!({ "handleId": handle_id }),
+        )
+        .await;
+        assert_eq!(closed["type"], "data_response", "{closed:?}");
     }
 
     #[tokio::test]

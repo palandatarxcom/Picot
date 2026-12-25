@@ -81,6 +81,178 @@ describe("WsTransport", () => {
     expect(ws.sendData).toHaveBeenCalledWith("file_mentions", { query: "src/comp" });
   });
 
+  test("fileRead streams text preview chunks and closes the handle", async () => {
+    const ws = fakeWsClient();
+    const chunks = [
+      { data: "hel", eof: false },
+      { data: "lo", eof: true },
+    ];
+    ws.sendData = vi.fn(async (operation, args) => {
+      if (operation === "file_stream_open") {
+        return {
+          handleId: "fs-1",
+          path: args.path,
+          size: 5,
+          mtimeMs: 42,
+          isBinary: false,
+          editable: true,
+        };
+      }
+      if (operation === "file_stream_read") return { handleId: args.handleId, ...chunks.shift() };
+      if (operation === "file_stream_close") return { handleId: args.handleId };
+      throw new Error(`unexpected operation ${operation}`);
+    });
+    const transport = new WsTransport(ws, {});
+
+    const data = await transport.fileRead("notes.txt");
+
+    expect(data.content).toBe("hello");
+    expect(data.mtimeMs).toBe(42);
+    expect(data.editable).toBe(true);
+    expect(data.isBinary).toBe(false);
+    expect(ws.sendData).toHaveBeenCalledWith("file_stream_open", {
+      path: "notes.txt",
+      mode: "read",
+    });
+    expect(ws.sendData).toHaveBeenCalledWith("file_stream_close", { handleId: "fs-1" });
+  });
+
+  test("fileRead returns image and PDF metadata without opening a byte stream", async () => {
+    const ws = fakeWsClient();
+    ws.sendData = vi.fn(async (operation) => {
+      if (operation === "file_stream_open") {
+        return {
+          path: "report.pdf",
+          mtimeMs: 7,
+          size: 9,
+          mimeType: "application/pdf",
+          isBinary: true,
+          editable: false,
+        };
+      }
+      throw new Error(`unexpected operation ${operation}`);
+    });
+    const transport = new WsTransport(ws, {});
+
+    const data = await transport.fileRead("report.pdf");
+
+    expect(data).toEqual({
+      type: "data_response",
+      operation: "file_read",
+      path: "report.pdf",
+      mtimeMs: 7,
+      mimeType: "application/pdf",
+      isBinary: true,
+      truncated: false,
+      editable: false,
+    });
+    expect(ws.sendData).not.toHaveBeenCalledWith("file_stream_read", expect.anything());
+  });
+
+  test("fileRead passes through converted Office previews unchanged", async () => {
+    const ws = fakeWsClient();
+    const converted = {
+      type: "data_response",
+      operation: "file_read",
+      path: "report.docx",
+      content: "# Report",
+      mtimeMs: 9,
+      isBinary: false,
+      truncated: false,
+      editable: false,
+      previewStatus: "ready",
+      renderAs: "markdown",
+    };
+    ws.sendData = vi.fn(async (operation) => {
+      if (operation === "file_stream_open") return converted;
+      throw new Error(`unexpected operation ${operation}`);
+    });
+    const transport = new WsTransport(ws, {});
+
+    await expect(transport.fileRead("report.docx")).resolves.toBe(converted);
+  });
+
+  test("fileRaw concatenates base64 chunks from the raw stream", async () => {
+    const ws = fakeWsClient();
+    const chunks = [
+      { contentBase64: "AAAA", eof: false },
+      { contentBase64: "BBBB", eof: true },
+    ];
+    ws.sendData = vi.fn(async (operation, args) => {
+      if (operation === "file_stream_open") {
+        return { handleId: "fs-2", path: args.path, size: 6, mtimeMs: 1 };
+      }
+      if (operation === "file_stream_read") return { handleId: args.handleId, ...chunks.shift() };
+      if (operation === "file_stream_close") return { handleId: args.handleId };
+      throw new Error(`unexpected operation ${operation}`);
+    });
+    const transport = new WsTransport(ws, {});
+
+    const data = await transport.fileRaw("photo.png");
+
+    expect(data.contentBase64).toBe("AAAABBBB");
+    expect(ws.sendData).toHaveBeenCalledWith("file_stream_open", {
+      path: "photo.png",
+      mode: "raw",
+    });
+    expect(ws.sendData).toHaveBeenCalledWith("file_stream_close", { handleId: "fs-2" });
+  });
+
+  test("fileRead closes the stream when a chunk request fails", async () => {
+    const ws = fakeWsClient();
+    ws.sendData = vi.fn(async (operation) => {
+      if (operation === "file_stream_open") {
+        return {
+          handleId: "fs-3",
+          path: "big.txt",
+          size: 6,
+          mtimeMs: 1,
+          isBinary: false,
+          editable: true,
+        };
+      }
+      if (operation === "file_stream_read") {
+        const error = new Error("File changed during preview");
+        error.code = "file_conflict";
+        throw error;
+      }
+      if (operation === "file_stream_close") return { handleId: "fs-3" };
+      throw new Error(`unexpected operation ${operation}`);
+    });
+    const transport = new WsTransport(ws, {});
+
+    await expect(transport.fileRead("big.txt")).rejects.toMatchObject({ code: "file_conflict" });
+    expect(ws.sendData).toHaveBeenCalledWith("file_stream_close", { handleId: "fs-3" });
+  });
+
+  test("fileRead stops between chunks when its signal aborts and still closes the handle", async () => {
+    const ws = fakeWsClient();
+    const controller = new AbortController();
+    ws.sendData = vi.fn(async (operation) => {
+      if (operation === "file_stream_open") {
+        return {
+          handleId: "fs-4",
+          path: "big.txt",
+          size: 10,
+          mtimeMs: 1,
+          isBinary: false,
+          editable: true,
+        };
+      }
+      if (operation === "file_stream_read") {
+        controller.abort();
+        return { handleId: "fs-4", data: "part", eof: false };
+      }
+      if (operation === "file_stream_close") return { handleId: "fs-4" };
+      throw new Error(`unexpected operation ${operation}`);
+    });
+    const transport = new WsTransport(ws, {});
+
+    await expect(
+      transport.fileRead("big.txt", { signal: controller.signal }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(ws.sendData).toHaveBeenCalledWith("file_stream_close", { handleId: "fs-4" });
+  });
   test("sessionHistory sends the scanned session ID and exact JSONL path", async () => {
     const ws = fakeWsClient();
     const transport = new WsTransport(ws, {});

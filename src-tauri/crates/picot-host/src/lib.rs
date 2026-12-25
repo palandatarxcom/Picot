@@ -31,6 +31,7 @@ pub mod environment_mirror;
 pub mod environment_probe;
 pub mod environment_prompt;
 pub mod fff_config;
+pub(crate) mod file_stream;
 pub mod goal_config;
 pub mod host_capability;
 #[allow(dead_code)]

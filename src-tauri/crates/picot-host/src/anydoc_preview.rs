@@ -10,9 +10,9 @@ const CANDIDATE_SUFFIXES: [&str; 10] = [
     "doc", "docx", "rtf", "odt", "ppt", "pptx", "odp", "xls", "xlsx", "ods",
 ];
 
-/// Candidate Office reads may use a dedicated 32 MiB input cap; every other
+/// Candidate Office reads may use a dedicated 64 MiB input cap; every other
 /// read stays at the generic host_files cap.
-pub const PREVIEW_INPUT_CAP_BYTES: u64 = 32 * 1024 * 1024;
+pub const PREVIEW_INPUT_CAP_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Converted Markdown is capped at 2 MiB of UTF-8 — far below the WebSocket
 /// response cap even with worst-case JSON control-character escaping.
@@ -145,6 +145,11 @@ mod tests {
     }
 
     #[test]
+    fn office_input_cap_allows_64_mib() {
+        assert_eq!(PREVIEW_INPUT_CAP_BYTES, 64 * 1024 * 1024);
+    }
+
+    #[test]
     fn candidate_gating_matches_only_the_ten_office_suffixes() {
         for name in [
             "a.doc",
@@ -246,6 +251,50 @@ mod tests {
         match convert_candidate(&bytes, "garbage.docx") {
             PreviewOutcome::Failed(_) => {}
             PreviewOutcome::Ready(_) => panic!("garbage must not convert"),
+        }
+    }
+
+    #[test]
+    fn anydoc_errors_map_to_closed_codes() {
+        for (error, expected) in [
+            (
+                ConvertError::Unsupported("detail".into()),
+                PreviewErrorCode::Unsupported,
+            ),
+            (
+                ConvertError::NeedsOcr {
+                    pages: vec![1],
+                    page_count: 1,
+                },
+                PreviewErrorCode::Unsupported,
+            ),
+            (
+                ConvertError::Malformed {
+                    part: Some("part".into()),
+                    detail: "detail".into(),
+                },
+                PreviewErrorCode::Malformed,
+            ),
+            (ConvertError::Encrypted, PreviewErrorCode::Encrypted),
+            (
+                ConvertError::ResourceLimit {
+                    limit: "limit",
+                    detail: "detail".into(),
+                },
+                PreviewErrorCode::ResourceLimit,
+            ),
+            (
+                ConvertError::MissingPart {
+                    part: "part".into(),
+                },
+                PreviewErrorCode::MissingPart,
+            ),
+            (
+                ConvertError::Io(std::io::Error::other("detail")),
+                PreviewErrorCode::Internal,
+            ),
+        ] {
+            assert_eq!(map_error(error), expected);
         }
     }
 

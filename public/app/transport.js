@@ -26,6 +26,18 @@ const PACKAGE_TIMEOUT_MS = 120000;
 // genuinely wedged check instead of waiting forever.
 const ENVIRONMENT_CHECK_TIMEOUT_MS = 60000;
 
+function previewAbortError() {
+  const error = new Error("File preview aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+/** The host also drops every preview stream when its socket closes, so a
+ * failed close must not turn a completed preview into an error. */
+function closeStreamQuietly(wsClient, handleId) {
+  return wsClient.sendData("file_stream_close", { handleId }).catch(() => {});
+}
+
 export class WsTransport {
   constructor(wsClient, env = globalThis.window || globalThis) {
     this.wsClient = wsClient;
@@ -422,8 +434,51 @@ export class WsTransport {
     });
   }
 
-  fileRead(path, { signal } = {}) {
-    return this.wsClient.sendData("file_read", { path }, { signal });
+  /** Chunked preview read: files up to the host's 64 MiB preview cap stay
+   * under the 16 MiB WebSocket frame limit. Office candidates are converted
+   * host-side on open; image/PDF opens return metadata only and their bytes
+   * come through `fileRaw`. */
+  async fileRead(path, { signal } = {}) {
+    const opened = await this.wsClient.sendData("file_stream_open", { path, mode: "read" });
+    if (!opened?.handleId) {
+      if (opened?.isBinary) {
+        return {
+          type: "data_response",
+          operation: "file_read",
+          path: opened.path,
+          mtimeMs: opened.mtimeMs,
+          mimeType: opened.mimeType,
+          isBinary: true,
+          truncated: false,
+          editable: false,
+        };
+      }
+      // Converted Office preview (or an already-shaped response).
+      return opened;
+    }
+    const handleId = opened.handleId;
+    try {
+      let content = "";
+      for (;;) {
+        if (signal?.aborted) throw previewAbortError();
+        const chunk = await this.wsClient.sendData("file_stream_read", { handleId });
+        content += chunk?.data ?? "";
+        if (chunk?.eof === true) break;
+      }
+      if (signal?.aborted) throw previewAbortError();
+      return {
+        type: "data_response",
+        operation: "file_read",
+        path: opened.path,
+        content,
+        mtimeMs: opened.mtimeMs,
+        isBinary: false,
+        truncated: false,
+        editable: Boolean(opened.editable),
+      };
+    } finally {
+      await closeStreamQuietly(this.wsClient, handleId);
+    }
   }
 
   fileWrite(path, content, { expectedModifiedAtMs = null, force = false } = {}) {
@@ -475,8 +530,27 @@ export class WsTransport {
   /** Raw bytes over the authenticated data plane. Subresource loads
    * (<img>/pdf.js) cannot carry the desktop-capability header the
    * /v2/files/raw HTTP route requires, so previews fetch base64 here. */
-  fileRaw(path) {
-    return this.wsClient.sendData("file_raw", { path });
+  async fileRaw(path) {
+    const opened = await this.wsClient.sendData("file_stream_open", { path, mode: "raw" });
+    const handleId = opened?.handleId;
+    if (!handleId) throw new Error("Raw file preview returned no stream");
+    try {
+      let contentBase64 = "";
+      for (;;) {
+        const chunk = await this.wsClient.sendData("file_stream_read", { handleId });
+        contentBase64 += chunk?.contentBase64 ?? "";
+        if (chunk?.eof === true) break;
+      }
+      return {
+        type: "data_response",
+        operation: "file_raw",
+        path: opened.path,
+        contentBase64,
+        modifiedAtMs: opened.mtimeMs,
+      };
+    } finally {
+      await closeStreamQuietly(this.wsClient, handleId);
+    }
   }
 
   sessionHistory(sessionId, sessionFile) {

@@ -11,6 +11,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Component, Path, PathBuf};
 pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Read-only preview reads (generic preview + Office candidates) may reach
+/// 64 MiB through the chunked stream / conversion branches. Writes stay at
+/// the 8 MiB [`MAX_FILE_BYTES`] cap.
+pub const PREVIEW_READ_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileError {
@@ -66,6 +70,16 @@ pub struct FileContent {
     pub modified_at_ms: u128,
 }
 
+/// One open, bounded, read-only preview file. The fd is the snapshot: chunk
+/// reads go through it and `size`/`modified_at_ms` are the version stamp the
+/// stream compares against on every chunk.
+pub struct OpenFile {
+    pub file: fs::File,
+    pub relative_path: String,
+    pub size: u64,
+    pub modified_at_ms: u128,
+}
+
 pub fn resolve_existing(root: &Path, relative: &str) -> Result<PathBuf, FileError> {
     validate_relative(relative)?;
     let root = root.canonicalize().map_err(io_error)?;
@@ -86,9 +100,38 @@ pub fn read(root: &Path, relative: &str) -> Result<FileContent, FileError> {
     read_with_cap(root, relative, MAX_FILE_BYTES)
 }
 
+/// Open a workspace file for chunked preview reads under an explicit byte cap.
+/// Containment, directory, and cap failures use the same closed codes as
+/// [`read_with_cap`]; identity (size + mtime) is taken from the open fd so a
+/// racing replacement cannot slip an out-of-cap file past the stat check.
+pub fn open_with_cap(root: &Path, relative: &str, max_bytes: u64) -> Result<OpenFile, FileError> {
+    let path = resolve_existing(root, relative)?;
+    let metadata = fs::metadata(&path).map_err(io_error)?;
+    if metadata.is_dir() {
+        return Err(FileError::IsDirectory);
+    }
+    if metadata.len() > max_bytes {
+        return Err(FileError::TooLarge);
+    }
+    let file = fs::File::open(&path).map_err(io_error)?;
+    let opened = file.metadata().map_err(io_error)?;
+    if opened.is_dir() {
+        return Err(FileError::IsDirectory);
+    }
+    if opened.len() > max_bytes {
+        return Err(FileError::TooLarge);
+    }
+    Ok(OpenFile {
+        size: opened.len(),
+        modified_at_ms: modified_ms(&opened),
+        relative_path: relative.replace('\\', "/"),
+        file,
+    })
+}
+
 /// Same contract as [`read`] with a caller-selected byte cap. The generic
 /// path stays at MAX_FILE_BYTES; only candidate Office preview reads may
-/// raise it (spec 2026-09-17: 32 MiB through the preview branch).
+/// raise it (64 MiB through the preview branch).
 pub fn read_with_cap(
     root: &Path,
     relative: &str,
@@ -444,7 +487,7 @@ fn is_transient_os_error(_error: &std::io::Error) -> bool {
     false
 }
 
-fn modified_ms(metadata: &fs::Metadata) -> u128 {
+pub(crate) fn modified_ms(metadata: &fs::Metadata) -> u128 {
     metadata
         .modified()
         .ok()
@@ -471,7 +514,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir(&root).unwrap();
-        // 9 MiB: above the generic 8 MiB cap, inside a 32 MiB candidate cap.
+        // 9 MiB: above the generic 8 MiB cap, inside a 32 MiB custom cap.
         let payload = vec![0u8; 9 * 1024 * 1024];
         fs::write(root.join("big.docx"), &payload).unwrap();
         assert_eq!(
@@ -509,6 +552,81 @@ mod tests {
                 .bytes,
             b"hi"
         );
+    }
+    #[test]
+    fn preview_read_cap_is_64_mib_and_write_cap_stays_8_mib() {
+        assert_eq!(PREVIEW_READ_BYTES, 64 * 1024 * 1024);
+        assert_eq!(MAX_FILE_BYTES, 8 * 1024 * 1024);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir(&root).unwrap();
+        // Sparse file: only the length matters for the cap check.
+        let over = root.join("over.bin");
+        fs::File::create(&over)
+            .unwrap()
+            .set_len(PREVIEW_READ_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            open_with_cap(&root, "over.bin", PREVIEW_READ_BYTES).map(|opened| opened.size),
+            Err(FileError::TooLarge)
+        );
+        let big = vec![b'a'; 9 * 1024 * 1024];
+        fs::write(root.join("big.txt"), &big).unwrap();
+        assert_eq!(
+            open_with_cap(&root, "big.txt", PREVIEW_READ_BYTES)
+                .unwrap()
+                .size,
+            big.len() as u64
+        );
+        assert_eq!(
+            write(&root, "big.txt", &big, None),
+            Err(FileError::TooLarge),
+            "writes stay at the 8 MiB cap"
+        );
+        assert_eq!(
+            read(&root, "big.txt"),
+            Err(FileError::TooLarge),
+            "the single-frame read stays at the 8 MiB cap"
+        );
+    }
+
+    #[test]
+    fn open_with_cap_preserves_validation_and_failure_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("notes.txt"), b"hello").unwrap();
+        let opened = open_with_cap(&root, "notes.txt", PREVIEW_READ_BYTES).unwrap();
+        assert_eq!(opened.relative_path, "notes.txt");
+        assert_eq!(opened.size, 5);
+        assert!(opened.modified_at_ms > 0);
+        assert_eq!(
+            open_with_cap(&root, "../escape", PREVIEW_READ_BYTES).map(|opened| opened.size),
+            Err(FileError::InvalidPath)
+        );
+        assert_eq!(
+            open_with_cap(&root, "missing.txt", PREVIEW_READ_BYTES).map(|opened| opened.size),
+            Err(FileError::NotFound)
+        );
+        assert_eq!(
+            open_with_cap(&root, "notes.txt", 4).map(|opened| opened.size),
+            Err(FileError::TooLarge)
+        );
+        assert_eq!(
+            open_with_cap(&root, "sub", PREVIEW_READ_BYTES).map(|opened| opened.size),
+            Err(FileError::IsDirectory)
+        );
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("secret"), b"x").unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+            assert_eq!(
+                open_with_cap(&root, "link/secret", PREVIEW_READ_BYTES).map(|opened| opened.size),
+                Err(FileError::OutsideWorkspace)
+            );
+        }
     }
 
     #[test]

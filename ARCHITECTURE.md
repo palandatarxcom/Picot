@@ -759,9 +759,9 @@ agent 的 exit code 与自然语言都不是成功依据：进程退出后 host 
 
 ## Office 文件原生预览（anydoc）
 
-选中候选 Office 文件（后缀 `doc/docx/rtf/odt/ppt/pptx/odp/xls/xlsx/ods` 共十种）时，`file_read` 走内嵌 `anydoc` crate（精确 pin `=0.2.4`，MIT）的原生转换分支，产物为只读 Markdown（`previewStatus:"ready"` + `renderAs:"markdown"`）。安全与资源边界：
+选中候选 Office 文件（后缀 `doc/docx/rtf/odt/ppt/pptx/odp/xls/xlsx/ods` 共十种）时，`file_read` 走内嵌 `anydoc` crate（精确 pin `=0.2.5`，MIT）的原生转换分支，产物为只读 Markdown（`previewStatus:"ready"` + `renderAs:"markdown"`）。安全与资源边界：
 
-- **输入上限分层**：普通读保持 8 MiB（`host_files::read`）；仅候选分支经 `read_with_cap` 用 32 MiB 专用上限。
+- **输入上限分层**：单帧读与写入保持 8 MiB（`host_files::read`/`write`）；候选分支经 `read_with_cap`、通用预览经分块链路（见下节）同为 64 MiB 读取上限。解析时内存占用可能远大于输入，且没有进程内存硬上限。
 - **输出上限**：转换 Markdown 超 2 MiB UTF-8 即失败（远低于 WebSocket 响应上限的 JSON 转义最坏情形）。
 - **并发**：进程级两枚信号量 permit；请求先过 permit 才读盘/检测/解析，permit 随 blocking 闭包持有到缓冲区全部离开作用域。第三份并发请求只会等待，不占输入内存。提高上限需先做 macOS/Windows 双平台峰值 RSS 基准。
 - **授权跨长任务**：`PreviewScope`（owner/workspace/generation）在 permit 等待前、permit 到手后、解析完成后三点重校验；workspace 转场中途落地则丢弃结果返回 `unauthorized_target`，绝不返回旧内容。
@@ -770,6 +770,18 @@ agent 的 exit code 与自然语言都不是成功依据：进程退出后 host 
 - **fail-closed**：候选后缀但内容检测为 PDF → `conversionFailed`，绝不改道 PDF 原始路由；检测出的非 Office 格式（EPUB/CSV 等）同样拒绝。
 - **图片策略**：转换文档的 Markdown 渲染只接受 base64 栅格 data URI（png/jpeg/gif/webp），其余来源（SVG/远程/相对/未知 MIME）替换为本地化文本 `files.preview.converted.remoteImageHidden`。
 - **无网络/无 OCR**：不调用 AnyDoc 托管 OCR/API key/任何网络路径；PDF 留在既有 PDF 预览路由。
+
+## 文件预览读取（分块传输）
+
+通用文件预览（文本、图片、PDF）与 Office 候选共用同一读取上限 64 MiB（`host_files::PREVIEW_READ_BYTES`），写入上限保持 8 MiB（`host_files::MAX_FILE_BYTES`，`file_write` / `host_files::write` 不变）。WebSocket 物理帧上限仍是 16 MiB（`WS_PHYSICAL_FRAME_BYTES`），不抬帧、不新增服务或 HTTP 路由。
+
+- **协议**：三个 `data_request` op 走既有认证数据面（loopback 与 relay 会话管线共用）：`file_stream_open`（`{path, mode:"read"|"raw"}`）→ `file_stream_read`（`{handleId}`）× n → `file_stream_close`（`{handleId}`）。`mode:"read"` 对图片/PDF 后缀只做打开校验并返回元数据（`isBinary:true`、`mimeType`，无 `handleId`），其余按 UTF-8 文本分块；非法 UTF-8 返回 `binary_file` 并丢弃句柄。Office 候选（`anydoc_preview::is_candidate`）在 open 时直接走既有 anydoc 转换并返回只读 Markdown 响应，不进入分块。`editable` 仅在 `mode:"read"` 且 `size <= 8 MiB` 时为真，超过写上限的大文本只读预览。
+- **分块大小**：`FILE_CHUNK_BYTES = 1.5 MiB`（3 的倍数，未填充 base64 分块可直接串接为整文件编码）。文本块最坏 JSON 转义（控制字符 ×6）约 9 MiB，raw 块 base64 约 2 MiB，均在 16 MiB 帧上限内。
+- **前端接线**：`public/app/transport.js` 的 `fileRead` / `fileRaw` 改用上述三步流；`fileRead` 组装文本（或透传 Office/图片元数据），`fileRaw` 拼接 base64 分块，两者在 `finally` 中发送 `file_stream_close`，abort 在两块之间生效。面板与 Markdown 内联图片不需改动，PDF/图片/文本完整预览链统一走分块。旧单帧 `file_read` / `file_raw` 数据 op 保留原契约与 8 MiB 上限。
+- **每块授权与路径安全**：open 用 `authority_scope` 捕获 owner/workspace/generation（配对设备取 device view）并复核；路径经 `host_files::resolve_existing` 做 canonical containment。每块 `file_stream_read` 先过 `data_request` 准入（桌面按 owner registry 当前绑定，设备按 device view），再要求句柄的 `client_id`、`workspaceId` 与当前帧一致，并经 `preview_scope_valid` 复核；workspace 转场或设备视图变化返回 `unauthorized_target` 并丢弃句柄。非句柄所有者得到 `invalid_handle`，不影响原句柄。
+- **版本一致**：句柄固定打开的文件 fd 与 open 时的 `size` + `mtimeMs`；每块读取前比对 fd 的 `len` 与 mtime，变化即返回 `file_conflict` 并丢弃句柄，不混发新旧版本。
+- **资源释放**：`file_stream_close`（幂等，仅句柄所有者可删）、连接结束（`file_streams.close_client`）与出错路径（`file_conflict` / `binary_file` / IO / scope 失效）都会移除句柄并关闭 fd。每连接最多 16 个并发句柄（`MAX_FILE_STREAMS_PER_CLIENT`），超限返回 `too_many_open_streams`。
+- **范围外**：`/v2/files/raw` HTTP 兼容路由与旧单帧 op 仍为 8 MiB 上限；前端不再依赖 HTTP 路由取预览字节。
 
 ## Markdown 文件预览（markdown-it + KaTeX）
 

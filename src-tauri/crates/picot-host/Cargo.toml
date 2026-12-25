@@ -33,7 +33,7 @@ tokio-native-tls = "0.3"
 # Host dependencies are portable: only `libc` (unix) and the Windows process-tree
 # bindings stay target-gated.
 [dependencies]
-anydoc = "=0.2.4"
+anydoc = "=0.2.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1", features = ["full"] }
