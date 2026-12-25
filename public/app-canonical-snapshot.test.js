@@ -67,6 +67,7 @@ class FakeWebSocket extends EventTarget {
   // Test toggle: when true the fake host never answers snapshot requests,
   // simulating a runtime that is still spawning.
   static suppressSnapshot = false;
+  static omitSnapshotFile = false;
   // Test fixture: disk transcript served for read_session_messages requests.
   static diskMessages = null;
   static diskTruncated = false;
@@ -134,6 +135,10 @@ class FakeWebSocket extends EventTarget {
     if (frame.type === "runtime_snapshot_request") {
       if (FakeWebSocket.suppressSnapshot) return;
       const reply = hostSnapshotFrame();
+      if (FakeWebSocket.omitSnapshotFile) {
+        delete reply.state.pi.sessionFile;
+        delete reply.state.stats.sessionFile;
+      }
       reply.requestId = frame.requestId;
       this.reply(reply);
       return;
@@ -1239,6 +1244,61 @@ test("tree navigation (edit/resume) goes through the config bridge and re-anchor
     const anchors = document.querySelectorAll("#messages [data-entry-id]");
     expect([...anchors].some((el) => el.dataset.entryId === "r1")).toBe(true);
   } finally {
+    FakeWebSocket.getEntriesData = null;
+  }
+});
+
+test("cold-start navigation keeps the live branch when the snapshot confirms its file", async () => {
+  FakeWebSocket.omitSnapshotFile = true;
+  FakeWebSocket.getEntriesData = {
+    entries: [
+      {
+        type: "message",
+        id: "r1",
+        parentId: null,
+        message: { role: "user", content: [{ type: "text", text: "resumed question" }] },
+      },
+      {
+        type: "message",
+        id: "r2",
+        parentId: "r1",
+        message: { role: "assistant", content: [{ type: "text", text: "resumed answer" }] },
+      },
+    ],
+    leafId: "r2",
+  };
+  try {
+    await import("./app.js?unknown-file-navigation");
+    const socket = FakeWebSocket.instances.at(-1);
+    await vi.waitFor(() => {
+      expect(socket.sent.some((frame) => frame.type === "runtime_snapshot_request")).toBe(true);
+    });
+    const snapshotsBefore = socket.sent.filter(
+      (frame) => frame.type === "runtime_snapshot_request",
+    ).length;
+    FakeWebSocket.omitSnapshotFile = false;
+    FakeWebSocket.suppressSnapshot = true;
+    document
+      .getElementById("messages")
+      .dispatchEvent(new CustomEvent("messageedit", { detail: { entryId: "r1", text: "edit" } }));
+    await vi.waitFor(() => {
+      expect(
+        socket.sent.filter((frame) => frame.type === "runtime_snapshot_request").length,
+      ).toBeGreaterThan(snapshotsBefore);
+      expect(document.getElementById("messages").textContent).toContain("resumed answer");
+    });
+    const snapshot = hostSnapshotFrame();
+    snapshot.requestId = socket.sent
+      .filter((frame) => frame.type === "runtime_snapshot_request")
+      .at(-1).requestId;
+    socket.onmessage({ data: JSON.stringify(snapshot) });
+    await vi.waitFor(() => {
+      expect(document.getElementById("messages").textContent).toContain("resumed answer");
+      expect(document.getElementById("messages").textContent).not.toContain("hello from snapshot");
+    });
+  } finally {
+    FakeWebSocket.omitSnapshotFile = false;
+    FakeWebSocket.suppressSnapshot = false;
     FakeWebSocket.getEntriesData = null;
   }
 });

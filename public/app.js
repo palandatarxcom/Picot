@@ -3292,8 +3292,10 @@ async function reanchorAfterTreeNavigation(identity = captureForegroundIdentity(
         cursor = typeof cursor.parentId === "string" ? byId.get(cursor.parentId) : undefined;
       }
       const pathEntries = entries.filter((e) => activeIds.has(e?.id));
+      const keyFile = identity.sessionFile || mirrorActiveSessionFile;
       diskHistory = {
-        key: legacyDiskHistoryKey(identity, identity.sessionFile || mirrorActiveSessionFile),
+        key: legacyDiskHistoryKey(identity, keyFile),
+        fileUnknown: !keyFile,
         liveNavSeq: navSeq,
         messages: pathEntries
           .filter((e) => e.type === "message" && e.message)
@@ -8507,7 +8509,12 @@ function handleMirrorSync(data) {
   // snapshot serves only when no disk history exists (brand-new session).
   const diskMatches =
     diskHistory &&
-    diskHistory.key === legacyDiskHistoryKey(captureForegroundIdentity(), receivedSessionFile) &&
+    (diskHistory.fileUnknown
+      ? legacyDiskHistoryKey(captureForegroundIdentity(), receivedSessionFile).startsWith(
+          diskHistory.key,
+        )
+      : diskHistory.key ===
+        legacyDiskHistoryKey(captureForegroundIdentity(), receivedSessionFile)) &&
     // After an accepted navigation the file tip still names the abandoned
     // branch: a disk-sourced cache must not arbitrate. The live-path cache
     // reanchor built from pi's entries (same navSeq) is pi-current, keep it.
@@ -9848,8 +9855,10 @@ async function fetchDiskHistory(target, sessionFile, identity, navSeq) {
     // reply to stay inside the transport frame ceiling). Painting that as
     // the whole session would silently hide the earlier history, so the
     // snapshot stays the source of truth for such sessions.
+    const keyFile = identity.sessionFile || mirrorActiveSessionFile;
     diskHistory = {
-      key: legacyDiskHistoryKey(identity, identity.sessionFile || mirrorActiveSessionFile),
+      key: legacyDiskHistoryKey(identity, keyFile),
+      fileUnknown: !keyFile,
       messages,
       truncated: Boolean(data?.truncated),
     };
