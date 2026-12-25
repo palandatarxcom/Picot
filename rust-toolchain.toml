@@ -1,0 +1,5 @@
+# ABOUTME: Pins the Rust toolchain so every dev machine and build compiles the same code.
+# ABOUTME: Tauri 2.13.1's tree needs rustc >= 1.97 (cargo-platform), so a floating "stable" would drift.
+[toolchain]
+channel = "1.101.0"
+components = ["rustfmt", "clippy"]
