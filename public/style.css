@@ -5553,6 +5553,27 @@ html.macos-overlay .settings-drag-region {
   opacity: 0.75;
   font-style: italic;
 }
+/* User bubble markdown */
+.message.user .message-content blockquote {
+  border-left: 2px solid currentColor;
+  padding-left: var(--space-2);
+  margin: 4px 0;
+  opacity: 0.75;
+  font-style: italic;
+}
+
+/* Inline code inside a SOLID user bubble (the three light themes): the
+   global `code` rule paints a near-invisible dark tint and an accent that
+   matches the bubble hue. A white overlay chip with the bubble's own text
+   colour reads on any solid bubble. Dark themes keep translucent bubbles,
+   where the global rule already contrasts. */
+:root[data-theme="clean"] .message.user .message-content code,
+:root[data-theme="terracotta"] .message.user .message-content code,
+:root[data-theme="sage"] .message.user .message-content code {
+  background: rgba(255, 255, 255, 0.22);
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  color: inherit;
+}
 
 .message.user .message-content.user-message-collapsible {
   position: relative;
