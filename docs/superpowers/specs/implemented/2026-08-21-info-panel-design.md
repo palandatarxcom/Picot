@@ -7,7 +7,7 @@
 
 设计方案。2026-08-21 与 Dr. Lin 讨论确认。
 
-配套视觉原型：[`../prototypes/info-panel-prototype.html`](../prototypes/info-panel-prototype.html)。
+配套视觉原型：[`../../prototypes/info-panel-prototype.html`](../../prototypes/info-panel-prototype.html)。
 
 ## 目标
 
@@ -317,7 +317,7 @@ Pi 必须提供、且 Pi 拥有的能力：
 
 ## 原型验收标准
 
-`../prototypes/info-panel-prototype.html` 展示：
+`../../prototypes/info-panel-prototype.html` 展示：
 
 - 固定 Workspace 区域；
 - 每项一行、带对应图标的 Workspace action link；

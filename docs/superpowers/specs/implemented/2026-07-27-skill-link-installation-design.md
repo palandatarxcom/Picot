@@ -11,7 +11,7 @@ handle is consumed after a successful install. Previously these two ops were
 `(pending)` stubs, so the Install tab could not work anywhere.
 
 Approved design derived from discussion with Dr. Lin on 2026-07-27. The static
-visual reference is [`skill-install-prototype.html`](../prototypes/skill-install-prototype.html).
+visual reference is [`skill-install-prototype.html`](../../prototypes/skill-install-prototype.html).
 This document extends the existing Skills discovery/configuration design and
 the Claude Code skills discovery proposal. The final Skills information
 architecture is the three-tab model in

@@ -16,8 +16,7 @@
       "!public/vendor",
       "!community-extensions.json",
       "!coverage",
-      "!skill-install-prototype.html",
-      "!docs/superpowers/specs/prototypes"
+      "!docs/superpowers/prototypes"
     ]
   },
   "formatter": {

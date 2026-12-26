@@ -4,7 +4,7 @@
 
 **状态：** 已实现——项目级多 Session 页签随 multi-tab-v7 合入 main（`a7d03bc`），落地于 `public/tabs/`（session-tab-controller / session-tab-bar / open-session-dialog）。；§2 是已确认产品契约，§4 记录已确认决定。已读沿用“成功激活即已查看”，详见 §2.2.5、§12.18；本次显示规则以 §2.2.2、§2.2.4、§12.21 为准：连接仅文字，任务灯与当前项目汇总同源同色，空闲/不完整不显示工具条任务文字，左侧未知/不完整不画灰色虚线环。实施只改工作区，不提交、不迁移、不对真实用户数据做破坏操作；§12 记录历史实施与验证证据，不代表新规则已经实现或验收。
 
-**原型：** [多 Session 页签 HTML](../prototypes/2026-11-29-multi-session-tabs-prototype.html)。本次不修改；示例状态、默认值和内存操作不构成实现契约。
+**原型：** [多 Session 页签 HTML](../../prototypes/2026-11-29-multi-session-tabs-prototype.html)。本次不修改；示例状态、默认值和内存操作不构成实现契约。
 
 ## 1. 首版：沿用 Session/runtime，替换入口
 

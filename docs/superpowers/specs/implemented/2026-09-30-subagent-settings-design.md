@@ -3,7 +3,7 @@
 **状态：** 已实现，2026-10-03 按 Dr. Lin 确认归档。当前交付范围与限制见 §0；后文保留设计和实施阶段记录，不表示其中每个预期场景均已验收。
 
 **日期：** 2026-09-30
-**原型：** [`../prototypes/2026-09-30-subagent-settings-prototype.html`](../prototypes/2026-09-30-subagent-settings-prototype.html)，离线模拟，非运行证据。
+**原型：** [`../../prototypes/2026-09-30-subagent-settings-prototype.html`](../../prototypes/2026-09-30-subagent-settings-prototype.html)，离线模拟，非运行证据。
 
 **本地实施计划：** `docs/superpowers/plans/2026-09-30-subagent-settings.md`，保留原任务清单与验证缺口；该目录由本地 Git exclude 忽略，不属于仓库交付。最终记录已写入本 spec。
 **架构契约：** [`ARCHITECTURE.md — Settings → Subagents`](../../../../ARCHITECTURE.md#settings--subagents候选盘点与受限名字级覆盖)。

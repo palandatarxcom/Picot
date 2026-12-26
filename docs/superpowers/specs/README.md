@@ -14,8 +14,8 @@
 | `audits/` | 审计记录（非设计 spec，不引入实现） | 本地空目录，未入库 |
 | [`superseded/`](superseded/) | 已被更新的 spec 取代，保留作历史参考 | 9 |
 | [`process-evidence/`](process-evidence/) | Native Runtime 迁移与 relay 推进过程的证据 / 评审 / 闭环记录（不是设计规格） | 40 |
-| [`prototypes/`](prototypes/) | 视觉原型（HTML）与原型说明，仅评审用，不进生产 | 2 个说明 + 13 个 HTML |
-计数为 2026-12-26 的目录实况（`.md` 文件；prototypes 另含 5 个 HTML 原型）。
+同级目录 `../prototypes/`（即 `docs/superpowers/prototypes/`）是唯一的视觉原型仓：13 个 HTML 原型 + 2 个原型说明 md + 2 个原型目录（session-dashboard / runtime-context-info，各含 index.html + README.md），仅评审用，不进生产；2026-12-26 由 `docs/prototypes/` 与 `specs/prototypes/` 合并而成。
+计数为 2026-12-26 的目录实况（`.md` 文件）。
 ## 分类原则
 1. **状态字段为第一信号**——spec 文件首部的 `**Status:**` / `## Status` / `**状态:**`。
 2. **代码/工作树为第二信号**——若 status 与实际代码不一致（如 spec 写"未实施"但代码已落地），以代码为准，并在备注列说明偏差。
@@ -154,8 +154,8 @@
 | 🗂 process-evidence | [2026-11-10-pi-subagents-0.88.0-impact](process-evidence/2026-11-10-pi-subagents-0.88.0-impact.md) | pi-subagents 0.77.0 → 0.88.0 对 Picot 的影响 | — |
 | 🗂 process-evidence | [2026-11-29-pi-1.7.0-impact](process-evidence/2026-11-29-pi-1.7.0-impact.md) | Pi 1.6.0 → 1.7.0 对 Picot 的影响 | — |
 | 🗂 process-evidence | [2026-12-23-pi-1.11.0-impact](process-evidence/2026-12-23-pi-1.11.0-impact.md) | Pi 1.10.0 → 1.11.0：模型配置与 Picot 影响 | — |
-| 🎨 prototypes | [2026-09-30-subagent-async-widget-renderer-design-notes](prototypes/2026-09-30-subagent-async-widget-renderer-design-notes.md) | 后台任务状态面板｜设计说明 | — |
-| 🎨 prototypes | [2026-10-01-subagent-async-floating-v2-design-notes](prototypes/2026-10-01-subagent-async-floating-v2-design-notes.md) | 后台任务悬浮面板 v2｜待评审提案 | — |
+| 🎨 prototypes | [2026-09-30-subagent-async-widget-renderer-design-notes](../prototypes/2026-09-30-subagent-async-widget-renderer-design-notes.md) | 后台任务状态面板｜设计说明 | — |
+| 🎨 prototypes | [2026-10-01-subagent-async-floating-v2-design-notes](../prototypes/2026-10-01-subagent-async-floating-v2-design-notes.md) | 后台任务悬浮面板 v2｜待评审提案 | — |
 ## 相关参考
 - 实施计划：`../plans/`（本地目录，未入库仓库）
 - 审计记录：`../audits/`（本地空目录）

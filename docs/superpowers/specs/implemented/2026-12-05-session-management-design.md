@@ -2,7 +2,7 @@
 
 **状态：** 已实现——项目会话管理落地（`public/settings/session-management-page.js` + `session-management.css`，`95a91b8`/`865ac83`），归档能力见决策 [12-11 02:47]。
 
-**原型：** [会话管理 HTML 原型](../prototypes/2026-12-05-session-management-prototype.html)。原型仅使用虚构数据；本文定义产品契约，原型不代表实际文件操作或后端能力。
+**原型：** [会话管理 HTML 原型](../../prototypes/2026-12-05-session-management-prototype.html)。原型仅使用虚构数据；本文定义产品契约，原型不代表实际文件操作或后端能力。
 
 ## 1. 目标与范围
 
