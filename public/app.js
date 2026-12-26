@@ -3763,16 +3763,18 @@ messagesContainer.addEventListener("messagefork", async (e) => {
   }
   try {
     // pi forks natively in-place (same process/port) and emits
-    // `session_start { reason: "fork" }`; the resulting mirror_sync snapshot
-    // re-renders the forked history and updates routing. We only nudge the
-    // sidebar so the new forked session file appears in the list.
-    await wsRequest({ type: "fork", entryId }, 15000, {
+    // `session_start { reason: "fork" }`; the canonical snapshot requested
+    // below re-renders the forked history and updates routing. We also nudge
+    // the sidebar so the new forked session file appears in the list.
+    const result = await wsRequest({ type: "fork", entryId }, 15000, {
       workspaceId: identity.workspaceId,
       sessionId: identity.sessionId,
       instanceId: identity.instanceId,
     });
-    if (!isForegroundIdentityCurrent(identity)) return;
+    if (result?.cancelled || !isForegroundIdentityCurrent(identity)) return;
     refreshSidebarAfterUserPrompt();
+    // Legacy history ignores session_leaf; the snapshot adopts the forked file.
+    wsClient.requestSnapshot();
     // Design: after a fork the composer is prefilled with the forked user
     // message's text, awaiting edits — never auto-sent. Deferred to the
     // post-fork mirror_sync because the snapshot restores the new file's

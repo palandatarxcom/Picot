@@ -100,6 +100,9 @@ class FakeWebSocket extends EventTarget {
   static heldDisk = [];
   static holdFork = false;
   static heldFork = [];
+  // When set, fork replies `{ success: false, error }` like a rejected runtime.
+  static forkError = null;
+  static forkCancelled = false;
 
   constructor() {
     super();
@@ -227,11 +230,20 @@ class FakeWebSocket extends EventTarget {
       }
     }
     if (frame.type === "runtime_request" && frame.command?.type === "fork") {
+      if (FakeWebSocket.forkError) {
+        this.reply({
+          type: "runtime_response",
+          requestId: frame.requestId,
+          ok: true,
+          response: { success: false, error: FakeWebSocket.forkError },
+        });
+        return;
+      }
       const replyFrame = {
         type: "runtime_response",
         requestId: frame.requestId,
         ok: true,
-        response: { success: true, data: {} },
+        response: { success: true, data: { cancelled: FakeWebSocket.forkCancelled } },
       };
       if (FakeWebSocket.holdFork) FakeWebSocket.heldFork.push(() => this.reply(replyFrame));
       else this.reply(replyFrame);
@@ -1647,6 +1659,8 @@ test("F1: a late Fork ack after switching does not prefill the new session compo
   try {
     await import("./app.js?f1-fork-late");
     const socket = FakeWebSocket.instances.at(-1);
+    const snapshotRequests = () =>
+      socket.sent.filter((frame) => frame.type === "runtime_snapshot_request").length;
     await vi.waitFor(() => {
       expect(document.getElementById("messages").textContent).toContain("hello from snapshot");
     });
@@ -1662,14 +1676,102 @@ test("F1: a late Fork ack after switching does not prefill the new session compo
     await vi.waitFor(() => {
       expect(document.getElementById("messages").textContent).toContain("B question");
     });
+    const snapshotsBeforeAck = snapshotRequests();
     for (const release of FakeWebSocket.heldFork.splice(0)) release();
     await new Promise((resolve) => setTimeout(resolve, 30));
-    fileSwitchSnapshot(socket, "/pi/sessions/--ws-1--/session-b.jsonl", "B question", 45);
+    fileSwitchSnapshot(socket, "/pi/sessions/--ws-1--/session-c.jsonl", "C question", 45);
     await new Promise((resolve) => setTimeout(resolve, 80));
     expect(input.value).not.toContain("fork me A");
+    expect(snapshotRequests()).toBe(snapshotsBeforeAck);
   } finally {
     FakeWebSocket.holdFork = false;
     FakeWebSocket.heldFork = [];
+  }
+});
+
+test("F1: a successful fork requests a fresh canonical snapshot", async () => {
+  await import("./app.js?fork-success-snapshot");
+  const socket = FakeWebSocket.instances.at(-1);
+  await vi.waitFor(() => {
+    expect(document.getElementById("messages").textContent).toContain("hello from snapshot");
+  });
+  const snapshotRequests = () =>
+    socket.sent.filter((frame) => frame.type === "runtime_snapshot_request");
+  const before = snapshotRequests().length;
+  document
+    .getElementById("messages")
+    .dispatchEvent(
+      new CustomEvent("messagefork", { detail: { entryId: "entry-1", text: "fork me A" } }),
+    );
+  await vi.waitFor(() => expect(snapshotRequests().length).toBeGreaterThan(before));
+  expect(snapshotRequests().at(-1).target).toEqual({
+    workspaceId: "ws-uuid-1",
+    sessionId: "session-a",
+    instanceId: "instance-1",
+  });
+  fileSwitchSnapshot(socket, "/pi/sessions/--ws-1--/session-fork.jsonl", "forked history", 46);
+  await vi.waitFor(() => {
+    expect(document.getElementById("messages").textContent).toContain("forked history");
+    expect(document.getElementById("message-input").value).toBe("fork me A");
+  });
+});
+
+test("F1: a cancelled fork does not request a snapshot or prefill", async () => {
+  FakeWebSocket.forkCancelled = true;
+  try {
+    await import("./app.js?fork-cancel-no-snapshot");
+    const socket = FakeWebSocket.instances.at(-1);
+    await vi.waitFor(() => {
+      expect(document.getElementById("messages").textContent).toContain("hello from snapshot");
+    });
+    const snapshotRequests = () =>
+      socket.sent.filter((frame) => frame.type === "runtime_snapshot_request").length;
+    const before = snapshotRequests();
+    document
+      .getElementById("messages")
+      .dispatchEvent(
+        new CustomEvent("messagefork", { detail: { entryId: "entry-1", text: "fork me A" } }),
+      );
+    await vi.waitFor(() =>
+      expect(socket.sent.some((frame) => frame.command?.type === "fork")).toBe(true),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(snapshotRequests()).toBe(before);
+    fileSwitchSnapshot(socket, "/pi/sessions/--ws-1--/session-c.jsonl", "C question", 45);
+    await vi.waitFor(() =>
+      expect(document.getElementById("messages").textContent).toContain("C question"),
+    );
+    expect(document.getElementById("message-input").value).not.toContain("fork me A");
+  } finally {
+    FakeWebSocket.forkCancelled = false;
+  }
+});
+
+test("F1: a failed fork does not request a snapshot", async () => {
+  FakeWebSocket.forkError = "fork boom";
+  try {
+    await import("./app.js?fork-failure-no-snapshot");
+    const socket = FakeWebSocket.instances.at(-1);
+    await vi.waitFor(() => {
+      expect(document.getElementById("messages").textContent).toContain("hello from snapshot");
+    });
+    const snapshotRequests = () =>
+      socket.sent.filter((frame) => frame.type === "runtime_snapshot_request").length;
+    const before = snapshotRequests();
+    document
+      .getElementById("messages")
+      .dispatchEvent(
+        new CustomEvent("messagefork", { detail: { entryId: "entry-1", text: "fork me A" } }),
+      );
+    await vi.waitFor(() => {
+      expect(document.querySelector("#messages .error-message")?.textContent ?? "").toContain(
+        "Fork failed",
+      );
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(snapshotRequests()).toBe(before);
+  } finally {
+    FakeWebSocket.forkError = null;
   }
 });
 
