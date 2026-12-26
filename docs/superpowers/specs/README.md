@@ -14,7 +14,7 @@
 | `audits/` | 审计记录（非设计 spec，不引入实现） | 本地空目录，未入库 |
 | [`superseded/`](superseded/) | 已被更新的 spec 取代，保留作历史参考 | 9 |
 | [`process-evidence/`](process-evidence/) | Native Runtime 迁移与 relay 推进过程的证据 / 评审 / 闭环记录（不是设计规格） | 40 |
-同级目录 `../prototypes/`（即 `docs/superpowers/prototypes/`）是唯一的视觉原型仓：13 个 HTML 原型 + 2 个原型说明 md + 2 个原型目录（session-dashboard / runtime-context-info，各含 index.html + README.md），仅评审用，不进生产；2026-12-26 由 `docs/prototypes/` 与 `specs/prototypes/` 合并而成。
+同级目录 `../prototypes/`（即 `docs/superpowers/prototypes/`）是唯一的视觉原型仓：14 个 HTML 原型 + 2 个原型说明 md + 2 个原型目录（session-dashboard / runtime-context-info，各含 index.html + README.md），仅评审用，不进生产；2026-12-26 由 `docs/prototypes/` 与 `specs/prototypes/` 合并而成。
 计数为 2026-12-26 的目录实况（`.md` 文件）。
 ## 分类原则
 1. **状态字段为第一信号**——spec 文件首部的 `**Status:**` / `## Status` / `**状态:**`。
