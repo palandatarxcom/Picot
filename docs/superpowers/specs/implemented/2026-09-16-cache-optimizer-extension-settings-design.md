@@ -1,6 +1,6 @@
 # pi-cache-optimizer Settings Design
 
-**Status:** Draft — awaiting Dr. Lin's grilling (open decisions below). Not implemented.
+**Status:** Implemented — cache_optimizer_config.rs + renderCacheOptimizerSettings.
 **Date:** 2026-09-16
 **Provenance:** roll-out entry #10 of
 [`2026-09-16-extension-settings-rollout-inventory.md`](2026-09-16-extension-settings-rollout-inventory.md);

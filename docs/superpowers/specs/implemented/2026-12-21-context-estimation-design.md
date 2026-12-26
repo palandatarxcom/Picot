@@ -1,6 +1,6 @@
 # Context 分项估算与会话累计
 
-状态：Dr. Lin 已同意显示估算；本文待评审，不授权实现或修改原型。与[原数据口径](2026-12-20-runtime-context-info-design.md)并读：本文补充聊天 Context 分项估算，并明确三个入口的累计用量。
+**状态：** 已实现——Context 分项估算落地于 session-context-insights（`6f2f3e1`，合并 `1346684`），`public/ui/context-viz.js` 渲染 composer Context 浮层。与[原数据口径](2026-12-20-runtime-context-info-design.md)并读：本文补充聊天 Context 分项估算，并明确三个入口的累计用量。
 
 ## 从 session-observer 借什么
 
@@ -44,4 +44,4 @@
 - daemon 明细沿用 desktop admin/manager，聊天沿用已有 runtime target，历史沿用 workspace/session 只读授权。分项在 Pi 内计算；不传输或落盘 prompt、工具 schema、正文或附件，不新增原始请求捕获、遥测或权限。仅在入口可见时按需读，合并同目标在途请求；不逐行轮询、不随流式更新、不取全树或原始 JSONL。超出读取预算显示未知；大历史的延迟与预算待本地测量，另批采样和性能探针，不默认加索引或后台扫描。
 - 实现验收：用合成文本验证 system 嵌入 skills/指令只计一次、工具定义与结果分开、附件拆分前后不双计、图片/缺失 schema 标未知。验证首请求未配对或异常比例退回 4；并测切模型/leaf、compact 无新回复、缓存输入、迟到响应和休眠会话。三处同口径数据一致，实例重启或 compact 不改变累计含义；用大历史和无权入口核对调用次数、延迟、响应不含原文。此处只列验收条件，尚未实现。
 
-Pi 依据：内嵌版本见 `scripts/pi-version.json:2`，源码固定为 `v1.10.0`（`23b38e6`）。`packages/coding-agent/src/core/agent-session.ts:4424–4521`（累计与当前占用）；`core/extensions/types.ts:366,391–395,1849–1852,2174–2179`（扩展读取）；`core/session-manager.ts:212–223,245–262,469–575,1529–1538`（投影）；`core/messages.ts:157–198` 与 `packages/agent/src/agent-loop.ts:396–416`（后续转换）。Picot 依据：`public/app.js:13116–13136`（现有会话 stats 及身份校验）；[`ARCHITECTURE.md`](../../../ARCHITECTURE.md) 的授权模型和 `773–781`（成本统计）。
+Pi 依据：内嵌版本见 `scripts/pi-version.json:2`，源码固定为 `v1.10.0`（`23b38e6`）。`packages/coding-agent/src/core/agent-session.ts:4424–4521`（累计与当前占用）；`core/extensions/types.ts:366,391–395,1849–1852,2174–2179`（扩展读取）；`core/session-manager.ts:212–223,245–262,469–575,1529–1538`（投影）；`core/messages.ts:157–198` 与 `packages/agent/src/agent-loop.ts:396–416`（后续转换）。Picot 依据：`public/app.js:13116–13136`（现有会话 stats 及身份校验）；[`ARCHITECTURE.md`](../../../../ARCHITECTURE.md) 的授权模型和 `773–781`（成本统计）。

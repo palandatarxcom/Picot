@@ -51,17 +51,17 @@ section records the as-built delta.
 
 References:
 
-- [`docs/terminal-panel.jpg`](../../terminal-panel.jpg) defines the Terminal
+- `docs/terminal-panel.jpg`（截图未入库）defines the Terminal
   Panel's visual direction and tab-bar hierarchy.
-- [`docs/terminal-panel-architecture.md`](../../terminal-panel-architecture.md)
+- `docs/terminal-panel-architecture.md`（文档未入库）
   analyzes Codux's terminal implementation and informed the separation between
   PTY ownership, terminal state, and rendering.
-- [`ARCHITECTURE.md`](../../../ARCHITECTURE.md) defines Picot's current host,
+- [`ARCHITECTURE.md`](../../../../ARCHITECTURE.md) defines Picot's current host,
   broker, embedded-server, WebView, owner-capability, workspace-transition,
   ephemeral-runtime, and window-close-coordinator boundaries. In particular,
   Terminal must extend `window_owner.rs`, `broker_ws.rs`, and
   `public/window-close-coordinator.js`; it must not create parallel paths.
-- [`docs/engineering-lessons.md`](../../engineering-lessons.md) defines the
+- [`docs/engineering-lessons.md`](../../../engineering-lessons.md) defines the
   required cross-boundary and visual verification criteria.
 
 The behavior in this document is authoritative where the reference image does
@@ -76,7 +76,7 @@ columns, and provides multiple terminal tabs for the current workspace.
 ### Toolbar visual contract
 
 The Terminal toggle and the existing File Browser toggle share the compact
-outlined-panel control shown in [`docs/sidebar-terminal-btn.png`](../../sidebar-terminal-btn.png):
+outlined-panel control shown in `docs/sidebar-terminal-btn.png`（截图未入库）:
 a 32×28px horizontal rounded rectangle with a neutral outline and a
 16×16px line icon. The Terminal icon uses a horizontal divider; the File
 Browser icon uses a right-side vertical divider. Hover, pressed, focus, and

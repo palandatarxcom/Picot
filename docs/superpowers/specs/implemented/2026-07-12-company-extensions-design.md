@@ -1,7 +1,7 @@
 # Picot 公司专属 Extension 门禁设计
 
 > **日期**: 2026-07-12
-> **状态**: 设计草案，待评审
+> **状态**: 已实现（Corp fork）——public 仓不含（schema v6 不建三表）；社区版对应能力见 `2026-09-16-extension-settings-rollout-inventory.md`。
 > **范围**: 通过 GitLab + Pi extension 机制，向公司内部员工分发/使用公司专属的
 > skills / prompts / extensions（知识产权），并在员工离职后阻断其继续获取。
 

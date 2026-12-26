@@ -54,13 +54,13 @@ configs, secrets last (highest design risk).
 | --- | --- | --- | --- | --- | --- |
 | 1 | `@juicesharp/rpiv-todo` | [rpiv-todo](2026-09-16-rpiv-todo-extension-settings-design.md) | `~/.config/rpiv-todo/config.json` (XDG) | host | immediate — per-render fresh read (source-verified) |
 | 2 | `@juicesharp/rpiv-ask-user-question` | [rpiv-ask-user-question](2026-09-16-rpiv-ask-user-question-extension-settings-design.md) | `~/.config/rpiv-ask-user-question/config.json` | host | immediate (family pattern; verify at impl) |
-| 3 | `pi-caveman` (git) | [caveman](2026-09-16-caveman-extension-settings-design.md) | `~/.pi/agent/caveman.json` | host | new session |
+| 3 | `pi-caveman` (git) | caveman（spec 未入库） | `~/.pi/agent/caveman.json` | host | new session |
 | 4 | `@dietrichgebert/ponytail` | [ponytail](2026-09-16-ponytail-extension-settings-design.md) | `~/.config/ponytail/config.json` | host | new session |
 | 5 | `@sting8k/pi-vcc` | [vcc](2026-09-16-vcc-extension-settings-design.md) | `~/.pi/agent/pi-vcc-config.json` | host | next compaction |
 | 6 | `@narumitw/pi-goal` | [goal](2026-09-16-goal-extension-settings-design.md) | `~/.pi/agent/pi-goal.json` | host | next `/goal` run |
 | 7 | `@narumitw/pi-plan-mode` | [plan-mode](2026-09-16-plan-mode-extension-settings-design.md) | `~/.pi/agent/pi-plan-mode.json` | bridge | new session |
 | 8 | `@firstpick/pi-extension-safety-guard` | [safety-guard](2026-09-16-safety-guard-extension-settings-design.md) | `~/.pi/agent/safety-guard.json` | bridge | immediate — per-event read (verify at impl) |
-| 9 | `@demigodmode/pi-web-agent` | [web-agent](2026-09-16-web-agent-extension-settings-design.md) | `~/.pi/agent/extensions/pi-web-agent/config.json` (global layer) | host (optional `cwd`) | new session (verify) |
+| 9 | `@demigodmode/pi-web-agent` | web-agent（spec 未入库） | `~/.pi/agent/extensions/pi-web-agent/config.json` (global layer) | host (optional `cwd`) | new session (verify) |
 | 10 | `pi-cache-optimizer` | [cache-optimizer](2026-09-16-cache-optimizer-extension-settings-design.md) | `~/.pi/agent/pi-cache-optimizer-config.json` | host | Pi restart or `/reload` |
 | 11 | `pi-lens` | [lens](2026-09-16-lens-extension-settings-design.md) | `~/.pi-lens/config.json` (global layer) | host (optional `cwd`) | new session |
 | 12 | `pi-web-access` | [web-access](2026-09-16-web-access-extension-settings-design.md) | `~/.pi/agent/web-search.json` | bridge | Pi restart (per-module config cache) |

@@ -1,6 +1,6 @@
 # rpiv-ask-user-question Extension Settings Design
 
-**Status:** Draft — awaiting Dr. Lin's grilling (open decisions below). Not implemented.
+**Status:** Implemented — rpiv_config::get_askuser_config + renderAskUserSettings.
 **Date:** 2026-09-16
 **Provenance:** roll-out entry #2 of
 [`2026-09-16-extension-settings-rollout-inventory.md`](2026-09-16-extension-settings-rollout-inventory.md);

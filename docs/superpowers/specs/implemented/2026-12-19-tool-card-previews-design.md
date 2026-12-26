@@ -1,6 +1,6 @@
 # 聊天工具卡：摘要、图片与编辑预览
 
-**状态：**设计交接，未实施。基线：`f41796a`，内嵌 Pi 1.10.0。
+**状态：** 已实现——工具卡摘要、图片与编辑预览落地（`public/ui/tool-card.js` + `tool-card-preview.test.js`），随 tool-rendering 合入 main；基线 `f41796a`，内嵌 Pi 1.10.0。
 
 ## 范围与验收
 

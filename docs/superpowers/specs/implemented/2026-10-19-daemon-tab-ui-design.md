@@ -1,6 +1,6 @@
 # Settings「守护进程」页签改版设计
 
-**状态：** Draft — 待 Dr. Lin 评审后实施
+**状态：** 已实现——Settings「守护进程」独立页签与 runtime master-detail 落地（`4666a6d`，后续 `65a41fa` 补撤销确认）。
 **日期：** 2026-10-19
 **演化关系：** Phase 1（daemon-phase1 分支）把 daemon 状态行、keepRunning toggle、运行中代理列表、pair 区都塞进 Settings → General 面板末尾（`index.html:1251-1370` 的 `#setting-daemon-section` 与 `:1373` 的 `#setting-remote-section`）。本 spec 把这块内容独立成页签并重排信息结构；后端命令面（`daemon_status` / `daemon_set_keep_running` / `daemon_restart` / `daemon_agent_stop` 四个 IPC）零改动。重启确认 modal（commit 81fb79b）原样保留。
 **视觉真源：** `docs/superpowers/specs/prototypes/2026-10-19-daemon-tab-prototype.html`（与本 spec 同一 commit 入库）。布局、类名、交互行为以预览为准；本文记录决策与迁移面，不重复视觉细节。

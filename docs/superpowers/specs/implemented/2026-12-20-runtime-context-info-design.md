@@ -1,6 +1,6 @@
 # Runtime 明细、聊天 Context 与 Info：数据口径
 
-状态：待 Dr. Lin 评审。本文只定义显示口径和边界，不包含实现或原型。
+**状态：** 已实现——Runtime 明细与 Context/Info 数据口径落地于 session-context-insights（`6f2f3e1`，合并 `1346684`），`public/ui/session-insights.js` 统一投影并服务聊天与 Info 汇总。
 
 ## 核实结果
 

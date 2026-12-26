@@ -1,6 +1,6 @@
 # 真实世界临床研究团队：六岗位 agent 设计
 
-**状态：** 试用版；六份本机岗位指令与 Paseo profile 已创建，真实团队尚未验证。
+**状态：** 实施中（in-progress）——六份本机岗位指令与 Paseo profile 已创建，真实团队尚未验证。
 **日期：** 2026-09-27
 **范围：** Paseo 的 agent profiles 与 `~/.pi/agent/agents/` 下六份岗位指令；Picot 子代理扩展另见 `2026-09-27-pi-subagent-extension-design.md`。
 

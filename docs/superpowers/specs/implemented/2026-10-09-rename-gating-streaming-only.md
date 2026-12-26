@@ -1,6 +1,6 @@
 # 设计：rename 门禁收紧为「仅 active / streaming」
 
-- 状态：待 Dr. Lin 评审 → 程序猿实施
+- 状态：已实现——rename 门禁收紧为「仅 active / streaming」，见 `public/sidebar/index.js` 的 `renameBlockedReason()`（active / streaming 两分支）。
 - 范围：仅 rename 门禁及其 UI 状态。delete 门禁（`deletionBlockedReason`）本轮不改。todo panel 折叠修复不在本文（已另定，程序猿直接做）。
 
 ## 1. 目标语义（精确定义）

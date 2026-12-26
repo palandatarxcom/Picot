@@ -2,7 +2,11 @@
 
 ## Status
 
-Proposed. The upstream release pin, source SHA-256, and WOFF2 size cap are
+Implemented — LXGW WenKai GB2312 subset bundled, commit `5564e44`; the fetch
+pipeline is `scripts/fetch-cjk-font.js` with the pin in
+`scripts/cjk-font-version.json`.
+
+The upstream release pin, source SHA-256, and WOFF2 size cap are
 locked concretely in `scripts/cjk-font-version.json` via the implementation
 plan (verified against the live `lxgw/LxgwWenKai-Lite` release); they are
 re-verified and re-filled only when the pinned version changes, mirroring the

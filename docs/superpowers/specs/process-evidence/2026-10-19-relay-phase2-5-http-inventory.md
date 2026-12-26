@@ -1,7 +1,7 @@
 # Relay Phase 2.5：前端 HTTP 调用盘点与逐项处置
 
 **状态：** Task 1 完成（plan `2026-10-19-relay-phase2-5-desktop-host-client.md` Draft 3）— 2026-10-20；Task 8 第二片（T8b）已按本表改写 4 个数据面调用点（2026-10-20）
-**上游：** spec `not-started/2026-10-19-relay-phase2-5-desktop-host-client-design.md` §2.7 + §5.2 契约 2（R2-01）
+**上游：** spec `in-progress/2026-10-19-relay-phase2-5-desktop-host-client-design.md` §2.7 + §5.2 契约 2（R2-01）
 **用途：** 远程 host 模式下 relay 通道只隧道 WS 会话帧，没有 HTTP 承接协议（`RelaySessionBridge` 只转发会话帧，`bootstrap_target` 是只认 desktop capability 的独立 HTTP handler）。因此前端每个相对 HTTP 调用都必须逐项处置：映射到既有/新增受限 WS op、远程模式显式禁用，或显式保持本机。**静默回落本机一律禁止。** 本表是 T5（服务端 op）与 T8（前端改写）的输入，并由 `public/http-inventory-drift.test.js` 守住新增调用点必须入表。
 
 ## 结论摘要

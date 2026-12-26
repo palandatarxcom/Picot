@@ -1,7 +1,7 @@
 # Picot corp：钉钉 dws 认证接入设计（dws auth login 的 GUI 化）
 
 **日期：** 2026-10-02
-**状态：** 设计稿（交 Picot corp 团队实现）
+**状态：** 设计稿（交 Picot corp 团队实现）——公共仓未实现；实现证据基线见正文。
 **证据基线：** dws 仓库 `DingTalk-Real-AI/dingtalk-workspace-cli@7de51a8`（2026-09-23）；Picot 主仓 `picot-v3@eb71ffd` 的 MCP OAuth 登录实现（`src-tauri/src/mcp_login_runner.rs` + `public/settings/mcp-login-dialog.js`）
 
 ## 1. 背景与动机

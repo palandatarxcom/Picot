@@ -10,9 +10,9 @@ chats that use Pi's `--no-session` mode. Implementation has not started.
 
 Reference prototypes:
 
-- [`docs/quick-chat-no-session.png`](../../quick-chat-no-session.png)
-- [`docs/side-chat.png`](../../side-chat.png)
-- [`docs/side-chat-in-file-panel.png`](../../side-chat-in-file-panel.png)
+- `docs/quick-chat-no-session.png`（截图未入库）
+- `docs/side-chat.png`（截图未入库）
+- `docs/side-chat-in-file-panel.png`（截图未入库）
 
 The prototypes establish visual direction. The behavior in this document is
 authoritative where a prototype differs, notably the absence of Quick Chat

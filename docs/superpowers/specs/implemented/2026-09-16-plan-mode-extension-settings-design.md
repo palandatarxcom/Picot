@@ -1,6 +1,6 @@
 # pi-plan-mode Extension Settings Design
 
-**Status:** Draft — awaiting Dr. Lin's grilling (open decisions below). Not implemented.
+**Status:** Implemented — plan-mode renderer（bridge 通道）.
 **Date:** 2026-09-16
 **Provenance:** roll-out entry #7 of
 [`2026-09-16-extension-settings-rollout-inventory.md`](2026-09-16-extension-settings-rollout-inventory.md);

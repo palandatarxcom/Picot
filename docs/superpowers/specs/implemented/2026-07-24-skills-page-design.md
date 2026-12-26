@@ -3,7 +3,7 @@
 ## Status
 
 Approved in conversation with Dr. Lin on 2026-07-24. The visual direction is
-recorded in [`docs/skill-page-prototype.html`](../../skill-page-prototype.html).
+recorded in `docs/skill-page-prototype.html`（原型未入库）.
 The prototype is a static review artifact; production must use Picot's existing
 Settings layout, theme tokens, localization, and interaction conventions.
 

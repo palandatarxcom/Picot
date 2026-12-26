@@ -1,9 +1,9 @@
 # 守护进程会话看板设计
 
 - **日期：** 2026-12-19
-- **状态：** 待 Dr. Lin 评审；§8 的建议不算已批准的实施范围。
+- **状态：** 设计待评审（not-started）——§8 的建议不算已批准的实施范围；公共仓尚无「会话看板」实现。
 - **范围：** 技术设计，不含产品代码、原型或实施计划。
-- **架构契约：** [`ARCHITECTURE.md`](../../../ARCHITECTURE.md)；历史回放承接[主聊天磁盘历史真分页设计](in-progress/2026-12-16-rust-history-pagination-design.md)。
+- **架构契约：** [`ARCHITECTURE.md`](../../../../ARCHITECTURE.md)；历史回放承接[主聊天磁盘历史真分页设计](../in-progress/2026-12-16-rust-history-pagination-design.md)。
 
 ## 1. 目标与边界
 

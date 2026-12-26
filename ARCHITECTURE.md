@@ -230,7 +230,7 @@ relay 数据面绕开 axum 入口的物理帧上限，各上限统一进契约�
 
 ### Phase 2.5 目标设计：桌面多 host 客户端（未实现）
 
-> **本节是目标设计，不是现行事实。** 口径来自 spec `docs/superpowers/specs/not-started/2026-10-19-relay-phase2-5-desktop-host-client-design.md`（修订 2）与 plan Draft 3；实现落在 `daemon-phase1` 分支，T11 验收通过时本节才翻转为现行事实。在此之前代码里没有这些模块与帧字段，本节读作约束，不是描述。
+> **本节是目标设计，不是现行事实。** 口径来自 spec `docs/superpowers/specs/in-progress/2026-10-19-relay-phase2-5-desktop-host-client-design.md`（修订 2）与 plan Draft 3；实现落在 `daemon-phase1` 分支，T11 验收通过时本节才翻转为现行事实。在此之前代码里没有这些模块与帧字段，本节读作约束，不是描述。
 
 - **归属**：远程 host 的 E2EE 通道与 per-host loopback 桥都在 **app 进程**（Tauri 壳）内，不进本机 daemon——客户端会话生死跟 UI 走，本机 daemon 仍只服务本机工作区。新增 `picot-host::relay::{client_role, host_bridge, host_store, host_tofu}` 与 `src-tauri/src/host_client/`；前端帧协议零改动，连接管理层把 wsUrl 从页面 origin 切到该 host 的桥 origin（端口统一 `/v2/ws`）。本机 daemon 停止时远程 host 不可用（UI 本身由本机静态资源承载），不做无本机 daemon 的纯远程模式。
 - **数据面边界（2026-10-23，Dr. Lin 拍板 A）**：已配对设备的数据面是**整台主机**——可读写任意已注册 workspace 的会话与文件，不按窗口 owner 的当前绑定收窄。runtime 面仍硬校验 `live.owner_id == 配对 owner`（token 铸造时盖章，来自服务端而非 wire）。单用户 daemon 下不存在跨人越权，牺牲的是窗口/设备级隔离；若将来多用户或多租户，必须重新引入 workspace 归属校验。
@@ -251,7 +251,7 @@ relay 数据面绕开 axum 入口的物理帧上限，各上限统一进契约�
 - **hello_ack 净化（契约 3）**：配对模式下远端 `hello_ack` 携带新铸 deviceToken——桥解析该帧、接管持久化，向 WebView 只转发**剔除 `deviceToken` 后**的 ack；持久化失败则关连接并把配对状态置 `PairingFailed`（重开新 offer 才能再配对，不静默丢 token，也不假装成功）。普通模式 ack 不含凭据，原样转发；其余业务帧不解析、双向透传。本机 desktopCapability 绝不出本机，deviceToken 只在 Rust 侧出现（日志走既有 token redaction）。
 - **wire 白名单（§12 已点头；2026-11-03 增补 terminal binding）**：既有帧一律不改；新增仅限三项——（3）`hello_ack.capabilities.terminalBindingVersion: 1`（整数修订号，additive；只在服务端对每一条 Remote 终端命令执行完整 §3 契约时宣告，桥净化后仍保留；缺失/字符串/布尔/未知值一律不可用，老客户端忽略）——另两项是`workspace.bootstrap` 受限 op（由 HTTP 盘点定名单方法、固定 schema，长度/超时沿 `transport_limits`，**禁止任意 URL 代理**）、`hello_ack.capabilities` 对象（additive，前端据此放行管理面；老客户端忽略）。其余扩展须先改 spec。
   **一处已批准的例外（2026-12-03，Dr. Lin 拍板）**：`terminal_ack` 的 payload 增加了必填 `deliveryEpoch` 字段。它不是新增帧型，是既有帧的字段扩展，且**不新增能力位**——旧客户端不会收到任何告知，只会在自己的 ACK 被拒后看到该终端停更（详见「终端恢复契约」的已知边界）。之所以不加缺省兼容：缺省 epoch 会让一个无权释放信用的旧投影释放当前 delivery 的信用。
-- **HTTP 面处置（契约 2）**：relay 通道只隧道 WS 会话帧，没有 HTTP 承接协议，本地加代理路由也不会让远端 handler 可达——因此**不做通用 HTTP 代理**，前端每个相对 HTTP 调用逐项三选一：映射到既有/新增受限 WS op、远程模式显式禁用、显式保持本机（静态资源）。清盘与逐项处置见 `docs/superpowers/specs/not-started/2026-10-19-relay-phase2-5-http-inventory.md`（文档留存，不再有守卫测试）。
+- **HTTP 面处置（契约 2）**：relay 通道只隧道 WS 会话帧，没有 HTTP 承接协议，本地加代理路由也不会让远端 handler 可达——因此**不做通用 HTTP 代理**，前端每个相对 HTTP 调用逐项三选一：映射到既有/新增受限 WS op、远程模式显式禁用、显式保持本机（静态资源）。清盘与逐项处置见 `docs/superpowers/specs/process-evidence/2026-10-19-relay-phase2-5-http-inventory.md`（文档留存，不再有守卫测试）。
 - **切换 = 页面级重载（契约 4）**：host 参数在**窗口 URL** 上，切换即导航 + 整页重载，模块闭包、投影、pending、在途请求随旧页面消亡；草稿与 keyed cache 按 host 命名空间存 localStorage 跨重载保留；切前 flush 复用既有 quit 前 flush 机制。桥**按 host 共享、按窗口引用计数**：同一 host 多窗口共享一个桥，桥上每条 proxy 连接 = 一条独立 relay 会话；最后一个窗口离开才停桥。同 host 双窗口共享同一个 device view。
 - **host_store 威胁边界**：`app_config_dir/picot-hosts.json`（0600，tmp+rename 原子替换，写失败保旧文件）存 HostProfile 与 deviceToken。服务端只存 token hash，这里存的是**明文 bearer token**——泄露后果**重于**服务端库，本机同用户任意进程可读；本期接受，macOS Keychain 留作后续加固。此文件同时是 TOFU 信任基线，**损坏不回退默认值**：保留原文件、阻塞覆盖性保存、UI 要求重新配对或手动恢复。本机删 host 只删本地 profile+token，远端设备记录仍在（撤销是远端 owner 的动作）。
 - **已知行为：设备 git 事件回放到 pairing owner 的窗口**（架构狮 F-08）。设备的 git 操作经 `send_owner_event(owner, …)` 推给配对时记录的 owner，因此本机同一 owner 的窗口会看到设备发起的 git 事件——同一个 principal，不构成越权，但会与本机 git 面板串扰。按 principal 定向属后续优化，本期记为已知行为；若将来出现第二个 device principal 共享 owner 的场景，须改为按连接定向。

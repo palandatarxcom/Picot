@@ -1,12 +1,12 @@
 # Picot MCP OAuth 登录设计（/mcp login 的 GUI 化）
 
 **日期：** 2026-10-02
-**状态：** 设计稿（待 Dr. Lin 拍板）
+**状态：** 已实现——MCP OAuth 登录 GUI 落地（`public/settings/mcp-login-dialog.js` + `mcp-page.js` 接线，transport `mcpLoginStart`/`mcpLoginCancel`）；Rust 侧 `mcp_login_runner.rs` 在 native-runtime 重构（`997ba5a`）中移除。
 **前置：** 内嵌 Pi ≥ 0.99.2（当前 pin 0.99.2，1.0.0 兼容已评估）
 
 ## 2026-10-05 关联说明
 
-登录/登出/状态的宿主 CLI 链路已在当前源码实现；本文早期状态与 pin 是历史记录，不作当前版本证明。项目 override 的页面与保存契约以 [MCP 设置页 Spec](implemented/2026-09-13-mcp-settings-page-design.md) 为准，新增能力仍待实施。它不改变 token store、owner-bound 登录操作、取消或缓存失效契约。
+登录/登出/状态的宿主 CLI 链路已在当前源码实现；本文早期状态与 pin 是历史记录，不作当前版本证明。项目 override 的页面与保存契约以 [MCP 设置页 Spec](2026-09-13-mcp-settings-page-design.md) 为准，新增能力仍待实施。它不改变 token store、owner-bound 登录操作、取消或缓存失效契约。
 
 合法 override 的状态身份是有效全局 scope/source 加项目 override 路径，不是 project scope。项目 override detail 不放 OAuth 按钮；需要认证时回全局页操作。完整服务器既有 OAuth UI 保留。无 live report 不等于未信任，信任必须由工作区/配置准入判断。host `mcp_server_status` 可增加 `refresh:true`，在配置变更后复用 runner.invalidate() 再查询，默认仍维持 60 秒 TTL、页面不轮询。
 

@@ -1,6 +1,6 @@
 # pi-vcc Extension Settings Design
 
-**Status:** Draft — awaiting Dr. Lin's grilling (open decisions below). Not implemented.
+**Status:** Implemented — vcc_config.rs + renderVccSettings.
 **Date:** 2026-09-16
 **Provenance:** roll-out entry #5 of
 [`2026-09-16-extension-settings-rollout-inventory.md`](2026-09-16-extension-settings-rollout-inventory.md);

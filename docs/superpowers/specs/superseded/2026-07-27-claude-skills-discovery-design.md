@@ -11,9 +11,9 @@
 ## Status
 
 Proposed after discussion with Dr. Lin on 2026-07-27. This document extends
-[`2026-07-24-skills-page-design.md`](2026-07-24-skills-page-design.md). The
+[`2026-07-24-skills-page-design.md`](../implemented/2026-07-24-skills-page-design.md). The
 final Skills information architecture is the three-tab model in
-[`2026-07-27-package-skills-tab-design.md`](2026-07-27-package-skills-tab-design.md):
+[`2026-07-27-package-skills-tab-design.md`](../implemented/2026-07-27-package-skills-tab-design.md):
 **Discovered**, **Install**, and **Packages skills**. Claude Code compatible
 roots and their enable control belong in **Discovered**. Where this document
 conflicts with the earlier Skills page design, this document controls for

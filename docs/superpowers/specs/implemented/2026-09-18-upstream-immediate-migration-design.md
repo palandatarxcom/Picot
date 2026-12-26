@@ -1,6 +1,6 @@
 # Upstream 可立即迁移项：子进程清扫、Git push、last-model、模型性能、UI 增补
 
-**Status:** 设计定案，待实现。
+**Status:** 已实现——5 项全落地：`7710a78` + `25efff1` + `2d63dcf` + `744d99a` + `b63347a`。
 **Date:** 2026-09-18（评审修订稿）
 **Source:** upstream `picot` main 分支 `42e2a06..5e558fd`（PR #63–#66 相关子集），已逐 commit 核实。
 **Baseline:** v3 `private/features-v3` HEAD `8df9efb`，工作树干净。文中行号仅为定位辅助，实现时以符号名为准——v3 前端正在重构（`public/ui/turn.js`、`turn-model.js`），行号会继续漂移。

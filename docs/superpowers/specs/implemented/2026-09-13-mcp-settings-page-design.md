@@ -8,7 +8,7 @@
 
 Dr. Lin 已确认的新增范围（项目一键批量导入三个有效值的快照、项目 override 专用 detail）已实现；2026-10-05 军师复核批准 Spec/Plan 后实施，实施证据见下方「实施状态与证据」。本文件仍是 MCP 设置页唯一设计 Spec。
 
-OAuth 的进程与凭据契约见 [MCP OAuth 登录设计](../2026-10-02-mcp-oauth-login-design.md)。实施计划见 [项目 MCP overrides plan](../../plans/2026-10-05-mcp-project-overrides.md)。本修订不授权提交、建分支、安装依赖或修改升级 pin/fixtures。
+OAuth 的进程与凭据契约见 [MCP OAuth 登录设计](2026-10-02-mcp-oauth-login-design.md)。实施计划见 `docs/superpowers/plans/2026-10-05-mcp-project-overrides.md`（本地计划，未入库）。本修订不授权提交、建分支、安装依赖或修改升级 pin/fixtures。
 
 ### 实施状态与证据（2026-10-05）
 
@@ -139,7 +139,7 @@ override 删除文案“移除项目覆盖”，说明“只从当前项目 mcp.
 
 Pi override 的运行身份为有效 global scope/source，加项目 override 路径（上游 `config.ts:118`；`cli.ts:446-450`）。master 状态只接受该身份与当前项目路径的匹配；不能按 activeTab=project 丢掉状态，也不能将任意同名全局报告当成项目覆盖已生效。未报告/缓存过期显示未知；不从未知状态猜项目信任。
 
-OAuth 保持 [登录 Spec](../2026-10-02-mcp-oauth-login-design.md) 的 CLI/token/取消/缓存契约。override detail 无登录/登出按钮；需认证提示用户回全局页，仍以有效服务器 name+URL 登录，不复制认证。当前 host ops 在 landing 缺 Registered workspace 时拒绝，配置页仍可使用全局配置桥并显示状态不可用。
+OAuth 保持 [登录 Spec](2026-10-02-mcp-oauth-login-design.md) 的 CLI/token/取消/缓存契约。override detail 无登录/登出按钮；需认证提示用户回全局页，仍以有效服务器 name+URL 登录，不复制认证。当前 host ops 在 landing 缺 Registered workspace 时拒绝，配置页仍可使用全局配置桥并显示状态不可用。
 
 状态 runner 接受退出 0 或 1 且形状有效的 `{servers,errors,note?}`。退出 1 表示可用报告含失败，不等于宿主查询失败；页面保留成功行、展示 needs-auth/失败行及配置诊断。坏 JSON、缺必需数组/字段、其他退出码、信号终止或 spawn 失败返回查询错误，不缓存伪报告。host 返回 `{ok:true,servers,errors,note?}`，保留 source/override 身份；errors/note 置于页面级状态提示，与配置保存结果分开。原始 errors、server.error、stderr 可含 URL/凭据/子进程输出，不传 WebView、不记日志；宿主以固定安全文案表达诊断数量/服务器失败和未信任 note。transport 只返回 http/stdio 类型标签，不透传 URL 或命令（含路径/args）；完整项连接表单仍读自身配置，override 无需连接详情。状态字段按已知非密字段投影，不能继续“任意 CLI 字段原样透传”。身份路径/名称用 textContent，非密计数与有效工具 exposure 可保留。
 
