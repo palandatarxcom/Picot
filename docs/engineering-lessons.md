@@ -191,3 +191,51 @@ polling after the run ends.
 **Rule**: Contact with a state machine, snapshot, or lifecycle accessor cannot
 be established by call sites alone — verify whether a UI or recovery path
 depends on the value surviving before calling it dead.
+
+### 15. A new paging path must be measured against the path it replaces
+
+**What happened**: Rust-side real paging (reading the session JSONL by page
+size) went through design review and shipped, but the user reported the
+experience got *worse*: the load gate buttons became conspicuous, scrolling
+stalled, and clicking a history entry in the Info panel located the wrong
+place on the first try — only the second click landed on the target. The
+design was sound; it had simply never been compared with the old
+load-everything path in the same scenario.
+
+**Fix**: Same-scenario comparison against the previous path before shipping a
+paging or lazy-loading change; treat a subjective regression report as a
+measurement gap, not as a user preference.
+
+**Rule**: A new paging/lazy-loading path is not done when the design reads
+right — it is done when the same scenario has been run against both paths and
+the new one is not worse in feel. Design review cannot substitute for that
+measurement.
+
+### 16. Merging a large branch means walking the upstream fix list, not the conflict list
+
+**What happened**: Integrating `multi-tab-v7` into `main` silently dropped two
+upstream fixes: the "reload agent" button in Settings, and the config-plane
+binding for the quota panel and the subagent page — both still bound to the
+session-scoped gateway, so with no active session the whole panel fell into
+`loadError`. The merge was reviewed by asking "did this file conflict?",
+which is the wrong question; nothing conflicted.
+
+**Rule**: Before merging a large branch, walk the upstream fix list item by
+item and report each gap explicitly. Conflict-free is not the same as
+complete.
+
+### 17. Do not auto-format while an agent is still writing code
+
+**What happened**: Biome reformatted files in the middle of an agent's work.
+The rewritten content broke the agent's edit anchors, so the work was
+interrupted again and again with "anchor mismatch", and the agent had to
+re-read files it had just written.
+
+**Note**: This is about *when* to run the formatter, not how to edit. Lesson
+12 covers line-oriented bulk edits, lesson 13 covers anchor insertions; both
+assume edits are done deliberately rather than re-written underneath the
+author.
+
+**Rule**: While code is still being written, run no formatter. Format once at
+the end, and let the agent continue through formatting-induced failures
+instead of interrupting the work to normalize it.
