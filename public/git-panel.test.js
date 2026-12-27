@@ -4,6 +4,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { GitPanel } from "./git-panel.js";
 import { setMessages } from "./i18n.js";
+import zh from "./locales/zh.json";
 
 // Seed a minimal en message tree so t() resolves git.* keys instead of
 // returning the raw key, making assertions on rendered text meaningful.
@@ -34,6 +35,23 @@ setMessages({
     pushBusy: "Busy",
     pushSetUpstream: "Tracking {remote}/{branch}",
     pushWorkspaceTransition: "Switching workspace",
+    pull: "Pull",
+    pulling: "Pulling...",
+    pullFailed: "Pull failed.",
+    pullDetachedHead: "Cannot pull from a detached HEAD.",
+    pullNoUpstream: "No upstream is configured for this branch.",
+    pullUpstreamMissing: "The upstream branch was not found on the remote.",
+    pullDirty: "Commit or discard local changes before pulling.",
+    pullUntracked: "Move or remove untracked files before pulling.",
+    pullInProgress: "Finish the in-progress Git operation before pulling.",
+    pullNotFastForward: "Pull only fast-forwards; local files or diverged history blocked it.",
+    pullRemoteFailed: "Check your connection and credentials in a terminal.",
+    pullRepoChanged: "The repository changed during the pull. Nothing was merged.",
+    pullUnconfirmed: "Pull result unconfirmed. Refresh to check the repository.",
+    pullBusy: "Busy",
+    pullWorkspaceTransition: "Switching workspace",
+    pullUpdated: "Pulled changes.",
+    pullUpToDate: "Already up to date.",
     commitMessageLabel: "Commit message",
     confirmationRequired: "Confirm whole-file commit?",
     discardConfirm: "Discard {count}?",
@@ -644,5 +662,143 @@ describe("GitPanel", () => {
     expect(panel.pendingCommitRequestId).toBeNull();
     expect(panel.aiError).toContain("hook");
     panel.closeCommitDialog();
+  });
+
+  it("orders the toolbar actions and uses the short Chinese AI label", () => {
+    const panel = new GitPanel({
+      container: document.querySelector("#panel"),
+      client: { command: vi.fn() },
+      showPull: () => true,
+    });
+    panel.setSnapshot({ snapshotId: "snap", branch: "main", entries: [], counts: {} });
+    const buttons = panel.container.querySelectorAll(".git-panel-toolbar-actions button");
+    expect(Array.from(buttons, (button) => button.className)).toEqual([
+      "git-panel-commit",
+      "git-panel-pull",
+      "git-panel-push",
+    ]);
+    expect(zh.git.aiCommitMessage).toBe("AI提交");
+  });
+
+  it("renders Pull beside Push only when the host allows it", () => {
+    const panel = new GitPanel({
+      container: document.querySelector("#panel"),
+      client: { command: vi.fn() },
+      showPull: () => true,
+    });
+    panel.setSnapshot({ snapshotId: "snap", branch: "main", entries: [], counts: {} });
+    expect(panel.container.querySelector(".git-panel-pull")).not.toBeNull();
+
+    const hidden = new GitPanel({
+      container: document.querySelector("#panel"),
+      client: { command: vi.fn() },
+      showPull: () => false,
+    });
+    hidden.setSnapshot({ snapshotId: "snap", branch: "main", entries: [], counts: {} });
+    expect(hidden.container.querySelector(".git-panel-pull")).toBeNull();
+  });
+
+  it("starts one pull at a time and renders the in-flight label", async () => {
+    let resolvePull;
+    const pull = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolvePull = resolve;
+        }),
+    );
+    const panel = new GitPanel({
+      container: document.querySelector("#panel"),
+      client: { command: vi.fn(), pull, generation: 4 },
+    });
+    panel.setSnapshot({ snapshotId: "snap", branch: "main", entries: [], counts: {} });
+    const pending = panel.pull();
+    expect(pull).toHaveBeenCalledTimes(1);
+    expect(panel.pullInProgress).toBe(true);
+    const button = panel.container.querySelector(".git-panel-pull");
+    expect(button.disabled).toBe(true);
+    expect(button.textContent).toBe("Pulling...");
+    void panel.pull();
+    expect(pull).toHaveBeenCalledTimes(1);
+    resolvePull({ ok: true, outcome: { updated: true } });
+    await pending;
+    expect(panel.pullInProgress).toBe(false);
+    expect(panel.container.querySelector(".git-panel-pull-result").textContent).toBe(
+      "Pulled changes.",
+    );
+  });
+
+  it("maps pull rejection codes and timeout to localized copy", async () => {
+    const panel = new GitPanel({
+      container: document.querySelector("#panel"),
+      client: {
+        command: vi.fn(),
+        pull: vi.fn().mockResolvedValue({ ok: false, error: "pull_dirty" }),
+        generation: 4,
+      },
+    });
+    panel.setSnapshot({ snapshotId: "snap", branch: "main", entries: [], counts: {} });
+    await panel.pull();
+    expect(panel.container.querySelector(".git-panel-pull-error").textContent).toBe(
+      "Commit or discard local changes before pulling.",
+    );
+
+    const timedOut = new GitPanel({
+      container: document.querySelector("#panel"),
+      client: {
+        command: vi.fn(),
+        pull: vi.fn().mockRejectedValue(new Error("timeout")),
+        generation: 4,
+      },
+    });
+    timedOut.setSnapshot({ snapshotId: "snap", branch: "main", entries: [], counts: {} });
+    await timedOut.pull();
+    expect(timedOut.container.querySelector(".git-panel-pull-error").textContent).toBe(
+      "Pull result unconfirmed. Refresh to check the repository.",
+    );
+  });
+
+  it("drops a late pull result after the workspace changed", async () => {
+    let resolvePull;
+    const pull = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolvePull = resolve;
+        }),
+    );
+    const onPullSettled = vi.fn();
+    const client = { command: vi.fn(), pull, generation: 4 };
+    const panel = new GitPanel({
+      container: document.querySelector("#panel"),
+      client,
+      onPullSettled,
+    });
+    panel.setSnapshot({ snapshotId: "snap", branch: "main", entries: [], counts: {} });
+    const pending = panel.pull();
+    panel.resetPull();
+    client.generation = 5;
+    resolvePull({ ok: false, error: "pull_dirty" });
+    await pending;
+    expect(panel.pullInProgress).toBe(false);
+    expect(onPullSettled).not.toHaveBeenCalled();
+    expect(panel.container.querySelector(".git-panel-pull-error")).toBeNull();
+  });
+
+  it("refreshes through onPullSettled when the pull belongs to the current generation", async () => {
+    const onPullSettled = vi.fn();
+    const panel = new GitPanel({
+      container: document.querySelector("#panel"),
+      client: {
+        command: vi.fn(),
+        pull: vi.fn().mockResolvedValue({ ok: true, outcome: { updated: false } }),
+        generation: 7,
+      },
+      onPullSettled,
+    });
+    panel.setSnapshot({ snapshotId: "snap", branch: "main", entries: [], counts: {} });
+    await panel.pull();
+    expect(onPullSettled).toHaveBeenCalledWith({ ok: true, generation: 7 });
+    expect(panel.container.querySelector(".git-panel-pull-result").textContent).toBe(
+      "Already up to date.",
+    );
   });
 });

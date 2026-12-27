@@ -1,7 +1,7 @@
 // ABOUTME: Executes owner-scoped Git status and diff reads against host-derived workspaces.
 // ABOUTME: Snapshot records bind raw paths to a generation so browser data cannot authorize Git access.
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -29,6 +29,29 @@ const PUSH_DEADLINE: Duration = Duration::from_secs(120);
 const MAX_PUSH_OUTPUT_BYTES: usize = 4 * 1024;
 pub const PUSH_DETACHED_HEAD: &str = "push_detached_head";
 pub const PUSH_NO_REMOTE: &str = "push_no_remote";
+// Pull talks to the remote (ls-remote + fetch) and then fast-forwards locally.
+// The network steps share one 120s ceiling, matching Push; merge uses the
+// normal write deadline.
+const PULL_DEADLINE: Duration = Duration::from_secs(120);
+pub const PULL_DETACHED_HEAD: &str = "pull_detached_head";
+pub const PULL_NO_UPSTREAM: &str = "pull_no_upstream";
+pub const PULL_UPSTREAM_MISSING: &str = "pull_upstream_missing";
+pub const PULL_DIRTY: &str = "pull_dirty";
+pub const PULL_UNTRACKED: &str = "pull_untracked";
+pub const PULL_IN_PROGRESS: &str = "pull_in_progress";
+pub const PULL_NOT_FAST_FORWARD: &str = "pull_not_fast_forward";
+pub const PULL_REMOTE_FAILED: &str = "pull_remote_failed";
+pub const PULL_REPO_CHANGED: &str = "pull_repo_changed";
+const PULL_IN_PROGRESS_MARKERS: &[&str] = &[
+    "MERGE_HEAD",
+    "REBASE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+];
 const OUTCOME_TTL: Duration = Duration::from_secs(600);
 #[allow(dead_code)]
 const MAX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
@@ -117,6 +140,16 @@ pub struct GitPushOutcome {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct GitPullOutcome {
+    pub remote: String,
+    pub branch: String,
+    /// Full configured merge ref, e.g. `refs/heads/main`.
+    pub upstream: String,
+    pub updated: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct GitCommitDiffResponse {
     pub comparison: String,
     pub path_bytes_base64: String,
@@ -137,6 +170,7 @@ pub struct GitNameStatusFile {
 #[serde(rename_all = "camelCase")]
 pub struct GitLogEntry {
     pub oid: String,
+    pub parents: Vec<String>,
     pub subject: String,
     pub author_name: String,
     pub author_time: i64,
@@ -146,7 +180,14 @@ pub struct GitLogEntry {
 #[serde(rename_all = "camelCase")]
 pub struct GitLogResponse {
     pub commits: Vec<GitLogEntry>,
-    pub has_more: bool,
+    pub next_cursor: Option<GitLogCursor>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitLogCursor {
+    pub head_oid: String,
+    pub offset: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -181,7 +222,7 @@ pub const MAX_LOG_LIMIT: usize = 200;
 pub const MAX_LOG_FILES: usize = 2_000;
 pub const MAX_LOG_MESSAGE_BYTES: usize = 32 * 1024;
 pub const MAX_LOG_FILES_BYTES: usize = 256 * 1024;
-const LOG_LIST_FMT: &str = "%H%x00%h%x00%s%x00%an%x00%at";
+const LOG_LIST_FMT: &str = "%H%x00%P%x00%s%x00%an%x00%at";
 const LOG_DETAIL_FMT: &str = "%H%x00%an%x00%at%x00%B";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -669,55 +710,66 @@ impl GitService {
         root: &Path,
         _generation: u64,
         limit: usize,
-        before: Option<&str>,
+        cursor: Option<GitLogCursor>,
     ) -> Result<GitLogResponse, String> {
         assert_workspace_root(root)?;
         let limit = limit.clamp(1, MAX_LOG_LIMIT);
-        if let Some(before) = before {
-            validate_oid(before)?;
-        }
-        if git(root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).is_err() {
-            return Ok(GitLogResponse {
-                commits: Vec::new(),
-                has_more: false,
-            });
-        }
-        let mut args: Vec<OsString> = vec![
+        let (head_oid, offset) = match cursor {
+            Some(cursor) => {
+                validate_oid(&cursor.head_oid)?;
+                let verify = format!("{}^{{commit}}", cursor.head_oid);
+                if git(root, &["rev-parse", "--verify", "--quiet", &verify]).is_err() {
+                    return Err("unknown commit".into());
+                }
+                (cursor.head_oid, cursor.offset)
+            }
+            None => match git(root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) {
+                Ok(output) => (String::from_utf8_lossy(&output).trim().to_string(), 0),
+                Err(_) => {
+                    return Ok(GitLogResponse {
+                        commits: Vec::new(),
+                        next_cursor: None,
+                    });
+                }
+            },
+        };
+        let args: Vec<OsString> = vec![
             "--no-pager".into(),
             "log".into(),
-            "--first-parent".into(),
-            format!("--max-count={limit}").into(),
+            "--topo-order".into(),
+            format!("--skip={offset}").into(),
+            format!("--max-count={}", limit + 1).into(),
             format!("--format={LOG_LIST_FMT}").into(),
             "-z".into(),
+            head_oid.clone().into(),
         ];
-        if let Some(before) = before {
-            let verify = format!("{before}^{{commit}}");
-            if git(root, &["rev-parse", "--verify", "--quiet", &verify]).is_err() {
-                return Err("unknown commit".into());
-            }
-            let parent = format!("{before}~1^{{commit}}");
-            if git(root, &["rev-parse", "--verify", "--quiet", &parent]).is_err() {
-                return Ok(GitLogResponse {
-                    commits: Vec::new(),
-                    has_more: false,
-                });
-            }
-            args.push(format!("{before}~1").into());
-        }
         let output = git_os(root, &args).map_err(|_| "log failed".to_string())?;
         let fields = output.split(|byte| *byte == 0).collect::<Vec<_>>();
         let mut commits = Vec::new();
         for group in fields.as_chunks::<5>().0 {
             commits.push(GitLogEntry {
                 oid: String::from_utf8_lossy(group[0]).into_owned(),
+                parents: String::from_utf8_lossy(group[1])
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect(),
                 subject: String::from_utf8_lossy(group[2]).into_owned(),
                 author_name: String::from_utf8_lossy(group[3]).into_owned(),
                 author_time: String::from_utf8_lossy(group[4]).parse().unwrap_or(0),
             });
         }
+        let next_cursor = if commits.len() > limit {
+            commits.truncate(limit);
+            Some(GitLogCursor {
+                head_oid,
+                offset: offset + limit,
+            })
+        } else {
+            None
+        };
         Ok(GitLogResponse {
-            has_more: commits.len() == limit,
             commits,
+            next_cursor,
         })
     }
 
@@ -1183,6 +1235,165 @@ impl GitService {
             branch,
             set_upstream,
             output,
+        })
+    }
+
+    /// Fast-forward the current branch to its configured upstream.
+    ///
+    /// `spawn_remote` is called after the preflight checks pass and receives
+    /// the `ls-remote` command; the caller runs it while holding any
+    /// workspace-stability lock, returns the spawned child, and releases that
+    /// lock before the network wait continues. The per-root write slot stays
+    /// held for the whole operation.
+    pub fn pull(
+        &self,
+        root: &Path,
+        spawn_remote: impl FnOnce(Command) -> Result<Child, String>,
+    ) -> Result<GitPullOutcome, String> {
+        assert_workspace_root(root)?;
+        let write_slot = self.lock_for_write(root);
+        let _slot = match write_slot.try_lock() {
+            Ok(slot) => slot,
+            Err(TryLockError::WouldBlock) => return Err("busy".into()),
+            Err(TryLockError::Poisoned(_)) => return Err("write slot unavailable".into()),
+        };
+        let status = parse_porcelain_v2_z(&git(
+            root,
+            &[
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--branch",
+                "--untracked-files=normal",
+                "--ignore-submodules=none",
+            ],
+        )?);
+        let branch = match (status.head_state.as_str(), status.branch.clone()) {
+            ("attached", Some(branch)) if !branch.is_empty() => branch,
+            _ => return Err(PULL_DETACHED_HEAD.into()),
+        };
+        if status.counts.conflicted > 0 || status.counts.staged > 0 || status.counts.changes > 0 {
+            return Err(PULL_DIRTY.into());
+        }
+        if status.counts.untracked > 0 {
+            return Err(PULL_UNTRACKED.into());
+        }
+        if pull_in_progress(root)? {
+            return Err(PULL_IN_PROGRESS.into());
+        }
+        let remote = git_config_values(root, &format!("branch.{branch}.remote"))?
+            .last()
+            .cloned()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| PULL_NO_UPSTREAM.to_string())?;
+        let merge_values = git_config_values(root, &format!("branch.{branch}.merge"))?;
+        let merge_ref = match merge_values.as_slice() {
+            [merge] if merge.starts_with("refs/") => merge.clone(),
+            _ => return Err(PULL_NO_UPSTREAM.into()),
+        };
+        let old_head = git(root, &["rev-parse", "--verify", "HEAD"])?;
+        let old_head = String::from_utf8_lossy(&old_head).trim().to_string();
+        if validate_oid(&old_head).is_err() {
+            return Err(PULL_REPO_CHANGED.into());
+        }
+        let tracking_ref = pull_tracking_ref(root, &branch)?;
+        let network_deadline = Instant::now() + PULL_DEADLINE;
+
+        let ls_command = pull_network_command(
+            root,
+            [
+                OsString::from("ls-remote"),
+                OsString::from("--refs"),
+                OsString::from("--"),
+                OsString::from(&remote),
+            ],
+        );
+        let child = spawn_remote(ls_command)?;
+        let (ls_out, _ls_err, ls_ok) = wait_git_child(child, remaining_until(network_deadline)?)
+            .map_err(|_| PULL_REMOTE_FAILED.to_string())?;
+        if !ls_ok {
+            return Err(PULL_REMOTE_FAILED.into());
+        }
+        let target_oid = exact_remote_oid(&ls_out, &merge_ref)
+            .ok_or_else(|| PULL_UPSTREAM_MISSING.to_string())?;
+
+        let fetch_command = pull_network_command(
+            root,
+            [
+                OsString::from("fetch"),
+                OsString::from("--refmap="),
+                OsString::from("--no-tags"),
+                OsString::from("--no-prune"),
+                OsString::from("--no-recurse-submodules"),
+                OsString::from("--"),
+                OsString::from(&remote),
+                OsString::from(&target_oid),
+            ],
+        );
+        let (_, _, fetch_ok) = run_git(fetch_command, remaining_until(network_deadline)?)
+            .map_err(|_| PULL_REMOTE_FAILED.to_string())?;
+        if !fetch_ok {
+            return Err(PULL_REMOTE_FAILED.into());
+        }
+
+        // The configured fetch mapping must never have moved the checked-out
+        // branch; merge below is the only step allowed to move HEAD.
+        let current_branch = git(root, &["symbolic-ref", "--quiet", "HEAD"])
+            .ok()
+            .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string());
+        let current_head = git(root, &["rev-parse", "--verify", "HEAD"])
+            .ok()
+            .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string());
+        let expected_branch = format!("refs/heads/{branch}");
+        if current_branch.as_deref() != Some(expected_branch.as_str())
+            || current_head.as_deref() != Some(old_head.as_str())
+        {
+            return Err(PULL_REPO_CHANGED.into());
+        }
+
+        if let Some(target_ref) = tracking_ref
+            && target_ref.starts_with("refs/remotes/")
+            && !git_symbolic_ref_exists(root, &target_ref)?
+        {
+            let update = git_command(
+                root,
+                [
+                    OsString::from("update-ref"),
+                    OsString::from(&target_ref),
+                    OsString::from(&target_oid),
+                ],
+            );
+            let (_, _, ok) =
+                run_git(update, GIT_WRITE_DEADLINE).map_err(|_| PULL_REPO_CHANGED.to_string())?;
+            if !ok {
+                return Err(PULL_REPO_CHANGED.into());
+            }
+        }
+
+        let merge = git_command(
+            root,
+            [
+                OsString::from("-c"),
+                OsString::from(format!("branch.{branch}.mergeOptions=")),
+                OsString::from("merge"),
+                OsString::from("--ff-only"),
+                OsString::from("--no-autostash"),
+                OsString::from("--no-overwrite-ignore"),
+                OsString::from(&target_oid),
+            ],
+        );
+        let (_, _, merge_ok) =
+            run_git(merge, GIT_WRITE_DEADLINE).map_err(|_| PULL_NOT_FAST_FORWARD.to_string())?;
+        if !merge_ok {
+            return Err(PULL_NOT_FAST_FORWARD.into());
+        }
+        let new_head = git(root, &["rev-parse", "--verify", "HEAD"])?;
+        let new_head = String::from_utf8_lossy(&new_head).trim().to_string();
+        Ok(GitPullOutcome {
+            remote,
+            branch,
+            upstream: merge_ref,
+            updated: new_head != old_head,
         })
     }
 
@@ -1880,7 +2091,14 @@ fn git_spawn_error(error: &std::io::Error) -> String {
 }
 
 fn run_git(mut command: Command, deadline: Duration) -> Result<(Vec<u8>, Vec<u8>, bool), String> {
-    let mut child = command.spawn().map_err(|error| git_spawn_error(&error))?;
+    let child = command.spawn().map_err(|error| git_spawn_error(&error))?;
+    wait_git_child(child, deadline)
+}
+
+fn wait_git_child(
+    mut child: Child,
+    deadline: Duration,
+) -> Result<(Vec<u8>, Vec<u8>, bool), String> {
     let stdout = child.stdout.take().ok_or("git stdout unavailable")?;
     let stderr = child.stderr.take().ok_or("git stderr unavailable")?;
     let out_thread = thread::spawn(move || read_limited(stdout, MAX_STDOUT_BYTES));
@@ -2327,6 +2545,111 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     }
 }
 
+fn pull_network_command(root: &Path, args: impl IntoIterator<Item = OsString>) -> Command {
+    let mut command = git_command(root, args);
+    // Same non-interactive network policy as Push: keep configured credential
+    // helpers and custom SSH setups, never wait on an invisible prompt.
+    command.env("GIT_ASKPASS", "").env("SSH_ASKPASS", "");
+    let user_ssh_command = std::env::var_os("GIT_SSH_COMMAND").is_some()
+        || std::env::var_os("GIT_SSH").is_some()
+        || git(root, &["config", "--get", "core.sshCommand"]).is_ok();
+    if !user_ssh_command {
+        command.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    command.env("GCM_INTERACTIVE", "never");
+    command
+}
+
+fn remaining_until(deadline: Instant) -> Result<Duration, String> {
+    let now = Instant::now();
+    deadline
+        .checked_duration_since(now)
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or_else(|| "Git command timed out".to_string())
+}
+
+fn git_config_values(root: &Path, key: &str) -> Result<Vec<String>, String> {
+    let command = git_command(
+        root,
+        [
+            OsString::from("config"),
+            OsString::from("--get-all"),
+            OsString::from(key),
+        ],
+    );
+    let (stdout, stderr, success) = run_git(command, GIT_READ_DEADLINE)?;
+    if !success {
+        // `git config --get-all` exits 1 with no stderr when the key is absent.
+        if stderr.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(String::from_utf8_lossy(&stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+fn pull_in_progress(root: &Path) -> Result<bool, String> {
+    for marker in PULL_IN_PROGRESS_MARKERS {
+        let output = git(root, &["rev-parse", "--git-path", marker])?;
+        let raw = String::from_utf8_lossy(&output).trim().to_string();
+        if raw.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(&raw);
+        let resolved = if path.is_absolute() {
+            path
+        } else {
+            root.join(path)
+        };
+        if resolved.exists() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn pull_tracking_ref(root: &Path, branch: &str) -> Result<Option<String>, String> {
+    let spec = format!("refs/heads/{branch}");
+    let output = git(root, &["for-each-ref", "--format=%(upstream)", &spec])?;
+    let target = String::from_utf8_lossy(&output).trim().to_string();
+    Ok((!target.is_empty()).then_some(target))
+}
+
+fn git_symbolic_ref_exists(root: &Path, name: &str) -> Result<bool, String> {
+    let command = git_command(
+        root,
+        [
+            OsString::from("symbolic-ref"),
+            OsString::from("--quiet"),
+            OsString::from(name),
+        ],
+    );
+    let (_, _, symbolic) = run_git(command, GIT_READ_DEADLINE)?;
+    Ok(symbolic)
+}
+
+fn exact_remote_oid(output: &[u8], merge_ref: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(output);
+    let mut found: Option<String> = None;
+    for line in text.lines() {
+        let Some((oid, refname)) = line.split_once('\t') else {
+            continue;
+        };
+        if refname == merge_ref && validate_oid(oid).is_ok() {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(oid.to_string());
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2378,6 +2701,218 @@ mod tests {
             .output()
             .unwrap();
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn head_oid(root: &Path) -> String {
+        let output = StdCommand::new("git")
+            .current_dir(root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn test_commit_at(root: &Path, path: &str, content: &str, message: &str, date: &str) -> String {
+        std::fs::write(root.join(path), content).unwrap();
+        git_ok(root, &["add", "-A"]);
+        let output = StdCommand::new("git")
+            .current_dir(root)
+            .env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_DATE", date)
+            .args(["commit", "-q", "-m", message])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        head_oid(root)
+    }
+
+    fn merge_with_date(root: &Path, branch: &str, date: &str) {
+        let output = StdCommand::new("git")
+            .current_dir(root)
+            .env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_DATE", date)
+            .args(["merge", "-q", "--no-ff", "-m", "merge", branch])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn log_returns_empty_and_no_cursor_for_an_unborn_repository() {
+        let (_dir, root) = test_repo();
+        let page = GitService::new().log("owner", &root, 1, 50, None).unwrap();
+        assert!(page.commits.is_empty());
+        assert_eq!(page.next_cursor, None);
+    }
+
+    #[test]
+    fn log_lists_head_reachable_merge_topology_in_topo_order_and_excludes_unmerged_branches() {
+        let (_dir, root) = test_repo();
+        let base = test_commit_at(&root, "base.txt", "base\n", "base", "2020-01-01T00:00:00Z");
+        git_ok(&root, &["checkout", "-q", "-b", "side"]);
+        let side = test_commit_at(&root, "side.txt", "side\n", "side", "2030-01-01T00:00:00Z");
+        git_ok(&root, &["checkout", "-q", "main"]);
+        let main_commit =
+            test_commit_at(&root, "main.txt", "main\n", "main", "2021-01-01T00:00:00Z");
+        // The merge is dated before the side commit it contains: date order would
+        // put the parent above the child, so only --topo-order passes.
+        merge_with_date(&root, "side", "2020-06-01T00:00:00Z");
+        let merge = head_oid(&root);
+        git_ok(&root, &["checkout", "-q", "-b", "unmerged", &base]);
+        let hidden = test_commit_at(
+            &root,
+            "hidden.txt",
+            "hidden\n",
+            "hidden",
+            "2040-01-01T00:00:00Z",
+        );
+        git_ok(&root, &["checkout", "-q", "main"]);
+
+        let page = GitService::new().log("owner", &root, 1, 200, None).unwrap();
+        let oids = page
+            .commits
+            .iter()
+            .map(|c| c.oid.as_str())
+            .collect::<Vec<_>>();
+        let pos = |oid: &str| oids.iter().position(|x| *x == oid).unwrap();
+        assert_eq!(oids[0], merge);
+        assert!(pos(&merge) < pos(&side));
+        assert!(pos(&merge) < pos(&main_commit));
+        assert!(pos(&side) < pos(&base));
+        assert!(pos(&main_commit) < pos(&base));
+        assert!(!oids.contains(&hidden.as_str()));
+        let parents = |oid: &str| {
+            page.commits
+                .iter()
+                .find(|c| c.oid == oid)
+                .unwrap()
+                .parents
+                .clone()
+        };
+        assert_eq!(parents(&merge), vec![main_commit.clone(), side.clone()]);
+        assert_eq!(parents(&base), Vec::<String>::new());
+        assert_eq!(page.next_cursor, None);
+    }
+
+    #[test]
+    fn log_pages_match_a_single_read_and_stop_without_an_empty_page() {
+        let (_dir, root) = test_repo();
+        test_commit(&root, "base.txt", "base\n", "base");
+        git_ok(&root, &["checkout", "-q", "-b", "side"]);
+        test_commit(&root, "side.txt", "side\n", "side");
+        git_ok(&root, &["checkout", "-q", "main"]);
+        test_commit(&root, "main.txt", "main\n", "main");
+        git_ok(&root, &["merge", "-q", "--no-ff", "-m", "merge", "side"]);
+        let head = head_oid(&root);
+        let service = GitService::new();
+        let full = service.log("owner", &root, 1, 200, None).unwrap().commits;
+        let total = full.len();
+        assert!(total >= 2);
+        let mut paged = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = service.log("owner", &root, 1, 2, cursor).unwrap();
+            assert!(!page.commits.is_empty(), "no empty trailing page");
+            paged.extend(page.commits);
+            match page.next_cursor {
+                Some(next) => {
+                    assert_eq!(next.head_oid, head);
+                    cursor = Some(next);
+                }
+                None => break,
+            }
+        }
+        assert_eq!(paged, full);
+        let exact = service.log("owner", &root, 1, total, None).unwrap();
+        assert_eq!(exact.commits.len(), total);
+        assert_eq!(exact.next_cursor, None);
+        let partial = service.log("owner", &root, 1, total - 1, None).unwrap();
+        assert_eq!(partial.commits.len(), total - 1);
+        assert_eq!(
+            partial.next_cursor,
+            Some(GitLogCursor {
+                head_oid: head,
+                offset: total - 1,
+            })
+        );
+    }
+
+    #[test]
+    fn log_keeps_the_pinned_head_when_head_moves_between_pages() {
+        let (_dir, root) = test_repo();
+        let root_oid = test_commit(&root, "root.txt", "root\n", "root");
+        let second = test_commit(&root, "second.txt", "second\n", "second");
+        let service = GitService::new();
+        let page = service.log("owner", &root, 1, 1, None).unwrap();
+        assert_eq!(page.commits[0].oid, second);
+        let cursor = page.next_cursor.unwrap();
+        assert_eq!(
+            cursor,
+            GitLogCursor {
+                head_oid: second.clone(),
+                offset: 1,
+            }
+        );
+        let third = test_commit(&root, "third.txt", "third\n", "third");
+        let next = service.log("owner", &root, 1, 1, Some(cursor)).unwrap();
+        assert_eq!(next.commits[0].oid, root_oid);
+        assert_eq!(next.next_cursor, None);
+        let fresh = service.log("owner", &root, 1, 1, None).unwrap();
+        assert_eq!(fresh.commits[0].oid, third);
+        let past_end = service
+            .log(
+                "owner",
+                &root,
+                1,
+                1,
+                Some(GitLogCursor {
+                    head_oid: second,
+                    offset: 5,
+                }),
+            )
+            .unwrap();
+        assert!(past_end.commits.is_empty());
+        assert_eq!(past_end.next_cursor, None);
+        let unknown = GitLogCursor {
+            head_oid: "f".repeat(40),
+            offset: 0,
+        };
+        assert!(service.log("owner", &root, 1, 1, Some(unknown)).is_err());
+        let malformed = GitLogCursor {
+            head_oid: "not-an-oid".into(),
+            offset: 0,
+        };
+        assert!(service.log("owner", &root, 1, 1, Some(malformed)).is_err());
+    }
+
+    #[test]
+    fn log_cursor_rejects_malformed_wire_values() {
+        let head_oid = "a".repeat(40);
+        let valid = serde_json::json!({ "headOid": head_oid, "offset": 2 });
+        assert_eq!(
+            serde_json::from_value::<GitLogCursor>(valid).unwrap(),
+            GitLogCursor {
+                head_oid,
+                offset: 2,
+            }
+        );
+        for bad in [
+            serde_json::json!({ "headOid": "a".repeat(40), "offset": -1 }),
+            serde_json::json!({ "headOid": "a".repeat(40), "offset": 1.5 }),
+            serde_json::json!({ "headOid": "a".repeat(40), "offset": "2" }),
+            serde_json::json!({ "headOid": "a".repeat(40) }),
+            serde_json::json!({ "offset": 0 }),
+        ] {
+            assert!(serde_json::from_value::<GitLogCursor>(bad).is_err());
+        }
     }
 
     #[test]
@@ -2475,9 +3010,11 @@ mod tests {
         assert!(diff.raw_patch.contains("+one"));
         let response = serde_json::to_value(&diff).unwrap();
         assert!(response.get("snapshotId").is_none());
-        assert!(service
-            .commit_diff("owner", &root, 1, &root_oid, b"missing")
-            .is_err());
+        assert!(
+            service
+                .commit_diff("owner", &root, 1, &root_oid, b"missing")
+                .is_err()
+        );
     }
 
     #[test]
@@ -2582,26 +3119,6 @@ mod tests {
     }
 
     #[test]
-    fn log_paginates_first_parent_and_stops_at_root() {
-        let (_dir, root) = test_repo();
-        let root_oid = test_commit(&root, "root.txt", "root\n", "root");
-        let second_oid = test_commit(&root, "second.txt", "second\n", "second");
-        let service = GitService::new();
-        let first = service.log("owner", &root, 1, 1, None).unwrap();
-        assert_eq!(first.commits[0].oid, second_oid);
-        assert!(first.has_more);
-        let second = service
-            .log("owner", &root, 1, 1, Some(&second_oid))
-            .unwrap();
-        assert_eq!(second.commits[0].oid, root_oid);
-        let end = service.log("owner", &root, 1, 1, Some(&root_oid)).unwrap();
-        assert!(end.commits.is_empty());
-        assert!(!end.has_more);
-        let unknown = "0".repeat(40);
-        assert!(service.log("owner", &root, 1, 1, Some(&unknown)).is_err());
-    }
-
-    #[test]
     fn log_detail_and_commit_diff_use_first_parent_for_merges() {
         let (_dir, root) = test_repo();
         test_commit(&root, "base.txt", "base\n", "base");
@@ -2646,9 +3163,11 @@ mod tests {
             .commit_diff("owner", &root, 1, &merge_oid, b"side.txt")
             .unwrap();
         assert!(diff.raw_patch.contains("+side"));
-        assert!(service
-            .commit_diff("owner", &root, 1, &merge_oid, b"main.txt")
-            .is_err());
+        assert!(
+            service
+                .commit_diff("owner", &root, 1, &merge_oid, b"main.txt")
+                .is_err()
+        );
     }
 
     #[test]
@@ -2705,17 +3224,19 @@ mod tests {
         assert!(run(&["init"]).status.success());
         std::fs::write(root.path().join("file.txt"), "base\n").unwrap();
         assert!(run(&["add", "file.txt"]).status.success());
-        assert!(run(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "-m",
-            "base",
-        ])
-        .status
-        .success());
+        assert!(
+            run(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "base",
+            ])
+            .status
+            .success()
+        );
         assert!(run(&["checkout", "-b", "feature"]).status.success());
         std::fs::write(root.path().join("file.txt"), "feature\n").unwrap();
         assert!(run(&["commit", "-am", "feature"]).status.success());
@@ -2818,17 +3339,19 @@ mod tests {
         assert!(run(&["config", "core.autocrlf", "false"]).status.success());
         std::fs::write(root.path().join("file.txt"), "one\n").unwrap();
         assert!(run(&["add", "file.txt"]).status.success());
-        assert!(run(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "-m",
-            "initial"
-        ])
-        .status
-        .success());
+        assert!(
+            run(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "initial"
+            ])
+            .status
+            .success()
+        );
         std::fs::write(root.path().join("file.txt"), "two\n").unwrap();
         let service = GitService::new();
         let before_stage = service.status("owner", root.path(), 1).unwrap();
@@ -2853,20 +3376,22 @@ mod tests {
             )
             .unwrap();
         std::fs::write(root.path().join("file.txt"), "three\n").unwrap();
-        assert!(service
-            .write(
-                &before_stage.snapshot_id,
-                "owner",
-                root.path(),
-                1,
-                &[GitPathIdentity {
-                    group: "changes".into(),
-                    path_bytes: b"file.txt".to_vec(),
-                    original_path_bytes: None
-                }],
-                "stage"
-            )
-            .is_err());
+        assert!(
+            service
+                .write(
+                    &before_stage.snapshot_id,
+                    "owner",
+                    root.path(),
+                    1,
+                    &[GitPathIdentity {
+                        group: "changes".into(),
+                        path_bytes: b"file.txt".to_vec(),
+                        original_path_bytes: None
+                    }],
+                    "stage"
+                )
+                .is_err()
+        );
         let after_stage = service.status("owner", root.path(), 1).unwrap();
         let staged = after_stage
             .entries
@@ -2925,17 +3450,19 @@ mod tests {
         assert!(run(&["init"]).status.success());
         std::fs::write(root.path().join("file.txt"), "one\n").unwrap();
         assert!(run(&["add", "file.txt"]).status.success());
-        assert!(run(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "-m",
-            "initial"
-        ])
-        .status
-        .success());
+        assert!(
+            run(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "initial"
+            ])
+            .status
+            .success()
+        );
         std::fs::write(root.path().join("file.txt"), "two\n").unwrap();
         assert!(run(&["add", "file.txt"]).status.success());
         std::fs::write(root.path().join("file.txt"), "three\n").unwrap();
@@ -2957,16 +3484,18 @@ mod tests {
             .strip_prefix("confirmationRequired:")
             .unwrap()
             .to_string();
-        assert!(service
-            .prepare_commit(
-                &snapshot.snapshot_id,
-                "owner",
-                root.path(),
-                1,
-                "test: partial",
-                Some("wrong"),
-            )
-            .is_err());
+        assert!(
+            service
+                .prepare_commit(
+                    &snapshot.snapshot_id,
+                    "owner",
+                    root.path(),
+                    1,
+                    "test: partial",
+                    Some("wrong"),
+                )
+                .is_err()
+        );
         service
             .prepare_commit(
                 &snapshot.snapshot_id,
@@ -3014,17 +3543,19 @@ mod tests {
         let binary_content = vec![b'G', b'I', b'F', 0u8, 1u8, 2u8, 3u8];
         std::fs::write(root.path().join("blob.bin"), &binary_content).unwrap();
         assert!(run(&["add", "blob.bin"]).status.success());
-        assert!(run(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "-m",
-            "initial"
-        ])
-        .status
-        .success());
+        assert!(
+            run(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "initial"
+            ])
+            .status
+            .success()
+        );
         let modified = vec![b'G', b'I', b'F', 0u8, 9u8, 9u8, 9u8];
         std::fs::write(root.path().join("blob.bin"), &modified).unwrap();
         let service = GitService::new();
@@ -3052,25 +3583,31 @@ mod tests {
     fn rejects_magic_paths() {
         let service = GitService::new();
         let root = tempfile::tempdir().unwrap();
-        assert!(service
-            .validate_path("missing", "owner", root.path(), 1, b":(glob)*")
-            .is_err());
+        assert!(
+            service
+                .validate_path("missing", "owner", root.path(), 1, b":(glob)*")
+                .is_err()
+        );
     }
     #[test]
     fn missing_snapshots_are_rejected_before_path_use() {
         let service = GitService::new();
         let root = tempfile::tempdir().unwrap();
-        assert!(service
-            .validate_path("missing", "owner", root.path(), 7, b"file")
-            .is_err());
+        assert!(
+            service
+                .validate_path("missing", "owner", root.path(), 7, b"file")
+                .is_err()
+        );
     }
     #[test]
     fn rejects_empty_write_batches() {
         let service = GitService::new();
         let root = tempfile::tempdir().unwrap();
-        assert!(service
-            .write("missing", "owner", root.path(), 1, &[], "stage")
-            .is_err());
+        assert!(
+            service
+                .write("missing", "owner", root.path(), 1, &[], "stage")
+                .is_err()
+        );
     }
 
     #[test]
@@ -3097,17 +3634,19 @@ mod tests {
         run(&["config", "core.hooksPath", ".git/hooks"]);
         std::fs::write(root.path().join("file.txt"), "one\n").unwrap();
         assert!(run(&["add", "file.txt"]).status.success());
-        assert!(run(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "-m",
-            "initial"
-        ])
-        .status
-        .success());
+        assert!(
+            run(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "initial"
+            ])
+            .status
+            .success()
+        );
         std::fs::write(root.path().join("file.txt"), "two\n").unwrap();
         assert!(run(&["add", "file.txt"]).status.success());
         let service = GitService::new();
@@ -3155,17 +3694,19 @@ mod tests {
         run(&["config", "core.hooksPath", ".git/hooks"]);
         std::fs::write(root.path().join("file.txt"), "one\n").unwrap();
         assert!(run(&["add", "file.txt"]).status.success());
-        assert!(run(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "-m",
-            "initial"
-        ])
-        .status
-        .success());
+        assert!(
+            run(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "initial"
+            ])
+            .status
+            .success()
+        );
         let hook = root.path().join(".git/hooks/pre-commit");
         std::fs::create_dir_all(root.path().join(".git/hooks")).unwrap();
         std::fs::write(&hook, "#!/bin/sh\nsleep 0.2\n").unwrap();
@@ -3272,17 +3813,19 @@ mod tests {
         std::fs::write(root.path().join("file.txt"), "one\n").unwrap();
         assert!(run(&["add", "file.txt"]).status.success());
         // Make the initial commit before installing the failing hook.
-        assert!(run(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "-m",
-            "initial"
-        ])
-        .status
-        .success());
+        assert!(
+            run(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "initial"
+            ])
+            .status
+            .success()
+        );
         // Install a failing pre-commit hook for the second commit.
         let hook = root.path().join(".git/hooks/pre-commit");
         std::fs::create_dir_all(root.path().join(".git/hooks")).unwrap();
@@ -3357,17 +3900,19 @@ mod tests {
         assert!(run(&["init"]).status.success());
         std::fs::write(root.path().join("file.txt"), "one\n").unwrap();
         assert!(run(&["add", "file.txt"]).status.success());
-        assert!(run(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "-m",
-            "initial"
-        ])
-        .status
-        .success());
+        assert!(
+            run(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "initial"
+            ])
+            .status
+            .success()
+        );
         std::fs::write(root.path().join("file.txt"), "two\n").unwrap();
         assert!(run(&["add", "file.txt"]).status.success());
         let service = GitService::new();
@@ -3736,6 +4281,498 @@ mod tests {
         assert!(!stat.additions_capped);
     }
 
+    fn pull_ok(root: &Path, args: &[&str]) -> String {
+        let output = StdCommand::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}{}",
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    fn pull_pair() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("local");
+        let remote = dir.path().join("remote.git");
+        let other = dir.path().join("other");
+        let init = StdCommand::new("git")
+            .args(["init", "-q", "--bare", "-b", "main"])
+            .arg(&remote)
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        let init_local = StdCommand::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .arg(&local)
+            .output()
+            .unwrap();
+        assert!(init_local.status.success());
+        pull_ok(&local, &["config", "user.name", "Test"]);
+        pull_ok(&local, &["config", "user.email", "test@example.com"]);
+        pull_ok(&local, &["config", "core.autocrlf", "false"]);
+        test_commit(&local, "base.txt", "base\n", "base");
+        pull_ok(
+            &local,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        pull_ok(&local, &["push", "-q", "-u", "origin", "main"]);
+        let clone = StdCommand::new("git")
+            .args(["clone", "-q"])
+            .arg(&remote)
+            .arg(&other)
+            .output()
+            .unwrap();
+        assert!(
+            clone.status.success(),
+            "{}",
+            String::from_utf8_lossy(&clone.stderr)
+        );
+        pull_ok(&other, &["config", "user.name", "Test"]);
+        pull_ok(&other, &["config", "user.email", "test@example.com"]);
+        pull_ok(&other, &["config", "core.autocrlf", "false"]);
+        (dir, local, other, remote)
+    }
+
+    fn pull_with_default_spawn(
+        service: &GitService,
+        root: &Path,
+    ) -> Result<GitPullOutcome, String> {
+        service.pull(root, |mut command| {
+            command.spawn().map_err(|error| error.to_string())
+        })
+    }
+
+    #[test]
+    fn pull_fast_forwards_a_differently_named_upstream() {
+        let (_dir, local, other, _remote) = pull_pair();
+        pull_ok(&local, &["push", "-q", "origin", "main:refs/heads/other"]);
+        pull_ok(&other, &["fetch", "-q", "origin"]);
+        pull_ok(&other, &["checkout", "-q", "-b", "other", "origin/other"]);
+        test_commit(&other, "remote.txt", "remote\n", "remote change");
+        pull_ok(&other, &["push", "-q", "origin", "other"]);
+        let target = pull_ok(&other, &["rev-parse", "HEAD"]);
+        pull_ok(
+            &local,
+            &["config", "--replace-all", "branch.main.remote", "origin"],
+        );
+        pull_ok(
+            &local,
+            &[
+                "config",
+                "--replace-all",
+                "branch.main.merge",
+                "refs/heads/other",
+            ],
+        );
+
+        let service = GitService::new();
+        let outcome = pull_with_default_spawn(&service, &local).unwrap();
+        assert_eq!(outcome.remote, "origin");
+        assert_eq!(outcome.branch, "main");
+        assert_eq!(outcome.upstream, "refs/heads/other");
+        assert!(outcome.updated);
+        assert_eq!(pull_ok(&local, &["rev-parse", "HEAD"]), target);
+        assert_eq!(
+            pull_ok(&local, &["rev-parse", "refs/remotes/origin/other"]),
+            target
+        );
+        assert_eq!(
+            std::fs::read_to_string(local.join("remote.txt")).unwrap(),
+            "remote\n"
+        );
+    }
+
+    #[test]
+    fn pull_rejects_missing_upstream_even_when_a_same_named_tag_exists() {
+        let (_dir, local, _other, _remote) = pull_pair();
+        let base = pull_ok(&local, &["rev-parse", "HEAD"]);
+        pull_ok(&local, &["tag", "other", &base]);
+        pull_ok(&local, &["push", "-q", "origin", "refs/tags/other"]);
+        pull_ok(
+            &local,
+            &["config", "--replace-all", "branch.main.remote", "origin"],
+        );
+        pull_ok(
+            &local,
+            &[
+                "config",
+                "--replace-all",
+                "branch.main.merge",
+                "refs/heads/other",
+            ],
+        );
+
+        let service = GitService::new();
+        assert_eq!(
+            pull_with_default_spawn(&service, &local).unwrap_err(),
+            PULL_UPSTREAM_MISSING
+        );
+        assert_eq!(pull_ok(&local, &["rev-parse", "HEAD"]), base);
+    }
+
+    #[test]
+    fn pull_rejects_diverged_history_without_touching_head_index_or_worktree() {
+        let (_dir, local, other, _remote) = pull_pair();
+        test_commit(&local, "local.txt", "local\n", "local");
+        test_commit(&other, "remote.txt", "remote\n", "remote");
+        pull_ok(&other, &["push", "-q", "origin", "main"]);
+        let head_before = pull_ok(&local, &["rev-parse", "HEAD"]);
+        let index_before = pull_ok(&local, &["write-tree"]);
+
+        let service = GitService::new();
+        assert_eq!(
+            pull_with_default_spawn(&service, &local).unwrap_err(),
+            PULL_NOT_FAST_FORWARD
+        );
+        assert_eq!(pull_ok(&local, &["rev-parse", "HEAD"]), head_before);
+        assert_eq!(pull_ok(&local, &["write-tree"]), index_before);
+        assert_eq!(pull_ok(&local, &["status", "--porcelain=v1"]), "");
+        assert_eq!(
+            std::fs::read_to_string(local.join("base.txt")).unwrap(),
+            "base\n"
+        );
+        assert!(local.join("local.txt").exists());
+        assert!(!local.join("remote.txt").exists());
+    }
+
+    #[test]
+    fn pull_ignores_a_dangerous_fetch_mapping() {
+        let (_dir, local, other, _remote) = pull_pair();
+        test_commit(&local, "local.txt", "local\n", "local");
+        test_commit(&other, "remote.txt", "remote\n", "remote");
+        pull_ok(&other, &["push", "-q", "origin", "main"]);
+        // This mapping would update refs/heads/main (the checked-out branch) if
+        // fetch were allowed to apply configured refspecs.
+        pull_ok(
+            &local,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/heads/*",
+            ],
+        );
+        let head_before = pull_ok(&local, &["rev-parse", "HEAD"]);
+        let index_before = pull_ok(&local, &["write-tree"]);
+
+        let service = GitService::new();
+        assert_eq!(
+            pull_with_default_spawn(&service, &local).unwrap_err(),
+            PULL_NOT_FAST_FORWARD
+        );
+        assert_eq!(pull_ok(&local, &["rev-parse", "HEAD"]), head_before);
+        assert_eq!(
+            pull_ok(&local, &["rev-parse", "refs/heads/main"]),
+            head_before
+        );
+        assert_eq!(pull_ok(&local, &["write-tree"]), index_before);
+        assert!(!local.join("remote.txt").exists());
+    }
+
+    #[test]
+    fn pull_skips_a_symbolic_tracking_ref_so_a_failed_merge_cannot_move_head() {
+        let (_dir, local, other, _remote) = pull_pair();
+        test_commit(&local, "local.txt", "local\n", "local");
+        test_commit(&other, "remote.txt", "remote\n", "remote");
+        pull_ok(&other, &["push", "-q", "origin", "main"]);
+        pull_ok(&local, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        pull_ok(
+            &local,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/main",
+                "refs/heads/main",
+            ],
+        );
+        let head_before = pull_ok(&local, &["rev-parse", "HEAD"]);
+
+        let service = GitService::new();
+        assert_eq!(
+            pull_with_default_spawn(&service, &local).unwrap_err(),
+            PULL_NOT_FAST_FORWARD
+        );
+        assert_eq!(pull_ok(&local, &["rev-parse", "HEAD"]), head_before);
+        assert_eq!(
+            pull_ok(&local, &["rev-parse", "refs/heads/main"]),
+            head_before
+        );
+    }
+
+    #[test]
+    fn pull_ignored_file_collision_leaves_head_index_and_worktree_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote = tmp.path().join("remote.git");
+        let local = tmp.path().join("local");
+        let other = tmp.path().join("other");
+        assert!(
+            StdCommand::new("git")
+                .args(["init", "-q", "--bare", "-b", "main"])
+                .arg(&remote)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            StdCommand::new("git")
+                .args(["init", "-q", "-b", "main"])
+                .arg(&local)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        pull_ok(&local, &["config", "user.name", "Test"]);
+        pull_ok(&local, &["config", "user.email", "test@example.com"]);
+        pull_ok(&local, &["config", "core.autocrlf", "false"]);
+        std::fs::write(local.join(".gitignore"), "secret.log\n").unwrap();
+        std::fs::write(local.join("base.txt"), "base\n").unwrap();
+        pull_ok(&local, &["add", ".gitignore", "base.txt"]);
+        pull_ok(&local, &["commit", "-q", "-m", "base"]);
+        pull_ok(
+            &local,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        pull_ok(&local, &["push", "-q", "-u", "origin", "main"]);
+        assert!(
+            StdCommand::new("git")
+                .args(["clone", "-q"])
+                .arg(&remote)
+                .arg(&other)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        pull_ok(&other, &["config", "user.name", "Test"]);
+        pull_ok(&other, &["config", "user.email", "test@example.com"]);
+        pull_ok(&other, &["config", "core.autocrlf", "false"]);
+        std::fs::write(other.join("secret.log"), "remote\n").unwrap();
+        pull_ok(&other, &["add", "-f", "secret.log"]);
+        pull_ok(&other, &["commit", "-q", "-m", "track ignored path"]);
+        pull_ok(&other, &["push", "-q", "origin", "main"]);
+
+        std::fs::write(local.join("secret.log"), "local\n").unwrap();
+        let head_before = pull_ok(&local, &["rev-parse", "HEAD"]);
+        let index_before = pull_ok(&local, &["write-tree"]);
+        let service = GitService::new();
+        assert_eq!(
+            pull_with_default_spawn(&service, &local).unwrap_err(),
+            PULL_NOT_FAST_FORWARD
+        );
+        assert_eq!(pull_ok(&local, &["rev-parse", "HEAD"]), head_before);
+        assert_eq!(pull_ok(&local, &["write-tree"]), index_before);
+        assert_eq!(
+            std::fs::read_to_string(local.join("secret.log")).unwrap(),
+            "local\n"
+        );
+        assert_eq!(pull_ok(&local, &["status", "--porcelain=v1"]), "");
+    }
+
+    #[test]
+    fn pull_rejects_untracked_before_network_when_status_hides_untracked() {
+        let (_dir, local, other, _remote) = pull_pair();
+        test_commit(&other, "remote.txt", "remote\n", "remote");
+        pull_ok(&other, &["push", "-q", "origin", "main"]);
+        std::fs::write(local.join("untracked.txt"), "local\n").unwrap();
+        pull_ok(&local, &["config", "status.showUntrackedFiles", "no"]);
+        let head_before = pull_ok(&local, &["rev-parse", "HEAD"]);
+        let called = std::cell::Cell::new(false);
+        let service = GitService::new();
+        let error = service
+            .pull(&local, |mut command| {
+                called.set(true);
+                command.spawn().map_err(|error| error.to_string())
+            })
+            .unwrap_err();
+        assert_eq!(error, PULL_UNTRACKED);
+        assert!(!called.get());
+        assert_eq!(pull_ok(&local, &["rev-parse", "HEAD"]), head_before);
+        assert!(!local.join("remote.txt").exists());
+    }
+
+    #[test]
+    fn pull_rejects_dirty_worktree_and_in_progress_operation_before_network() {
+        let (_dir, local, _other, _remote) = pull_pair();
+        std::fs::write(local.join("base.txt"), "dirty\n").unwrap();
+        let called = std::cell::Cell::new(false);
+        let service = GitService::new();
+        let error = service
+            .pull(&local, |mut command| {
+                called.set(true);
+                command.spawn().map_err(|error| error.to_string())
+            })
+            .unwrap_err();
+        assert_eq!(error, PULL_DIRTY);
+        assert!(!called.get());
+
+        pull_ok(&local, &["checkout", "--", "base.txt"]);
+        std::fs::write(
+            local.join(".git/MERGE_HEAD"),
+            "1234567890123456789012345678901234567890\n",
+        )
+        .unwrap();
+        let called = std::cell::Cell::new(false);
+        let error = service
+            .pull(&local, |mut command| {
+                called.set(true);
+                command.spawn().map_err(|error| error.to_string())
+            })
+            .unwrap_err();
+        assert_eq!(error, PULL_IN_PROGRESS);
+        assert!(!called.get());
+    }
+
+    #[test]
+    fn pull_clears_branch_merge_options_for_the_merge_only() {
+        let (_dir, local, other, _remote) = pull_pair();
+        test_commit(&other, "remote.txt", "remote\n", "remote");
+        pull_ok(&other, &["push", "-q", "origin", "main"]);
+        let target = pull_ok(&other, &["rev-parse", "HEAD"]);
+        pull_ok(&local, &["config", "branch.main.mergeOptions", "--squash"]);
+
+        let service = GitService::new();
+        let outcome = pull_with_default_spawn(&service, &local).unwrap();
+        assert!(outcome.updated);
+        assert_eq!(pull_ok(&local, &["rev-parse", "HEAD"]), target);
+        assert_eq!(
+            pull_ok(&local, &["config", "--get", "branch.main.mergeOptions"]),
+            "--squash"
+        );
+    }
+
+    #[test]
+    fn pull_rejects_detached_head_and_missing_upstream_config() {
+        let (_dir, local, _other, _remote) = pull_pair();
+        let head = pull_ok(&local, &["rev-parse", "HEAD"]);
+        pull_ok(&local, &["checkout", "-q", "--detach", &head]);
+        let service = GitService::new();
+        assert_eq!(
+            pull_with_default_spawn(&service, &local).unwrap_err(),
+            PULL_DETACHED_HEAD
+        );
+        pull_ok(&local, &["checkout", "-q", "main"]);
+        pull_ok(&local, &["config", "--unset-all", "branch.main.merge"]);
+        assert_eq!(
+            pull_with_default_spawn(&service, &local).unwrap_err(),
+            PULL_NO_UPSTREAM
+        );
+    }
+
+    #[test]
+    fn pull_fast_forwards_when_a_tag_shares_the_branch_name() {
+        let (_dir, local, other, _remote) = pull_pair();
+        pull_ok(&local, &["checkout", "-q", "-b", "release"]);
+        pull_ok(&local, &["tag", "release"]);
+        test_commit(&other, "remote.txt", "remote\n", "remote");
+        pull_ok(&other, &["push", "-q", "origin", "main"]);
+        pull_ok(
+            &local,
+            &["config", "--replace-all", "branch.release.remote", "origin"],
+        );
+        pull_ok(
+            &local,
+            &[
+                "config",
+                "--replace-all",
+                "branch.release.merge",
+                "refs/heads/main",
+            ],
+        );
+        let target = pull_ok(&other, &["rev-parse", "HEAD"]);
+        let service = GitService::new();
+        let outcome = pull_with_default_spawn(&service, &local).unwrap();
+        assert_eq!(outcome.branch, "release");
+        assert!(outcome.updated);
+        assert_eq!(pull_ok(&local, &["rev-parse", "HEAD"]), target);
+    }
+
+    #[test]
+    fn pull_rejects_a_dirty_submodule_even_when_ignore_config_hides_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        let local = dir.path().join("local");
+        let remote = dir.path().join("remote.git");
+        assert!(
+            StdCommand::new("git")
+                .args(["init", "-q", "-b", "main"])
+                .arg(&sub)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        pull_ok(&sub, &["config", "user.name", "Test"]);
+        pull_ok(&sub, &["config", "user.email", "test@example.com"]);
+        pull_ok(&sub, &["config", "core.autocrlf", "false"]);
+        std::fs::write(sub.join("child.txt"), "base\n").unwrap();
+        pull_ok(&sub, &["add", "child.txt"]);
+        pull_ok(&sub, &["commit", "-q", "-m", "child"]);
+        assert!(
+            StdCommand::new("git")
+                .args(["init", "-q", "--bare", "-b", "main"])
+                .arg(&remote)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            StdCommand::new("git")
+                .args(["init", "-q", "-b", "main"])
+                .arg(&local)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        pull_ok(&local, &["config", "user.name", "Test"]);
+        pull_ok(&local, &["config", "user.email", "test@example.com"]);
+        pull_ok(&local, &["config", "core.autocrlf", "false"]);
+        let add = StdCommand::new("git")
+            .current_dir(&local)
+            .args([
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                sub.to_str().unwrap(),
+                "child",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            add.status.success(),
+            "{}",
+            String::from_utf8_lossy(&add.stderr)
+        );
+        pull_ok(&local, &["commit", "-q", "-m", "add child"]);
+        pull_ok(
+            &local,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        pull_ok(&local, &["push", "-q", "-u", "origin", "main"]);
+        pull_ok(&local, &["config", "submodule.child.ignore", "all"]);
+        std::fs::write(local.join("child").join("child.txt"), "dirty\n").unwrap();
+        let head_before = pull_ok(&local, &["rev-parse", "HEAD"]);
+        let called = std::cell::Cell::new(false);
+        let service = GitService::new();
+        let error = service
+            .pull(&local, |mut command| {
+                called.set(true);
+                command.spawn().map_err(|error| error.to_string())
+            })
+            .unwrap_err();
+        assert_eq!(error, PULL_DIRTY);
+        assert!(!called.get());
+        assert_eq!(pull_ok(&local, &["rev-parse", "HEAD"]), head_before);
+    }
+
     #[test]
     fn push_rejects_a_detached_head() {
         let (_dir, root) = test_repo();
@@ -3779,13 +4816,15 @@ mod tests {
                 .output()
                 .unwrap()
         };
-        assert!(Command::new("git")
-            .current_dir(remote.path())
-            .args(["init", "-q", "--bare", "-b", "main"])
-            .output()
-            .unwrap()
-            .status
-            .success());
+        assert!(
+            Command::new("git")
+                .current_dir(remote.path())
+                .args(["init", "-q", "--bare", "-b", "main"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
         assert!(
             run(&["remote", "add", "origin", remote.path().to_str().unwrap()])
                 .status
@@ -3826,25 +4865,33 @@ mod tests {
                 .output()
                 .unwrap()
         };
-        assert!(Command::new("git")
-            .current_dir(remote.path())
-            .args(["init", "-q", "--bare", "-b", "main"])
-            .output()
-            .unwrap()
-            .status
-            .success());
+        assert!(
+            Command::new("git")
+                .current_dir(remote.path())
+                .args(["init", "-q", "--bare", "-b", "main"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
         let remote_path = remote.path().to_str().unwrap();
-        assert!(run(&["remote", "add", "origin", remote_path])
-            .status
-            .success());
+        assert!(
+            run(&["remote", "add", "origin", remote_path])
+                .status
+                .success()
+        );
         // The remote branch is named differently from the local one.
-        assert!(run(&["push", "origin", "HEAD:refs/heads/other"])
-            .status
-            .success());
+        assert!(
+            run(&["push", "origin", "HEAD:refs/heads/other"])
+                .status
+                .success()
+        );
         assert!(run(&["fetch", "-q", "origin"]).status.success());
-        assert!(run(&["branch", "-q", "-u", "origin/other", "main"])
-            .status
-            .success());
+        assert!(
+            run(&["branch", "-q", "-u", "origin/other", "main"])
+                .status
+                .success()
+        );
         test_commit(&root, "file.txt", "two\n", "second");
 
         let service = GitService::new();
@@ -3875,25 +4922,33 @@ mod tests {
                 .output()
                 .unwrap()
         };
-        assert!(Command::new("git")
-            .current_dir(remote.path())
-            .args(["init", "-q", "--bare", "-b", "main"])
-            .output()
-            .unwrap()
-            .status
-            .success());
+        assert!(
+            Command::new("git")
+                .current_dir(remote.path())
+                .args(["init", "-q", "--bare", "-b", "main"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
         let remote_path = remote.path().to_str().unwrap();
-        assert!(run(&["remote", "add", "origin", remote_path])
-            .status
-            .success());
+        assert!(
+            run(&["remote", "add", "origin", remote_path])
+                .status
+                .success()
+        );
         // `-evil` is a legal ref name; a refspec built from it would be read as
         // a git switch without the `--` guard.
-        assert!(run(&["update-ref", "refs/heads/-evil", "HEAD"])
-            .status
-            .success());
-        assert!(run(&["symbolic-ref", "HEAD", "refs/heads/-evil"])
-            .status
-            .success());
+        assert!(
+            run(&["update-ref", "refs/heads/-evil", "HEAD"])
+                .status
+                .success()
+        );
+        assert!(
+            run(&["symbolic-ref", "HEAD", "refs/heads/-evil"])
+                .status
+                .success()
+        );
 
         let service = GitService::new();
         let outcome = service.push(&root).unwrap();

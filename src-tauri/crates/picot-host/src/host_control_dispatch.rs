@@ -26,7 +26,6 @@
 
 use crate::daemon::app_surface::AppSurface;
 use crate::daemon::owner_close::CloseOutcome;
-use crate::daemon::DaemonState;
 use crate::ephemeral_registry::EphemeralKind;
 use crate::git_service::{self, GitService};
 use crate::host_control::{
@@ -45,7 +44,7 @@ use crate::{
     project_trust, rpiv_config, search_env_config, session_handoff, session_management,
     skill_install, vcc_config, windows_child, workspace_controls,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -168,12 +167,13 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     let result = match registered_workspace(&owner_registry, owner) {
-                        Ok((_wid, root, generation)) => {
+                        Ok((wid, root, generation)) => {
                             dispatch_git_host_operation(
                                 &command,
                                 &args,
                                 request_id,
                                 owner,
+                                Some(wid),
                                 root,
                                 generation,
                                 Some(&owner_registry),
@@ -752,7 +752,7 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                             } => generation,
                             window_owner::OwnerWorkspaceSnapshot::NoWorkspace => {
                                 return Err("config runtime requires a native owner window context"
-                                    .to_string())
+                                    .to_string());
                             }
                         };
                         let cwd = host_ephemeral::config_runtime_cwd()?;
@@ -2362,7 +2362,7 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                 return Err(
                                     "runtime identity for this session is unverified; retry"
                                         .to_string(),
-                                )
+                                );
                             }
                             PrepareReuse::Rebind(target) => (Some(target), false),
                             // A live holder: the requester takes control. The
@@ -2375,7 +2375,7 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                 return Err(format!(
                                     "session {} has no owning window to take over from",
                                     blocked.session_id
-                                ))
+                                ));
                             }
                         };
 
@@ -3979,13 +3979,14 @@ async fn dispatch_device_navigation(
             }
             Ok(result)
         }
-        other if other.starts_with("git_") => {
+        other if other.starts_with("git_") && other != "git_pull" => {
             let (root, generation) = device_workspace_scope(state, &device_id)?;
             dispatch_git_host_operation(
                 command,
                 args,
                 request_id,
                 &owner,
+                None,
                 root,
                 generation,
                 None,
@@ -4165,7 +4166,7 @@ async fn device_target_prepare(
     );
     let (target, generation, created) = match reusable {
         PrepareReuse::Unproven => {
-            return Err("runtime identity for this session is unverified; retry".to_string())
+            return Err("runtime identity for this session is unverified; retry".to_string());
         }
         PrepareReuse::Rebind(live) => {
             let generation = live.workspace_generation;
@@ -4238,6 +4239,7 @@ async fn dispatch_git_host_operation(
     args: &Value,
     request_id: &str,
     owner: &window_owner::OwnerId,
+    workspace_id: Option<String>,
     root: PathBuf,
     generation: u64,
     // Desktop-only transition guard: a device has no window transition, and
@@ -4348,15 +4350,22 @@ async fn dispatch_git_host_operation(
                 .and_then(Value::as_u64)
                 .map(|value| value.clamp(1, 200) as usize)
                 .unwrap_or(50);
-            let before = args.get("before").and_then(Value::as_str);
-            match service.log(owner.as_str(), &root, generation, limit, before) {
+            let cursor = match args.get("cursor") {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) => serde_json::from_value::<git_service::GitLogCursor>(value.clone())
+                    .map(Some)
+                    .map_err(|_| "invalid cursor".to_string()),
+            };
+            let log = cursor
+                .and_then(|cursor| service.log(owner.as_str(), &root, generation, limit, cursor));
+            match log {
                 Ok(log) => {
                     emit(serde_json::json!({
                         "type": "git_log",
                         "requestId": request_id,
                         "workspaceGeneration": generation,
                         "commits": log.commits,
-                        "hasMore": log.has_more,
+                        "nextCursor": log.next_cursor,
                     }));
                     Ok(Value::Null)
                 }
@@ -4470,6 +4479,82 @@ async fn dispatch_git_host_operation(
                     Ok(Value::Null)
                 }
                 Err(error) => Ok(failed(error)),
+            }
+        }
+        "git_pull" => {
+            let Some(registry) = owner_registry else {
+                return Ok(serde_json::json!({
+                    "ok": false,
+                    "error": "stale_generation",
+                }));
+            };
+            let Some(workspace_id) = workspace_id.clone() else {
+                return Ok(serde_json::json!({
+                    "ok": false,
+                    "error": "stale_generation",
+                }));
+            };
+            let Some(clicked_generation) = args.get("workspaceGeneration").and_then(Value::as_u64)
+            else {
+                return Ok(serde_json::json!({
+                    "ok": false,
+                    "error": "stale_generation",
+                }));
+            };
+            if clicked_generation != generation {
+                return Ok(serde_json::json!({
+                    "ok": false,
+                    "error": "stale_generation",
+                }));
+            }
+            let registry = registry.clone();
+            let owner = owner.clone();
+            let root = root.clone();
+            let service = service.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                service.pull(&root, |command| {
+                    registry.with_stable_registered_workspace(
+                        &owner,
+                        &workspace_id,
+                        &root,
+                        clicked_generation,
+                        || {
+                            let mut command = command;
+                            command.spawn().map_err(|error| {
+                                if error.kind() == std::io::ErrorKind::NotFound {
+                                    "git_not_found".to_string()
+                                } else {
+                                    "pull_remote_failed".to_string()
+                                }
+                            })
+                        },
+                    )?
+                })
+            })
+            .await;
+            let result = match result {
+                Ok(value) => value,
+                Err(_) => {
+                    return Ok(serde_json::json!({
+                        "ok": false,
+                        "error": "pull_failed",
+                    }));
+                }
+            };
+            match result {
+                Ok(outcome) => Ok(serde_json::json!({ "ok": true, "outcome": outcome })),
+                Err(error) => {
+                    let code = if error.starts_with("pull_")
+                        || matches!(
+                            error.as_str(),
+                            "busy" | "workspace_transition" | "stale_generation" | "git_not_found"
+                        ) {
+                        error
+                    } else {
+                        "pull_failed".to_string()
+                    };
+                    Ok(serde_json::json!({ "ok": false, "error": code }))
+                }
             }
         }
         "git_push" => {
@@ -4901,7 +4986,7 @@ mod tab_response_tests {
 
 #[cfg(test)]
 mod prepare_reuse_tests {
-    use super::{plan_prepare_reuse, PrepareReuse};
+    use super::{PrepareReuse, plan_prepare_reuse};
     use crate::native_pi_manager::NativePiManager;
     use crate::runtime_coordinator::RuntimeTarget;
     use crate::window_owner::WindowOwnerRegistry;
@@ -5121,5 +5206,261 @@ mod prepare_history_mode_tests {
             ("paged", Some(SESSION_PAGING_THRESHOLD_BYTES + 1))
         );
         std::fs::remove_dir_all(&temp).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod git_pull_dispatch_tests {
+    use super::dispatch_git_host_operation;
+    use crate::git_service::GitService;
+    use crate::host_control::HostEventSink;
+    use crate::window_owner::{OwnerId, TemporaryKind, WindowOwnerRegistry};
+    use serde_json::{Value, json};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    fn git_ok(root: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    fn repo_with_remote() -> (tempfile::TempDir, PathBuf, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("local");
+        let remote = dir.path().join("remote.git");
+        let other = dir.path().join("other");
+        assert!(
+            Command::new("git")
+                .args(["init", "-q", "--bare", "-b", "main"])
+                .arg(&remote)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["init", "-q", "-b", "main"])
+                .arg(&local)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        git_ok(&local, &["config", "user.name", "Test"]);
+        git_ok(&local, &["config", "user.email", "test@example.com"]);
+        git_ok(&local, &["config", "core.autocrlf", "false"]);
+        std::fs::write(local.join("base.txt"), "base\n").unwrap();
+        git_ok(&local, &["add", "base.txt"]);
+        git_ok(&local, &["commit", "-q", "-m", "base"]);
+        git_ok(
+            &local,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git_ok(&local, &["push", "-q", "-u", "origin", "main"]);
+        assert!(
+            Command::new("git")
+                .args(["clone", "-q"])
+                .arg(&remote)
+                .arg(&other)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        git_ok(&other, &["config", "user.name", "Test"]);
+        git_ok(&other, &["config", "user.email", "test@example.com"]);
+        git_ok(&other, &["config", "core.autocrlf", "false"]);
+        std::fs::write(other.join("remote.txt"), "remote\n").unwrap();
+        git_ok(&other, &["add", "remote.txt"]);
+        git_ok(&other, &["commit", "-q", "-m", "remote"]);
+        git_ok(&other, &["push", "-q", "origin", "main"]);
+        let target = git_ok(&other, &["rev-parse", "HEAD"]);
+        (dir, local, target)
+    }
+
+    fn registry_for(root: &Path) -> (WindowOwnerRegistry, OwnerId) {
+        let registry = WindowOwnerRegistry::default();
+        let (owner, _) = registry
+            .create_owner_with_workspace(
+                "pull-window".to_string(),
+                root.to_path_buf(),
+                3001,
+                "http://127.0.0.1:3001".to_string(),
+                Some("wid-a".to_string()),
+                TemporaryKind::DefaultStartup,
+            )
+            .unwrap();
+        (registry, owner)
+    }
+
+    async fn dispatch(
+        registry: &WindowOwnerRegistry,
+        owner: &OwnerId,
+        root: &Path,
+        clicked_generation: u64,
+    ) -> Value {
+        let service = GitService::new();
+        let (tx, _rx) = tokio::sync::broadcast::channel(8);
+        let events = HostEventSink::new(tx);
+        dispatch_git_host_operation(
+            "git_pull",
+            &json!({ "workspaceGeneration": clicked_generation }),
+            "req-pull",
+            owner,
+            Some("wid-a".to_string()),
+            root.to_path_buf(),
+            0,
+            Some(registry),
+            &service,
+            root,
+            &events,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn pull_dispatch_refuses_a_pending_switch_and_stale_generation_then_succeeds() {
+        let (_dir, local, target) = repo_with_remote();
+        let base = git_ok(&local, &["rev-parse", "HEAD"]);
+
+        let (switching, owner) = registry_for(&local);
+        switching
+            .begin_workspace_transition(&owner, local.join("elsewhere"), 3001)
+            .unwrap();
+        let refused = dispatch(&switching, &owner, &local, 0).await;
+        assert_eq!(
+            refused,
+            json!({ "ok": false, "error": "workspace_transition" })
+        );
+        assert_eq!(git_ok(&local, &["rev-parse", "HEAD"]), base);
+
+        let (registry, owner) = registry_for(&local);
+        let stale = dispatch(&registry, &owner, &local, 99).await;
+        assert_eq!(stale, json!({ "ok": false, "error": "stale_generation" }));
+        assert_eq!(git_ok(&local, &["rev-parse", "HEAD"]), base);
+
+        let ok = dispatch(&registry, &owner, &local, 0).await;
+        assert_eq!(ok["ok"], json!(true), "{ok}");
+        assert_eq!(git_ok(&local, &["rev-parse", "HEAD"]), target);
+    }
+}
+
+#[cfg(test)]
+mod git_log_dispatch_tests {
+    use super::dispatch_git_host_operation;
+    use crate::git_service::GitService;
+    use crate::host_control::HostEventSink;
+    use crate::window_owner::{TemporaryKind, WindowOwnerRegistry};
+    use serde_json::{Value, json};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    fn git_ok(root: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    fn repo() -> (tempfile::TempDir, PathBuf, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "Test"]);
+        git_ok(&root, &["config", "user.email", "test@example.com"]);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        git_ok(&root, &["add", "-A"]);
+        git_ok(&root, &["commit", "-q", "-m", "first"]);
+        let first = git_ok(&root, &["rev-parse", "HEAD"]);
+        std::fs::write(root.join("b.txt"), "b\n").unwrap();
+        git_ok(&root, &["add", "-A"]);
+        git_ok(&root, &["commit", "-q", "-m", "second"]);
+        let second = git_ok(&root, &["rev-parse", "HEAD"]);
+        (dir, root, first, second)
+    }
+
+    async fn dispatch_log(root: &Path, args: Value) -> Value {
+        let registry = WindowOwnerRegistry::default();
+        let (owner, _) = registry
+            .create_owner_with_workspace(
+                "log-window".to_string(),
+                root.to_path_buf(),
+                3001,
+                "http://127.0.0.1:3001".to_string(),
+                Some("wid-log".to_string()),
+                TemporaryKind::DefaultStartup,
+            )
+            .unwrap();
+        let service = GitService::new();
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        let events = HostEventSink::new(tx);
+        dispatch_git_host_operation(
+            "git_log",
+            &args,
+            "req-log",
+            &owner,
+            Some("wid-log".to_string()),
+            root.to_path_buf(),
+            0,
+            Some(&registry),
+            &service,
+            root,
+            &events,
+        )
+        .await
+        .unwrap();
+        rx.try_recv().unwrap().value
+    }
+
+    #[tokio::test]
+    async fn git_log_emits_parents_cursor_and_fails_bad_cursor() {
+        let (_dir, root, first, second) = repo();
+        let page = dispatch_log(&root, json!({ "limit": 1 })).await;
+        assert_eq!(page["type"], "git_log");
+        assert_eq!(page["commits"][0]["oid"], second);
+        assert_eq!(page["commits"][0]["parents"], json!([first]));
+        assert_eq!(
+            page["nextCursor"],
+            json!({ "headOid": second, "offset": 1 })
+        );
+        let next = dispatch_log(
+            &root,
+            json!({ "limit": 1, "cursor": { "headOid": second, "offset": 1 } }),
+        )
+        .await;
+        assert_eq!(next["commits"][0]["oid"], first);
+        assert!(next["nextCursor"].is_null());
+        let bad = dispatch_log(
+            &root,
+            json!({ "limit": 1, "cursor": { "headOid": second, "offset": "1" } }),
+        )
+        .await;
+        assert_eq!(bad["type"], "git_command_failed");
+        assert_eq!(bad["error"], "invalid cursor");
+        let unknown = dispatch_log(
+            &root,
+            json!({ "limit": 1, "cursor": { "headOid": "f".repeat(40), "offset": 0 } }),
+        )
+        .await;
+        assert_eq!(unknown["type"], "git_command_failed");
+        assert_eq!(unknown["error"], "unknown commit");
     }
 }

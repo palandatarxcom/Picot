@@ -17,6 +17,8 @@ export class GitPanel {
     onHistoryDiffRequest,
     onStatus,
     fileList,
+    showPull,
+    onPullSettled,
   } = {}) {
     this.container = container;
     this.client = client;
@@ -42,6 +44,13 @@ export class GitPanel {
     this.pushError = null;
     this.pushResult = null;
     this.pendingPushRequestId = null;
+    this.showPull = showPull || (() => true);
+    this.onPullSettled = onPullSettled;
+    this.pullInProgress = false;
+    this.pullError = null;
+    this.pullResult = null;
+    this.pendingPullRequestId = null;
+    this.pullToken = 0;
     this._subTab = "changes";
     this.subTabBar = document.createElement("div");
     this.subTabBar.className = "git-subtab-bar";
@@ -362,6 +371,105 @@ export class GitPanel {
     this.render();
     return requestId;
   }
+  async pull() {
+    if (this.pullInProgress || !this.showPull()) return null;
+    this.pullError = null;
+    this.pullResult = null;
+    this.pullInProgress = true;
+    const token = ++this.pullToken;
+    const generation = this.client?.generation ?? null;
+    this.pendingPullRequestId = token;
+    this.render();
+    let request = null;
+    try {
+      request = this.client?.pull?.();
+    } catch {
+      request = null;
+    }
+    if (!request || typeof request.then !== "function") {
+      if (token !== this.pullToken) return null;
+      this.pullInProgress = false;
+      this.pendingPullRequestId = null;
+      this.pullError = t("git.pullFailed");
+      this.render();
+      return null;
+    }
+    let response = null;
+    try {
+      response = await request;
+    } catch {
+      if (token !== this.pullToken) return null;
+      if ((this.client?.generation ?? null) !== generation) {
+        this.pullInProgress = false;
+        this.pendingPullRequestId = null;
+        this.render();
+        return null;
+      }
+      this.pullInProgress = false;
+      this.pendingPullRequestId = null;
+      this.pullError = t("git.pullUnconfirmed");
+      this.render();
+      this.onPullSettled?.({ ok: false, generation });
+      return null;
+    }
+    if (token !== this.pullToken) return null;
+    if ((this.client?.generation ?? null) !== generation) {
+      this.pullInProgress = false;
+      this.pendingPullRequestId = null;
+      this.render();
+      return null;
+    }
+    this.pullInProgress = false;
+    this.pendingPullRequestId = null;
+    const succeeded = response?.ok === true;
+    if (succeeded) {
+      this.pullError = null;
+      this.pullResult = response?.outcome?.updated ? t("git.pullUpdated") : t("git.pullUpToDate");
+    } else {
+      this.pullError = this.pullErrorText(response?.error);
+      this.pullResult = null;
+    }
+    this.render();
+    this.onPullSettled?.({ ok: succeeded, generation });
+    return response;
+  }
+  applyPullResult(result) {
+    this.pullInProgress = false;
+    this.pendingPullRequestId = null;
+    const succeeded = result?.ok === true;
+    this.pullError = succeeded ? null : this.pullErrorText(result?.error);
+    this.pullResult = succeeded
+      ? result?.outcome?.updated
+        ? t("git.pullUpdated")
+        : t("git.pullUpToDate")
+      : null;
+    this.render();
+  }
+  pullErrorText(error) {
+    const keys = {
+      pull_detached_head: "git.pullDetachedHead",
+      pull_no_upstream: "git.pullNoUpstream",
+      pull_upstream_missing: "git.pullUpstreamMissing",
+      pull_dirty: "git.pullDirty",
+      pull_untracked: "git.pullUntracked",
+      pull_in_progress: "git.pullInProgress",
+      pull_not_fast_forward: "git.pullNotFastForward",
+      pull_remote_failed: "git.pullRemoteFailed",
+      pull_repo_changed: "git.pullRepoChanged",
+      busy: "git.pullBusy",
+      workspace_transition: "git.pullWorkspaceTransition",
+      stale_generation: "git.pullWorkspaceTransition",
+      git_not_found: "git.unavailable",
+    };
+    return t(keys[error] || "git.pullFailed");
+  }
+  resetPull() {
+    this.pullToken += 1;
+    this.pullInProgress = false;
+    this.pendingPullRequestId = null;
+    this.pullError = null;
+    this.pullResult = null;
+  }
   applyPushResult(result) {
     this.pushInProgress = false;
     this.pendingPushRequestId = null;
@@ -562,9 +670,38 @@ export class GitPanel {
       pushResult.textContent = this.pushResult;
       details.append(pushResult);
     }
+    if (this.pullError) {
+      const pullError = document.createElement("p");
+      pullError.className = "git-panel-pull-error";
+      pullError.setAttribute("role", "alert");
+      pullError.textContent = this.pullError;
+      details.append(pullError);
+    }
+    if (this.pullResult) {
+      const pullResult = document.createElement("p");
+      pullResult.className = "git-panel-pull-result";
+      pullResult.textContent = this.pullResult;
+      details.append(pullResult);
+    }
     toolbar.append(details);
     const actions = document.createElement("div");
     actions.className = "git-panel-toolbar-actions";
+    const commit = document.createElement("button");
+    commit.type = "button";
+    commit.className = "git-panel-commit";
+    commit.textContent = t("git.aiCommitMessage");
+    commit.disabled = snapshot.counts?.staged === 0 || snapshot.counts?.conflicted > 0;
+    commit.addEventListener("click", () => this.requestAiCommitMessage());
+    actions.append(commit);
+    if (this.showPull()) {
+      const pull = document.createElement("button");
+      pull.type = "button";
+      pull.className = "git-panel-pull";
+      pull.disabled = this.pullInProgress || !snapshot.branch;
+      pull.textContent = this.pullInProgress ? t("git.pulling") : t("git.pull");
+      pull.addEventListener("click", () => void this.pull());
+      actions.append(pull);
+    }
     const push = document.createElement("button");
     push.type = "button";
     push.className = "git-panel-push";
@@ -574,13 +711,6 @@ export class GitPanel {
     push.textContent = this.pushInProgress ? t("git.pushing") : t("git.push");
     push.addEventListener("click", () => this.push());
     actions.append(push);
-    const commit = document.createElement("button");
-    commit.type = "button";
-    commit.className = "git-panel-commit";
-    commit.textContent = t("git.aiCommitMessage");
-    commit.disabled = snapshot.counts?.staged === 0 || snapshot.counts?.conflicted > 0;
-    commit.addEventListener("click", () => this.requestAiCommitMessage());
-    actions.append(commit);
     toolbar.append(actions);
     this.changesContainer.prepend(toolbar);
     this.changesContainer.scrollTop = scrollTop;

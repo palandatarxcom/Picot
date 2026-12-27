@@ -12,7 +12,7 @@
 # Steps:
 #   1. lint:fix    biome lint  --staged --write --unsafe   (re-stages fixes)
 #   2. format:fix  biome format --staged --write           (re-stages fixes)
-#                  + rustfmt --edition 2021 on staged .rs  (re-stages fixes)
+#                  + rustfmt --edition 2024 on staged .rs  (re-stages fixes)
 #   3. check       biome check --staged                    (verify, blocks on error)
 #
 # Type-checking (tsgo / tsc) is intentionally excluded: it is whole-project and
@@ -75,7 +75,7 @@ fi
 restage() { printf '%s\n' "$1" | grep . | xargs git add --; }
 
 # rustfmt wrapper — reads the global staged .rs list.
-rustfmt_staged() { printf '%s\n' "$rs" | grep . | xargs rustfmt --edition 2021; }
+rustfmt_staged() { printf '%s\n' "$rs" | grep . | xargs rustfmt --edition 2024; }
 
 # 1. lint:fix — apply lint fixes (safe + unsafe) to staged code.
 if [ -n "$code" ]; then

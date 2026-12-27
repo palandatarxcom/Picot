@@ -42,7 +42,7 @@ use picot_host::terminal_state_store::TerminalStateStore;
 use picot_host::window_owner::{
     OwnerId, OwnerWorkspaceSnapshot, TemporaryKind, WindowOwnerRegistry,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
 type Client =
@@ -368,7 +368,8 @@ async fn device_reaches_the_navigation_face_and_never_the_management_face() {
     }
 
     // Management ops stay closed, unchanged from the pre-T5 behavior.
-    for operation in ["preference_get", "workspace.add", "host_health"] {
+    // `git_pull` mutates the host repository and is desktop-only by design.
+    for operation in ["preference_get", "workspace.add", "host_health", "git_pull"] {
         let reply = send_frame(
             &mut device,
             json!({
@@ -860,10 +861,11 @@ async fn a_same_instance_generation_rebind_rejects_the_page_binding() {
 
     // Zero mutation: once the runtime carries the page's generation again, the
     // workspace still has no terminal (no create leaked through).
-    assert!(wave
-        .host
-        .native_manager()
-        .rebind_owner_generation(&owner, "session-a", 0));
+    assert!(
+        wave.host
+            .native_manager()
+            .rebind_owner_generation(&owner, "session-a", 0)
+    );
     let listed = send_frame(
         &mut device,
         terminal_frame(
@@ -1371,14 +1373,16 @@ async fn device_navigation_moves_only_the_device_view() {
     );
 
     // A second commit for the same generation has nothing left to commit.
-    assert!(daemon
-        .dispatch_as(
-            daemon.device_ctx(),
-            "workspace_transition_commit",
-            json!({ "transitionGeneration": generation }),
-        )
-        .await
-        .is_err());
+    assert!(
+        daemon
+            .dispatch_as(
+                daemon.device_ctx(),
+                "workspace_transition_commit",
+                json!({ "transitionGeneration": generation }),
+            )
+            .await
+            .is_err()
+    );
 
     // Contract 1: the window-owner registry never moved.
     assert_eq!(

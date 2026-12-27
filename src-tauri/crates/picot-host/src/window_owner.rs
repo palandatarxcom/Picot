@@ -11,9 +11,9 @@ use serde::Serialize;
 // it directly instead of through the framework (plan D1).
 use url::Url;
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use rand::rngs::OsRng;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::RngCore;
+use rand::rngs::OsRng;
 
 const CAPABILITY_LEN: usize = 32;
 const OWNER_ID_LEN: usize = 16;
@@ -671,6 +671,35 @@ impl WindowOwnerRegistry {
             .is_some_and(|record| record.transition.is_some())
     }
 
+    /// Run `action` while holding the registry lock, only when `owner` is still
+    /// registered to this exact `(workspace_id, root, generation)` and no
+    /// workspace transition is in progress. Callers use this to start a remote
+    /// child process without racing a workspace switch.
+    pub fn with_stable_registered_workspace<T>(
+        &self,
+        owner: &OwnerId,
+        workspace_id: &str,
+        root: &std::path::Path,
+        generation: u64,
+        action: impl FnOnce() -> T,
+    ) -> Result<T, String> {
+        let state = self.inner.lock().expect("owner registry lock poisoned");
+        let record = state
+            .owners
+            .get(owner)
+            .ok_or_else(|| "workspace is not available".to_string())?;
+        if record.workspace_id.as_deref() != Some(workspace_id)
+            || record.canonical_cwd.as_path() != root
+            || record.workspace_generation != generation
+        {
+            return Err("stale_generation".to_string());
+        }
+        if record.transition.is_some() {
+            return Err("workspace_transition".to_string());
+        }
+        Ok(action())
+    }
+
     /// The workspace transition generation that established the owner's current
     /// workspace binding. Ephemeral records snapshot this at creation so
     /// cross-workspace cleanup can identify old-workspace chats.
@@ -851,10 +880,10 @@ impl WindowOwnerRegistry {
         match (pending.kind, permit_id) {
             (PendingKind::WorkspaceOnly, Some(permit)) if permit == pending.permit_id => {}
             (PendingKind::WorkspaceOnly, _) => {
-                return Err("empty-project transitions require their permit id".to_string())
+                return Err("empty-project transitions require their permit id".to_string());
             }
             (PendingKind::Session, Some(permit)) if permit != pending.permit_id => {
-                return Err("permit id mismatch".to_string())
+                return Err("permit id mismatch".to_string());
             }
             (PendingKind::Session, _) => {}
         }
@@ -1235,14 +1264,15 @@ mod tests {
     fn window_label_can_be_reused_after_revocation() {
         let reg = WindowOwnerRegistry::default();
         let (owner, _) = new_owner(&reg, "w1", 3001);
-        assert!(reg
-            .create_owner(
+        assert!(
+            reg.create_owner(
                 "w1".to_string(),
                 PathBuf::from("/ws"),
                 3002,
                 "http://127.0.0.1:3002".to_string(),
             )
-            .is_err());
+            .is_err()
+        );
         reg.revoke_owner(&owner);
         assert!(new_owner(&reg, "w1", 3003).0 != owner);
     }
@@ -1674,9 +1704,10 @@ mod tests {
         assert_eq!(port, 3001);
         assert_eq!(reg.pending_target_origin(&owner), None);
         // A new transition can begin after cancel.
-        assert!(reg
-            .begin_workspace_transition(&owner, PathBuf::from("/ws-c"), 3003)
-            .is_ok());
+        assert!(
+            reg.begin_workspace_transition(&owner, PathBuf::from("/ws-c"), 3003)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1686,12 +1717,14 @@ mod tests {
         let generation = reg
             .begin_workspace_transition(&owner, PathBuf::from("/ws-b"), 3002)
             .unwrap();
-        assert!(reg
-            .validate_workspace_transition_generation(&owner, generation + 1)
-            .is_err());
-        assert!(reg
-            .validate_workspace_transition_generation(&owner, generation)
-            .is_ok());
+        assert!(
+            reg.validate_workspace_transition_generation(&owner, generation + 1)
+                .is_err()
+        );
+        assert!(
+            reg.validate_workspace_transition_generation(&owner, generation)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1701,13 +1734,15 @@ mod tests {
         let generation = reg
             .begin_workspace_transition(&owner, PathBuf::from("/ws-b"), 3002)
             .unwrap();
-        assert!(reg
-            .cancel_workspace_transition(&owner, generation + 999)
-            .is_err());
+        assert!(
+            reg.cancel_workspace_transition(&owner, generation + 999)
+                .is_err()
+        );
         // The transition is still in progress.
-        assert!(reg
-            .begin_workspace_transition(&owner, PathBuf::from("/ws-c"), 3003)
-            .is_err());
+        assert!(
+            reg.begin_workspace_transition(&owner, PathBuf::from("/ws-c"), 3003)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1795,6 +1830,54 @@ mod tests {
             Some("native-landing")
         );
         assert!(reg.owner_has_workspace(&owner));
+    }
+    #[test]
+    fn stable_workspace_check_requires_the_exact_binding_and_no_pending_transition() {
+        let reg = WindowOwnerRegistry::default();
+        let (owner, _) = reg
+            .create_owner_with_workspace(
+                "registered".to_string(),
+                PathBuf::from("/workspace"),
+                3001,
+                "http://127.0.0.1:3001".to_string(),
+                Some("wid-1".to_string()),
+                TemporaryKind::DefaultStartup,
+            )
+            .unwrap();
+        let root = PathBuf::from("/workspace");
+        let mut ran = 0;
+        let value = reg
+            .with_stable_registered_workspace(&owner, "wid-1", &root, 0, || {
+                ran += 1;
+                "ok"
+            })
+            .unwrap();
+        assert_eq!(value, "ok");
+        assert_eq!(ran, 1);
+        assert_eq!(
+            reg.with_stable_registered_workspace(&owner, "other", &root, 0, || ()),
+            Err("stale_generation".to_string())
+        );
+        assert_eq!(
+            reg.with_stable_registered_workspace(
+                &owner,
+                "wid-1",
+                std::path::Path::new("/other"),
+                0,
+                || (),
+            ),
+            Err("stale_generation".to_string())
+        );
+        assert_eq!(
+            reg.with_stable_registered_workspace(&owner, "wid-1", &root, 2, || ()),
+            Err("stale_generation".to_string())
+        );
+        reg.begin_workspace_transition(&owner, PathBuf::from("/workspace-b"), 3001)
+            .unwrap();
+        assert_eq!(
+            reg.with_stable_registered_workspace(&owner, "wid-1", &root, 0, || ()),
+            Err("workspace_transition".to_string())
+        );
     }
 
     #[test]
@@ -1909,9 +1992,11 @@ mod pending_commit_tests {
         assert!(registry.pending_snapshot(&owner).is_some());
         assert!(registry.pending_snapshot(&owner).is_some());
         // A wrong permit is refused and leaves the pending usable.
-        assert!(registry
-            .commit_pending_navigation(&owner, generation, Some("wrong"))
-            .is_err());
+        assert!(
+            registry
+                .commit_pending_navigation(&owner, generation, Some("wrong"))
+                .is_err()
+        );
         assert!(registry.pending_snapshot(&owner).is_some());
 
         // The real permit still lands: nothing was consumed by the failures.
@@ -1950,9 +2035,11 @@ mod pending_commit_tests {
 
         // The competing commit consumed the pending, so the old one can no
         // longer land: whatever the exact reason, it is refused.
-        assert!(registry
-            .commit_pending_navigation(&owner, generation, Some(&permit))
-            .is_err());
+        assert!(
+            registry
+                .commit_pending_navigation(&owner, generation, Some(&permit))
+                .is_err()
+        );
     }
 
     /// B5: a workspace-only commit moves the window's workspace ROOT, not just

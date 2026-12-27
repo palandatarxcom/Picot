@@ -1,9 +1,12 @@
 // ABOUTME: Sends owner-scoped Git host requests with workspace-generation binding.
 // ABOUTME: Correlates replies and clears pending requests when the workspace changes.
 
+const PULL_TIMEOUT_MS = 160000;
+
 export class GitClient {
-  constructor({ send, timeoutMs = 10000 } = {}) {
+  constructor({ send, sendControl, timeoutMs = 10000 } = {}) {
     this.send = send;
+    this.sendControl = sendControl;
     this.timeoutMs = timeoutMs;
     this.generation = null;
     this.counter = 0;
@@ -39,8 +42,8 @@ export class GitClient {
   diff(snapshotId, group, pathBytesBase64, comparison) {
     return this.command({ type: "diff", snapshotId, group, pathBytesBase64, comparison });
   }
-  log(limit = 50, before = null) {
-    return this.command({ type: "log", limit, before });
+  log(limit = 50, cursor = null) {
+    return this.command({ type: "log", limit, cursor });
   }
   logDetail(oid) {
     return this.command({ type: "log_detail", oid });
@@ -71,6 +74,14 @@ export class GitClient {
     const requestId = this.command({ type: "push" });
     if (requestId) this.pendingPushes.add(requestId);
     return requestId;
+  }
+  pull() {
+    if (this.generation === null || typeof this.sendControl !== "function") return null;
+    return this.sendControl(
+      "git_pull",
+      { workspaceGeneration: this.generation },
+      { timeoutMs: PULL_TIMEOUT_MS },
+    );
   }
   consumePushOutcome(message) {
     if (message?.workspaceGeneration !== this.generation) return false;

@@ -1,5 +1,12 @@
-// ABOUTME: Renders Git first-parent history, commit details, and pagination.
+// ABOUTME: Renders Git HEAD-reachable history lanes, commit details, and pagination.
 // ABOUTME: Keeps log/detail request channels independent and opens authorized commit diffs.
+import {
+  createGraphSvg,
+  createGraphTail,
+  GRAPH_LANE_WIDTH,
+  GRAPH_VIEWPORT_WIDTH,
+  layoutHistoryGraph,
+} from "./git-history-graph.js";
 import { getLocale, t } from "./i18n.js";
 
 const PAGE_SIZE = 50;
@@ -14,12 +21,13 @@ export class GitHistoryPanel {
     this._logRequestId = null;
     this._detailRequestId = null;
     this._commits = [];
-    this._hasMore = false;
+    this._nextCursor = null;
     this._selectedOid = null;
     this._oid = null;
     this._detailExpanded = false;
     this._splitRatio = 0.5;
     this._resizeCleanup = null;
+    this._graphScrollLeft = 0;
     this._buildDom();
     this._renderList();
     this._renderDetail();
@@ -104,7 +112,8 @@ export class GitHistoryPanel {
     this._logRequestId = null;
     this._detailRequestId = null;
     this._commits = [];
-    this._hasMore = false;
+    this._nextCursor = null;
+    this._graphScrollLeft = 0;
     this._selectedOid = null;
     this._oid = null;
     this._collapseDetail();
@@ -121,16 +130,15 @@ export class GitHistoryPanel {
     if (!requestId) return null;
     this._logRequestId = requestId;
     this._commits = [];
-    this._hasMore = false;
+    this._nextCursor = null;
+    this._graphScrollLeft = 0;
     this._renderList();
     this._renderDetail();
     return requestId;
   }
   loadMore() {
-    if (!this._active || this._unavailable || !this._hasMore) return null;
-    const before = this._commits.at(-1)?.oid;
-    if (!before) return null;
-    const requestId = this.client?.log?.(PAGE_SIZE, before);
+    if (!this._active || this._unavailable || !this._nextCursor) return null;
+    const requestId = this.client?.log?.(PAGE_SIZE, this._nextCursor);
     if (!requestId) return null;
     this._logRequestId = requestId;
     return requestId;
@@ -144,7 +152,7 @@ export class GitHistoryPanel {
       seen.add(commit.oid);
       this._commits.push(commit);
     }
-    this._hasMore = Boolean(detail.hasMore);
+    this._nextCursor = detail.nextCursor ?? null;
     this._renderList();
   }
   selectCommit(oid) {
@@ -200,7 +208,11 @@ export class GitHistoryPanel {
       this.list.append(empty);
       return;
     }
-    for (const commit of this._commits) {
+    const layout = layoutHistoryGraph(this._commits);
+    if (layout.laneCount * GRAPH_LANE_WIDTH > GRAPH_VIEWPORT_WIDTH) {
+      this.list.append(this._createGraphScrollbar(layout));
+    }
+    for (const [index, commit] of this._commits.entries()) {
       const row = document.createElement("button");
       row.type = "button";
       row.className = `git-history-row${commit.oid === this._selectedOid ? " selected" : ""}`;
@@ -210,11 +222,22 @@ export class GitHistoryPanel {
       const meta = document.createElement("span");
       meta.className = "git-history-meta";
       meta.textContent = `${this._relativeTime(commit.authorTime)} · ${commit.authorName || ""}`;
-      row.append(subject, meta);
+      row.append(
+        this._createGraphViewport(
+          "git-history-graph-viewport",
+          createGraphSvg(layout.rows[index], layout.laneCount),
+        ),
+        subject,
+        meta,
+      );
       row.addEventListener("click", () => this.selectCommit(commit.oid));
       this.list.append(row);
     }
-    if (this._hasMore) {
+    if (this._nextCursor) {
+      const tail = createGraphTail(layout.lanes, layout.laneCount);
+      if (tail) {
+        this.list.append(this._createGraphViewport("git-history-graph-tail-viewport", tail));
+      }
       const more = document.createElement("button");
       more.type = "button";
       more.className = "project-sessions-toggle";
@@ -222,6 +245,40 @@ export class GitHistoryPanel {
       more.addEventListener("click", () => this.loadMore());
       this.list.append(more);
     }
+    this._restoreGraphScroll();
+  }
+  _createGraphViewport(className, svg) {
+    const viewport = document.createElement("span");
+    viewport.className = className;
+    viewport.append(svg);
+    viewport.addEventListener("scroll", () => this._syncGraphScroll(viewport));
+    return viewport;
+  }
+  _createGraphScrollbar(layout) {
+    const scrollbar = document.createElement("div");
+    scrollbar.className = "git-history-graph-scrollbar";
+    const content = document.createElement("div");
+    content.className = "git-history-graph-scrollbar-content";
+    content.style.width = `${layout.laneCount * GRAPH_LANE_WIDTH}px`;
+    scrollbar.append(content);
+    scrollbar.addEventListener("scroll", () => this._syncGraphScroll(scrollbar));
+    return scrollbar;
+  }
+  _syncGraphScroll(source) {
+    this._graphScrollLeft = source.scrollLeft;
+    for (const viewport of this._graphViewports()) {
+      if (viewport.scrollLeft !== source.scrollLeft) viewport.scrollLeft = source.scrollLeft;
+    }
+  }
+  _restoreGraphScroll() {
+    for (const viewport of this._graphViewports()) {
+      viewport.scrollLeft = this._graphScrollLeft;
+    }
+  }
+  _graphViewports() {
+    return this.list.querySelectorAll(
+      ".git-history-graph-scrollbar, .git-history-graph-viewport, .git-history-graph-tail-viewport",
+    );
   }
   _renderDetail(commit = null) {
     this.detail.replaceChildren();

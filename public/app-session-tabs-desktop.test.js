@@ -82,6 +82,8 @@ const harness = {
   // still carries the previous workspace generation.
   gitDelayMs: 0,
   gitGenerationOffset: 0,
+  gitPullGate: null,
+  gitPullResponse: null,
   // A host that cannot answer the per-project tab-count listing.
   failPreferenceList: false,
   // Opt-in model list: without a model the onboarding gate refuses every send,
@@ -791,6 +793,22 @@ class FakeWebSocket extends EventTarget {
             else this.reply(answer);
           }
           return;
+        case "git_pull": {
+          const response = harness.gitPullResponse ?? {
+            ok: true,
+            outcome: {
+              remote: "origin",
+              branch: "main",
+              upstream: "refs/heads/main",
+              updated: true,
+            },
+          };
+          const gate = harness.gitPullGate;
+          harness.gitPullGate = null;
+          if (gate) gate.then(() => respond(response));
+          else respond(response);
+          return;
+        }
         case "pick_folder":
           respond(harness.pickPath);
           return;
@@ -3070,6 +3088,115 @@ test("entering another project keeps exactly one Git probe for the panel", async
     timeout: 3000,
   });
   expect(document.querySelector(".workspace-git")).toBeNull();
+});
+
+test("pull sends the click generation and drops a late result after a workspace switch", async () => {
+  harness.gitStatus = { branch: "main", changes: 0 };
+  let releasePull;
+  harness.gitPullGate = new Promise((resolve) => {
+    releasePull = resolve;
+  });
+  harness.gitPullResponse = { ok: false, error: "pull_dirty" };
+  await import("./app.js?tabs-desktop-git-pull");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  await vi.waitFor(() => expect(socket.frames("git_status").length).toBeGreaterThan(0), {
+    timeout: 10000,
+  });
+  await vi.waitFor(() => expect(document.querySelector(".git-panel-pull")).not.toBeNull(), {
+    timeout: 10000,
+  });
+
+  document.querySelector(".git-panel-pull").click();
+  await vi.waitFor(() => expect(socket.frames("git_pull")).toHaveLength(1), {
+    timeout: 10000,
+  });
+  expect(socket.frames("git_pull")[0].args).toEqual({ workspaceGeneration: 9 });
+  expect(document.querySelector(".git-panel-pull").disabled).toBe(true);
+
+  socket.reply({ type: "owner_bootstrap", workspaceGeneration: 10, instances: [] });
+  await vi.waitFor(() => expect(document.querySelector(".git-panel-pull").disabled).toBe(false), {
+    timeout: 10000,
+  });
+  releasePull();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  expect(document.querySelector(".git-panel-pull-error")).toBeNull();
+  expect(document.querySelector(".git-panel-pull-result")).toBeNull();
+});
+
+test("switching to an empty project clears the previous workspace pull state", async () => {
+  addedProjectFixture();
+  harness.gitStatus = { branch: "main", changes: 0 };
+  harness.gitPullResponse = {
+    ok: true,
+    outcome: {
+      remote: "origin",
+      branch: "main",
+      upstream: "refs/heads/main",
+      updated: true,
+    },
+  };
+  await import("./app.js?tabs-desktop-empty-project-clears-pull");
+  const socket = await afterBoot();
+  await expectTabsMounted();
+  harness.projectDocs[`ui.sessionTabs.project.${W1_ID}`] = {
+    revision: 1,
+    tabs: [],
+    activeSessionId: null,
+  };
+  await vi.waitFor(() => expect(socket.frames("git_status").length).toBeGreaterThan(0), {
+    timeout: 10000,
+  });
+  await vi.waitFor(() => expect(document.querySelector(".git-panel-pull")).not.toBeNull(), {
+    timeout: 10000,
+  });
+
+  document.querySelector(".git-panel-pull").click();
+  await vi.waitFor(() => expect(document.querySelector(".git-panel-pull-result")).not.toBeNull(), {
+    timeout: 10000,
+  });
+
+  await globalThis.__picotSidebar.addProjectViaPicker();
+  await vi.waitFor(() => expect(window.location.pathname).toBe(`/workspaces/${W2_ID}`), {
+    timeout: 10000,
+  });
+  await vi.waitFor(
+    () => {
+      expect(document.querySelector(".git-panel-pull-result")).toBeNull();
+      expect(document.querySelector(".git-panel-pull")?.disabled).toBe(false);
+    },
+    { timeout: 10000 },
+  );
+
+  let releasePull;
+  harness.gitPullGate = new Promise((resolve) => {
+    releasePull = resolve;
+  });
+  harness.gitPullResponse = { ok: false, error: "pull_dirty" };
+  document.querySelector(".git-panel-pull").click();
+  await vi.waitFor(() => expect(socket.frames("git_pull")).toHaveLength(2), { timeout: 10000 });
+  expect(document.querySelector(".git-panel-pull").disabled).toBe(true);
+
+  document
+    .querySelector(`.workspace-group[data-workspace-id="ws:${W1_ID}"] .workspace-header`)
+    .click();
+  await vi.waitFor(() => expect(window.location.pathname).toBe(`/workspaces/${W1_ID}`), {
+    timeout: 10000,
+  });
+  await vi.waitFor(
+    () => {
+      expect(document.querySelector(".git-panel-pull")?.disabled).toBe(false);
+      expect(document.querySelector(".git-panel-pull-error")).toBeNull();
+      expect(document.querySelector(".git-panel-pull-result")).toBeNull();
+    },
+    { timeout: 10000 },
+  );
+
+  releasePull();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(document.querySelector(".git-panel-pull-error")).toBeNull();
+  expect(document.querySelector(".git-panel-pull-result")).toBeNull();
 });
 
 // A refresh is the sidebar's data reload. A FAILED registry read is not a host

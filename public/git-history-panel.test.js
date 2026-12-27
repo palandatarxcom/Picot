@@ -1,6 +1,7 @@
 // ABOUTME: Verifies Git History gating, pagination, stale-response rejection, and diff descriptors.
 // ABOUTME: Covers clipboard fallback and empty/detail rendering without framework dependencies.
 import { describe, expect, it, vi } from "vitest";
+import { layoutHistoryGraph } from "./git-history-graph.js";
 import { GitHistoryPanel } from "./git-history-panel.js";
 import { setMessages } from "./i18n.js";
 import en from "./locales/en.json";
@@ -54,23 +55,224 @@ describe("GitHistoryPanel", () => {
     expect(container.dataset.detailExpanded).toBe("false");
     expect(container.querySelector(".git-history-list-section").style.overflow).toBe("");
     expect(client.log).toHaveBeenCalledWith(50, null);
-    panel.applyLog({ requestId: "stale", commits: [{ oid: "bad" }] });
+    panel.applyLog({
+      requestId: "stale",
+      commits: [{ oid: "bad", parents: [] }],
+      nextCursor: { headOid: "h".repeat(40), offset: 1 },
+    });
     expect(container.querySelectorAll(".git-history-row")).toHaveLength(0);
+    expect(container.querySelector(".project-sessions-toggle")).toBeNull();
     panel.applyLog({
       requestId: "log-1",
-      commits: [{ oid: "first", subject: "First", authorName: "Lin", authorTime: 1 }],
-      hasMore: true,
+      commits: [
+        {
+          oid: "first",
+          parents: ["second"],
+          subject: "First",
+          authorName: "Lin",
+          authorTime: 1,
+        },
+      ],
+      nextCursor: { headOid: "h".repeat(40), offset: 1 },
     });
     expect(container.querySelectorAll(".git-history-row")).toHaveLength(1);
     container.querySelector(".project-sessions-toggle").click();
-    expect(client.log).toHaveBeenLastCalledWith(50, "first");
+    expect(client.log).toHaveBeenLastCalledWith(50, { headOid: "h".repeat(40), offset: 1 });
     panel.applyLog({
       requestId: "log-2",
-      commits: [{ oid: "second", subject: "Second", authorName: "Lin", authorTime: 1 }],
-      hasMore: false,
+      commits: [
+        {
+          oid: "second",
+          parents: [],
+          subject: "Second",
+          authorName: "Lin",
+          authorTime: 1,
+        },
+      ],
+      nextCursor: null,
     });
     expect(container.querySelectorAll(".git-history-row")).toHaveLength(2);
     expect(container.querySelector(".project-sessions-toggle")).toBeNull();
+  });
+  it("lays out merge lanes and converging parents from real parent oids", () => {
+    const layout = layoutHistoryGraph([
+      { oid: "m", parents: ["a", "b"] },
+      { oid: "a", parents: ["base"] },
+      { oid: "b", parents: ["base"] },
+      { oid: "base", parents: [] },
+    ]);
+    expect(layout.rows.map((row) => row.lane)).toEqual([0, 0, 1, 0]);
+    expect(layout.rows[0].outgoing).toEqual([0, 1]);
+    expect(layout.rows[1].outgoing).toEqual([0]);
+    expect(layout.rows[2].outgoing).toEqual([0]);
+    expect(layout.rows[3].incoming).toEqual([0]);
+    expect(layout.lanes).toEqual([]);
+  });
+  it("never connects a missing parent to an unrelated commit", () => {
+    const layout = layoutHistoryGraph([
+      { oid: "a", parents: ["missing"] },
+      { oid: "b", parents: [] },
+    ]);
+    expect(layout.rows[1].lane).toBe(1);
+    expect(layout.rows[1].incoming).toEqual([]);
+  });
+  it("draws non-interactive graph lanes inside each commit button", () => {
+    const { panel, container } = makePanel();
+    panel.setActive(true);
+    panel.refresh();
+    panel.applyLog({
+      requestId: "log-1",
+      commits: [
+        { oid: "m", parents: ["a", "b"], subject: "Merge", authorName: "Lin", authorTime: 1 },
+        { oid: "a", parents: ["base"], subject: "A", authorName: "Lin", authorTime: 1 },
+        { oid: "b", parents: ["base"], subject: "B", authorName: "Lin", authorTime: 1 },
+        { oid: "base", parents: [], subject: "Base", authorName: "Lin", authorTime: 1 },
+      ],
+      nextCursor: null,
+    });
+    const rows = container.querySelectorAll(".git-history-row");
+    expect(rows).toHaveLength(4);
+    for (const row of rows) {
+      const viewport = row.querySelector(".git-history-graph-viewport");
+      expect(viewport).not.toBeNull();
+      expect(row.firstElementChild).toBe(viewport);
+      const svg = row.querySelector("svg.git-history-graph");
+      expect(svg).not.toBeNull();
+      expect(svg.getAttribute("aria-hidden")).toBe("true");
+      expect(svg.querySelector("[tabindex]")).toBeNull();
+    }
+    expect(container.querySelector(".git-history-graph-tail")).toBeNull();
+    rows[1].click();
+    expect(container.querySelectorAll(".git-history-row.selected")).toHaveLength(1);
+    expect(container.querySelector(".git-history-oid-short")).toBeNull();
+  });
+  it("extends open lanes across pages and drops the tail after the final page", () => {
+    const { client, panel, container } = makePanel();
+    panel.setActive(true);
+    panel.refresh();
+    const cursor = { headOid: "h".repeat(40), offset: 2 };
+    panel.applyLog({
+      requestId: "log-1",
+      commits: [
+        { oid: "m", parents: ["a", "b"], subject: "Merge", authorName: "Lin", authorTime: 1 },
+        { oid: "a", parents: ["base"], subject: "A", authorName: "Lin", authorTime: 1 },
+      ],
+      nextCursor: cursor,
+    });
+    const tail = container.querySelector(".git-history-graph-tail");
+    expect(tail).not.toBeNull();
+    expect(tail.querySelectorAll("line")).toHaveLength(2);
+    expect(tail.parentElement?.className).toBe("git-history-graph-tail-viewport");
+    panel.listSection.scrollTop = 40;
+    container.querySelector(".project-sessions-toggle").click();
+    expect(client.log).toHaveBeenLastCalledWith(50, cursor);
+    panel.applyLog({
+      requestId: "log-2",
+      commits: [
+        { oid: "b", parents: ["base"], subject: "B", authorName: "Lin", authorTime: 1 },
+        { oid: "base", parents: [], subject: "Base", authorName: "Lin", authorTime: 1 },
+      ],
+      nextCursor: null,
+    });
+    expect(container.querySelectorAll(".git-history-row")).toHaveLength(4);
+    expect(panel.listSection.scrollTop).toBe(40);
+    expect(container.querySelector(".git-history-graph-tail")).toBeNull();
+  });
+  it("syncs graph horizontal scroll across rows and tail and keeps it across re-render", () => {
+    const { panel, container } = makePanel();
+    panel.setActive(true);
+    panel.refresh();
+    panel.applyLog({
+      requestId: "log-1",
+      commits: [
+        { oid: "m", parents: ["a", "b"], subject: "Merge", authorName: "Lin", authorTime: 1 },
+        { oid: "a", parents: ["base"], subject: "A", authorName: "Lin", authorTime: 1 },
+      ],
+      nextCursor: { headOid: "h".repeat(40), offset: 2 },
+    });
+    const viewports = () => [...container.querySelectorAll(".git-history-graph-viewport")];
+    const tailViewport = container.querySelector(".git-history-graph-tail-viewport");
+    expect(viewports()).toHaveLength(2);
+    expect(tailViewport.querySelector(".git-history-graph-tail")).not.toBeNull();
+    viewports()[0].scrollLeft = 80;
+    viewports()[0].dispatchEvent(new Event("scroll"));
+    expect(viewports().map((viewport) => viewport.scrollLeft)).toEqual([80, 80]);
+    expect(tailViewport.scrollLeft).toBe(80);
+    panel.selectCommit("m");
+    expect(viewports().map((viewport) => viewport.scrollLeft)).toEqual([80, 80]);
+    expect(container.querySelector("svg.git-history-graph").getAttribute("width")).toBe("24");
+  });
+  it("adds one visible horizontal scrollbar only when graph lanes overflow", () => {
+    const { panel, container } = makePanel();
+    panel.setActive(true);
+    panel.refresh();
+    panel.applyLog({
+      requestId: "log-1",
+      commits: [
+        {
+          oid: "m",
+          parents: ["a", "b", "c", "d", "e", "f"],
+          subject: "Wide",
+          authorName: "Lin",
+          authorTime: 1,
+        },
+      ],
+      nextCursor: null,
+    });
+    const bar = container.querySelector(".git-history-graph-scrollbar");
+    expect(bar).not.toBeNull();
+    expect(container.querySelectorAll(".git-history-graph-scrollbar")).toHaveLength(1);
+    expect(panel.list.firstElementChild).toBe(bar);
+    expect(bar.querySelector(".git-history-graph-scrollbar-content").style.width).toBe("72px");
+    const second = panel.refresh();
+    panel.applyLog({
+      requestId: second,
+      commits: [
+        {
+          oid: "m",
+          parents: ["a", "b", "c", "d", "e"],
+          subject: "Narrow",
+          authorName: "Lin",
+          authorTime: 1,
+        },
+      ],
+      nextCursor: null,
+    });
+    expect(container.querySelector(".git-history-graph-scrollbar")).toBeNull();
+  });
+  it("syncs the horizontal scrollbar with every row and tail and keeps it across re-render", () => {
+    const { panel, container } = makePanel();
+    panel.setActive(true);
+    panel.refresh();
+    panel.applyLog({
+      requestId: "log-1",
+      commits: [
+        {
+          oid: "m",
+          parents: ["a", "b", "c", "d", "e", "f"],
+          subject: "Wide",
+          authorName: "Lin",
+          authorTime: 1,
+        },
+      ],
+      nextCursor: { headOid: "h".repeat(40), offset: 1 },
+    });
+    const bar = container.querySelector(".git-history-graph-scrollbar");
+    const graphViewport = container.querySelector(".git-history-graph-viewport");
+    const tailViewport = container.querySelector(".git-history-graph-tail-viewport");
+    Object.defineProperty(bar, "scrollWidth", { configurable: true, value: 216 });
+    Object.defineProperty(bar, "clientWidth", { configurable: true, value: 60 });
+    bar.scrollLeft = 40;
+    bar.dispatchEvent(new Event("scroll"));
+    expect(graphViewport.scrollLeft).toBe(40);
+    expect(tailViewport.scrollLeft).toBe(40);
+    graphViewport.scrollLeft = 90;
+    graphViewport.dispatchEvent(new Event("scroll"));
+    expect(bar.scrollLeft).toBe(90);
+    bar.scrollLeft = 72;
+    bar.dispatchEvent(new Event("scroll"));
+    panel.selectCommit("m");
+    expect(container.querySelector(".git-history-graph-scrollbar").scrollLeft).toBe(72);
   });
   it("keeps log and detail channels independent and opens commit diff", () => {
     const onDiffRequest = vi.fn();

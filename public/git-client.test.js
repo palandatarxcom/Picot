@@ -52,12 +52,15 @@ describe("GitClient", () => {
     const send = vi.fn();
     const client = new GitClient({ send });
     client.setWorkspaceGeneration(7);
+    const cursor = { headOid: "b".repeat(40), offset: 50 };
     const logId = client.log(50, null);
+    const moreLogId = client.log(50, cursor);
     const detailId = client.logDetail("aabb");
     const diffId = client.commitDiff("aabb", "YS50eHQ=");
-    expect(new Set([logId, detailId, diffId]).size).toBe(3);
+    expect(new Set([logId, moreLogId, detailId, diffId]).size).toBe(4);
     expect(send.mock.calls.map(([frame]) => [frame.operation, frame.args])).toEqual([
-      ["git_log", { limit: 50, before: null }],
+      ["git_log", { limit: 50, cursor: null }],
+      ["git_log", { limit: 50, cursor }],
       ["git_log_detail", { oid: "aabb" }],
       ["git_commit_diff", { commitOid: "aabb", pathBytesBase64: "YS50eHQ=" }],
     ]);
@@ -69,5 +72,28 @@ describe("GitClient", () => {
 
     expect(client.consumeWriteFailure({ requestId: writeId, workspaceGeneration: 4 })).toBe(true);
     expect(client.consumeWriteAck({ requestId: writeId, workspaceGeneration: 4 })).toBe(false);
+  });
+  it("sends pull through the point-to-point control channel with the click generation", async () => {
+    const sendControl = vi
+      .fn()
+      .mockResolvedValue({ ok: true, outcome: { remote: "origin", updated: true } });
+    const client = new GitClient({ send: vi.fn(), sendControl });
+    expect(client.pull()).toBeNull();
+    client.setWorkspaceGeneration(6);
+    await expect(client.pull()).resolves.toEqual({
+      ok: true,
+      outcome: { remote: "origin", updated: true },
+    });
+    expect(sendControl).toHaveBeenCalledWith(
+      "git_pull",
+      { workspaceGeneration: 6 },
+      { timeoutMs: expect.any(Number) },
+    );
+  });
+
+  it("refuses pull when the control channel is unavailable", () => {
+    const client = new GitClient({ send: vi.fn() });
+    client.setWorkspaceGeneration(2);
+    expect(client.pull()).toBeNull();
   });
 });

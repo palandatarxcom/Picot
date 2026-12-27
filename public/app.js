@@ -1739,6 +1739,7 @@ const gitClient = new GitClient({
       wsClient.ws.send(JSON.stringify(message));
     }
   },
+  sendControl: (command, args, options) => wsClient.sendControl(command, args, options),
 });
 let latestGitDiffRequest = null;
 let latestGitDiffDescriptor = null;
@@ -1748,6 +1749,18 @@ const gitPanel = new GitPanel({
   container: gitPanelElement,
   fileList,
   client: gitClient,
+  showPull: () => !remoteHost && nativeAvailable() && transport.capabilities.management === true,
+  onPullSettled: ({ ok, generation }) => {
+    if (gitClient.generation !== generation) return;
+    void gitPanel.refresh();
+    if (ok) {
+      void refreshFileBrowserForWorkspace(getCurrentWorkspacePath(), { force: true }).catch(
+        (error) => {
+          console.error("[App] Failed to refresh file browser after pull:", error);
+        },
+      );
+    }
+  },
   // The toolbar branch pill renders from the latest status snapshot; the
   // panel's onStatus hook fires on every setSnapshot.
   onStatus: () => refreshGitBranch(),
@@ -1761,6 +1774,7 @@ const gitPanel = new GitPanel({
     latestGitCommitDiffDescriptor = descriptor || null;
   },
 });
+wsClient.addEventListener("hostCapabilities", () => gitPanel.render());
 const syncFileSidebarHiddenToggle = (showHidden) => {
   fileSidebarToggleHidden?.setAttribute("aria-pressed", String(showHidden));
 };
@@ -2433,6 +2447,7 @@ wsClient.addEventListener("ownerBootstrap", async (event) => {
     gitPanel.pushResult = null;
     gitPanel.pushInProgress = false;
     gitPanel.pendingPushRequestId = null;
+    gitPanel.resetPull();
     void gitPanel.refresh();
     if (terminalPanel.toggleEl) terminalClient.requestList();
   }
@@ -7871,6 +7886,7 @@ async function adoptPreparedRuntimeInDocument(
   if (typeof workspaceGeneration === "number") {
     terminalClient.setWorkspaceGeneration(workspaceGeneration);
     gitClient.setWorkspaceGeneration(workspaceGeneration);
+    gitPanel.resetPull();
     if (terminalPanel.toggleEl) terminalClient.requestList();
   }
   // A foreground runtime exists again: the empty-tab gate must not outlive it,
@@ -8395,6 +8411,7 @@ function handleMirrorSync(data) {
     gitPanel.commitMessage = "";
     gitPanel.pendingConfirmationToken = null;
     gitPanel.historyPanel?.clearSession();
+    gitPanel.resetPull();
     // Mark the path probed only when the probe actually left the client:
     // refresh() returns null while the workspace generation is still unknown
     // (owner_bootstrap has not arrived), and swallowing the marker here would
@@ -11791,6 +11808,7 @@ async function applyWorkspaceForeground(workspace) {
   noteForegroundActivation();
   const workspaceId = canonicalWorkspaceId(workspace);
   noteAdoptedProject(workspaceId);
+  gitPanel.resetPull();
   const pointerGeneration = foregroundActivationGeneration;
   try {
     wsClient.setRoutingContext({ workspaceId, sessionId: null });
@@ -11841,6 +11859,7 @@ async function bindWorkspaceWithoutRuntime(workspace) {
     if (typeof commitReply?.workspaceGeneration === "number") {
       terminalClient.setWorkspaceGeneration(commitReply.workspaceGeneration);
       gitClient.setWorkspaceGeneration(commitReply.workspaceGeneration);
+      gitPanel.resetPull();
     }
     await applyWorkspaceForeground(workspace);
     const workspaceId = canonicalWorkspaceId(workspace);

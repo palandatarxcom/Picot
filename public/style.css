@@ -8969,6 +8969,9 @@ details.sg-section > summary {
   flex-direction: column;
   gap: var(--space-1);
 }
+.git-history-list {
+  gap: 0;
+}
 .git-history-row,
 .git-history-file {
   display: flex;
@@ -8984,6 +8987,68 @@ details.sg-section > summary {
   padding: var(--space-1) var(--space-1-5);
   text-align: left;
 }
+.git-history-row {
+  align-items: center;
+  min-height: 28px;
+  padding: 0 var(--space-1-5);
+}
+.git-history-graph-viewport,
+.git-history-graph-tail-viewport {
+  flex: none;
+  max-width: 60px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.git-history-graph-viewport::-webkit-scrollbar,
+.git-history-graph-tail-viewport::-webkit-scrollbar {
+  display: none;
+}
+.git-history-graph-tail-viewport {
+  margin-left: var(--space-1-5);
+}
+.git-history-graph-scrollbar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  flex: none;
+  width: 60px; /* Keep in sync with GRAPH_VIEWPORT_WIDTH. */
+  height: 10px;
+  margin-left: var(--space-1-5);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: auto;
+  background: var(--bg-glass-strong);
+  border-radius: var(--radius-xs);
+}
+.git-history-graph-scrollbar-content {
+  height: 1px;
+}
+.git-history-graph-scrollbar::-webkit-scrollbar {
+  height: 6px;
+}
+.git-history-graph-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+.git-history-graph-scrollbar::-webkit-scrollbar-thumb {
+  background: var(--border-hover);
+  border-radius: var(--radius-xs);
+}
+.git-history-graph,
+.git-history-graph-tail {
+  display: block;
+  pointer-events: none;
+}
+.git-history-graph path,
+.git-history-graph-tail line {
+  stroke: currentColor;
+  stroke-opacity: 0.45;
+  stroke-width: 1.25;
+}
+.git-history-graph circle {
+  fill: currentColor;
+  fill-opacity: 0.75;
+}
 .git-history-row:hover,
 .git-history-row.selected,
 .git-history-file:hover {
@@ -8996,8 +9061,16 @@ details.sg-section > summary {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.git-history-subject {
+  flex: 1 1 72px;
+  min-width: 80px;
+}
 .git-history-meta {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--text-secondary);
   font-size: 0.75rem;
 }
@@ -9086,6 +9159,7 @@ details.sg-section > summary {
 }
 .git-panel-refresh,
 .git-panel-commit,
+.git-panel-pull,
 .git-panel-push,
 .git-group-actions button {
   border: 1px solid var(--border);
@@ -9114,12 +9188,14 @@ details.sg-section > summary {
   cursor: not-allowed;
   opacity: 0.45;
 }
+.git-panel-pull:disabled,
 .git-panel-push:disabled {
   cursor: not-allowed;
   opacity: 0.45;
 }
 /* A failed push reports git's own stderr, which can be a long multi-line
    transcript; wrap it instead of letting it widen the panel. */
+.git-panel-pull-error,
 .git-panel-push-error {
   margin: var(--space-1) 0 0;
   color: var(--danger, #ff6b6b);
@@ -9129,6 +9205,7 @@ details.sg-section > summary {
   white-space: pre-wrap;
 }
 /* A successful push reports git's own stderr too (progress + summary). */
+.git-panel-pull-result,
 .git-panel-push-result {
   margin: var(--space-1) 0 0;
   color: var(--text-dim);

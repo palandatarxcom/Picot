@@ -1,7 +1,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use crate::mutation_types::is_mutation;
-use crate::transport_limits::{validate, PayloadKind};
+use crate::transport_limits::{PayloadKind, validate};
 use crate::window_owner::{OwnerId, OwnerWorkspaceSnapshot};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -151,7 +151,7 @@ pub fn host_navigation_operation(operation: &str) -> bool {
             | "get_app_version"
             | "is_dev"
             | "pi_path_status"
-    ) || operation.starts_with("git_")
+    ) || (operation.starts_with("git_") && operation != "git_pull")
 }
 
 /// Pure admission predicate: principal class × request face. The
@@ -263,7 +263,7 @@ impl HostRouter {
                 return Err(RouterError::new(
                     "invalid_client_type",
                     "Unsupported client type",
-                ))
+                ));
             }
         };
         if kind == ClientKind::Desktop
@@ -488,7 +488,7 @@ mod admission_tests {
     #[test]
     fn admission_matrix_grants_the_owner_data_plane_to_device_principals() {
         use crate::host_router::{
-            admits, ClientKind, DevicePrincipal, HostClientContext, RequestFace,
+            ClientKind, DevicePrincipal, HostClientContext, RequestFace, admits,
         };
         use crate::window_owner::OwnerWorkspaceSnapshot;
 
@@ -555,37 +555,53 @@ mod admission_tests {
 }
 
 #[cfg(test)]
+mod git_pull_face_tests {
+    use crate::host_router::host_navigation_operation;
+
+    #[test]
+    fn git_pull_is_not_on_the_device_navigation_face() {
+        assert!(host_navigation_operation("git_status"));
+        assert!(host_navigation_operation("git_push"));
+        assert!(!host_navigation_operation("git_pull"));
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{ClientKind, HostClientContext, HostRouter, RoutedAction, PROTOCOL_VERSION};
+    use super::{ClientKind, HostClientContext, HostRouter, PROTOCOL_VERSION, RoutedAction};
     use crate::window_owner::OwnerWorkspaceSnapshot;
     use serde_json::json;
 
     #[test]
     fn requires_an_exact_v2_handshake() {
         let mut router = HostRouter::new();
-        assert!(router
-            .connect(
-                "client-a",
-                &json!({ "type": "hello", "protocolVersion": 1, "clientType": "desktop" }),
-                HostClientContext::public("client-a"),
-            )
-            .is_err());
-        assert!(router
-            .connect(
-                "client-a",
-                &json!({
-                    "type": "hello",
-                    "protocolVersion": PROTOCOL_VERSION,
-                    "clientType": "desktop",
-                    "desktopCapability": "test-capability",
-                }),
-                HostClientContext::desktop(
+        assert!(
+            router
+                .connect(
                     "client-a",
-                    crate::window_owner::OwnerId::from_string("owner".into()),
-                    OwnerWorkspaceSnapshot::NoWorkspace
-                ),
-            )
-            .is_ok());
+                    &json!({ "type": "hello", "protocolVersion": 1, "clientType": "desktop" }),
+                    HostClientContext::public("client-a"),
+                )
+                .is_err()
+        );
+        assert!(
+            router
+                .connect(
+                    "client-a",
+                    &json!({
+                        "type": "hello",
+                        "protocolVersion": PROTOCOL_VERSION,
+                        "clientType": "desktop",
+                        "desktopCapability": "test-capability",
+                    }),
+                    HostClientContext::desktop(
+                        "client-a",
+                        crate::window_owner::OwnerId::from_string("owner".into()),
+                        OwnerWorkspaceSnapshot::NoWorkspace
+                    ),
+                )
+                .is_ok()
+        );
         assert_eq!(router.client_kind("client-a"), Some(ClientKind::Desktop));
     }
 

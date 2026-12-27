@@ -241,7 +241,7 @@ relay 数据面绕开 axum 入口的物理帧上限，各上限统一进契约�
 | --- | --- | --- |
 | 数据面：runtime 订阅/请求/快照、文件、聊天、steer | 放行 | 授权对象改为 device view（原为窗口 owner + generation 复读） |
 | 导航：`workspace.list`、`workspace_target_prepare/commit/cancel`、打开会话 | 放行 | 全部走 device view 分支；并发 prepare/commit 按 generation 拒绝旧请求并显式报错 |
-| Git（`git.*`） | 放行 | 归入导航面，cwd 按请求参数校验（同现状） |
+| Git（`git.*`） | 放行（`git_pull` 除外：仅本机已认证桌面窗口） | 归入导航面，cwd 按请求参数校验（同现状）；`git_pull` 属管理面，只操作本机注册工作区，不向配对设备开放 |
 | terminal（`terminal_command`） | 放行，需 approved binding | 新 device 分支：先按 §3 绑定契约校验（页面 workspaceId + generation 对一次 device view 快照，sessionId/instanceId 为捕获的 canonical target），root 取自同一快照，再经 exact-runtime admission 守卫后同步 dispatch；cwd 是 device view 的 workspace 根 |
 | 工作区创建/删除/停止、设置类、admin（`daemon.status`/`stop`/`restart`） | 永拒 | Desktop-only 不变 |
 
@@ -582,7 +582,7 @@ Settings → 外观的下拉框（工作区与 landing 共用一个 controller�
 | `remote_auth.rs` | 远程设备配对与 device token（pairingToken/deviceToken 池、pending 作废、device principal owner 绑定） |
 | `relay/` | Phase 2 远程访问（e2ee/pairing/transport/controller/smoke_client，见「远程访问」章节）——daemon 唯一出站网络面 |
 | `ephemeral_registry.rs` | Side/Quick chat 生命周期 |
-| `git_service.rs` | owner-scoped Git status, diff, history, commit, and push operations；push 与写操作共享 per-root 写槽，认证严格非交互（GIT_TERMINAL_PROMPT=0 + askpass 抑制 + SSH BatchMode），超时 120s 后按进程组终止 |
+| `git_service.rs` | owner-scoped Git status, diff, history, commit, and pull operations；push 与写操作共享 per-root 写槽，认证严格非交互（GIT_TERMINAL_PROMPT=0 + askpass 抑制 + SSH BatchMode），超时 120s 后按进程组终止。`git_log` 只读展示当前 `HEAD` 可达提交（含已合入侧线），按 `--topo-order` 排序并返回每个提交的 `parents` 与 `{headOid, offset}` 游标（每页默认 50、上限 200，坏游标返回失败事件）；`git_pull` 只对本机已认证桌面窗口的注册工作区开放 |
 
 | `pi_launch.rs` | 启动契约共享基底（binary/args/env/extensions） |
 | `telemetry.rs` | D10 匿名遥测 schema（Stage 0 接线） |
