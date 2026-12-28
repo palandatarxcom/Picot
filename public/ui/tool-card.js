@@ -244,6 +244,7 @@ export class ToolCardRenderer {
       highlightToken: 0,
       refreshQueued: false,
       alive: true,
+      history: Boolean(options.history),
       mediaHost: options.mediaHost || null,
       mediaGroup: null,
       previewCodeEls: [],
@@ -324,9 +325,6 @@ export class ToolCardRenderer {
       state.finalized = false;
     }
     this._refreshState(state, { initial: true });
-    // Only a live card follows the stream tail; history rebuilds must not
-    // move the reader's viewport.
-    if (!history) this.scrollToBottom();
     return { card, state };
   }
 
@@ -657,6 +655,14 @@ export class ToolCardRenderer {
       }
     }
     if (model?.codePreview?.available) this._scheduleHighlight(state);
+    // Only a live card follows the stream tail; history rebuilds must not
+    // move the reader's viewport.
+    this._followLiveCard(state);
+  }
+
+  _followLiveCard(state) {
+    if (state.history || !state.alive || this._destroyed) return;
+    this.scrollToBottom();
   }
 
   _renderSummary(state, model) {
@@ -917,6 +923,7 @@ export class ToolCardRenderer {
       img.dataset.imageIndex = String(image.index);
       img.alt = t("tools.imageAlt", { tool: state.toolName, index: image.index });
       img.src = `data:${image.mimeType};base64,${image.data}`;
+      img.addEventListener("load", () => this._followLiveCard(state), { once: true });
       img.addEventListener(
         "error",
         () => {
@@ -925,6 +932,7 @@ export class ToolCardRenderer {
           placeholder.dataset.reason = "loadFailed";
           placeholder.textContent = placeholderText({ reason: "loadFailed" });
           img.replaceWith(placeholder);
+          this._followLiveCard(state);
         },
         { once: true },
       );

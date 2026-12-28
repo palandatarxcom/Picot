@@ -477,4 +477,323 @@ describe("ToolCardRenderer scroll follow", () => {
     });
     expect(writes.at(-1)).toBe(1000);
   });
+  function setupScrollContainer() {
+    const container = document.createElement("div");
+    let height = 1000;
+    let top = 0;
+    const writes = [];
+    Object.defineProperty(container, "clientHeight", { configurable: true, value: 400 });
+    Object.defineProperty(container, "scrollHeight", {
+      configurable: true,
+      get: () => height,
+    });
+    Object.defineProperty(container, "scrollTop", {
+      configurable: true,
+      get: () => top,
+      set: (value) => {
+        writes.push(value);
+        top = value;
+      },
+    });
+    container.scrollTo = vi.fn(({ top: target } = {}) => {
+      if (typeof target === "number") container.scrollTop = target;
+    });
+    return {
+      container,
+      writes,
+      grow: (next) => {
+        height = next;
+      },
+    };
+  }
+
+  it("live card updates and finalize follow a growing transcript; history results never move it", async () => {
+    vi.stubGlobal("fetch", makeFetchMock());
+    const { initI18n } = await importFreshI18n();
+    await initI18n();
+    const { ToolCardRenderer } = await import("./ui/tool-card.js");
+    const { container, writes, grow } = setupScrollContainer();
+    const renderer = new ToolCardRenderer(container);
+
+    renderer.createToolCard({
+      toolCallId: "live-grow",
+      toolName: "read",
+      status: "pending",
+      args: { path: "a.txt" },
+    });
+    expect(writes.at(-1)).toBe(1000);
+
+    grow(1400);
+    renderer.updateToolCard({
+      toolCallId: "live-grow",
+      toolName: "read",
+      status: "streaming",
+      args: { path: "a.txt" },
+      partialResult: { content: [{ type: "text", text: "partial" }] },
+    });
+    expect(writes.at(-1)).toBe(1400);
+
+    grow(1700);
+    renderer.finalizeToolCard("live-grow", { content: [{ type: "text", text: "done" }] }, false);
+    expect(writes.at(-1)).toBe(1700);
+
+    const historyWrites = writes.length;
+    renderer.createHistoryCard({
+      toolCallId: "hist-grow",
+      toolName: "bash",
+      args: { command: "ls" },
+    });
+    grow(2000);
+    renderer.addHistoryResult("hist-grow", { content: [{ type: "text", text: "ok" }] }, false);
+    expect(writes.length).toBe(historyWrites);
+  });
+
+  it("bash streaming follows only after its requestAnimationFrame refresh, at the latest height", async () => {
+    vi.stubGlobal("fetch", makeFetchMock());
+    const { initI18n } = await importFreshI18n();
+    await initI18n();
+    const { ToolCardRenderer } = await import("./ui/tool-card.js");
+    const { container, writes, grow } = setupScrollContainer();
+    const frames = [];
+    vi.stubGlobal("requestAnimationFrame", (callback) => {
+      frames.push(callback);
+      return frames.length;
+    });
+    const renderer = new ToolCardRenderer(container);
+    renderer.createToolCard({
+      toolCallId: "bash-raf",
+      toolName: "bash",
+      status: "pending",
+      args: { command: "seq 1 100" },
+    });
+    expect(writes.at(-1)).toBe(1000);
+
+    writes.length = 0;
+    grow(1500);
+    renderer.updateToolCard({
+      toolCallId: "bash-raf",
+      toolName: "bash",
+      status: "streaming",
+      args: { command: "seq 1 100" },
+      partialResult: { content: [{ type: "text", text: "1\n2\n3" }] },
+    });
+    expect(frames).toHaveLength(1);
+    expect(writes).toEqual([]);
+
+    grow(2100);
+    frames.shift()();
+    expect(container.querySelector(".tool-output").textContent).toContain("1\n2\n3");
+    expect(writes.at(-1)).toBe(2100);
+  });
+
+  it("respects a user scroll-up pause and re-arms on the scroll-to-bottom control", async () => {
+    vi.stubGlobal("fetch", makeFetchMock());
+    const { initI18n } = await importFreshI18n();
+    await initI18n();
+    const { ToolCardRenderer } = await import("./ui/tool-card.js");
+    const { container, writes, grow } = setupScrollContainer();
+    const { createScrollOwner } = await import("./session/scroll-ownership.js");
+    const owner = createScrollOwner({ container });
+    const renderer = new ToolCardRenderer(container, { scrollOwner: owner });
+    renderer.createToolCard({
+      toolCallId: "live-user",
+      toolName: "read",
+      status: "pending",
+      args: { path: "a.txt" },
+    });
+    expect(renderer.scrollOwner.isFollowing()).toBe(true);
+
+    container.dispatchEvent(new Event("wheel"));
+    container.scrollTop = 50;
+    container.dispatchEvent(new Event("scroll"));
+    expect(renderer.scrollOwner.isFollowing()).toBe(false);
+    writes.length = 0;
+    grow(1600);
+    renderer.updateToolCard({
+      toolCallId: "live-user",
+      toolName: "read",
+      status: "streaming",
+      args: { path: "a.txt" },
+      partialResult: { content: [{ type: "text", text: "out" }] },
+    });
+    expect(writes).toEqual([]);
+    expect(container.scrollTop).toBe(50);
+
+    renderer.scrollOwner.followBottom();
+    expect(renderer.scrollOwner.isFollowing()).toBe(true);
+    writes.length = 0;
+    grow(2200);
+    renderer.updateToolCard({
+      toolCallId: "live-user",
+      toolName: "read",
+      status: "streaming",
+      args: { path: "a.txt" },
+      partialResult: { content: [{ type: "text", text: "more" }] },
+    });
+    expect(writes.at(-1)).toBe(2200);
+  });
+
+  it("a queued bash refresh from a cleared view never scrolls the next session", async () => {
+    vi.stubGlobal("fetch", makeFetchMock());
+    const { initI18n } = await importFreshI18n();
+    await initI18n();
+    const { ToolCardRenderer } = await import("./ui/tool-card.js");
+    const { container, writes, grow } = setupScrollContainer();
+    const frames = [];
+    vi.stubGlobal("requestAnimationFrame", (callback) => {
+      frames.push(callback);
+      return frames.length;
+    });
+    const renderer = new ToolCardRenderer(container);
+    renderer.createToolCard({
+      toolCallId: "bash-clear",
+      toolName: "bash",
+      status: "pending",
+      args: { command: "ls" },
+    });
+    renderer.updateToolCard({
+      toolCallId: "bash-clear",
+      toolName: "bash",
+      status: "streaming",
+      args: { command: "ls" },
+      partialResult: { content: [{ type: "text", text: "x" }] },
+    });
+    renderer.clear();
+    writes.length = 0;
+    grow(3000);
+    frames.forEach((callback) => {
+      callback();
+    });
+    expect(writes).toEqual([]);
+  });
+
+  it("an image decoding after a live result follows the tail; history images do not", async () => {
+    vi.stubGlobal("fetch", makeFetchMock());
+    const { initI18n } = await importFreshI18n();
+    await initI18n();
+    const { ToolCardRenderer } = await import("./ui/tool-card.js");
+    const { container, writes, grow } = setupScrollContainer();
+    const renderer = new ToolCardRenderer(container);
+    renderer.createToolCard({
+      toolCallId: "img-live",
+      toolName: "read",
+      status: "streaming",
+      args: { path: "a.png" },
+    });
+    grow(1400);
+    renderer.finalizeToolCard(
+      "img-live",
+      {
+        content: [
+          { type: "text", text: "ok" },
+          { type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" },
+        ],
+      },
+      false,
+    );
+    const liveImg = container.querySelector("img.tool-media-image");
+    expect(liveImg).not.toBeNull();
+    writes.length = 0;
+    grow(1900);
+    liveImg.dispatchEvent(new Event("load"));
+    expect(writes.at(-1)).toBe(1900);
+
+    const historyCard = renderer.createHistoryCard({
+      toolCallId: "img-history",
+      toolName: "read",
+      args: { path: "b.png" },
+    });
+    renderer.addHistoryResult(
+      "img-history",
+      {
+        content: [{ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" }],
+      },
+      false,
+    );
+    const historyImg = historyCard.querySelector("img.tool-media-image");
+    expect(historyImg).not.toBeNull();
+    writes.length = 0;
+    grow(2400);
+    historyImg.dispatchEvent(new Event("load"));
+    expect(writes).toEqual([]);
+  });
+  it("late image load callbacks after clear or destroy never scroll the transcript", async () => {
+    vi.stubGlobal("fetch", makeFetchMock());
+    const { initI18n } = await importFreshI18n();
+    await initI18n();
+    const { ToolCardRenderer } = await import("./ui/tool-card.js");
+    const { container, writes, grow } = setupScrollContainer();
+    const renderer = new ToolCardRenderer(container);
+
+    renderer.createToolCard({
+      toolCallId: "img-clear",
+      toolName: "read",
+      status: "streaming",
+      args: { path: "a.png" },
+    });
+    grow(1400);
+    renderer.finalizeToolCard(
+      "img-clear",
+      { content: [{ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" }] },
+      false,
+    );
+    const clearedImg = container.querySelector("img.tool-media-image");
+    expect(clearedImg).not.toBeNull();
+    renderer.clear();
+    writes.length = 0;
+    grow(1900);
+    clearedImg.dispatchEvent(new Event("load"));
+    expect(writes).toEqual([]);
+
+    renderer.createToolCard({
+      toolCallId: "img-destroy",
+      toolName: "read",
+      status: "streaming",
+      args: { path: "b.png" },
+    });
+    grow(2100);
+    renderer.finalizeToolCard(
+      "img-destroy",
+      { content: [{ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" }] },
+      false,
+    );
+    const destroyedImg = container.querySelector("img.tool-media-image");
+    expect(destroyedImg).not.toBeNull();
+    renderer.destroy();
+    writes.length = 0;
+    grow(2400);
+    destroyedImg.dispatchEvent(new Event("load"));
+    expect(writes).toEqual([]);
+  });
+
+  it("an image load error replaces the image with a placeholder and follows a live card", async () => {
+    vi.stubGlobal("fetch", makeFetchMock());
+    const { initI18n } = await importFreshI18n();
+    await initI18n();
+    const { ToolCardRenderer } = await import("./ui/tool-card.js");
+    const { container, writes, grow } = setupScrollContainer();
+    const renderer = new ToolCardRenderer(container);
+    renderer.createToolCard({
+      toolCallId: "img-error",
+      toolName: "read",
+      status: "streaming",
+      args: { path: "c.png" },
+    });
+    grow(1500);
+    renderer.finalizeToolCard(
+      "img-error",
+      { content: [{ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" }] },
+      false,
+    );
+    const img = container.querySelector("img.tool-media-image");
+    expect(img).not.toBeNull();
+    writes.length = 0;
+    grow(1800);
+    img.dispatchEvent(new Event("error"));
+    expect(container.querySelector("img.tool-media-image")).toBeNull();
+    const placeholder = container.querySelector(".tool-media-placeholder");
+    expect(placeholder).not.toBeNull();
+    expect(placeholder.dataset.reason).toBe("loadFailed");
+    expect(writes.at(-1)).toBe(1800);
+  });
 });

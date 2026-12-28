@@ -98,6 +98,10 @@ it.each([
   for (const token of tokens) expect(block).toContain(token);
 });
 
+it("uses the Gruvbox green for light-theme success indicators", () => {
+  expect(themeCssBlock("gruvbox-light")).toContain("--success: #427b58;");
+});
+
 it("includes paper-light in every light-theme component selector group", () => {
   for (const file of [
     "public/style.css",

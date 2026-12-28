@@ -4969,19 +4969,12 @@ function handleAgentStart(event = null) {
 // pi's auto-retry is re-hitting the SAME model after a transient error. The
 // session is busy on the failing model during the backoff; surface that so the
 // UI doesn't look idle and the model switcher knows to abort before switching.
-function handleAutoRetryStart(event = null) {
+function handleAutoRetryStart() {
   agentRunActive = true;
   isAutoRetrying = true;
   lastTurnErrored = true;
   state.setStreaming(true);
   showTypingIndicator(true);
-  const attempt = event?.attempt;
-  const maxAttempts = event?.maxAttempts;
-  if (attempt && maxAttempts) {
-    writeTransientStatus(`Retrying (${attempt}/${maxAttempts})...`);
-  } else {
-    writeTransientStatus("Retrying…");
-  }
   updateUI();
 }
 

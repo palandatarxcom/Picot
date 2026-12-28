@@ -5559,7 +5559,6 @@ html.macos-overlay .settings-drag-region {
   border: 1px solid var(--border);
   /* design-token-ignore: user bubble keeps a bespoke 12px radius between --radius-md and --radius */
   border-radius: 12px;
-  border-bottom-right-radius: 6px;
   /* design-token-ignore: tighter bubble padding than the panel default */
   padding: var(--space-1) var(--space-2);
   backdrop-filter: blur(12px);
