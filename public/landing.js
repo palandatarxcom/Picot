@@ -97,6 +97,7 @@ import {
   localStorageTabBackend,
   preferenceTabBackend,
 } from "./tabs/session-tab-store.js";
+import { renderThemeGrid } from "./theme-grid.js";
 import { applyTheme, getCurrentTheme, themes } from "./themes.js";
 import { showDomConfirm } from "./ui/dom-confirm.js";
 import { WindowCloseCoordinator } from "./window-close-coordinator.js";
@@ -856,21 +857,9 @@ const LANDING_FUNCTIONAL_SETTINGS_TABS = new Set([
 function buildLandingThemeGrid() {
   const grid = document.getElementById("theme-grid");
   if (!grid) return;
-  grid.replaceChildren();
-  const current = getCurrentTheme();
-  for (const [id, theme] of Object.entries(themes)) {
-    const btn = document.createElement("button");
-    btn.className = `theme-swatch${current === id ? " active" : ""}`;
-    const colors = document.createElement("span");
-    colors.className = "swatch-colors";
-    for (const color of theme.colors || []) {
-      const dot = document.createElement("span");
-      dot.className = "swatch-dot";
-      dot.style.background = color;
-      colors.appendChild(dot);
-    }
-    btn.appendChild(colors);
-    btn.addEventListener("click", (event) => {
+  renderThemeGrid(grid, {
+    current: getCurrentTheme(),
+    onSelect: (id, btn, event) => {
       // Render + cookie now, DB mirror for durability (SPEC §6.2 step 3).
       void saveUserRenderPreference({
         client: preferencesClient,
@@ -882,9 +871,8 @@ function buildLandingThemeGrid() {
         s.classList.remove("active");
       });
       btn.classList.add("active");
-    });
-    grid.appendChild(btn);
-  }
+    },
+  });
 }
 
 function buildLandingLanguageSelector() {

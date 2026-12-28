@@ -182,6 +182,39 @@ test("places the preview workspace below the shared header", () => {
   expect(content).toContain(document.getElementById("file-sidebar"));
 });
 
+test("workspace appearance renders dark and light theme groups with accessible names", async () => {
+  await import("./app.js?theme-grid-appearance");
+  document.getElementById("settings-btn").click();
+  document.querySelector('[data-settings-tab="appearance"]').click();
+  const groups = [...document.querySelectorAll("#theme-grid .theme-group")];
+  expect(groups.map((group) => group.dataset.themeGroup)).toEqual(["dark", "light"]);
+  expect(
+    groups.map((group) =>
+      [...group.querySelectorAll(".theme-swatch")].map((btn) => btn.getAttribute("aria-label")),
+    ),
+  ).toEqual([
+    ["Dusk", "Dawn", "Midnight", "Gruvbox Dark", "Ink Dark"],
+    ["Clean", "Terracotta", "Gruvbox Light", "Sage", "Paper Light"],
+  ]);
+  expect(
+    groups.map((group) =>
+      [...group.querySelectorAll(".theme-swatch .theme-name")].map((label) => label.textContent),
+    ),
+  ).toEqual([
+    ["Dusk", "Dawn", "Midnight", "Gruvbox Dark", "Ink Dark"],
+    ["Clean", "Terracotta", "Gruvbox Light", "Sage", "Paper Light"],
+  ]);
+});
+
+test("workspace appearance styles the Chat interface select with the shared control class", async () => {
+  await import("./app.js?chat-interface-select-style");
+  document.getElementById("settings-btn").click();
+  document.querySelector('[data-settings-tab="appearance"]').click();
+  const select = document.getElementById("settings-chat-interface-mode");
+  expect(select.classList.contains("ui-select")).toBe(true);
+  expect(select.classList.contains("settings-chat-interface-select")).toBe(true);
+});
+
 test("initializes the application without reporting existing i18n keys as missing", async () => {
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 

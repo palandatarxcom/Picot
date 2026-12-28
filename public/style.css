@@ -351,6 +351,10 @@ body.landing-mode #landing {
   position: relative;
   transition: background 0.15s var(--ease);
 }
+:where(.sidebar) + .sidebar-resizer {
+  background: var(--header-bg);
+}
+
 .sidebar-resizer:hover,
 .sidebar-resizer.dragging,
 .sidebar-resizer:focus-visible {
@@ -3667,6 +3671,13 @@ html.macos-overlay .settings-drag-region {
   gap: var(--space-5);
 }
 
+.settings-section {
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-glass);
+}
+
 .settings-section-title {
   font-size: var(--font-size-md);
   letter-spacing: 0.06em;
@@ -4524,8 +4535,17 @@ html.macos-overlay .settings-drag-region {
 .settings-language-select,
 .settings-terminal-theme-select,
 .settings-preview-theme-select,
-.settings-markdown-theme-select {
+.settings-markdown-theme-select,
+.settings-control-stack {
   width: min(220px, 48%);
+}
+
+/* The Chat interface control stacks its status note below the select; the
+   wrapper owns the width so the select matches the other settings dropdowns. */
+.settings-control-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
 }
 
 .settings-number {
@@ -4883,13 +4903,6 @@ html.macos-overlay .settings-drag-region {
     display: none;
   }
 
-  .settings-section {
-    padding: var(--space-2);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
-    background: var(--bg-glass);
-  }
-
   .settings-row {
     flex-wrap: wrap;
     align-items: flex-start;
@@ -4986,10 +4999,6 @@ html.macos-overlay .settings-drag-region {
     width: 100%;
     justify-content: flex-end;
     flex-wrap: wrap;
-  }
-
-  .theme-grid {
-    grid-template-columns: minmax(0, 1fr);
   }
 
   .settings-extension-row,
@@ -5117,14 +5126,22 @@ html.macos-overlay .settings-drag-region {
 
 /* Theme grid */
 .theme-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
+  display: flex;
+  flex-direction: column;
   gap: var(--space-1-5);
   margin-bottom: 0;
 }
 
+/* One row per dark/light group on desktop; wraps within a group when narrow. */
+.theme-group {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(86px, 1fr));
+  gap: var(--space-1-5);
+}
+
 .theme-swatch {
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: var(--space-2);
@@ -5273,6 +5290,12 @@ html.macos-overlay .settings-drag-region {
   display: flex;
   gap: var(--space-1);
   flex-shrink: 0;
+}
+
+.theme-name {
+  font-size: var(--font-size-sm);
+  line-height: 1.2;
+  overflow-wrap: anywhere;
 }
 
 .swatch-dot {
@@ -5569,7 +5592,9 @@ html.macos-overlay .settings-drag-region {
    where the global rule already contrasts. */
 :root[data-theme="clean"] .message.user .message-content code,
 :root[data-theme="terracotta"] .message.user .message-content code,
-:root[data-theme="sage"] .message.user .message-content code {
+:root[data-theme="sage"] .message.user .message-content code,
+:root[data-theme="gruvbox-light"] .message.user .message-content code,
+:root[data-theme="paper-light"] .message.user .message-content code {
   background: rgba(255, 255, 255, 0.22);
   border: 1px solid rgba(255, 255, 255, 0.35);
   color: inherit;
@@ -6317,7 +6342,9 @@ html[data-markdown-theme] .file-markdown-preview h3::before {
 
 :root[data-theme="clean"] .code-block-wrapper,
 :root[data-theme="terracotta"] .code-block-wrapper,
-:root[data-theme="sage"] .code-block-wrapper {
+:root[data-theme="sage"] .code-block-wrapper,
+:root[data-theme="gruvbox-light"] .code-block-wrapper,
+:root[data-theme="paper-light"] .code-block-wrapper {
   background: rgba(0, 0, 0, 0.03);
 }
 
@@ -6894,7 +6921,9 @@ body.hide-thinking .thinking-block {
 
 :root[data-theme="clean"] .tool-args,
 :root[data-theme="terracotta"] .tool-args,
-:root[data-theme="sage"] .tool-args {
+:root[data-theme="sage"] .tool-args,
+:root[data-theme="gruvbox-light"] .tool-args,
+:root[data-theme="paper-light"] .tool-args {
   background: rgba(0, 0, 0, 0.03);
 }
 
@@ -6914,7 +6943,9 @@ body.hide-thinking .thinking-block {
 
 :root[data-theme="clean"] .tool-output,
 :root[data-theme="terracotta"] .tool-output,
-:root[data-theme="sage"] .tool-output {
+:root[data-theme="sage"] .tool-output,
+:root[data-theme="gruvbox-light"] .tool-output,
+:root[data-theme="paper-light"] .tool-output {
   background: rgba(0, 0, 0, 0.02);
 }
 
@@ -6959,14 +6990,18 @@ body.hide-thinking .thinking-block {
 
 :root[data-theme="clean"] .diff-removed,
 :root[data-theme="terracotta"] .diff-removed,
-:root[data-theme="sage"] .diff-removed {
+:root[data-theme="sage"] .diff-removed,
+:root[data-theme="gruvbox-light"] .diff-removed,
+:root[data-theme="paper-light"] .diff-removed {
   background: rgba(220, 80, 80, 0.08);
   color: #b84040;
 }
 
 :root[data-theme="clean"] .diff-added,
 :root[data-theme="terracotta"] .diff-added,
-:root[data-theme="sage"] .diff-added {
+:root[data-theme="sage"] .diff-added,
+:root[data-theme="gruvbox-light"] .diff-added,
+:root[data-theme="paper-light"] .diff-added {
   background: rgba(40, 160, 90, 0.08);
   color: #1a8a5a;
 }
@@ -7055,14 +7090,18 @@ body.hide-thinking .thinking-block {
 
 :root[data-theme="clean"] .tool-preview-row.diff-removed,
 :root[data-theme="terracotta"] .tool-preview-row.diff-removed,
-:root[data-theme="sage"] .tool-preview-row.diff-removed {
+:root[data-theme="sage"] .tool-preview-row.diff-removed,
+:root[data-theme="gruvbox-light"] .tool-preview-row.diff-removed,
+:root[data-theme="paper-light"] .tool-preview-row.diff-removed {
   background: rgba(220, 80, 80, 0.1);
   color: inherit;
 }
 
 :root[data-theme="clean"] .tool-preview-row.diff-added,
 :root[data-theme="terracotta"] .tool-preview-row.diff-added,
-:root[data-theme="sage"] .tool-preview-row.diff-added {
+:root[data-theme="sage"] .tool-preview-row.diff-added,
+:root[data-theme="gruvbox-light"] .tool-preview-row.diff-added,
+:root[data-theme="paper-light"] .tool-preview-row.diff-added {
   background: rgba(40, 160, 90, 0.1);
   color: inherit;
 }
@@ -7115,13 +7154,17 @@ body.hide-thinking .thinking-block {
 
 :root[data-theme="clean"] .tool-preview-row.diff-removed .tool-preview-word,
 :root[data-theme="terracotta"] .tool-preview-row.diff-removed .tool-preview-word,
-:root[data-theme="sage"] .tool-preview-row.diff-removed .tool-preview-word {
+:root[data-theme="sage"] .tool-preview-row.diff-removed .tool-preview-word,
+:root[data-theme="gruvbox-light"] .tool-preview-row.diff-removed .tool-preview-word,
+:root[data-theme="paper-light"] .tool-preview-row.diff-removed .tool-preview-word {
   background: rgba(200, 50, 50, 0.34);
 }
 
 :root[data-theme="clean"] .tool-preview-row.diff-added .tool-preview-word,
 :root[data-theme="terracotta"] .tool-preview-row.diff-added .tool-preview-word,
-:root[data-theme="sage"] .tool-preview-row.diff-added .tool-preview-word {
+:root[data-theme="sage"] .tool-preview-row.diff-added .tool-preview-word,
+:root[data-theme="gruvbox-light"] .tool-preview-row.diff-added .tool-preview-word,
+:root[data-theme="paper-light"] .tool-preview-row.diff-added .tool-preview-word {
   background: rgba(30, 140, 75, 0.32);
 }
 
@@ -7157,13 +7200,17 @@ body.hide-thinking .thinking-block {
 
 :root[data-theme="clean"] .tool-diff-line.tool-diff-removed,
 :root[data-theme="terracotta"] .tool-diff-line.tool-diff-removed,
-:root[data-theme="sage"] .tool-diff-line.tool-diff-removed {
+:root[data-theme="sage"] .tool-diff-line.tool-diff-removed,
+:root[data-theme="gruvbox-light"] .tool-diff-line.tool-diff-removed,
+:root[data-theme="paper-light"] .tool-diff-line.tool-diff-removed {
   background: rgba(220, 80, 80, 0.1);
 }
 
 :root[data-theme="clean"] .tool-diff-line.tool-diff-added,
 :root[data-theme="terracotta"] .tool-diff-line.tool-diff-added,
-:root[data-theme="sage"] .tool-diff-line.tool-diff-added {
+:root[data-theme="sage"] .tool-diff-line.tool-diff-added,
+:root[data-theme="gruvbox-light"] .tool-diff-line.tool-diff-added,
+:root[data-theme="paper-light"] .tool-diff-line.tool-diff-added {
   background: rgba(40, 160, 90, 0.1);
 }
 /* The sign keeps its colour from the collapsed preview's marker palette. */
@@ -7834,7 +7881,9 @@ body.hide-thinking .thinking-block {
 
 :root[data-theme="clean"] .composer-card:not(:focus-within):not(.streaming),
 :root[data-theme="terracotta"] .composer-card:not(:focus-within):not(.streaming),
-:root[data-theme="sage"] .composer-card:not(:focus-within):not(.streaming) {
+:root[data-theme="sage"] .composer-card:not(:focus-within):not(.streaming),
+:root[data-theme="gruvbox-light"] .composer-card:not(:focus-within):not(.streaming),
+:root[data-theme="paper-light"] .composer-card:not(:focus-within):not(.streaming) {
   border-color: var(--border-hover);
 }
 
@@ -9879,18 +9928,26 @@ body.file-dragging * {
 :root[data-theme="clean"] .file-icon,
 :root[data-theme="terracotta"] .file-icon,
 :root[data-theme="sage"] .file-icon,
+:root[data-theme="gruvbox-light"] .file-icon,
+:root[data-theme="paper-light"] .file-icon,
 :root[data-theme="clean"] .git-tree-file-icon,
 :root[data-theme="terracotta"] .git-tree-file-icon,
 :root[data-theme="sage"] .git-tree-file-icon,
+:root[data-theme="gruvbox-light"] .git-tree-file-icon,
+:root[data-theme="paper-light"] .git-tree-file-icon,
 :root[data-theme="clean"] .git-tree-folder-icon,
 :root[data-theme="terracotta"] .git-tree-folder-icon,
-:root[data-theme="sage"] .git-tree-folder-icon {
+:root[data-theme="sage"] .git-tree-folder-icon,
+:root[data-theme="gruvbox-light"] .git-tree-folder-icon,
+:root[data-theme="paper-light"] .git-tree-folder-icon {
   opacity: 0.9;
 }
 
 :root[data-theme="clean"] .file-type-icon,
 :root[data-theme="terracotta"] .file-type-icon,
-:root[data-theme="sage"] .file-type-icon {
+:root[data-theme="sage"] .file-type-icon,
+:root[data-theme="gruvbox-light"] .file-type-icon,
+:root[data-theme="paper-light"] .file-type-icon {
   filter: saturate(1.45);
 }
 

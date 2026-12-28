@@ -19,7 +19,9 @@
 /* Light themes use a higher-alpha frosted token already; nothing to do. */
 :root[data-theme="clean"] .rpiv-todo-panel,
 :root[data-theme="terracotta"] .rpiv-todo-panel,
-:root[data-theme="sage"] .rpiv-todo-panel {
+:root[data-theme="sage"] .rpiv-todo-panel,
+:root[data-theme="gruvbox-light"] .rpiv-todo-panel,
+:root[data-theme="paper-light"] .rpiv-todo-panel {
   background: var(--bg-frosted);
   box-shadow:
     0 2px 8px rgba(0, 0, 0, 0.08),

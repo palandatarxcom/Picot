@@ -7,6 +7,7 @@ import {
   resolveTerminalTheme,
   TerminalTab,
 } from "./terminal-tab.js";
+import { themes } from "./themes.js";
 
 // xterm probes a canvas 2D context during module load to detect renderer
 // capabilities. jsdom does not implement getContext, which only emits a noisy
@@ -405,6 +406,112 @@ test("maps Picot CSS variables and a light theme to xterm colors", () => {
     cursorAccent: "#fefefe",
     selection: "#dddddd",
     red: "#c72424",
+  });
+});
+// Every registered theme must pick its ANSI palette from its own `dark` flag,
+// not from a hardcoded id list. The first two entries used to be missing.
+const THEME_ANSI_MATRIX = [
+  ["night", true],
+  ["dawn", true],
+  ["midnight", true],
+  ["gruvbox-dark", true],
+  ["ink-dark", true],
+  ["clean", false],
+  ["terracotta", false],
+  ["gruvbox-light", false],
+  ["sage", false],
+  ["paper-light", false],
+];
+
+test("the terminal ANSI palette matrix covers every registered theme", () => {
+  expect(THEME_ANSI_MATRIX.map(([id]) => id)).toEqual(Object.keys(themes));
+  for (const [id, dark] of THEME_ANSI_MATRIX) {
+    expect(themes[id].dark, id).toBe(dark);
+  }
+});
+
+test.each(
+  THEME_ANSI_MATRIX,
+)("picotThemeToXterm follows theme.dark for %s (dark=%s)", (themeId, dark) => {
+  document.documentElement.setAttribute("data-theme", themeId);
+  const xterm = picotThemeToXterm();
+  expect(xterm.red).toBe(dark ? "#cd3131" : "#c72424");
+  expect(xterm.green).toBe(dark ? "#0dbc79" : "#008000");
+  expect(xterm.yellow).toBe(dark ? "#e5e510" : "#b58900");
+  expect(xterm.blue).toBe(dark ? "#2472c8" : "#0000ff");
+  expect(xterm.magenta).toBe(dark ? "#bc3fbc" : "#a020f0");
+  expect(xterm.cyan).toBe(dark ? "#11a8cd" : "#008080");
+  expect(xterm.white).toBe(dark ? "#e5e5e5" : "#ffffff");
+  expect(xterm.brightBlack).toBe(dark ? "#666666" : "#808080");
+  expect(xterm.brightGreen).toBe(dark ? "#23d18b" : "#00b300");
+  expect(xterm.brightBlue).toBe(dark ? "#3b8eea" : "#4040ff");
+  expect(xterm.brightCyan).toBe(dark ? "#29b8db" : "#00b3b3");
+  expect(resolveTerminalTheme("system")).toEqual(xterm);
+});
+
+test("a missing or empty data-theme attribute keeps the default dark fallback", () => {
+  document.documentElement.removeAttribute("data-theme");
+  expect(picotThemeToXterm().red).toBe("#cd3131");
+  document.documentElement.setAttribute("data-theme", "");
+  expect(picotThemeToXterm().red).toBe("#cd3131");
+});
+
+test("an unknown theme id keeps the existing light ANSI fallback", () => {
+  document.documentElement.setAttribute("data-theme", "not-a-registered-theme");
+  const xterm = picotThemeToXterm();
+  expect(xterm.red).toBe("#c72424");
+  expect(xterm.brightBlack).toBe("#808080");
+});
+
+test("picotThemeToXterm falls back to default colors when the CSS vars are unset", () => {
+  document.documentElement.removeAttribute("data-theme");
+  document.documentElement.removeAttribute("style");
+  expect(picotThemeToXterm()).toMatchObject({
+    background: "#000000",
+    foreground: "#e5e5e5",
+    cursor: "#e5e5e5",
+    cursorAccent: "#000000",
+    selection: "rgba(255,255,255,0.2)",
+  });
+});
+
+test.each([
+  "night",
+  "paper-light",
+  "not-a-registered-theme",
+])("resolveTerminalTheme('dark') keeps the canonical dark palette with %s active", (activeTheme) => {
+  document.documentElement.setAttribute("data-theme", activeTheme);
+  expect(resolveTerminalTheme("dark")).toMatchObject({
+    background: "#212121",
+    foreground: "rgba(255, 255, 255, 0.88)",
+    cursor: "rgba(255, 255, 255, 0.88)",
+    cursorAccent: "#212121",
+    selection: "rgba(255, 255, 255, 0.2)",
+    red: "#cd3131",
+    white: "#e5e5e5",
+    brightBlack: "#666666",
+    brightBlue: "#3b8eea",
+    brightCyan: "#29b8db",
+  });
+});
+
+test.each([
+  "night",
+  "paper-light",
+  "not-a-registered-theme",
+])("resolveTerminalTheme('light') keeps the canonical light palette with %s active", (activeTheme) => {
+  document.documentElement.setAttribute("data-theme", activeTheme);
+  expect(resolveTerminalTheme("light")).toMatchObject({
+    background: "#ffffff",
+    foreground: "rgba(0, 0, 0, 0.88)",
+    cursor: "rgba(0, 0, 0, 0.88)",
+    cursorAccent: "#ffffff",
+    selection: "rgba(0, 0, 0, 0.2)",
+    red: "#c72424",
+    white: "#ffffff",
+    brightBlack: "#808080",
+    brightBlue: "#4040ff",
+    brightCyan: "#00b3b3",
   });
 });
 

@@ -194,6 +194,7 @@ import { formatTerminalStartError, TerminalPanel } from "./terminal-panel.js";
 import { TerminalSearch } from "./terminal-search.js";
 import { TerminalStallWatchdog } from "./terminal-stall-watchdog.js";
 import { resolveTerminalTheme, TerminalTab } from "./terminal-tab.js";
+import { renderThemeGrid } from "./theme-grid.js";
 import { applyTheme, getCurrentTheme, themes } from "./themes.js";
 import { createHostFileMentionSearch, setupAtFileMention } from "./ui/at-file-mention.js";
 import {
@@ -13899,22 +13900,9 @@ async function reconcileAgentPreferences() {
 }
 
 function buildThemeGrid() {
-  themeGrid.replaceChildren();
-  const current = getCurrentTheme();
-
-  for (const [id, theme] of Object.entries(themes)) {
-    const btn = document.createElement("button");
-    btn.className = `theme-swatch${current === id ? " active" : ""}`;
-    const colors = document.createElement("span");
-    colors.className = "swatch-colors";
-    for (const color of theme.colors || []) {
-      const dot = document.createElement("span");
-      dot.className = "swatch-dot";
-      dot.style.background = color;
-      colors.appendChild(dot);
-    }
-    btn.appendChild(colors);
-    btn.addEventListener("click", (event) => {
+  renderThemeGrid(themeGrid, {
+    current: getCurrentTheme(),
+    onSelect: (id, btn, event) => {
       // User-initiated theme change: render + cookie now, DB mirror for
       // durability across restarts and machines (SPEC §6.2 step 3).
       void saveUserRenderPreference({
@@ -13933,9 +13921,8 @@ function buildThemeGrid() {
         s.classList.remove("active");
       });
       btn.classList.add("active");
-    });
-    themeGrid.appendChild(btn);
-  }
+    },
+  });
 }
 
 function refreshUsageIframeLocale() {

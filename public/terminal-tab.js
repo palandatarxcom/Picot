@@ -11,6 +11,7 @@
  */
 import { loadTerminalFont } from "./terminal-font.js";
 import { serializeTerminalCheckpoint } from "./terminal-serializer.js";
+import { themes } from "./themes.js";
 
 export class TerminalTab {
   constructor({
@@ -440,7 +441,6 @@ function decodeBase64(b64) {
   return bytes;
 }
 
-const TERMINAL_DARK_THEMES = new Set(["night", "dawn", "midnight"]);
 const ANSI_DARK = {
   black: "#000000",
   red: "#cd3131",
@@ -483,7 +483,9 @@ export function picotThemeToXterm() {
   const cs = getComputedStyle(document.documentElement);
   const get = (name) => cs.getPropertyValue(name).trim();
   const themeId = document.documentElement.getAttribute("data-theme") || "night";
-  const ansi = TERMINAL_DARK_THEMES.has(themeId) ? ANSI_DARK : ANSI_LIGHT;
+  // The theme's own dark flag selects the palette; an unknown id keeps the
+  // light ANSI fallback it had before.
+  const ansi = themes[themeId]?.dark ? ANSI_DARK : ANSI_LIGHT;
   return {
     background: get("--bg-solid") || "#000000",
     foreground: get("--text-primary") || "#e5e5e5",

@@ -34,6 +34,15 @@ test("applies the saved theme before theme CSS can paint", () => {
 });
 
 test.each([
+  "gruvbox-dark",
+  "gruvbox-light",
+  "ink-dark",
+  "paper-light",
+])("restores %s before first paint", (theme) => {
+  expect(runThemeBootstrap(theme)).toBe(theme);
+});
+
+test.each([
   ["light", "terracotta"],
   ["dark", "night"],
   ["unknown", "night"],

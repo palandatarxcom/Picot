@@ -691,6 +691,24 @@ test("landing settings: all tabs functional; MCP reveal follows installed packag
       .classList.contains("active"),
   ).toBe(true);
   expect(panel.querySelectorAll("#theme-grid .theme-swatch").length).toBeGreaterThan(0);
+  const themeGroups = [...panel.querySelectorAll("#theme-grid .theme-group")];
+  expect(themeGroups.map((group) => group.dataset.themeGroup)).toEqual(["dark", "light"]);
+  expect(
+    themeGroups.map((group) =>
+      [...group.querySelectorAll(".theme-swatch")].map((btn) => btn.getAttribute("aria-label")),
+    ),
+  ).toEqual([
+    ["Dusk", "Dawn", "Midnight", "Gruvbox Dark", "Ink Dark"],
+    ["Clean", "Terracotta", "Gruvbox Light", "Sage", "Paper Light"],
+  ]);
+  expect(
+    themeGroups.map((group) =>
+      [...group.querySelectorAll(".theme-swatch .theme-name")].map((label) => label.textContent),
+    ),
+  ).toEqual([
+    ["Dusk", "Dawn", "Midnight", "Gruvbox Dark", "Ink Dark"],
+    ["Clean", "Terracotta", "Gruvbox Light", "Sage", "Paper Light"],
+  ]);
 });
 
 test("session-row seam routes prepare → commit → navigate", async () => {
@@ -1605,6 +1623,13 @@ test("landing Settings → Appearance shows the saved classic launch mode", asyn
   // Cold start really is the classic shell: no tab bar, only the project bind.
   expect(document.body.classList.contains("chat-interface-tabs")).toBe(false);
   expect(harness.prepares).toEqual([{ targetCwd: "/work/alpha", options: { bindOnly: true } }]);
+});
+
+test("landing Settings styles the Chat interface select with the shared control class", async () => {
+  await bootClassicLandingAndOpenAppearance();
+  const select = document.getElementById("settings-chat-interface-mode");
+  expect(select.classList.contains("ui-select")).toBe(true);
+  expect(select.classList.contains("settings-chat-interface-select")).toBe(true);
 });
 
 test("landing Settings saves the mode for the next launch and switches nothing", async () => {

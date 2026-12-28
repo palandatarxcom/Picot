@@ -262,6 +262,78 @@ describe("settings page split", () => {
     expect(baseDivider).not.toMatch(/display:\s*none/);
   });
 
+  test("applies the settings section card frame at every width", () => {
+    const css = readFileSync(join(process.cwd(), "public/style.css"), "utf8");
+
+    // The narrow layout originally carried the card frame; wide windows must
+    // match it instead of rendering bare sections.
+    const withoutMedia = css.replace(/@media[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/g, "");
+    const baseSection = withoutMedia.match(/(?:^|\n)\.settings-section\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(baseSection).toMatch(/padding:\s*var\(--space-2\)/);
+    expect(baseSection).toMatch(/border:\s*1px solid var\(--border\)/);
+    expect(baseSection).toMatch(/border-radius:\s*var\(--radius-md\)/);
+    expect(baseSection).toMatch(/background:\s*var\(--bg-glass\)/);
+
+    // The narrow breakpoint still wraps rows and scrolls the nav; moving the
+    // card frame out must not disturb those rules.
+    const narrowBlocks = [...css.matchAll(/@media \(max-width: 920px\) \{([\s\S]*?)\n\}/g)].map(
+      (match) => match[1],
+    );
+    const settingsBlock = narrowBlocks.find((block) => block.includes(".settings-row"));
+    expect(settingsBlock).toBeTruthy();
+    expect(settingsBlock).not.toMatch(/\.settings-section\s*\{/);
+    expect(settingsBlock).toMatch(/\.settings-row\s*\{[^}]*flex-wrap:\s*wrap/s);
+  });
+
+  test("never nests one settings card section inside another", () => {
+    const dom = new JSDOM(html, { url: "http://localhost" });
+    const nested = dom.window.document.querySelectorAll(".settings-section .settings-section");
+    expect([...nested].map((node) => node.id || node.className)).toEqual([]);
+  });
+
+  test("styles the Chat interface select with the shared ui-select control", () => {
+    const dom = new JSDOM(html, { url: "http://localhost" });
+    const { document } = dom.window;
+    const chatSelect = document.getElementById("settings-chat-interface-mode");
+    expect(chatSelect).not.toBeNull();
+    expect(chatSelect.classList.contains("ui-select")).toBe(true);
+    expect(chatSelect.classList.contains("settings-chat-interface-select")).toBe(true);
+
+    // Every settings-row dropdown shares the same base control and width class
+    // so the Chat interface select cannot drift back to native styling.
+    const rowSelects = [
+      "#setting-language select",
+      "#setting-chat-interface-mode select",
+      "#setting-preview-theme select",
+      "#setting-markdown-theme select",
+      "#setting-terminal-theme select",
+    ].map((selector) => document.querySelector(selector));
+    expect(rowSelects.every(Boolean)).toBe(true);
+    for (const rowSelect of rowSelects) {
+      expect(rowSelect.classList.contains("ui-select")).toBe(true);
+    }
+
+    const css = readFileSync(join(process.cwd(), "public/style.css"), "utf8");
+    const widthRule = css.match(/\.settings-language-select,[^{]*\{[^}]*\}/s)?.[0] ?? "";
+    for (const className of [
+      "settings-language-select",
+      "settings-terminal-theme-select",
+      "settings-preview-theme-select",
+      "settings-markdown-theme-select",
+      "settings-control-stack",
+    ]) {
+      expect(widthRule).toContain(`.${className}`);
+    }
+    expect(widthRule).toMatch(/width:\s*min\(220px,\s*48%\)/);
+
+    const chatStack = chatSelect.closest(".settings-control-stack");
+    expect(chatStack).not.toBeNull();
+    expect(chatStack.querySelector("#settings-chat-interface-mode-note")).not.toBeNull();
+    expect(css).toMatch(
+      /\.settings-control-stack\s*\{[^}]*display:\s*flex;[^}]*flex-direction:\s*column;[^}]*gap:\s*var\(--space-1\);/,
+    );
+  });
+
   test("renames Configuration to Advanced Configuration in every locale", () => {
     const dom = new JSDOM(html, { url: "http://localhost" });
     const { document } = dom.window;

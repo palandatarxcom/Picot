@@ -1,5 +1,5 @@
 /**
- * Theme system — four themes: two light, two dark
+ * Theme system — built-in light and dark themes
  *
  * Storage note: the active theme is persisted in a cookie (not
  * localStorage) as the synchronous render cache that bootstrap reads
@@ -27,6 +27,18 @@ export const themes = {
     colors: ["#000000", "#5a7a9a", "#4a5565", "#4a5a72"],
     vars: {},
   },
+  "gruvbox-dark": {
+    name: "Gruvbox Dark",
+    dark: true,
+    colors: ["#1d2021", "#fe8019", "#83a598", "#d3869b"],
+    vars: {},
+  },
+  "ink-dark": {
+    name: "Ink Dark",
+    dark: true,
+    colors: ["#111720", "#91b6ee", "#89c5aa", "#b9a0e2"],
+    vars: {},
+  },
   clean: {
     name: "Clean",
     dark: false,
@@ -39,10 +51,22 @@ export const themes = {
     colors: ["#f4f1ec", "#b06a48", "#5c2860", "#3a6a9b"],
     vars: {},
   },
+  "gruvbox-light": {
+    name: "Gruvbox Light",
+    dark: false,
+    colors: ["#f9f5d7", "#af3a03", "#076678", "#8f3f71"],
+    vars: {},
+  },
   sage: {
     name: "Sage",
     dark: false,
     colors: ["#f0f2ec", "#6a7d5a", "#4a3860", "#3a6a7a"],
+    vars: {},
+  },
+  "paper-light": {
+    name: "Paper Light",
+    dark: false,
+    colors: ["#ffffff", "#1f62d0", "#1a7f37", "#7a45c8"],
     vars: {},
   },
 };

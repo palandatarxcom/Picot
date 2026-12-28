@@ -2,6 +2,7 @@
 // ABOUTME: Pins the sidebar drag handle contract: sibling placement, drag and
 // ABOUTME: keyboard resizing, width persistence, clamping, and aria state.
 
+import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it } from "vitest";
 import { createSidebarResizer } from "./sidebar-resizer.js";
 
@@ -34,6 +35,13 @@ beforeEach(() => {
   document.body.replaceChildren();
   localStorage.clear();
   setViewportWidth(1400);
+});
+
+it("uses the toolbar background for the left sidebar handle without changing the right handle", () => {
+  const css = readFileSync("public/style.css", "utf8");
+  expect(css).toMatch(
+    /:where\(\.sidebar\)\s*\+\s*\.sidebar-resizer\s*\{\s*background:\s*var\(--header-bg\)/,
+  );
 });
 
 describe("createSidebarResizer", () => {

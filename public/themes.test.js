@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 // ABOUTME: Verifies the theme transition wrapper degrades safely without View Transitions
 // ABOUTME: and forwards the click origin into the CSS custom properties when available.
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { applyTheme, withViewTransition } from "./themes.js";
+import { applyTheme, getCurrentTheme, themes, withViewTransition } from "./themes.js";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -30,6 +31,91 @@ describe("applyTheme", () => {
     expect(() => applyTheme("terracotta", { origin: { x: 10, y: 20 } })).not.toThrow();
     expect(document.documentElement.getAttribute("data-theme")).toBe("terracotta");
   });
+});
+
+it.each([
+  ["gruvbox-dark", true],
+  ["gruvbox-light", false],
+  ["ink-dark", true],
+  ["paper-light", false],
+])("applies and restores %s with the correct color scheme", (id, dark) => {
+  expect(themes[id]?.dark).toBe(dark);
+  applyTheme(id);
+  expect(document.documentElement.dataset.theme).toBe(id);
+  expect(getCurrentTheme()).toBe(id);
+});
+
+it("registers ink-dark and paper-light in dark-then-light order", () => {
+  expect(Object.keys(themes)).toEqual([
+    "night",
+    "dawn",
+    "midnight",
+    "gruvbox-dark",
+    "ink-dark",
+    "clean",
+    "terracotta",
+    "gruvbox-light",
+    "sage",
+    "paper-light",
+  ]);
+  expect(themes["ink-dark"]).toMatchObject({ name: "Ink Dark", dark: true });
+  expect(themes["paper-light"]).toMatchObject({ name: "Paper Light", dark: false });
+});
+
+function themeCssBlock(id) {
+  const css = readFileSync("public/style-theme.css", "utf8");
+  const match = css.match(new RegExp(`:root\\[data-theme="${id}"\\] \\{([\\s\\S]*?)\\n\\}`));
+  expect(match).not.toBeNull();
+  return match[1];
+}
+
+it.each([
+  [
+    "ink-dark",
+    "dark",
+    [
+      "--bg-solid: #111720;",
+      "--text-primary: #eeeeef;",
+      "--text-secondary: #96989c;",
+      "--accent: #91b6ee;",
+      "--border: #ffffff18;",
+    ],
+  ],
+  [
+    "paper-light",
+    "light",
+    [
+      "--bg-solid: #ffffff;",
+      "--text-primary: #1b1b1e;",
+      "--text-secondary: #69696b;",
+      "--accent: #1f62d0;",
+      "--border: #00000017;",
+    ],
+  ],
+])("defines the Herdr v0.1.21 %s palette tokens", (id, scheme, tokens) => {
+  const block = themeCssBlock(id);
+  expect(block).toContain(`color-scheme: ${scheme};`);
+  for (const token of tokens) expect(block).toContain(token);
+});
+
+it("includes paper-light in every light-theme component selector group", () => {
+  for (const file of [
+    "public/style.css",
+    "public/ui/rpiv-todo-mirror-v3.css",
+    "public/ui/subagent-async-mirror.css",
+  ]) {
+    const css = readFileSync(file, "utf8");
+    let checked = 0;
+    for (const segment of css.split("}")) {
+      const brace = segment.indexOf("{");
+      if (brace === -1) continue;
+      const prelude = segment.slice(0, brace);
+      if (!prelude.includes(':root[data-theme="gruvbox-light"]')) continue;
+      expect(prelude, file).toContain(':root[data-theme="paper-light"]');
+      checked += 1;
+    }
+    expect(checked, file).toBeGreaterThan(0);
+  }
 });
 
 describe("withViewTransition", () => {

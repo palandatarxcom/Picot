@@ -23,7 +23,9 @@
 
 :root[data-theme="clean"] .subagent-async-panel,
 :root[data-theme="terracotta"] .subagent-async-panel,
-:root[data-theme="sage"] .subagent-async-panel {
+:root[data-theme="sage"] .subagent-async-panel,
+:root[data-theme="gruvbox-light"] .subagent-async-panel,
+:root[data-theme="paper-light"] .subagent-async-panel {
   --sa-warning: #946000;
   --sa-error: #b63f3f;
 }
