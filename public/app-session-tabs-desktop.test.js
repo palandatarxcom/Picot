@@ -3,7 +3,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { initI18n } from "./i18n.js";
 
 const enMessages = JSON.parse(readFileSync(join(process.cwd(), "public/locales/en.json"), "utf8"));
 
@@ -16,6 +15,9 @@ const S2 = "/sessions/w1-s2.jsonl";
 const S2_TARGET = { workspaceId: W1_ID, sessionId: "s2", instanceId: "inst-two" };
 
 const wsInstances = [];
+const addedListeners = [];
+const activeTimers = new Set();
+const observers = [];
 let sequence = 0;
 let spawnSequence = 0;
 
@@ -837,6 +839,9 @@ function clearAllCookies() {
 
 beforeEach(async () => {
   wsInstances.length = 0;
+  addedListeners.length = 0;
+  activeTimers.clear();
+  observers.length = 0;
   sequence = 0;
   spawnSequence = 0;
   ipc.calls.length = 0;
@@ -887,6 +892,10 @@ beforeEach(async () => {
   harness.boundWorkspaceId = W1_ID;
   harness.pendingBindWorkspaceId = null;
   harness.refusedListFiles = [];
+  harness.targetCwd = W1;
+  harness.gitStatus = null;
+  harness.gitPullGate = null;
+  harness.gitPullResponse = null;
   // Real instances carry their workspace: the background event router resolves a
   // runtime's jsonl row through this list, so the fixture must look like one.
   harness.instances = [
@@ -996,7 +1005,6 @@ beforeEach(async () => {
       }),
     },
   };
-  await initI18n();
   vi.spyOn(console, "debug").mockImplementation(() => {});
   vi.spyOn(console, "log").mockImplementation(() => {});
   vi.spyOn(console, "info").mockImplementation(() => {});
@@ -1013,10 +1021,41 @@ beforeEach(async () => {
     addEventListener() {},
     removeEventListener() {},
   }));
+  const originalAddEventListener = EventTarget.prototype.addEventListener;
+  vi.spyOn(EventTarget.prototype, "addEventListener").mockImplementation(
+    function (type, listener, options) {
+      if (this === globalThis || this === document) {
+        addedListeners.push([this, type, listener, options]);
+      }
+      return originalAddEventListener.call(this, type, listener, options);
+    },
+  );
+  const originalSetTimeout = globalThis.setTimeout;
+  vi.spyOn(globalThis, "setTimeout").mockImplementation((...args) => {
+    const id = originalSetTimeout(...args);
+    activeTimers.add([id, "timeout"]);
+    return id;
+  });
+  const originalSetInterval = globalThis.setInterval;
+  vi.spyOn(globalThis, "setInterval").mockImplementation((...args) => {
+    const id = originalSetInterval(...args);
+    activeTimers.add([id, "interval"]);
+    return id;
+  });
+  const RealMutationObserver = globalThis.MutationObserver;
+  vi.stubGlobal(
+    "MutationObserver",
+    class extends RealMutationObserver {
+      constructor(callback) {
+        super(callback);
+        observers.push(this);
+      }
+    },
+  );
 });
 
 afterEach(() => {
-  for (const socket of wsInstances) socket.close();
+  teardownApp();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   document.documentElement.replaceChildren();
@@ -1033,6 +1072,28 @@ async function afterBoot() {
   return wsInstances.at(-1);
 }
 
+function teardownApp() {
+  for (const socket of wsInstances) socket.close();
+  wsInstances.length = 0;
+  for (const observer of observers) observer.disconnect();
+  observers.length = 0;
+  for (const [target, type, listener, options] of addedListeners) {
+    target.removeEventListener(type, listener, options);
+  }
+  addedListeners.length = 0;
+  for (const [id, kind] of activeTimers) {
+    if (kind === "interval") clearInterval(id);
+    else clearTimeout(id);
+  }
+  activeTimers.clear();
+}
+
+function bootApp() {
+  teardownApp();
+  vi.resetModules();
+  return import("./app.js");
+}
+
 async function expectTabsMounted() {
   await vi.waitFor(
     () => {
@@ -1043,7 +1104,7 @@ async function expectTabsMounted() {
 }
 
 test("closing an idle tab stops its exact runtime and drops the tab", async () => {
-  await import("./app.js?tabs-desktop-close");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -1077,7 +1138,7 @@ test("closing an idle tab stops its exact runtime and drops the tab", async () =
 test("closing a tab whose runtime is already gone stops nothing", async () => {
   harness.instances = [];
   harness.occupancy = [];
-  await import("./app.js?tabs-desktop-close-dormant");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
 
@@ -1091,7 +1152,7 @@ test("closing a tab whose runtime is already gone stops nothing", async () => {
 
 test("a runtime that starts working after the idle probe is not stopped or closed", async () => {
   harness.stopOutcome = "working-at-stop";
-  await import("./app.js?tabs-desktop-close-refused");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
 
@@ -1107,7 +1168,7 @@ test("a runtime that starts working after the idle probe is not stopped or close
 });
 
 test("activating a tab keeps that tab's session name", async () => {
-  await import("./app.js?tabs-desktop-names");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
 
@@ -1139,7 +1200,7 @@ test("activating a tab keeps that tab's session name", async () => {
 });
 
 test("a foreground session name event updates and saves the matching tab", async () => {
-  await import("./app.js?tabs-desktop-foreground-session-name");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   socket.event(FG_TARGET, { type: "session_info_changed", name: "New title" });
@@ -1158,7 +1219,7 @@ test("a foreground session name event updates and saves the matching tab", async
 });
 
 test("a background session name event updates its own tab without renaming the foreground", async () => {
-  await import("./app.js?tabs-desktop-background-session-name");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   socket.event(S2_TARGET, { type: "session_info_changed", name: "Generated title" });
@@ -1180,7 +1241,7 @@ test("a background session name event updates its own tab without renaming the f
 });
 
 test("a late name event from an old instance does not rename its replacement", async () => {
-  await import("./app.js?tabs-desktop-stale-session-name");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   socket.event(
@@ -1194,7 +1255,7 @@ test("a late name event from an old instance does not rename its replacement", a
 });
 
 test("a new instance's name is retained when the cached runtime list is stale", async () => {
-  await import("./app.js?tabs-desktop-new-instance-session-name");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   harness.instances = harness.instances.map((instance) =>
@@ -1212,7 +1273,7 @@ test("a new instance's name is retained when the cached runtime list is stale", 
 });
 
 test("a delayed instance verification cannot replace a newer name", async () => {
-  await import("./app.js?tabs-desktop-delayed-session-name");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   harness.runtimeInstancesGate = [];
@@ -1250,7 +1311,7 @@ test("a name event for another project saves that project's tab title", async ()
       activeSessionId: "b1",
     },
   };
-  await import("./app.js?tabs-desktop-other-project-session-name");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   socket.event(
@@ -1283,7 +1344,7 @@ test("a new background runtime maps its title to the saved tab by session file",
       activeSessionId: "header-b",
     },
   };
-  await import("./app.js?tabs-desktop-name-new-background-runtime");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   harness.instances.push({
@@ -1321,7 +1382,7 @@ test("a delayed name read cannot overwrite a newer background project name", asy
       activeSessionId: "b1",
     },
   };
-  await import("./app.js?tabs-desktop-name-read-race");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   let releaseOld;
@@ -1352,7 +1413,7 @@ test("a delayed name read cannot overwrite a newer background project name", asy
 test("the static empty state yields to the session the user opened", async () => {
   // A project with no open tab shows the static surface …
   harness.tabsDoc = { revision: 1, tabs: [], activeSessionId: null };
-  await import("./app.js?tabs-desktop-empty-open");
+  await bootApp();
   await afterBoot();
   const empty = document.getElementById("tabs-empty-state");
   await vi.waitFor(() => expect(empty.hidden).toBe(false), { timeout: 3000 });
@@ -1427,7 +1488,7 @@ const idleRing = (sessionId) =>
 
 test("opening a history session activates it with its idle ring", async () => {
   harness.tabsDoc = { revision: 1, tabs: [], activeSessionId: null };
-  await import("./app.js?tabs-desktop-history-idle");
+  await bootApp();
   await afterBoot();
   const empty = document.getElementById("tabs-empty-state");
   await vi.waitFor(() => expect(empty.hidden).toBe(false), { timeout: 3000 });
@@ -1465,7 +1526,7 @@ test("opening a cold history session rings idle once its runtime exists", async 
       streaming: false,
     },
   ];
-  await import("./app.js?tabs-desktop-cold-history-idle");
+  await bootApp();
   await afterBoot();
   const empty = document.getElementById("tabs-empty-state");
   await vi.waitFor(() => expect(empty.hidden).toBe(false), { timeout: 3000 });
@@ -1517,7 +1578,7 @@ test("switching projects never reads the project's session history", async () =>
       streaming: false,
     },
   ];
-  await import("./app.js?tabs-desktop-switch-reads-record");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -1568,7 +1629,7 @@ test("opening a tab whose session id was rebound adopts the matching file", asyn
     s1: [{ role: "user", content: [{ type: "text", text: "Only session one" }] }],
     s2: [{ role: "user", content: [{ type: "text", text: "Only session two" }] }],
   };
-  await import("./app.js?tabs-desktop-rebound-activation");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   socket.event(S2_TARGET, { type: "agent_start" });
@@ -1624,7 +1685,7 @@ test("a failed project session activation keeps the source project and its chat"
     },
   };
   harness.failPreparePaths = ["/sessions/w2-b1.jsonl"];
-  await import("./app.js?tabs-desktop-failed-project-session");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
   const header = [...document.querySelectorAll(".workspace-header")].find((node) =>
@@ -1659,7 +1720,7 @@ test("a restored tab whose file is gone is kept until the user closes it", async
   harness.instances = [];
   harness.occupancy = [];
   harness.failPreparePaths = ["/sessions/ghost.jsonl"];
-  await import("./app.js?tabs-desktop-missing-file");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -1712,7 +1773,7 @@ test("entering another project shows its restored tab's idle ring", async () => 
       streaming: false,
     },
   ];
-  await import("./app.js?tabs-desktop-project-ring");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
 
@@ -1744,7 +1805,7 @@ test("selecting a restored tab that is not running rings idle once it starts", a
       streaming: false,
     },
   ];
-  await import("./app.js?tabs-desktop-cold-restored-tab-idle");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
   expect(idleRing("s2")).toBe("none");
@@ -1760,7 +1821,7 @@ test("selecting a restored tab that is not running rings idle once it starts", a
 test("a runtime list that cannot be read never paints an idle ring", async () => {
   harness.failRuntimeInstances = true;
   harness.tabsDoc = { revision: 1, tabs: [], activeSessionId: null };
-  await import("./app.js?tabs-desktop-idle-unknown");
+  await bootApp();
   await afterBoot();
   const empty = document.getElementById("tabs-empty-state");
   await vi.waitFor(() => expect(empty.hidden).toBe(false), { timeout: 3000 });
@@ -1802,7 +1863,7 @@ test("closing the last tab returns to the static empty state", async () => {
       closing: false,
     },
   ];
-  await import("./app.js?tabs-desktop-close-last");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   // The restore of the active tab must finish before the click, or its pending
@@ -1868,7 +1929,7 @@ test("each project row reports that project's open tab count", async () => {
       activeSessionId: "other-1",
     },
   };
-  await import("./app.js?tabs-desktop-project-counts");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
 
@@ -1886,7 +1947,7 @@ const dotState = (sessionId) =>
 const idle = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
 
 test("a retry gap never reads as finished, and the settle marks it unseen", async () => {
-  await import("./app.js?tabs-desktop-retry-gap");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   // s1 is the active tab and its runtime is live and idle: it carries the still
@@ -1911,7 +1972,7 @@ test("a retry gap never reads as finished, and the settle marks it unseen", asyn
 });
 
 test("a run that finally fails shows red, and a user abort does not", async () => {
-  await import("./app.js?tabs-desktop-failure");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -1952,7 +2013,7 @@ const toolbarDot = () => document.getElementById("header-task-tag")?.dataset.sta
 const toolbarText = () => document.getElementById("header-task-tag")?.textContent;
 
 test("a waiting request outlives a look at the tab and ends when it is answered", async () => {
-  await import("./app.js?tabs-desktop-waiting-answer");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -1988,7 +2049,7 @@ test("a waiting request outlives a look at the tab and ends when it is answered"
 });
 
 test("a background request is yellow for its own session and keeps the project orange", async () => {
-  await import("./app.js?tabs-desktop-waiting-bg");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -2012,7 +2073,7 @@ test("a background request is yellow for its own session and keeps the project o
 });
 
 test("the toolbar carries the four task words and nothing when idle", async () => {
-  await import("./app.js?tabs-desktop-toolbar");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -2036,7 +2097,7 @@ test("the toolbar carries the four task words and nothing when idle", async () =
 });
 
 test("the toolbar tag uses the task colour words and nothing else", async () => {
-  await import("./app.js?tabs-desktop-toolbar-tag-words");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   const tag = () => document.getElementById("header-task-tag");
@@ -2177,7 +2238,7 @@ test("the toolbar light is the current project row's light, never another projec
       streaming: true,
     },
   ];
-  await import("./app.js?tabs-desktop-toolbar-same-source");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
 
@@ -2211,7 +2272,7 @@ test("each project row rolls up its own sessions, not just the open tab", async 
       streaming: false,
     },
   ];
-  await import("./app.js?tabs-desktop-project-rollup");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -2253,7 +2314,7 @@ test("another window's live session is watched for activity, never for its dialo
       streaming: false,
     },
   ];
-  await import("./app.js?tabs-desktop-foreign-runtime");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -2311,7 +2372,7 @@ test("a host fact shows another window's wait without any dialog body", async ()
       streaming: true,
     },
   ];
-  await import("./app.js?tabs-desktop-task-fact");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -2342,7 +2403,7 @@ test("a host fact shows another window's wait without any dialog body", async ()
 });
 
 test("another window's viewed result clears this one, but never a newer result", async () => {
-  await import("./app.js?tabs-desktop-cross-viewed");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -2413,7 +2474,7 @@ test("switching to a session reads it, whatever the focus or rendering", async (
       failedEpoch: 0,
     },
   ];
-  await import("./app.js?tabs-desktop-activation-reads");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
   await idle(80);
@@ -2435,7 +2496,7 @@ test("switching to a session reads it, whatever the focus or rendering", async (
 });
 
 test("the activated session's own completion is read without focus or rendering", async () => {
-  await import("./app.js?tabs-desktop-active-completes");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -2473,7 +2534,7 @@ test("a failed switch keeps the session that is actually still adopted", async (
   // s2 cannot be prepared: the window stays on s1, which remains the adopted
   // session and must keep being read automatically.
   harness.failPreparePaths = ["/sessions/w1-s2.jsonl"];
-  await import("./app.js?tabs-desktop-failed-switch-keeps-read");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -2524,7 +2585,7 @@ test("a stale read failure never marks the recovered state incomplete", async ()
     },
   ];
   harness.taskSequence = 4;
-  await import("./app.js?tabs-desktop-stale-failure");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   await vi.waitFor(() => expect(dotState("s2")).toBe("working"));
@@ -2573,7 +2634,7 @@ test("switching tabs keeps a restored announced-path record until the user close
     },
   ];
   harness.absentSessionFiles = ["/sessions/w1-fresh.jsonl"];
-  await import("./app.js?tabs-desktop-provisional-same-project");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
   expect(provisionalTabIds()).toContain("fresh");
@@ -2601,7 +2662,7 @@ test("switching projects closes an in-window spawn draft and writes the source s
   harness.projectDocs = {
     [`ui.sessionTabs.project.${W2_ID}`]: { revision: 1, tabs: [], activeSessionId: null },
   };
-  await import("./app.js?tabs-desktop-provisional-cross-project");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
   document.dispatchEvent(
@@ -2669,7 +2730,7 @@ test("an announced path the host reports as UNKNOWN keeps the tab", async () => 
   };
   // The host cannot prove it either way: never discard on a guess.
   harness.unknownSessionFiles = ["/sessions/w1-fresh.jsonl"];
-  await import("./app.js?tabs-desktop-provisional-unknown");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
 
@@ -2692,7 +2753,7 @@ test("a failed existence read keeps the tab", async () => {
     activeSessionId: "fresh",
   };
   harness.failSessionFilesStatus = true;
-  await import("./app.js?tabs-desktop-provisional-status-failed");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
 
@@ -2716,7 +2777,7 @@ test("history that appears between the check and the close keeps the tab", async
   };
   // First answer: absent. Re-check before closing: the file is there now.
   harness.sessionFileStates = ["absent", "present"];
-  await import("./app.js?tabs-desktop-provisional-race");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
 
@@ -2734,7 +2795,7 @@ test("a session that already has history is never closed by the switch", async (
     ],
     activeSessionId: "s2",
   };
-  await import("./app.js?tabs-desktop-history-survives");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
 
@@ -2768,7 +2829,7 @@ test("a new session whose run is under way is not closed by the switch", async (
     },
   ];
   harness.absentSessionFiles = ["/sessions/w1-fresh.jsonl"];
-  await import("./app.js?tabs-desktop-provisional-busy");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   socket.event(
@@ -2801,7 +2862,7 @@ test("a failed switch keeps the empty session open", async () => {
   // the window really is on.
   harness.failPreparePaths = ["/sessions/w1-s2.jsonl"];
   harness.absentSessionFiles = ["/sessions/w1-fresh.jsonl"];
-  await import("./app.js?tabs-desktop-provisional-failed-switch");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
 
@@ -2816,7 +2877,7 @@ test("the discarded input of an in-window spawn draft is dropped without a promp
     tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
     activeSessionId: "s1",
   };
-  await import("./app.js?tabs-desktop-provisional-draft");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
   document.dispatchEvent(
@@ -2857,7 +2918,7 @@ test("a stale-fact notice invalidates the lights until the facts are re-read", a
     },
   ];
   harness.taskSequence = 4;
-  await import("./app.js?tabs-desktop-stale-facts");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   await vi.waitFor(() => expect(dotState("s2")).toBe("working"));
@@ -2895,7 +2956,7 @@ test("a live-list answer from before an invalidation never lands", async () => {
     },
   ];
   harness.taskSequence = 4;
-  await import("./app.js?tabs-desktop-inflight-read");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   await vi.waitFor(() => expect(dotState("s2")).toBe("working"));
@@ -2940,7 +3001,7 @@ test("an incomplete rollup keeps its known colour, still shows the words and say
     },
   ];
   harness.taskSequence = 4;
-  await import("./app.js?tabs-desktop-incomplete-known");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   await vi.waitFor(() => expect(toolbarDot()).toBe("working"));
@@ -2961,7 +3022,7 @@ test("an incomplete rollup keeps its known colour, still shows the words and say
 
 test("an unconfirmed rollup with no known state shows no light at all", async () => {
   harness.taskFacts = [];
-  await import("./app.js?tabs-desktop-incomplete-unknown");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -2975,7 +3036,7 @@ test("an unconfirmed rollup with no known state shows no light at all", async ()
 });
 
 test("the connection status keeps its text and has no dot in any state", async () => {
-  await import("./app.js?tabs-desktop-connection-text");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
   expect(document.getElementById("status-text").textContent).not.toBe("");
@@ -2984,7 +3045,7 @@ test("the connection status keeps its text and has no dot in any state", async (
 });
 
 test("the tabbed task summary is really visible (no leftover hidden class)", async () => {
-  await import("./app.js?tabs-desktop-summary-visible");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
   const summary = document.getElementById("header-task-summary");
@@ -2995,7 +3056,7 @@ test("the tabbed task summary is really visible (no leftover hidden class)", asy
 });
 
 test("a dropped connection keeps its own words when the task state updates", async () => {
-  await import("./app.js?tabs-desktop-connection-words");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   expect(document.getElementById("status-text").textContent).toBe(enMessages.status.connected);
@@ -3014,7 +3075,7 @@ test("a dropped connection keeps its own words when the task state updates", asy
 });
 
 test("an unconfirmed rollup explains itself on the summary container, not a hidden dot", async () => {
-  await import("./app.js?tabs-desktop-summary-a11y");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -3031,7 +3092,7 @@ test("an unconfirmed rollup explains itself on the summary container, not a hidd
 
 test("an unreadable runtime list marks the rollup incomplete instead of idle", async () => {
   harness.failRuntimeInstances = true;
-  await import("./app.js?tabs-desktop-rollup-unknown");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
 
@@ -3049,7 +3110,7 @@ test("an unreadable runtime list marks the rollup incomplete instead of idle", a
 // worth. The Git PANEL keeps its own probe and is not touched here.
 test("the project row carries no Git information", async () => {
   harness.gitStatus = { branch: "main", changes: 1 };
-  await import("./app.js?tabs-desktop-no-sidebar-git");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -3072,7 +3133,7 @@ test("the project row carries no Git information", async () => {
 // Git state to refresh.
 test("refreshing the sidebar asks the host for no Git status", async () => {
   harness.gitStatus = { branch: "main", changes: 1 };
-  await import("./app.js?tabs-desktop-refresh-no-git");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   await vi.waitFor(() => expect(socket.frames("git_status").length).toBeGreaterThan(0), {
@@ -3103,7 +3164,7 @@ test("entering another project keeps exactly one Git probe for the panel", async
       activeSessionId: "b1",
     },
   };
-  await import("./app.js?tabs-desktop-switch-one-git-probe");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   await vi.waitFor(() => expect(socket.frames("git_status").length).toBeGreaterThan(0), {
@@ -3128,7 +3189,7 @@ test("pull sends the click generation and drops a late result after a workspace 
     releasePull = resolve;
   });
   harness.gitPullResponse = { ok: false, error: "pull_dirty" };
-  await import("./app.js?tabs-desktop-git-pull");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   await vi.waitFor(() => expect(socket.frames("git_status").length).toBeGreaterThan(0), {
@@ -3168,7 +3229,7 @@ test("switching to an empty project clears the previous workspace pull state", a
       updated: true,
     },
   };
-  await import("./app.js?tabs-desktop-empty-project-clears-pull");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   harness.projectDocs[`ui.sessionTabs.project.${W1_ID}`] = {
@@ -3234,7 +3295,7 @@ test("switching to an empty project clears the previous workspace pull state", a
 // without a registry: downgrading the rows to live-only rows dropped the
 // project's id and its tab count (proved by the count going to 0 on this path).
 test("a failed registry read during a refresh keeps the project row and its count", async () => {
-  await import("./app.js?tabs-desktop-refresh-registry-fail");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
   const countText = () => document.querySelector(".workspace-count")?.textContent ?? null;
@@ -3257,7 +3318,7 @@ test("a failed registry read during a refresh keeps the project row and its coun
 // decides, never a guess. (The landing navigation itself is a page navigation
 // that jsdom refuses, so it is only observable in a real WebView.)
 test("a project closed elsewhere makes this window leave the project", async () => {
-  await import("./app.js?tabs-desktop-project-closed");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   // The other window's close already cleared the row on the host.
@@ -3293,7 +3354,7 @@ test("closing another project leaves this window's project and count untouched",
       activeSessionId: "b1",
     },
   };
-  await import("./app.js?tabs-desktop-close-other");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -3333,7 +3394,7 @@ test("a failed tab-count read never turns another project's count into 0", async
       activeSessionId: "b1",
     },
   };
-  await import("./app.js?tabs-desktop-count-read-fail");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
   const counts = () =>
@@ -3349,7 +3410,7 @@ test("a failed tab-count read never turns another project's count into 0", async
 });
 
 test("closing this window's project with no project left sends it back to landing", async () => {
-  await import("./app.js?tabs-desktop-close-own");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   harness.workspaces = [];
@@ -3452,7 +3513,7 @@ test("closing this window's project opens the next project in the sidebar order"
       streaming: false,
     },
   ];
-  await import("./app.js?tabs-desktop-close-own-next");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -3477,7 +3538,7 @@ test("closing this window's project opens the next project in the sidebar order"
 test("the successor project row expands when it lands after a close", async () => {
   harness.workspaces = [registryRow(W1_ID, W1, "w1"), registryRow(W2_ID, W2, "w2")];
   harness.projectDocs[`ui.sessionTabs.project.${W2_ID}`] = emptyProjectDoc();
-  await import("./app.js?tabs-desktop-close-successor-expands");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
   expect(globalThis.__picotSidebar.isWorkspaceExpanded(W2_ID)).toBe(false);
@@ -3499,7 +3560,7 @@ test("with no project after it, the previous project takes over", async () => {
     tabs: [],
     activeSessionId: null,
   };
-  await import("./app.js?tabs-desktop-close-own-previous");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
 
@@ -3516,7 +3577,7 @@ test("with no project after it, the previous project takes over", async () => {
 
 test("closing another project from this window keeps the current project", async () => {
   harness.workspaces = [registryRow(W1_ID, W1, "w1"), registryRow(W2_ID, W2, "w2")];
-  await import("./app.js?tabs-desktop-close-other-keeps-current");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   const preparesBefore = socket.frames("workspace_target_prepare").length;
@@ -3556,7 +3617,7 @@ async function waitClassicProjects(waitForRowId = W1_ID) {
 // history ("runtime identity for this session is unverified; retry").
 test("classic: adding a project binds it empty and shows the static welcome without spawning", async () => {
   addedProjectFixture();
-  const socket = await bootClassic(() => import("./app.js?classic-add-project-empty"));
+  const socket = await bootClassic(() => bootApp());
   const preparesBefore = socket.frames("workspace_target_prepare").length;
 
   await globalThis.__picotSidebar.addProjectViaPicker();
@@ -3592,7 +3653,7 @@ test("classic: opening the added project's history after registration succeeds",
       ],
     },
   });
-  const socket = await bootClassic(() => import("./app.js?classic-add-project-history"));
+  const socket = await bootClassic(() => bootApp());
 
   await globalThis.__picotSidebar.addProjectViaPicker();
   await vi.waitFor(() => expect(window.location.pathname).toBe(`/workspaces/${W2_ID}`), {
@@ -3624,7 +3685,7 @@ test("classic: a workspace-only route with no open tab renders the static welcom
   harness.projectDocs[`ui.sessionTabs.project.${W1_ID}`] = emptyProjectDoc();
   // No live runtime: the page boots from the registry row alone.
   harness.instances = [];
-  const socket = await bootClassic(() => import("./app.js?classic-workspace-only-empty"), {
+  const socket = await bootClassic(() => bootApp(), {
     route: `/workspaces/${W1_ID}`,
     noBootstrap: true,
   });
@@ -3645,7 +3706,7 @@ test("classic: a workspace-only route with no open tab renders the static welcom
 
 test("classic: closing the foreground project navigates to the landing page", async () => {
   harness.workspaces = [registryRow(W1_ID, W1, "w1"), registryRow(W2_ID, W2, "w2")];
-  await bootClassic(() => import("./app.js?classic-close-foreground-landing"));
+  await bootClassic(() => bootApp());
   await waitClassicProjects();
   const landed = trackLandingNavigation();
 
@@ -3660,7 +3721,7 @@ test("classic: closing the foreground project navigates to the landing page", as
 
 test("classic: closing a background project only drops its row", async () => {
   harness.workspaces = [registryRow(W1_ID, W1, "w1"), registryRow(W2_ID, W2, "w2")];
-  await bootClassic(() => import("./app.js?classic-close-background-row"));
+  await bootClassic(() => bootApp());
   await waitClassicProjects(W2_ID);
   const landed = trackLandingNavigation();
 
@@ -3677,7 +3738,7 @@ test("classic: closing a background project only drops its row", async () => {
 
 test("classic: another window closing this project sends it to landing", async () => {
   harness.workspaces = [registryRow(W1_ID, W1, "w1"), registryRow(W2_ID, W2, "w2")];
-  const socket = await bootClassic(() => import("./app.js?classic-close-other-window-landing"));
+  const socket = await bootClassic(() => bootApp());
   await waitClassicProjects();
   const landed = trackLandingNavigation();
 
@@ -3692,7 +3753,7 @@ test("classic: another window closing this project sends it to landing", async (
 });
 
 test("a failed registry read during the close leaves the window where it is", async () => {
-  await import("./app.js?tabs-desktop-close-own-read-fail");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -3725,7 +3786,7 @@ test("a close answer that lands after the user switched projects is dropped", as
       streaming: false,
     },
   ];
-  await import("./app.js?tabs-desktop-close-own-race");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -3766,7 +3827,7 @@ test("a vanished neighbour hands the window to the next surviving project below"
     registryRow(W3_ID, W3, "w3"),
   ];
   harness.projectDocs[`ui.sessionTabs.project.${W3_ID}`] = emptyProjectDoc();
-  await import("./app.js?tabs-desktop-close-neighbour-gone-below");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
 
@@ -3789,7 +3850,7 @@ test("with nothing below, a vanished neighbour hands it to the next survivor abo
     registryRow(W1_ID, W1, "w1"),
   ];
   harness.projectDocs[`ui.sessionTabs.project.${W3_ID}`] = emptyProjectDoc();
-  await import("./app.js?tabs-desktop-close-neighbour-gone-above");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
 
@@ -3807,7 +3868,7 @@ test("a survivor only the newest registry knows about is taken instead of landin
   // the registry (another window added D) still has a project to show.
   harness.workspaces = [registryRow(W1_ID, W1, "w1")];
   harness.projectDocs[`ui.sessionTabs.project.${W4_ID}`] = emptyProjectDoc();
-  await import("./app.js?tabs-desktop-close-survivor-only-in-registry");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
 
@@ -3827,7 +3888,7 @@ test("a survivor only the newest registry knows about is taken instead of landin
 test("a refused binding keeps the project the window was already showing", async () => {
   harness.workspaces = [registryRow(W1_ID, W1, "w1"), registryRow(W2_ID, W2, "w2")];
   harness.projectDocs[`ui.sessionTabs.project.${W2_ID}`] = emptyProjectDoc();
-  await import("./app.js?tabs-desktop-bind-refused");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
   const landed = trackLandingNavigation();
@@ -3865,7 +3926,7 @@ test("a refused neighbour binding hands the close to the next candidate", async 
   ];
   harness.projectDocs[`ui.sessionTabs.project.${W2_ID}`] = emptyProjectDoc();
   harness.projectDocs[`ui.sessionTabs.project.${W3_ID}`] = emptyProjectDoc();
-  await import("./app.js?tabs-desktop-close-refused-then-next");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
 
@@ -3884,7 +3945,7 @@ test("a refused neighbour binding hands the close to the next candidate", async 
 test("when every candidate refuses, the window stays instead of landing", async () => {
   harness.workspaces = [registryRow(W1_ID, W1, "w1"), registryRow(W2_ID, W2, "w2")];
   harness.projectDocs[`ui.sessionTabs.project.${W2_ID}`] = emptyProjectDoc();
-  await import("./app.js?tabs-desktop-close-all-candidates-refused");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
   const landed = trackLandingNavigation();
@@ -3906,7 +3967,7 @@ test("when every candidate refuses, the window stays instead of landing", async 
 });
 
 test("a registry change that still lists the project keeps the window in place", async () => {
-  await import("./app.js?tabs-desktop-project-still-listed");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   socket.reply({ type: "registry_changed", reason: "added" });
@@ -3959,7 +4020,7 @@ test("restored tabs recover missing titles from their recorded files and persist
     activeSessionId: "s1",
   };
   harness.savedTitles[S1] = "Recovered title";
-  await import("./app.js?tabs-desktop-title-recovery");
+  await bootApp();
   const socket = await afterBoot();
   await vi.waitFor(() =>
     expect(document.querySelector('[data-session-id="s1"] .chat-tab-label')?.textContent).toBe(
@@ -3980,7 +4041,7 @@ test("restored tabs recover missing titles from their recorded files and persist
 
 test("adding a project in tabs mode enters it empty and starts no session", async () => {
   addedProjectFixture();
-  await import("./app.js?tabs-desktop-add-project");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   const preparesBefore = socket.frames("workspace_target_prepare").length;
@@ -4014,7 +4075,7 @@ test("adding a project in tabs mode enters it empty and starts no session", asyn
 
 test("switching between empty projects updates the current project highlight", async () => {
   addedProjectFixture();
-  await import("./app.js?tabs-desktop-empty-project-highlight");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
   harness.projectDocs[`ui.sessionTabs.project.${W1_ID}`] = {
@@ -4051,7 +4112,7 @@ test("the project just added opens its existing session with its name and histor
       streaming: false,
     },
   ];
-  await import("./app.js?tabs-desktop-add-project-open");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -4099,7 +4160,7 @@ test("the project just added opens its existing session with its name and histor
 // again worked. The route has to move before any workspace-scoped I/O.
 test("binding an empty project routes the first file request to it", async () => {
   addedProjectFixture();
-  await import("./app.js?tabs-desktop-bind-route-before-io");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   const before = socket.sent.length;
@@ -4132,7 +4193,7 @@ test("an empty project page restores its path, highlight and panels", async () =
   // transition that navigated here; the host still authorizes every data op
   // against that binding.
   harness.boundWorkspaceId = W2_ID;
-  await import("./app.js?tabs-desktop-empty-project-page");
+  await bootApp();
   const socket = await afterBoot();
 
   // The static empty page, not a chat surface.
@@ -4184,7 +4245,7 @@ test("Open session on another project's row enters that project and lists its hi
   harness.sessionsByWorkspace[W2_ID] = [
     { id: "b1", filePath: "/sessions/w2-b1.jsonl", cwd: W2, name: "Beta session", mtime: 1 },
   ];
-  await import("./app.js?tabs-desktop-row-menu-open");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -4213,7 +4274,7 @@ test("Open session on this window's own row lists this project without a switch"
   // An empty project, so its history is all still openable.
   harness.tabsDoc = { revision: 1, tabs: [], activeSessionId: null };
   harness.workspaces = [registryRow(W1_ID, W1, "w1")];
-  await import("./app.js?tabs-desktop-row-menu-open-current");
+  await bootApp();
   const socket = await afterBoot();
   await vi.waitFor(() => expect(document.getElementById("tabs-empty-state").hidden).toBe(false), {
     timeout: 3000,
@@ -4246,7 +4307,7 @@ test("Open session on the current row survives a switch that was already in flig
   harness.sessionsByWorkspace[W2_ID] = [
     { id: "b1", filePath: "/sessions/w2-b1.jsonl", cwd: W2, name: "Beta session", mtime: 1 },
   ];
-  await import("./app.js?tabs-desktop-row-menu-open-race");
+  await bootApp();
   const socket = await afterBoot();
   await vi.waitFor(() => expect(document.getElementById("tabs-empty-state").hidden).toBe(false), {
     timeout: 3000,
@@ -4287,7 +4348,7 @@ test("New session on the current row waits out a switch in flight, then starts o
   harness.bindGate = new Promise((resolve) => {
     releaseSwitch = resolve;
   });
-  await import("./app.js?tabs-desktop-row-menu-new-race");
+  await bootApp();
   const socket = await afterBoot();
   await vi.waitFor(() => expect(document.getElementById("tabs-empty-state").hidden).toBe(false), {
     timeout: 3000,
@@ -4326,7 +4387,7 @@ test("a refused switch from that menu opens nothing and keeps the current projec
     activeSessionId: null,
   };
   harness.failBindPaths = [W2];
-  await import("./app.js?tabs-desktop-row-menu-refused");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -4352,7 +4413,7 @@ test("New session on another project's row starts that project's session", async
     tabs: [],
     activeSessionId: null,
   };
-  await import("./app.js?tabs-desktop-row-menu-new");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   const preparesBefore = socket.frames("workspace_target_prepare").length;
@@ -4385,7 +4446,7 @@ test("Open session on a mirrored project's row takes the project back first", as
     // Not open here, so the dialog lists it once the take-back lands.
     { id: "s3", filePath: "/sessions/w1-s3.jsonl", cwd: W1, name: "Third session", mtime: 0 },
   ];
-  await import("./app.js?tabs-desktop-mirror-row-open");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   socket.reply(mirrorTakeOver());
@@ -4419,7 +4480,7 @@ test("Open session on a mirrored project's row takes the project back first", as
 
 test("New session on a mirrored project's row takes the project back before spawning", async () => {
   harness.workspaces = [registryRow(W1_ID, W1, "w1"), registryRow(W2_ID, W2, "w2")];
-  await import("./app.js?tabs-desktop-mirror-row-new");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   socket.reply(mirrorTakeOver());
@@ -4455,7 +4516,7 @@ test("New session on a mirrored project's row takes the project back before spaw
 test("a relaunch in classic shows classic in Settings, not the tabs default", async () => {
   harness.chatInterface = "classic";
   clearAllCookies();
-  await import("./app.js?tabs-desktop-settings-reads-saved-mode");
+  await bootApp();
   const socket = await afterBoot();
   await vi.waitFor(() => expect(socket.frames("preference.get").length).toBeGreaterThan(0), {
     timeout: 3000,
@@ -4480,7 +4541,7 @@ test("a relaunch in classic shows classic in Settings, not the tabs default", as
 // sampled at launch, so Settings never disagrees with the visible shell.
 test("saving classic in Settings never switches the running tabs window", async () => {
   harness.chatInterface = "tabs";
-  await import("./app.js?tabs-desktop-settings-save-no-switch");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -4512,7 +4573,7 @@ test("saving classic in Settings never switches the running tabs window", async 
 test("a relaunch in tabs shows tabs in Settings", async () => {
   harness.chatInterface = "tabs";
   clearAllCookies();
-  await import("./app.js?tabs-desktop-settings-reads-tabs");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
 
@@ -4529,7 +4590,7 @@ test("an unreadable launch mode shows unknown and retries on the next open", asy
   vi.spyOn(console, "error").mockImplementation(() => {});
   harness.chatInterface = "classic";
   clearAllCookies();
-  await import("./app.js?tabs-desktop-settings-unreadable");
+  await bootApp();
   const socket = await afterBoot();
   await vi.waitFor(
     () =>
@@ -4566,7 +4627,7 @@ test("an unreadable launch mode shows unknown and retries on the next open", asy
 });
 
 test("a project another window took over becomes a read-only mirror", async () => {
-  await import("./app.js?tabs-desktop-mirror-flip");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   expect(document.querySelector(".tabs-mirror-banner")).toBeNull();
@@ -4599,7 +4660,7 @@ test("a project another window took over becomes a read-only mirror", async () =
 });
 
 test("a mirrored project keeps painting its session's live stream", async () => {
-  await import("./app.js?tabs-desktop-mirror-stream");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   socket.reply({
@@ -4652,7 +4713,7 @@ test("a mirrored project keeps painting its session's live stream", async () => 
 });
 
 test("clicking a mirrored tab takes the project back", async () => {
-  await import("./app.js?tabs-desktop-mirror-take-back");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   socket.reply({
@@ -4721,7 +4782,7 @@ async function bootSending() {
 }
 
 test("a mirrored project's composer sends nothing, steer and follow-up included", async () => {
-  await import("./app.js?tabs-desktop-mirror-input-guard");
+  await bootApp();
   const socket = await bootSending();
 
   // Control: this window's own project sends. Without it the assertions below
@@ -4761,7 +4822,7 @@ test("a mirrored project's composer sends nothing, steer and follow-up included"
 });
 
 test("a mirrored project's composer stays guarded after the run settles", async () => {
-  await import("./app.js?tabs-desktop-mirror-input-guard-idle");
+  await bootApp();
   const socket = await bootSending();
   socket.event(FG_TARGET, { type: "agent_start" });
   socket.reply(mirrorTakeOver());
@@ -4777,7 +4838,7 @@ test("a mirrored project's composer stays guarded after the run settles", async 
 });
 
 test("a mirrored project's queued follow-up does not drain on an idle snapshot", async () => {
-  await import("./app.js?tabs-desktop-mirror-drain-guard");
+  await bootApp();
   const socket = await bootSending();
   // Queued while this window still holds the project — the positive control
   // that the queue is reachable at all.
@@ -4823,7 +4884,7 @@ test("a mirrored project's frames never open the configuration gate", async () =
   harness.snapshotGate = new Promise((resolve) => {
     release = resolve;
   });
-  await import("./app.js?tabs-desktop-mirror-readiness");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -4860,7 +4921,7 @@ test("a mirrored project's frames never open the configuration gate", async () =
 });
 
 test("focusing a mirrored window takes the project back", async () => {
-  await import("./app.js?tabs-desktop-mirror-focus-take-back");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   socket.reply({
@@ -4889,7 +4950,7 @@ test("focusing a mirrored window takes the project back", async () => {
 });
 
 test("Cmd+T waits for project control when focus take-back is still pending", async () => {
-  await import("./app.js?tabs-desktop-mirror-new-shortcut");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   socket.reply(mirrorTakeOver());
@@ -4946,7 +5007,7 @@ const holderTabSet = () => ({
 });
 
 test("a mirrored project's tab bar follows the holder's tab set as it changes", async () => {
-  await import("./app.js?tabs-desktop-mirror-tabs-live");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   socket.reply(mirrorTakeOver());
@@ -4978,7 +5039,7 @@ test("a mirrored project's tab bar follows the holder's tab set as it changes", 
 });
 
 test("a tab pushed into a mirrored project takes the project back when clicked", async () => {
-  await import("./app.js?tabs-desktop-mirror-tabs-click");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   socket.reply(mirrorTakeOver());
@@ -5023,7 +5084,7 @@ const framesFor = (socket, type, sessionId) =>
   socket.sent.filter((frame) => frame.type === type && frame.target?.sessionId === sessionId);
 
 test("a mirrored project re-reads the session its holder switches to", async () => {
-  await import("./app.js?tabs-desktop-mirror-follow-active");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   socket.reply(mirrorTakeOver());
@@ -5059,7 +5120,7 @@ test("a mirrored project's content follows the session its holder switches to", 
     s1: [{ role: "user", content: [{ type: "text", text: "Only session one" }] }],
     s2: [{ role: "user", content: [{ type: "text", text: "Only session two" }] }],
   };
-  await import("./app.js?tabs-desktop-mirror-follow-content");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   await vi.waitFor(() =>
@@ -5091,7 +5152,7 @@ test("a mirrored project's live stream follows the session its holder switches t
     s1: [{ role: "user", content: [{ type: "text", text: "Only session one" }] }],
     s2: [{ role: "user", content: [{ type: "text", text: "Only session two" }] }],
   };
-  await import("./app.js?tabs-desktop-mirror-follow-live");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   await vi.waitFor(() =>
@@ -5150,7 +5211,7 @@ test("a mirrored project paints a run that starts after its holder switched to i
   harness.snapshotMessages = {
     s1: [{ role: "user", content: [{ type: "text", text: "Only session one" }] }],
   };
-  await import("./app.js?tabs-desktop-mirror-follow-late-run");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   await vi.waitFor(() =>
@@ -5225,7 +5286,7 @@ test("a mirrored project paints a run that starts after its holder switched to i
 });
 
 test("a window that holds its project ignores another project's tab push", async () => {
-  await import("./app.js?tabs-desktop-tabs-live-not-mirror");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
 
@@ -5247,7 +5308,7 @@ test("classic: a history row click opens it in the shared set and adopts once", 
     tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
     activeSessionId: "s1",
   };
-  await import("./app.js?classic-open-row");
+  await bootApp();
   const socket = await afterBoot();
   await globalThis.__picotSidebar.expandWorkspace(W1_ID);
   await vi.waitFor(
@@ -5330,7 +5391,7 @@ function classicRowMenu(filePath) {
 const waitClassic = (ms = 80) => new Promise((resolve) => setTimeout(resolve, ms));
 
 test("classic: a repeated select never adds a duplicate tab or a second prepare", async () => {
-  const socket = await bootClassic(() => import("./app.js?classic-repeat-select"), {
+  const socket = await bootClassic(() => bootApp(), {
     tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
     activeSessionId: "s1",
   });
@@ -5354,7 +5415,7 @@ test("classic: a repeated select never adds a duplicate tab or a second prepare"
 });
 
 test("classic: closing the current row moves to its right neighbour, then to the left", async () => {
-  await bootClassic(() => import("./app.js?classic-close-neighbour"), {
+  await bootClassic(() => bootApp(), {
     tabs: [
       { sessionId: "s1", sessionFile: S1, title: "First session" },
       { sessionId: "s2", sessionFile: S2, title: "Second session" },
@@ -5420,7 +5481,7 @@ test("classic: closing a middle tab chooses the left neighbour when no right one
     { id: "s1", filePath: S1, cwd: W1, name: "First session", mtime: 3 },
     { id: "s2", filePath: S2, cwd: W1, name: "Second session", mtime: 2 },
   ];
-  await bootClassic(() => import("./app.js?classic-close-left-neighbour"), {
+  await bootClassic(() => bootApp(), {
     tabs: [
       { sessionId: "s1", sessionFile: S1, title: "First session" },
       { sessionId: "s2", sessionFile: S2, title: "Second session" },
@@ -5448,7 +5509,7 @@ test("classic: cold start expands only the active session's project", async () =
     tabs: [{ sessionId: "b1", sessionFile: W2_B1, title: "Beta session" }],
     activeSessionId: "b1",
   };
-  await bootClassic(() => import("./app.js?classic-auto-expand-open-sessions"), {
+  await bootClassic(() => bootApp(), {
     tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
     activeSessionId: "s1",
   });
@@ -5468,7 +5529,7 @@ test("classic: cold start expands only the active session's project", async () =
 
 test("classic: opening a session expands its project row and a later collapse sticks", async () => {
   harness.workspaces = [registryRow(W1_ID, W1, "w1")];
-  await bootClassic(() => import("./app.js?classic-open-expands-project"), {
+  await bootClassic(() => bootApp(), {
     tabs: [
       { sessionId: "s1", sessionFile: S1, title: "First session" },
       { sessionId: "s2", sessionFile: S2, title: "Second session" },
@@ -5518,7 +5579,7 @@ test("classic: startup restores only the stored active session, without spawning
       streaming: false,
     },
   ];
-  const socket = await bootClassic(() => import("./app.js?classic-restore-active"), {
+  const socket = await bootClassic(() => bootApp(), {
     tabs: [
       { sessionId: "s1", sessionFile: S1, title: "First session" },
       { sessionId: "s2", sessionFile: S2, title: "Second session" },
@@ -5537,7 +5598,7 @@ test("classic: startup restores only the stored active session, without spawning
 });
 
 test("classic: an explicit route wins over the stored active session", async () => {
-  const socket = await bootClassic(() => import("./app.js?classic-route-wins"), {
+  const socket = await bootClassic(() => bootApp(), {
     tabs: [
       { sessionId: "s1", sessionFile: S1, title: "First session" },
       { sessionId: "s2", sessionFile: S2, title: "Second session" },
@@ -5556,7 +5617,7 @@ test("classic: an explicit route wins over the stored active session", async () 
 });
 
 test("classic: a failed select keeps the row unread and the previous row current", async () => {
-  const socket = await bootClassic(() => import("./app.js?classic-failed-select-unread"), {
+  const socket = await bootClassic(() => bootApp(), {
     tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
     activeSessionId: "s1",
   });
@@ -5597,7 +5658,7 @@ test("classic: a Windows session row reads unread state saved under a path alias
     { id: "s1", filePath: S1, cwd: W1, name: "first", mtime: 2 },
     { id: "s2", filePath: file, cwd: W1, name: "second", mtime: 1 },
   ];
-  await bootClassic(() => import("./app.js?classic-windows-unread-alias"), {
+  await bootClassic(() => bootApp(), {
     tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
     activeSessionId: "s1",
   });
@@ -5607,7 +5668,7 @@ test("classic: a Windows session row reads unread state saved under a path alias
 
 test("classic: host task facts outrank a stale failed attention light", async () => {
   localStorage.setItem("pi-studio-unread", JSON.stringify([S2]));
-  const socket = await bootClassic(() => import("./app.js?classic-task-facts-priority"), {
+  const socket = await bootClassic(() => bootApp(), {
     tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
     activeSessionId: "s1",
   });
@@ -5666,7 +5727,7 @@ test("classic: a cross-project New chat forces a fresh session and grows that pr
     tabs: [{ sessionId: "b1", sessionFile: "/sessions/w2-b1.jsonl", title: "Beta session" }],
     activeSessionId: "b1",
   };
-  const socket = await bootClassic(() => import("./app.js?classic-cross-project-new-chat"), {
+  const socket = await bootClassic(() => bootApp(), {
     tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
     activeSessionId: "s1",
   });
@@ -5728,7 +5789,7 @@ test("classic: a restored tab whose file is gone gets a synthetic row and is clo
   const gone = "/sessions/gone.jsonl";
   harness.instances = [];
   harness.failPreparePaths.push(gone);
-  await bootClassic(() => import("./app.js?classic-missing-file"), {
+  await bootClassic(() => bootApp(), {
     tabs: [{ sessionId: "gone", sessionFile: gone, title: "Deleted session" }],
     activeSessionId: "gone",
     route: `/workspaces/${W1_ID}`,
@@ -5778,7 +5839,7 @@ test("classic: switching projects enters that project's own set and background c
   harness.sessionsByWorkspace[W2_ID] = [
     { id: "b1", filePath: "/sessions/w2-b1.jsonl", cwd: W2, name: "Beta session", mtime: 1 },
   ];
-  await bootClassic(() => import("./app.js?classic-cross-project"), {
+  await bootClassic(() => bootApp(), {
     route: `/workspaces/${W1_ID}/sessions/s1`,
   });
   await expandClassicWorkspace(W1_ID);
@@ -5840,7 +5901,7 @@ test("classic: switching projects enters that project's own set and background c
 });
 
 test("classic: the set written in classic is the same document tabs mode reads", async () => {
-  await bootClassic(() => import("./app.js?classic-before-mode-switch"), {
+  await bootClassic(() => bootApp(), {
     tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
     activeSessionId: "s1",
   });
@@ -5895,7 +5956,7 @@ test("classic: the set written in classic is the same document tabs mode reads",
   clearAllCookies();
   document.cookie = "picot-chat-interface-applied=tabs; path=/";
   window.history.pushState(null, "", `/workspaces/${W1_ID}/sessions/s2`);
-  await import("./app.js?tabs-after-classic-mode-switch");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
   const ids = [...document.querySelectorAll(".chat-tab-item")].map(
@@ -5918,7 +5979,7 @@ test("classic: a failed switch keeps the foreground draft and its provisional ro
       streaming: false,
     },
   ];
-  await bootClassic(() => import("./app.js?classic-failed-switch-draft"), {
+  await bootClassic(() => bootApp(), {
     tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
     activeSessionId: "s1",
   });
@@ -5991,7 +6052,7 @@ test("classic: a cross-project switch retires the source draft, never a deleted 
     { id: "b1", filePath: "/sessions/w2-b1.jsonl", cwd: W2, name: "Beta session", mtime: 1 },
   ];
   harness.absentSessionFiles = [draftFile, ghostFile];
-  await bootClassic(() => import("./app.js?classic-source-draft-retire"), {
+  await bootClassic(() => bootApp(), {
     route: `/workspaces/${W1_ID}/sessions/s1`,
   });
   await globalThis.__picotSidebar.expandWorkspace(W2_ID);
@@ -6057,7 +6118,7 @@ test("classic: a refused draft close keeps both the tab and the sidebar placehol
       streaming: false,
     },
   ];
-  await bootClassic(() => import("./app.js?classic-refused-draft-close"), {
+  await bootClassic(() => bootApp(), {
     tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
     activeSessionId: "s1",
   });
@@ -6193,7 +6254,7 @@ test("classic: occupancy is project-scoped so an identical session id in another
       closing: false,
     },
   ];
-  await bootClassic(() => import("./app.js?classic-occupancy-project"), {
+  await bootClassic(() => bootApp(), {
     route: `/workspaces/${W1_ID}/sessions/s1`,
   });
   await globalThis.__picotSidebar.expandWorkspace(W1_ID);
@@ -6234,7 +6295,7 @@ test("classic: a search hit carries entryId through the normal open wiring", asy
       matches: [{ role: "user", snippet: "find needle", entryId: "u0" }],
     },
   ];
-  await bootClassic(() => import("./app.js?classic-search-entry-id"), {
+  await bootClassic(() => bootApp(), {
     tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
     activeSessionId: "s1",
   });
@@ -6261,7 +6322,7 @@ test("classic: a search hit carries entryId through the normal open wiring", asy
 });
 
 test("classic: a stopped open row keeps its tint with no light, and clicking it reopens", async () => {
-  await bootClassic(() => import("./app.js?classic-stopped-state"), {
+  await bootClassic(() => bootApp(), {
     tabs: [
       { sessionId: "s1", sessionFile: S1, title: "First session" },
       { sessionId: "s2", sessionFile: S2, title: "Second session" },
@@ -6320,7 +6381,7 @@ test("classic: an async close re-checks the project after the instance refresh",
     instanceId: "inst-w2",
     cwd: W2,
   };
-  await bootClassic(() => import("./app.js?classic-close-recheck"), {
+  await bootClassic(() => bootApp(), {
     route: `/workspaces/${W1_ID}/sessions/s1`,
   });
   await expandClassicWorkspace(W1_ID);
@@ -6369,7 +6430,7 @@ test("classic: an async close re-checks the project after the instance refresh",
 });
 
 test("classic: a project-less file occupancy claim refuses close instead of dropping the record", async () => {
-  await bootClassic(() => import("./app.js?classic-file-claim-occupancy"), {
+  await bootClassic(() => bootApp(), {
     tabs: [
       { sessionId: "s1", sessionFile: S1, title: "First session" },
       { sessionId: "s2", sessionFile: S2, title: "Second session" },
@@ -6427,7 +6488,7 @@ test("classic: a same-id cross-project failed switch never retires the source dr
   ];
   harness.workspaceSessionFiles[`${W2_ID}/s1`] = w2File;
   harness.failPreparePaths.push(w2File);
-  await bootClassic(() => import("./app.js?classic-same-id-failed-switch"), {
+  await bootClassic(() => bootApp(), {
     route: `/workspaces/${W1_ID}/sessions/s1`,
   });
   await globalThis.__picotSidebar.expandWorkspace(W2_ID);
@@ -6494,7 +6555,7 @@ test("classic: an externally deleted adopted live history tab is not retired as 
       streaming: false,
     },
   ];
-  await bootClassic(() => import("./app.js?classic-deleted-history-draft"), {
+  await bootClassic(() => bootApp(), {
     tabs: [
       { sessionId: "s1", sessionFile: S1, title: "First session" },
       { sessionId: "hist", sessionFile: histFile, title: "History item" },
@@ -6543,7 +6604,7 @@ test("classic: an in-window spawn draft still retires on a successful switch", a
       streaming: false,
     },
   ];
-  await bootClassic(() => import("./app.js?classic-spawn-draft-retires"), {
+  await bootClassic(() => bootApp(), {
     tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
     activeSessionId: "s1",
   });
@@ -6629,7 +6690,7 @@ test("classic: searching the current healthy session still runs the locate reque
       matches: [{ role: "user", snippet: "find needle", entryId: "u0" }],
     },
   ];
-  const socket = await bootClassic(() => import("./app.js?classic-search-current"), {
+  const socket = await bootClassic(() => bootApp(), {
     tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
     activeSessionId: "s1",
   });
@@ -6681,7 +6742,7 @@ test("classic: a background stop with an unresolved file never locks the foregro
       streaming: false,
     },
   ];
-  await bootClassic(() => import("./app.js?classic-bg-stop-null-key"), {
+  await bootClassic(() => bootApp(), {
     tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
     activeSessionId: "s1",
   });
@@ -6738,7 +6799,7 @@ test("classic: the null stop key is written and cleared only by foreground-owned
       streaming: false,
     },
   ];
-  await bootClassic(() => import("./app.js?classic-null-stop-ownership"), {
+  await bootClassic(() => bootApp(), {
     tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
     activeSessionId: "s1",
   });
@@ -6813,7 +6874,7 @@ test("classic: a spawned draft that landed (title) and was deleted externally is
       streaming: false,
     },
   ];
-  await bootClassic(() => import("./app.js?classic-landed-draft-trace"), {
+  await bootClassic(() => bootApp(), {
     tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
     activeSessionId: "s1",
   });
@@ -6931,7 +6992,7 @@ test("tabs: a draft re-activated while retirement probes are pending is not clos
       streaming: false,
     },
   ];
-  await import("./app.js?tabs-retire-reactivated-guard");
+  await bootApp();
   await afterBoot();
   await expectTabsMounted();
   document.dispatchEvent(
@@ -7055,7 +7116,7 @@ test("classic: a lastWorkspace write failure after proven adoption keeps route a
   harness.sessionFilesById.b1 = w2File;
   harness.absentSessionFiles.push(draftFile);
   harness.failLastWorkspaceWrite = true;
-  await bootClassic(() => import("./app.js?classic-pointer-write-failure"), {
+  await bootClassic(() => bootApp(), {
     route: `/workspaces/${W1_ID}/sessions/s1`,
   });
   await globalThis.__picotSidebar.expandWorkspace(W2_ID);
@@ -7099,7 +7160,7 @@ test("classic: a lastWorkspace write failure after proven adoption keeps route a
 });
 
 test("classic: a refused draft close stops the whole retirement batch", async () => {
-  await bootClassic(() => import("./app.js?classic-refused-batch-stop"), {
+  await bootClassic(() => bootApp(), {
     tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
     activeSessionId: "s1",
   });
@@ -7195,7 +7256,7 @@ test("classic: returning to the source project while its background retirement w
   };
   harness.sessionFilesById.b1 = w2File;
   harness.absentSessionFiles.push(draftFile);
-  await bootClassic(() => import("./app.js?classic-bg-return-abort"), {
+  await bootClassic(() => bootApp(), {
     route: `/workspaces/${W1_ID}/sessions/s1`,
   });
   await expandClassicWorkspace(W1_ID);
@@ -7276,7 +7337,7 @@ test("classic: persisted evidence is project-scoped and cleared when leaving a p
   harness.sessionFilesById.b1 = w2File;
   harness.sessionFilesById.b2 = w2b2;
   harness.absentSessionFiles.push(w1Draft, w2Same);
-  await bootClassic(() => import("./app.js?classic-evidence-project-scope"), {
+  await bootClassic(() => bootApp(), {
     route: `/workspaces/${W1_ID}/sessions/s1`,
   });
   await expandClassicWorkspace(W1_ID);
@@ -7360,7 +7421,7 @@ test("classic: a pending lastWorkspace write is discarded and cannot outlive a r
   };
   harness.sessionFilesById.b1 = w2File;
   harness.absentSessionFiles.push(draftFile);
-  await bootClassic(() => import("./app.js?classic-pointer-pending-return"), {
+  await bootClassic(() => bootApp(), {
     route: `/workspaces/${W1_ID}/sessions/s1`,
   });
   await expandClassicWorkspace(W1_ID);
@@ -7422,7 +7483,7 @@ test("mirror route commits bump the foreground generation only on actual target 
   ];
   harness.sessionFilesById.s3 = s3File;
   harness.workspaceSessionFiles[`${W1_ID}/s3`] = s3File;
-  await import("./app.js?tabs-desktop-mirror-generation");
+  await bootApp();
   const socket = await afterBoot();
   await expectTabsMounted();
   socket.reply(mirrorTakeOver());
@@ -7516,7 +7577,7 @@ test("classic: open-record evidence survives leaving until the record itself is 
       streaming: false,
     },
   ];
-  await bootClassic(() => import("./app.js?classic-evidence-lifetime"), {
+  await bootClassic(() => bootApp(), {
     tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
     activeSessionId: "s1",
     route: `/workspaces/${W1_ID}/sessions/s1`,
@@ -7681,7 +7742,7 @@ test("classic: pointer compensation targets the adopted project, never a tempora
   };
   harness.sessionFilesById.b1 = w2File;
   harness.failPreparePaths.push(w3File);
-  await bootClassic(() => import("./app.js?classic-pointer-temporary-entry"), {
+  await bootClassic(() => bootApp(), {
     route: `/workspaces/${W1_ID}/sessions/s1`,
   });
   for (const id of [W2_ID, W3_ID]) {
@@ -7772,7 +7833,7 @@ test("classic: a cancelled source retirement never clears evidence opened after 
       streaming: false,
     },
   ];
-  await bootClassic(() => import("./app.js?classic-cancelled-retirement-evidence"), {
+  await bootClassic(() => bootApp(), {
     route: `/workspaces/${W1_ID}/sessions/s1`,
   });
   const socket = wsInstances.at(-1);
@@ -7948,7 +8009,7 @@ test("app-owned pointer queue prevents a stale compensation from overwriting a n
   harness.sessionFilesById.b1 = w2File;
   harness.sessionFilesById.c1 = w3File;
   harness.sessionFilesById.d1 = w4File;
-  await bootClassic(() => import("./app.js?classic-pointer-queue-order"), {
+  await bootClassic(() => bootApp(), {
     route: `/workspaces/${W1_ID}/sessions/s1`,
   });
   for (const id of [W2_ID, W3_ID, W4_ID]) {
@@ -8058,7 +8119,7 @@ test("classic: an interrupted source retirement skips project-level evidence cle
       closing: true,
     },
   ];
-  await bootClassic(() => import("./app.js?classic-interrupted-retirement-cleanup"), {
+  await bootClassic(() => bootApp(), {
     route: `/workspaces/${W1_ID}/sessions/s1`,
   });
   await expandClassicWorkspace(W1_ID);
@@ -8138,7 +8199,7 @@ test("classic: an adoption sync whose project read resolves late leaves the newe
   };
   harness.sessionFilesById.c1 = cFile;
   harness.sessionFilesById.d1 = dFile;
-  await bootClassic(() => import("./app.js?classic-stale-sync-ownership"), {
+  await bootClassic(() => bootApp(), {
     route: `/workspaces/${W1_ID}/sessions/s1`,
   });
   // Hold C's project-document read: its adoption sync is stuck in ui.enter.
@@ -8230,7 +8291,7 @@ test("classic: a queued pointer write skipped after an in-project reselect still
   harness.sessionFilesById.c1 = cFile;
   harness.sessionFilesById.d1 = d1File;
   harness.sessionFilesById.d2 = d2File;
-  await bootClassic(() => import("./app.js?classic-skipped-pointer-compensation"), {
+  await bootClassic(() => bootApp(), {
     route: `/workspaces/${W1_ID}/sessions/s1`,
   });
   const pointerGate = () => harness.lastWorkspaceGate;
@@ -8304,7 +8365,7 @@ test("classic: a failed-switch rollback whose source read resolves late leaves t
   };
   harness.sessionFilesById.d1 = dFile;
   harness.failPreparePaths.push(cFile);
-  await bootClassic(() => import("./app.js?classic-stale-rollback-ownership"), {
+  await bootClassic(() => bootApp(), {
     route: `/workspaces/${W1_ID}/sessions/s1`,
   });
   await globalThis.__picotSidebar.expandWorkspace(W3_ID);
@@ -8375,7 +8436,7 @@ test("classic: a failed open whose persist answers after D adoption never self-p
   };
   harness.sessionFilesById.d1 = dFile;
   harness.failPreparePaths.push(cFile);
-  await bootClassic(() => import("./app.js?classic-failed-open-late-persist"), {
+  await bootClassic(() => bootApp(), {
     route: `/workspaces/${W1_ID}/sessions/s1`,
   });
   await globalThis.__picotSidebar.expandWorkspace(W3_ID);
@@ -8444,7 +8505,7 @@ test("classic: a provisional entry whose project read resolves late abandons the
   };
   harness.sessionFilesById.d1 = dFile;
   harness.failPreparePaths.push(cFile);
-  await bootClassic(() => import("./app.js?classic-provisional-entry-late-read"), {
+  await bootClassic(() => bootApp(), {
     route: `/workspaces/${W1_ID}/sessions/s1`,
   });
   await globalThis.__picotSidebar.expandWorkspace(W3_ID);
@@ -8487,7 +8548,7 @@ test("classic: a provisional entry whose project read resolves late abandons the
 });
 
 test("classic: the toolbar follows the current viewed session, not the project rollup", async () => {
-  await bootClassic(() => import("./app.js?classic-toolbar-current-session"), {
+  await bootClassic(() => bootApp(), {
     tabs: [
       { sessionId: "s1", sessionFile: S1, title: "First session" },
       { sessionId: "s2", sessionFile: S2, title: "Second session" },
@@ -8528,7 +8589,7 @@ test("classic: the toolbar follows the current viewed session, not the project r
 });
 
 test("classic: a working session lights the project row dot; all idle draws none", async () => {
-  await bootClassic(() => import("./app.js?classic-project-row-dot"), {
+  await bootClassic(() => bootApp(), {
     tabs: [
       { sessionId: "s1", sessionFile: S1, title: "First session" },
       { sessionId: "s2", sessionFile: S2, title: "Second session" },
@@ -8551,7 +8612,7 @@ test("classic: a working session lights the project row dot; all idle draws none
 });
 
 test("classic: the row close control runs the exact-stop chain and shrinks the open set", async () => {
-  await bootClassic(() => import("./app.js?classic-row-close-button"), {
+  await bootClassic(() => bootApp(), {
     tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
     activeSessionId: "s1",
   });
@@ -8594,7 +8655,7 @@ test("classic: the row close control runs the exact-stop chain and shrinks the o
 });
 
 test("classic: the row close control refuses a working session and keeps it open", async () => {
-  await bootClassic(() => import("./app.js?classic-row-close-working"), {
+  await bootClassic(() => bootApp(), {
     tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
     activeSessionId: "s1",
   });
@@ -8684,7 +8745,7 @@ test("classic: project menu New session refreshes model info for the spawned run
     id: "claude-test",
     contextWindow: 200000,
   };
-  const socket = await bootClassic(() => import("./app.js?classic-new-session-model"), {
+  const socket = await bootClassic(() => bootApp(), {
     tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
     activeSessionId: "s1",
   });
@@ -8726,7 +8787,7 @@ test("classic: a spawned runtime with no selected model adopts a visible model",
   harness.snapshotModels.s1 = { provider: "anthropic", id: "claude-old" };
   harness.snapshotModels["spawn-1"] = null;
   harness.stateModels.s1 = { provider: "anthropic", id: "claude-old" };
-  const socket = await bootClassic(() => import("./app.js?classic-new-session-model-fallback"), {
+  const socket = await bootClassic(() => bootApp(), {
     tabs: [{ sessionId: "s1", sessionFile: S1, title: "First session" }],
     activeSessionId: "s1",
   });
