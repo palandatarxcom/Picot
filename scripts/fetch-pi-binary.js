@@ -212,7 +212,10 @@ function extractZipWindows(archivePath, outDir) {
   //      GitHub Actions windows-latest runners). It can unpack .zip via
   //      libarchive, is much faster than Expand-Archive, and does not
   //      hold exclusive locks on the source archive the way
-  //      Microsoft.PowerShell.Archive does.
+  //      Microsoft.PowerShell.Archive does. Invoke it by absolute path:
+  //      a bare "tar" resolves to Git's GNU tar when Git's usr\bin precedes
+  //      System32 on PATH, and GNU tar misparses "E:\..." as a remote host
+  //      ("Cannot connect to E", exit 128).
   //   2) Fall back to PowerShell `Expand-Archive`, but with
   //      $ErrorActionPreference='Stop' so errors actually propagate as a
   //      non-zero exit code (otherwise the script silently continues
@@ -220,7 +223,8 @@ function extractZipWindows(archivePath, outDir) {
   //      Retry a few times on the classic "file is being used by another
   //      process" error caused by antivirus scanning the freshly
   //      downloaded archive.
-  const tarResult = spawnSync("tar", ["-xf", archivePath, "-C", outDir], {
+  const sysTar = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe");
+  const tarResult = spawnSync(sysTar, ["-xf", archivePath, "-C", outDir], {
     stdio: "inherit",
   });
   if (tarResult.status === 0) return;
