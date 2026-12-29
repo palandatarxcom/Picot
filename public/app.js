@@ -3368,7 +3368,7 @@ async function handleResumeBranch(entryId) {
     // unsent input does not belong to the resumed branch. C4: the branch's
     // stored draft must go too, or C3's restore paths could resurrect it.
     messageInput.value = "";
-    messageInput.style.height = "auto";
+    resizeComposerInput();
     void composerDraftStore.clear(composerIdentity());
     await reanchorAfterTreeNavigation(identity);
   } catch (err) {
@@ -3855,7 +3855,7 @@ messagesContainer.addEventListener("messageedit", async (e) => {
     markLiveNavStaleDisk(identity);
     if (typeof text === "string") {
       messageInput.value = text;
-      messageInput.style.height = "auto";
+      resizeComposerInput();
       messageInput.focus();
     }
     await reanchorAfterTreeNavigation(identity);
@@ -5533,10 +5533,17 @@ messageInput.addEventListener("keydown", (e) => {
 // with the legacy C0 encoding (U+001D = right …): strip it at the composer.
 guardComposerArrowInsertion(messageInput);
 
+function resizeComposerInput() {
+  messageInput.style.height = "auto";
+  const height = messageInput.scrollHeight;
+  // A hidden composer (tabs-empty-project hides .input-area) reports 0; keep
+  // the auto height so the settled layout uses rows=2 instead of pinning 0.
+  if (height > 0) messageInput.style.height = `${Math.min(height, 160)}px`;
+}
+
 // Auto-resize textarea; unsent text persists per session as a C4 draft.
 messageInput.addEventListener("input", () => {
-  messageInput.style.height = "auto";
-  messageInput.style.height = `${Math.min(messageInput.scrollHeight, 160)}px`;
+  resizeComposerInput();
   scheduleDraftSave();
 });
 
@@ -5645,7 +5652,7 @@ const promptDelivery = createPromptDelivery({
     if (record.sessionIdentity && record.sessionIdentity !== composerIdentity()) return;
     if (messageInput.value === record.textAtSend) {
       messageInput.value = "";
-      messageInput.style.height = "auto";
+      resizeComposerInput();
     }
     if (record.imageSources.length > 0) {
       mainImageAttachments.removePendingImages(record.imageSources);
@@ -5734,6 +5741,7 @@ const promptDelivery = createPromptDelivery({
       // Newer draft wins position; the failed text is appended after it.
       messageInput.value = `${current}\n${record.text}`;
     }
+    resizeComposerInput();
     // A rejected drain-dispatch never sees agent_start, which is what
     // releases the drain guard — release it here or the queue stalls until
     // the next unrelated run.
@@ -6017,7 +6025,6 @@ async function sendFollowUp() {
   followUpQueue.append(sessionKeyForDialogs(), { text: message, images: imageSources });
   if (imageSources.length > 0) mainImageAttachments.replacePendingImages([]);
   messageInput.value = "";
-  messageInput.style.height = "auto";
   messageInput.dispatchEvent(new Event("input", { bubbles: true }));
   renderQueuedMessages();
 }
@@ -7237,8 +7244,7 @@ setupSessionSearchDialog({
  */
 function setComposerDraft(value) {
   messageInput.value = value || "";
-  messageInput.style.height = "auto";
-  messageInput.style.height = `${Math.min(messageInput.scrollHeight, 160)}px`;
+  resizeComposerInput();
 }
 
 /** The session file the Info panel reports: the active mirror first, then the
@@ -13120,7 +13126,12 @@ async function startTabbedSessionTabs() {
     emptyState.setVisible(!hasActiveTab);
     // ownerDocument: an init continuation may still run after its document was
     // torn down (test teardown, navigation), and must not throw there.
-    barRoot.ownerDocument?.body?.classList.toggle("tabs-empty-project", !hasActiveTab);
+    const body = barRoot.ownerDocument?.body;
+    const wasEmptyProject = Boolean(body?.classList.contains("tabs-empty-project"));
+    body?.classList.toggle("tabs-empty-project", !hasActiveTab);
+    // First tab in an empty project: the composer was hidden while the session
+    // adopted, so re-measure now that .input-area is back in layout.
+    if (hasActiveTab && wasEmptyProject) resizeComposerInput();
     tabsEmptyState = !hasActiveTab;
     setSessionInfoTabAvailable(hasActiveTab);
     void refreshProjectMeta();
@@ -14872,6 +14883,7 @@ function refreshInitialSidebar() {
       }
       if (pendingNavState.inputDraft && messageInput && !messageInput.value) {
         messageInput.value = pendingNavState.inputDraft;
+        resizeComposerInput();
       }
     }
     if (!hasAnySessionsLoaded()) {

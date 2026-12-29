@@ -332,6 +332,21 @@ test("idle Enter still sends a plain prompt without streamingBehavior", async ()
   expect(prompts[0].command.streamingBehavior).toBeUndefined();
 });
 
+test("an accepted send re-measures the emptied composer", async () => {
+  await import("./app.js?steering-accepted-remeasure");
+  await settle();
+  const input = document.getElementById("message-input");
+  Object.defineProperty(input, "scrollHeight", { configurable: true, get: () => 62 });
+
+  typeIntoComposer("plain question");
+  expect(input.style.height).toBe("62px");
+  pressEnter();
+  await settle();
+
+  expect(input.value).toBe("");
+  expect(input.style.height).toBe("62px");
+});
+
 test("queue_update renders read-only pills and clear_queue refills the composer", async () => {
   await import("./app.js?steering-clear");
   const ws = wsInstances.at(-1);

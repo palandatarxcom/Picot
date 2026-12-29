@@ -1384,6 +1384,37 @@ test("the static empty state yields to the session the user opened", async () =>
   );
 });
 
+test("the first session opened in an empty project sizes the composer to two rows", async () => {
+  // A project with no open tab hides `.input-area` (tabs-empty-project), so a
+  // composer measured during that first adoption reads scrollHeight = 0. That
+  // hidden measurement must never be pinned as the composer's fixed height.
+  harness.tabsDoc = { revision: 1, tabs: [], activeSessionId: null };
+  await bootApp();
+  await afterBoot();
+  const empty = document.getElementById("tabs-empty-state");
+  await vi.waitFor(() => expect(empty.hidden).toBe(false), { timeout: 10000 });
+  const input = document.getElementById("message-input");
+  Object.defineProperty(input, "scrollHeight", {
+    configurable: true,
+    get: () => (document.body.classList.contains("tabs-empty-project") ? 0 : 62),
+  });
+
+  document.querySelector('#session-tab-bar [data-action="open"]').click();
+  await vi.waitFor(
+    () => expect(document.querySelectorAll(".tabs-open-title").length).toBeGreaterThan(0),
+    { timeout: 10000 },
+  );
+  [...document.querySelectorAll(".tabs-open-title")]
+    .find((element) => element.textContent.includes("First session"))
+    .click();
+
+  await vi.waitFor(() =>
+    expect(document.body.classList.contains("tabs-empty-project")).toBe(false),
+  );
+  expect(input.value).toBe("");
+  expect(input.style.height).toBe("62px");
+});
+
 // Dr. Lin field report 2026-11-30: a session opened and activated from history
 // (and the project restored on launch) showed no ring at all, because the live
 // runtime list had not been read on that path yet. The ring of the tab the user
