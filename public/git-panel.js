@@ -812,19 +812,24 @@ export class GitPanel {
           this.render();
           return;
         }
-        const comparison =
-          group === "staged" ? "staged" : group === "untracked" ? "untracked" : "changes";
-        const requestId = this.client?.diff?.(
-          snapshot.snapshotId,
-          group,
-          entry.pathBytesBase64,
-          comparison,
-        );
-        if (requestId) this.onDiffRequest?.(requestId, { ...entry, comparison });
-        else this.openDiff?.({ ...entry, comparison });
+        this.requestDiff(entry, null, group);
       });
       container.append(row);
     }
+  }
+  requestDiff(entry, mode = null, preferredGroup = null) {
+    const group = preferredGroup || this.groupsFor(entry)[0];
+    const comparison =
+      mode || (group === "staged" ? "staged" : group === "untracked" ? "untracked" : "changes");
+    const requestId = this.client?.diff?.(
+      this.snapshot.snapshotId,
+      group,
+      entry.pathBytesBase64,
+      comparison,
+    );
+    if (requestId) this.onDiffRequest?.(requestId, { ...entry, comparison });
+    else this.openDiff?.({ ...entry, comparison });
+    return requestId;
   }
   countFiles(node) {
     let count = node.files.length;

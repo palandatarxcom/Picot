@@ -2,6 +2,7 @@
 // ABOUTME: frozen git status badges and +N -M stats (2026-09-19 spec).
 import { createFileTypeIcon } from "../file-type-icons.js";
 import { t } from "../i18n.js";
+import { createIcon } from "../icons.js";
 import { basenameLocalPath } from "../workspace/path-utils.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -113,9 +114,16 @@ export function renderTurnFilesCard({
     el.dataset.path = filePath;
     const name = fileNameOf(filePath);
     el.title = filePath;
-    const openLabel = t("tools.openInPreview");
-    // Same 16px type glyph as the Files panel, ahead of the status badge.
+    const canDiff = ["added", "modified", "untracked"].includes(stat?.status);
+    el.dataset.open = canDiff ? "diff" : "preview";
+    const openLabel = t(canDiff ? "messages.turnFilesOpenDiff" : "tools.openInPreview");
+    // Same 16px type glyph as the Files panel, followed by the file name.
     el.appendChild(createFileTypeIcon({ name }, { size: 16 }));
+
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "turn-files-name";
+    nameSpan.textContent = name;
+    el.appendChild(nameSpan);
 
     const parts = statParts(stat);
     const accessible = [`${openLabel}: ${name}`];
@@ -125,17 +133,7 @@ export function renderTurnFilesCard({
       badge.textContent = t(BADGE_LABEL_KEYS[stat.status]);
       el.appendChild(badge);
       accessible.push(badge.textContent);
-    } else {
-      const spacer = document.createElement("span");
-      spacer.className = "turn-files-badge turn-files-badge--none";
-      spacer.setAttribute("aria-hidden", "true");
-      el.appendChild(spacer);
     }
-
-    const nameSpan = document.createElement("span");
-    nameSpan.className = "turn-files-name";
-    nameSpan.textContent = name;
-    el.appendChild(nameSpan);
 
     if (parts) {
       const stats = document.createElement("span");
@@ -151,7 +149,17 @@ export function renderTurnFilesCard({
     }
 
     el.setAttribute("aria-label", accessible.join(" "));
-    body.appendChild(el);
+    const wrap = document.createElement("div");
+    wrap.className = "turn-files-row-wrap";
+    const preview = document.createElement("button");
+    preview.type = "button";
+    preview.className = "turn-files-open-file";
+    preview.dataset.path = filePath;
+    preview.title = t("messages.turnFilesOpenFile");
+    preview.setAttribute("aria-label", `${t("messages.turnFilesOpenFile")}: ${name}`);
+    preview.appendChild(createIcon("file-text", { size: 14 }));
+    wrap.append(el, preview);
+    body.appendChild(wrap);
   }
 
   card.append(toggle, body);

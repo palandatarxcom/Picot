@@ -109,7 +109,21 @@ describe("renderTurnFilesCard", () => {
       expect(icon.getAttribute("aria-hidden")).toBe("true");
       expect(row.firstElementChild).toBe(icon);
     }
+    expect([...rows[0].children].map((child) => child.classList[0])).toEqual([
+      "file-type-icon",
+      "turn-files-name",
+      "turn-files-badge",
+      "turn-files-stats",
+    ]);
     expect(rows[0].querySelector(".turn-files-stat--add").textContent).toBe("+12");
+    expect(rows[0].dataset.open).toBe("diff");
+    expect(rows[0].getAttribute("aria-label")).toContain("View changes");
+    const openFile = card.querySelector('.turn-files-open-file[data-path="src/app.js"]');
+    expect(openFile).not.toBeNull();
+    expect(openFile.getAttribute("aria-label")).toContain("Open file");
+    expect(openFile.querySelector("svg")).not.toBeNull();
+    expect(rows[2].dataset.open).toBe("preview");
+    expect(rows[3].dataset.open).toBe("preview");
     expect(rows[0].querySelector(".turn-files-stat--del").textContent).toBe("-3");
     expect(rows[0].getAttribute("aria-label")).toContain("Modified");
     expect(rows[0].getAttribute("aria-label")).toContain("+12");
@@ -119,10 +133,9 @@ describe("renderTurnFilesCard", () => {
     expect(rows[1].querySelector(".turn-files-stat--add").textContent).toBe("+247");
     expect(rows[1].querySelector(".turn-files-stat--del")).toBeNull();
 
-    // Clean (committed since) and unavailable (outside the workspace) both
-    // render as plain rows with the hidden spacer keeping the columns aligned.
+    // Clean (committed since) and unavailable (outside the workspace) omit the badge.
     for (const row of [rows[2], rows[3]]) {
-      expect(row.querySelector(".turn-files-badge--none")).not.toBeNull();
+      expect(row.querySelector(".turn-files-badge")).toBeNull();
       expect(row.querySelector(".turn-files-stats")).toBeNull();
     }
   });

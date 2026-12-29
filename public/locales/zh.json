@@ -132,7 +132,8 @@
       "staged": "已暂存",
       "changes": "修改",
       "commit": "提交",
-      "untracked": "未跟踪"
+      "untracked": "未跟踪",
+      "head": "工作区"
     },
     "unifiedDiff": "逐行对比"
   },
@@ -626,6 +627,8 @@
     "turnFilesAdded": "新增",
     "turnFilesModified": "修改",
     "turnFilesUntracked": "未跟踪",
+    "turnFilesOpenDiff": "查看差异",
+    "turnFilesOpenFile": "打开文件",
     "turnFilesUnavailable": "统计不可用",
     "turnFilesAtLeast": "+≥{count}",
     "turnFilesCaliber": "统计为自 HEAD 的工作区累计，含你在该工作区的未提交改动；已提交的本轮改动显示为无数字行。",

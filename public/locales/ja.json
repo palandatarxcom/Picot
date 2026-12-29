@@ -95,7 +95,8 @@
       "changes": "変更",
       "commit": "コミット",
       "staged": "ステージ済み",
-      "untracked": "未追跡"
+      "untracked": "未追跡",
+      "head": "作業ツリー"
     },
     "confirmationRequired": "このファイルにはステージ済みと未ステージの変更があります。ファイル全体をコミットしますか？",
     "conflicted": "競合",
@@ -626,6 +627,8 @@
     "turnFilesAdded": "追加",
     "turnFilesModified": "変更",
     "turnFilesUntracked": "未追跡",
+    "turnFilesOpenDiff": "変更を表示",
+    "turnFilesOpenFile": "ファイルを開く",
     "turnFilesUnavailable": "統計は利用できません",
     "turnFilesAtLeast": "+≥{count}",
     "turnFilesCaliber": "統計は HEAD からの作業ツリー累計のため、未コミットの変更も含みます。コミット済みの変更は数値を表示しません。",

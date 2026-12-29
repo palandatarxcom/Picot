@@ -95,7 +95,8 @@
       "changes": "Cambios",
       "commit": "Commit",
       "staged": "Preparados",
-      "untracked": "Sin seguimiento"
+      "untracked": "Sin seguimiento",
+      "head": "Árbol de trabajo"
     },
     "confirmationRequired": "Este archivo tiene cambios preparados y sin preparar. ¿Confirmas el commit del archivo completo?",
     "conflicted": "En conflicto",
@@ -626,6 +627,8 @@
     "turnFilesAdded": "Añadido",
     "turnFilesModified": "Modif.",
     "turnFilesUntracked": "Sin seguimiento",
+    "turnFilesOpenDiff": "Ver cambios",
+    "turnFilesOpenFile": "Abrir archivo",
     "turnFilesUnavailable": "Estadísticas no disponibles",
     "turnFilesAtLeast": "+≥{count}",
     "turnFilesCaliber": "Las estadísticas son el total del árbol de trabajo frente a HEAD, así que incluyen tus cambios sin confirmar; los archivos ya confirmados no muestran cifras.",

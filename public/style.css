@@ -6760,7 +6760,15 @@ body.hide-thinking .thinking-block {
   border-radius: var(--radius-xs);
 }
 
+.turn-files-row-wrap {
+  display: flex;
+  align-items: center;
+  gap: var(--space-0-5);
+}
+
 .turn-files-row {
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: var(--space-2);
@@ -6778,6 +6786,27 @@ body.hide-thinking .thinking-block {
   background: var(--bg-glass-hover);
 }
 
+.turn-files-open-file {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  color: var(--text-dim);
+  background: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.turn-files-open-file:hover,
+.turn-files-open-file:focus-visible {
+  color: var(--text-primary);
+  background: var(--bg-glass-hover);
+}
+
 .turn-files-badge {
   flex: none;
   min-width: 52px;
@@ -6786,10 +6815,6 @@ body.hide-thinking .thinking-block {
   font-size: var(--font-size-sm);
   text-align: center;
   border: 1px solid var(--border);
-}
-
-.turn-files-badge--none {
-  visibility: hidden; /* keeps rows aligned when a file has no badge */
 }
 
 .turn-files-badge--added {

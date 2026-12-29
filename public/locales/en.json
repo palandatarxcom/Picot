@@ -132,7 +132,8 @@
       "staged": "Staged",
       "changes": "Changes",
       "commit": "Commit",
-      "untracked": "Untracked"
+      "untracked": "Untracked",
+      "head": "Working tree"
     },
     "unifiedDiff": "Unified diff"
   },
@@ -626,6 +627,8 @@
     "turnFilesAdded": "Added",
     "turnFilesModified": "Modified",
     "turnFilesUntracked": "Untracked",
+    "turnFilesOpenDiff": "View changes",
+    "turnFilesOpenFile": "Open file",
     "turnFilesUnavailable": "Stats unavailable",
     "turnFilesAtLeast": "+≥{count}",
     "turnFilesCaliber": "Stats are the workspace total against HEAD, so they include your own uncommitted changes; files committed since the turn show no numbers.",

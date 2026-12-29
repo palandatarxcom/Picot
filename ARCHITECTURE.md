@@ -583,7 +583,7 @@ Settings → 外观的下拉框（工作区与 landing 共用一个 controller�
 | `remote_auth.rs` | 远程设备配对与 device token（pairingToken/deviceToken 池、pending 作废、device principal owner 绑定） |
 | `relay/` | Phase 2 远程访问（e2ee/pairing/transport/controller/smoke_client，见「远程访问」章节）——daemon 唯一出站网络面 |
 | `ephemeral_registry.rs` | Side/Quick chat 生命周期 |
-| `git_service.rs` | owner-scoped Git status, diff, history, commit, and pull operations；push 与写操作共享 per-root 写槽，认证严格非交互（GIT_TERMINAL_PROMPT=0 + askpass 抑制 + SSH BatchMode），超时 120s 后按进程组终止。`git_log` 只读展示当前 `HEAD` 可达提交（含已合入侧线），按 `--topo-order` 排序并返回每个提交的 `parents` 与 `{headOid, offset}` 游标（每页默认 50、上限 200，坏游标返回失败事件）；每页同时读取当时的 tag（轻量/annotated 剥离至目标提交，仅 tag refs），每个提交的 `tags: string[]` 按名称排序、无 tag 为 `[]`；`git_pull` 只对本机已认证桌面窗口的注册工作区开放 |
+| `git_service.rs` | owner-scoped Git status, diff, history, commit, and pull operations；push 与写操作共享 per-root 写槽，认证严格非交互（GIT_TERMINAL_PROMPT=0 + askpass 抑制 + SSH BatchMode），超时 120s 后按进程组终止。`git_log` 只读展示当前 `HEAD` 可达提交（含已合入侧线），按 `--topo-order` 排序并返回每个提交的 `parents` 与 `{headOid, offset}` 游标（每页默认 50、上限 200，坏游标返回失败事件）；每页同时读取当时的 tag（轻量/annotated 剥离至目标提交，仅 tag refs），每个提交的 `tags: string[]` 按名称排序、无 tag 为 `[]`；`git_pull` 只对本机已认证桌面窗口的注册工作区开放。diff 的 comparison 允许 `staged`/`changes` 与 `head`（工作区对比 HEAD 的差异，含未暂存与已暂存改动）；`untracked` 仍只允许自身 |
 
 | `pi_launch.rs` | 启动契约共享基底（binary/args/env/extensions） |
 | `telemetry.rs` | D10 匿名遥测 schema（Stage 0 接线） |
@@ -783,6 +783,10 @@ agent 的 exit code 与自然语言都不是成功依据：进程退出后 host 
 - **版本一致**：句柄固定打开的文件 fd 与 open 时的 `size` + `mtimeMs`；每块读取前比对 fd 的 `len` 与 mtime，变化即返回 `file_conflict` 并丢弃句柄，不混发新旧版本。
 - **资源释放**：`file_stream_close`（幂等，仅句柄所有者可删）、连接结束（`file_streams.close_client`）与出错路径（`file_conflict` / `binary_file` / IO / scope 失效）都会移除句柄并关闭 fd。每连接最多 16 个并发句柄（`MAX_FILE_STREAMS_PER_CLIENT`），超限返回 `too_many_open_streams`。
 - **范围外**：`/v2/files/raw` HTTP 兼容路由与旧单帧 op 仍为 8 MiB 上限；前端不再依赖 HTTP 路由取预览字节。
+
+## Turn 文件卡片与工作区差异
+
+本轮修改文件卡片默认以当前工作区对比 `HEAD` 的差异打开文件（含未暂存与已暂存改动），行尾按钮保留完整文件预览/编辑入口；无当前差异时回退预览。差异请求复用既有 `git_diff` 通道的 `head` comparison，不新增宿主命令、网络路径或权限。
 
 ## Markdown 文件预览（markdown-it + KaTeX）
 

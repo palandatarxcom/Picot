@@ -181,6 +181,7 @@ import {
 } from "./tabs/session-tab-store.js";
 import { activationReached } from "./tabs/session-tabs.js";
 import { createTaskStatus } from "./tabs/task-status.js";
+import { createTurnFileOpener } from "./turn-file-opener.js";
 import { createSessionInsights } from "./ui/session-insights.js";
 
 // The tabbed interface's single task projection (tab lights, project rows,
@@ -1943,6 +1944,11 @@ const filePreviewFollow = createFilePreviewFollow({
     state.addTurnWrite(rawPath);
   },
 });
+const turnFileOpener = createTurnFileOpener({
+  getWorkspacePath: () => getCurrentWorkspacePath() || "",
+  gitPanel,
+  openFile: (path) => filePreviewFollow.openPath(path),
+});
 
 // ── Ephemeral chats (Side Chat + Quick Chat) + window close coordination ─────
 function confirmEphemeralDiscard(_risks, _reason) {
@@ -2492,6 +2498,7 @@ wsClient.addEventListener("gitStatus", (event) => {
   // the Git entry is usable even if the workspace-info probe was inconclusive.
   syncGitTabVisibility(true);
   gitPanel.setSnapshot(event.detail.snapshot);
+  turnFileOpener.handleStatus(event.detail);
 });
 wsClient.addEventListener("gitAiCommitMessage", (event) => {
   if (!gitResponseMatchesGeneration(event.detail)) return;
@@ -2520,6 +2527,7 @@ wsClient.addEventListener("gitDiff", (event) => {
   const diff = event.detail?.diff;
   if (!diff || !requestId || requestId !== latestGitDiffRequest) return;
   if (!gitResponseMatchesGeneration(event.detail)) return;
+  turnFileOpener.handleDiff(event.detail);
   filePreviewPanel.openDiff({ ...latestGitDiffDescriptor, ...diff });
 });
 wsClient.addEventListener("gitLog", (event) => {
@@ -2567,6 +2575,7 @@ wsClient.addEventListener("gitPushFailed", (event) => {
 wsClient.addEventListener("gitCommandFailed", (event) => {
   console.warn("[git] command failed", event.detail);
   if (!gitResponseMatchesGeneration(event.detail)) return;
+  turnFileOpener.handleFailure(event.detail);
   gitClient.consumeWriteFailure(event.detail);
   gitPanel.historyPanel?.handleFailure(event.detail?.requestId);
   // Only AI generation failure opens the commit dialog with an empty message so
@@ -3760,12 +3769,22 @@ messagesContainer.addEventListener("previewfile", (event) => {
   const path = event.detail?.path;
   if (path) void filePreviewFollow.openPath(path).catch(() => {});
 });
-// Turn file chips live in the transcript too; clicking one opens the file.
+// Turn file chips open the working-tree diff; the trailing control opens the full file.
 messagesContainer.addEventListener("click", (event) => {
+  const preview = event.target.closest(".turn-files-open-file");
+  if (preview?.dataset.path) {
+    event.stopPropagation();
+    void filePreviewFollow.openPath(preview.dataset.path).catch(() => {});
+    return;
+  }
   const row = event.target.closest(".turn-files-row");
   if (!row?.dataset.path) return;
   event.stopPropagation();
-  void filePreviewFollow.openPath(row.dataset.path).catch(() => {});
+  if (row.dataset.open === "preview") {
+    void filePreviewFollow.openPath(row.dataset.path).catch(() => {});
+  } else {
+    void turnFileOpener.open(row.dataset.path);
+  }
 });
 messagesContainer.addEventListener("messagefork", async (e) => {
   const { entryId, text } = e.detail || {};

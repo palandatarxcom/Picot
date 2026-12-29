@@ -116,6 +116,29 @@ describe("GitPanel", () => {
     expect(panel.container.querySelector("script")).toBeNull();
   });
 
+  it("requests a working-tree diff independently of the row comparison", () => {
+    const client = { command: vi.fn(), diff: vi.fn(() => "diff-1") };
+    const onDiffRequest = vi.fn();
+    const panel = new GitPanel({
+      container: document.querySelector("#panel"),
+      client,
+      onDiffRequest,
+    });
+    const entry = {
+      entryKind: "ordinary",
+      xy: "MM",
+      displayPath: "src/app.js",
+      pathBytesBase64: "cGF0aA==",
+    };
+    panel.setSnapshot({ snapshotId: "snap-1", entries: [entry] });
+    expect(panel.requestDiff(entry, "head")).toBe("diff-1");
+    expect(client.diff).toHaveBeenCalledWith("snap-1", "staged", "cGF0aA==", "head");
+    expect(onDiffRequest).toHaveBeenCalledWith(
+      "diff-1",
+      expect.objectContaining({ displayPath: "src/app.js", comparison: "head" }),
+    );
+  });
+
   it("shows the not-a-repository message instead of no-status when setNotGitRepo is set", () => {
     const panel = new GitPanel({
       container: document.querySelector("#panel"),

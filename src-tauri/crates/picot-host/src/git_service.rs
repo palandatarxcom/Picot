@@ -1801,13 +1801,13 @@ impl GitService {
             .iter()
             .find(|item| BASE64.decode(&item.path_bytes_base64).ok().as_deref() == Some(path_bytes))
             .ok_or("stale path")?;
-        let expected_comparison = match group {
-            "staged" => "staged",
-            "changes" => "changes",
-            "untracked" => "untracked",
+        let allowed_comparisons: &[&str] = match group {
+            "staged" => &["staged", "head"],
+            "changes" => &["changes", "head"],
+            "untracked" => &["untracked"],
             _ => return Err("unsupported diff group".into()),
         };
-        if !self.belongs_to_group(entry, group) || comparison != expected_comparison {
+        if !self.belongs_to_group(entry, group) || !allowed_comparisons.contains(&comparison) {
             return Err("unauthorized diff".into());
         }
         let path = path_arg(path_bytes);
@@ -1825,6 +1825,13 @@ impl GitService {
                 "--".into(),
                 path,
             ],
+            "head" => vec![
+                "--literal-pathspecs".into(),
+                "diff".into(),
+                "HEAD".into(),
+                "--".into(),
+                path,
+            ],
             "untracked" => vec![
                 "--literal-pathspecs".into(),
                 "diff".into(),
@@ -1834,7 +1841,24 @@ impl GitService {
             ],
             _ => return Err("unsupported comparison".into()),
         };
-        let mut patch = git_os(root, &args)?;
+        let mut patch = if comparison == "head" {
+            match git_os(root, &args) {
+                Ok(patch) => patch,
+                Err(_) => {
+                    // Unborn HEAD: use the staged baseline, as turn_stats does.
+                    let cached: Vec<OsString> = vec![
+                        "--literal-pathspecs".into(),
+                        "diff".into(),
+                        "--cached".into(),
+                        "--".into(),
+                        path_arg(path_bytes),
+                    ];
+                    git_os(root, &cached)?
+                }
+            }
+        } else {
+            git_os(root, &args)?
+        };
         let truncated = patch.len() > MAX_DIFF_BYTES;
         patch.truncate(MAX_DIFF_BYTES);
         // Detect non-textual diff cases that must render as raw patch with an
@@ -3621,6 +3645,57 @@ mod tests {
         assert_eq!(outcomes.len(), 1);
         assert_eq!(outcomes[0].status, "succeeded");
         assert!(!outcomes[0].commit_oid.as_ref().unwrap().is_empty());
+    }
+    #[test]
+    fn head_diff_includes_staged_and_unstaged_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            Command::new("git")
+                .current_dir(root.path())
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(run(&["init"]).status.success());
+        std::fs::write(root.path().join("app.txt"), "base\n").unwrap();
+        assert!(run(&["add", "app.txt"]).status.success());
+        assert!(
+            run(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "base"
+            ])
+            .status
+            .success()
+        );
+        std::fs::write(root.path().join("app.txt"), "staged\n").unwrap();
+        assert!(run(&["add", "app.txt"]).status.success());
+        std::fs::write(root.path().join("app.txt"), "working tree\n").unwrap();
+        let service = GitService::new();
+        let snapshot = service.status("owner", root.path(), 1).unwrap();
+        let entry = snapshot
+            .entries
+            .iter()
+            .find(|item| item.display_path == "app.txt")
+            .unwrap();
+        let path_bytes = BASE64.decode(&entry.path_bytes_base64).unwrap();
+        let diff = service
+            .diff(
+                &snapshot.snapshot_id,
+                "owner",
+                root.path(),
+                1,
+                "staged",
+                &path_bytes,
+                "head",
+            )
+            .unwrap();
+        assert!(diff.raw_patch.contains("-base"));
+        assert!(diff.raw_patch.contains("+working tree"));
     }
     #[test]
     fn binary_diff_detected_as_fallback_reason() {
