@@ -4,7 +4,7 @@
 
 import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it } from "vitest";
-import { createSidebarResizer } from "./sidebar-resizer.js";
+import { createSidebarResizer, workspaceGutterWidth } from "./sidebar-resizer.js";
 
 /**
  * jsdom has no layout, so the handle's width reads are stubbed. The stub
@@ -42,6 +42,28 @@ it("uses the toolbar background for the left sidebar handle without changing the
   expect(css).toMatch(
     /:where\(\.sidebar\)\s*\+\s*\.sidebar-resizer\s*\{\s*background:\s*var\(--header-bg\)/,
   );
+});
+
+it("includes outer padding and rendered vertical rails in the chat width budget", () => {
+  const leftRail = document.createElement("div");
+  leftRail.className = "sidebar-resizer";
+  leftRail.getBoundingClientRect = () => ({ width: 8 });
+  const previewRail = document.createElement("div");
+  previewRail.className = "file-preview-resizer";
+  previewRail.getBoundingClientRect = () => ({ width: 4 });
+  const collapsedRail = document.createElement("div");
+  collapsedRail.className = "sidebar-resizer";
+  collapsedRail.style.display = "none";
+  collapsedRail.getBoundingClientRect = () => ({ width: 0 });
+  const horizontalRail = document.createElement("div");
+  horizontalRail.className = "terminal-resizer";
+  horizontalRail.getBoundingClientRect = () => ({ width: 24 });
+  const workspace = document.createElement("div");
+  workspace.className = "workspace-content";
+  workspace.style.paddingRight = "8px";
+  document.body.append(leftRail, previewRail, collapsedRail, horizontalRail, workspace);
+
+  expect(workspaceGutterWidth()).toBe(20);
 });
 
 describe("createSidebarResizer", () => {

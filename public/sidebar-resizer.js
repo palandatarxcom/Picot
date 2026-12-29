@@ -59,6 +59,21 @@ export function createMainSidebarResizer(sidebarEl, { maxWidth = 500 } = {}) {
   });
 }
 
+/**
+ * Reserve the rendered resize rails and outer workspace padding in the chat
+ * width budget. Collapsed rails have no rendered width.
+ */
+export function workspaceGutterWidth(root = document) {
+  const rails = root?.querySelectorAll?.(".sidebar-resizer, .file-preview-resizer");
+  if (!rails) return 0;
+  const workspace = root.querySelector?.(".workspace-content");
+  let total = workspace ? Number.parseFloat(getComputedStyle(workspace).paddingRight) || 0 : 0;
+  for (const rail of rails) {
+    total += rail.getBoundingClientRect?.().width || 0;
+  }
+  return total;
+}
+
 export function createSidebarResizer({
   sidebarEl,
   side,

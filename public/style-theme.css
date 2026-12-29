@@ -545,3 +545,10 @@
   --error: #c93c2c;
   --warning: #9a6700;
 }
+
+@media (min-width: 769px) {
+  :root:is([data-theme="clean"], [data-theme="terracotta"], [data-theme="sage"])
+    body:not(.landing-mode) {
+    --sidebar-bg-mobile: var(--header-bg);
+  }
+}

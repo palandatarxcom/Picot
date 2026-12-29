@@ -663,6 +663,39 @@ html.macos-overlay .sidebar-header {
   position: relative;
 }
 
+/* Desktop sidebar card: the session list and footer actions share one rounded
+   surface. The header row stays continuous with the main toolbar. */
+@media (min-width: 769px) {
+  body:not(.landing-mode) #sidebar > .sidebar-header {
+    background: var(--header-bg);
+  }
+
+  body:not(.landing-mode) #sidebar > .session-list {
+    min-height: 0;
+    margin: 0 0 0 var(--space-2);
+    padding-inline: var(--space-1-5);
+    border: 1px solid var(--border);
+    border-bottom: 0;
+    border-radius: var(--radius) var(--radius) 0 0;
+    background: var(--bg-glass);
+  }
+
+  body:not(.landing-mode) #sidebar > .sidebar-footer {
+    margin: 0 0 var(--space-2) var(--space-2);
+    padding: var(--space-1) var(--space-1-5);
+    border: 1px solid var(--border);
+    border-radius: 0 0 var(--radius) var(--radius);
+    background: var(--bg-glass);
+  }
+}
+
+/* Reduced transparency forces both toolbar surfaces onto the solid token. */
+@media (min-width: 769px) and (prefers-reduced-transparency: reduce) {
+  body:not(.landing-mode) #sidebar > .sidebar-header {
+    background: var(--bg-solid);
+  }
+}
+
 .sidebar-settings-row {
   display: flex;
   align-items: center;
@@ -14312,4 +14345,107 @@ dialog.tabs-modal::backdrop {
 /* Success flash only; the button styling itself is the .ui-button primitive. */
 .selection-actions .copied {
   color: var(--success);
+}
+
+/* Desktop workspace cards sit below the shared main toolbar. No clipping or
+   stacking context is added to .main so Quick Chat and overlays stay above
+   the preview; its opaque input overlay gets matching bottom corners. */
+@media (min-width: 769px) {
+  body:not(.landing-mode) .workspace-content {
+    /* design-token-ignore: aligns cards with the sidebar header's bottom edge */
+    padding-block: 3px var(--space-2);
+    padding-right: var(--space-2);
+    background: var(--header-bg);
+  }
+
+  body:not(.landing-mode) .workspace > .header {
+    border-bottom-color: transparent;
+  }
+
+  html.macos-overlay body:not(.landing-mode) .workspace-content {
+    /* design-token-ignore: aligns cards with the macOS overlay sidebar header */
+    padding-top: 5px;
+  }
+
+  body:not(.landing-mode) .workspace-content > .main {
+    background: var(--bg-solid);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+  }
+
+  body:not(.landing-mode) .workspace-content > .main > .input-area {
+    border-radius: 0 0 var(--radius) var(--radius);
+  }
+
+  body:not(.landing-mode) .workspace-content > .main.preview-enlarged {
+    border: 0;
+  }
+
+  body:not(.landing-mode) .workspace-content > .file-preview-panel {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+  }
+
+  body:not(.landing-mode) .workspace-content > .file-preview-panel.collapsed {
+    border: 0;
+  }
+
+  body:not(.landing-mode) .workspace-content > .file-sidebar {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+  }
+
+  body:not(.landing-mode) .workspace-content > .file-sidebar.collapsed {
+    border: 0;
+  }
+  /* Workspace resize gutters: transparent 8px tracks with a centered handle
+     revealed on hover/drag and kept visible for keyboard focus. */
+  body:not(.landing-mode) .sidebar-resizer,
+  body:not(.landing-mode) .file-preview-resizer {
+    position: relative;
+    width: var(--space-2);
+    border: 0;
+    background: transparent;
+  }
+
+  body:not(.landing-mode) :where(.sidebar) + .sidebar-resizer {
+    background: var(--header-bg);
+  }
+
+  body:not(.landing-mode) .sidebar-resizer::after,
+  body:not(.landing-mode) .file-preview-resizer::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 2px;
+    height: 42px;
+    border-radius: var(--radius-pill);
+    background: transparent;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+    transition:
+      background 0.12s var(--ease),
+      height 0.12s var(--ease);
+  }
+
+  body:not(.landing-mode) .sidebar-resizer:hover::after,
+  body:not(.landing-mode) .sidebar-resizer.dragging::after,
+  body:not(.landing-mode) .file-preview-resizer:hover::after,
+  body:not(.landing-mode) .file-preview-resizer.dragging::after {
+    height: 58px;
+    background: var(--text-secondary);
+  }
+
+  body:not(.landing-mode) .sidebar-resizer:focus-visible,
+  body:not(.landing-mode) .file-preview-resizer:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
+  body:not(.landing-mode) .sidebar-resizer:focus-visible::after,
+  body:not(.landing-mode) .file-preview-resizer:focus-visible::after {
+    height: 58px;
+    background: var(--accent);
+  }
 }

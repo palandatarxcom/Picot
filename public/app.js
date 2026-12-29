@@ -157,7 +157,11 @@ import {
 import { SessionSidebar } from "./sidebar/index.js";
 import { setupSidebarSearchControl } from "./sidebar/search-control.js";
 import { WorkspaceFocusSidebar } from "./sidebar/workspace-focus-sidebar.js";
-import { createMainSidebarResizer, createSidebarResizer } from "./sidebar-resizer.js";
+import {
+  createMainSidebarResizer,
+  createSidebarResizer,
+  workspaceGutterWidth,
+} from "./sidebar-resizer.js";
 import { createChatEmptyState } from "./tabs/chat-empty-state.js";
 import { createOpenSessionDialog, sessionTitle } from "./tabs/open-session-dialog.js";
 import {
@@ -1863,8 +1867,8 @@ function sidePanelMaxWidth(excludeEl) {
   const used = row
     .filter((el) => el && el !== excludeEl && !el.classList.contains("collapsed"))
     .reduce((sum, el) => sum + el.offsetWidth, 0);
-  // 4px covers the row's two 2px resizer rails.
-  return Math.max(200, window.innerWidth - chatMinPx() - used - 4);
+  // Rendered rails and the outer workspace gutter also consume layout width.
+  return Math.max(200, window.innerWidth - chatMinPx() - used - workspaceGutterWidth());
 }
 
 const filePreviewPanel = new FilePreviewPanel({

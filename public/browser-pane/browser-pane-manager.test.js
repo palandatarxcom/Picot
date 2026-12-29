@@ -243,3 +243,45 @@ test("syncPane pushes the current container rect after a layout transition", asy
   });
   closePane("p-sync");
 });
+
+test("container resize from a preview gutter drag resyncs the child webview rect", async () => {
+  const transport = makeTransport();
+  let rect = { x: 500, y: 40, width: 480, height: 620 };
+  const container = document.createElement("div");
+  Object.defineProperty(container, "getBoundingClientRect", { value: () => rect });
+  const originalResizeObserver = global.ResizeObserver;
+  const originalRaf = global.requestAnimationFrame;
+  const originalCancelRaf = global.cancelAnimationFrame;
+  let resizeCallback = null;
+  global.ResizeObserver = class {
+    constructor(callback) {
+      resizeCallback = callback;
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+  global.requestAnimationFrame = (callback) => {
+    callback(0);
+    return 1;
+  };
+  global.cancelAnimationFrame = () => {};
+  try {
+    await openPane({ paneId: "p-gutter", url: "http://x/", container, transport });
+    transport.browserPaneSetRect.mockClear();
+    rect = { x: 520, y: 41, width: 440, height: 610 };
+    resizeCallback([]);
+    expect(transport.browserPaneSetRect).toHaveBeenLastCalledWith({
+      paneId: "native-workspace-w1:p-gutter",
+      x: 520,
+      y: 41,
+      width: 440,
+      height: 610,
+    });
+  } finally {
+    closePane("p-gutter");
+    global.ResizeObserver = originalResizeObserver;
+    global.requestAnimationFrame = originalRaf;
+    global.cancelAnimationFrame = originalCancelRaf;
+  }
+});
