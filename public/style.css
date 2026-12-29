@@ -14161,8 +14161,8 @@ body.chat-interface-tabs .sidebar-actions {
      the same surface as a cold start. */
   margin-top: var(--space-8);
 }
-body.tabs-empty-project .messages,
-body.tabs-empty-project .input-area {
+body.tabs-empty-project .main > .messages,
+body.tabs-empty-project .main > .input-area {
   display: none;
 }
 .chat-tabs-empty-text {
@@ -14419,6 +14419,10 @@ dialog.tabs-modal::backdrop {
 
   body:not(.landing-mode) .workspace > .header {
     border-bottom-color: transparent;
+  }
+
+  body:not(.landing-mode):has(#sidebar.collapsed) .workspace-content {
+    padding-left: var(--space-2);
   }
 
   html.macos-overlay body:not(.landing-mode) .workspace-content {

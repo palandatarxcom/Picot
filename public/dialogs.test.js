@@ -57,6 +57,18 @@ describe("DialogHandler", () => {
     expect(notifications.textContent).toContain("hello");
   });
 
+  it("distinguishes Advisor's informational restore notice from errors", () => {
+    const notifications = document.createElement("div");
+    const handler = new DialogHandler({ notificationContainer: notifications, send: () => {} });
+    handler.showNotification({ message: "Advisor restored: example/model", notifyType: "info" });
+    handler.showNotification({ message: "Advisor warning", notifyType: "warning" });
+    handler.showNotification({ message: "Advisor failure", notifyType: "error" });
+    const [info, warning, error] = notifications.children;
+    expect(info.classList.contains("error-message")).toBe(false);
+    expect(warning.classList.contains("error-message")).toBe(true);
+    expect(error.classList.contains("error-message")).toBe(true);
+  });
+
   it("destroy() clears the dialog, unsubscribes locale, and is idempotent", async () => {
     const container = document.createElement("div");
     const handler = new DialogHandler({ container, send: () => {} });

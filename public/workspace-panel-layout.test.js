@@ -77,6 +77,14 @@ describe("desktop workspace panel cards", () => {
     expect(toolbar).toMatch(/border-bottom-color:\s*transparent/);
   });
 
+  test("keeps the left gutter when the sidebar is collapsed", () => {
+    const collapsed = ruleBody(
+      desktopScope,
+      "body:not(.landing-mode):has(#sidebar.collapsed) .workspace-content",
+    );
+    expect(collapsed).toMatch(/padding-left:\s*var\(--space-2\)/);
+  });
+
   test("rounds the chat, preview/Side Chat and right sidebar panels", () => {
     expect(ruleBody(desktopScope, mainCard)).toMatch(/background:\s*var\(--bg-solid\)/);
     for (const selector of [mainCard, previewCard, sidebarCard]) {

@@ -130,8 +130,9 @@ export class DialogHandler {
   showNotification(request) {
     const { message, notifyType } = request;
     const notification = document.createElement("div");
-    notification.className = "error-message";
-    const icon = notifyType === "error" || notifyType === "warning" ? "⚠️" : "ℹ️";
+    const isWarning = notifyType === "error" || notifyType === "warning";
+    notification.className = isWarning ? "error-message" : "system-message";
+    const icon = isWarning ? "⚠️" : "ℹ️";
     notification.textContent = `${icon} ${message}`;
 
     const target = this.notificationContainer || document.getElementById("messages");

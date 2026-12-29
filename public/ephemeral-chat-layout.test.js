@@ -31,6 +31,26 @@ describe("ephemeral chat entry points", () => {
 });
 
 describe("ephemeral chat message layout", () => {
+  it("hides only the main transcript and composer in an empty project", () => {
+    const rule = css.match(/(body\.tabs-empty-project[^{}]+)\{\s*display:\s*none\s*;\s*\}/);
+    expect(rule).not.toBeNull();
+    const selector = rule[1].trim();
+    document.body.innerHTML = html;
+    document.body.classList.add("tabs-empty-project");
+    const main = document.querySelector(".main");
+    const quick = document.createElement("div");
+    const side = document.createElement("div");
+    quick.className = side.className = "messages ephemeral-messages";
+    document.querySelector("#quick-chat-dialog-root").append(quick);
+    document.querySelector("#file-preview-content").append(side);
+    expect(main.querySelector(":scope > .messages").matches(selector)).toBe(true);
+    expect(main.querySelector(":scope > .input-area").matches(selector)).toBe(true);
+    expect(quick.matches(selector)).toBe(false);
+    expect(side.matches(selector)).toBe(false);
+    document.body.classList.remove("tabs-empty-project");
+    document.body.replaceChildren();
+  });
+
   it("resets the main transcript insets shared by Side Chat and Quick Chat", () => {
     const rule = css.match(/\.ephemeral-messages\s*\{([^}]*)\}/)?.[1] ?? "";
     expect(rule).toMatch(/padding:\s*var\(--space-3\)/);

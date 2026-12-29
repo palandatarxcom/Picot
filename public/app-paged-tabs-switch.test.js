@@ -799,9 +799,10 @@ test("an advisor notify during paged history loading waits for content and stays
 
   answerPage(ws, pagesFor("s2")[0], { entries: entriesFor("s2") });
   await waitFor(() => messages.textContent.includes("prompt s2"));
-  const notice = messages.querySelector(".error-message");
+  const notice = messages.querySelector(".system-message");
   expect(notice).not.toBeNull();
   expect(notice.textContent).toContain(advisorMessage);
+  expect(messages.querySelector(".error-message")).toBeNull();
   const historyNode = messages.querySelector("[data-entry-id]");
   expect(historyNode).not.toBeNull();
   expect(
