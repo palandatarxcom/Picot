@@ -1,3 +1,6 @@
+// ABOUTME: Selects the landing or workspace entry and recovers failed module loads.
+// ABOUTME: Installs native platform input compatibility before loading the UI.
+
 // A bare dynamic import() has no error path: if module linking fails (e.g. a
 // transient mismatch between cached and fresh files during an app update),
 // the rejection goes unhandled and the app is left on a blank screen with
@@ -7,6 +10,8 @@ const RELOAD_GUARD_KEY = "picot:bootstrap-reload-attempted";
 
 import { applyLastHostDefault } from "./app/host-connection.js";
 import { readInjectedCapability } from "./app/host-origin.js";
+import { isMacOSRuntime } from "./platform.js";
+import { installMacosTapClick } from "./ui/macos-tap-click.js";
 
 // Route discriminator, decided BEFORE any app module loads: app.js constructs
 // the chat object graph (MessageRenderer, ConfigGateway, terminal, …) at
@@ -16,6 +21,7 @@ import { readInjectedCapability } from "./app/host-origin.js";
 // capability global is only read here, never consumed — the WebSocket client
 // consumes it later for the authenticated hello.
 const native = Boolean(readInjectedCapability());
+if (native) installMacosTapClick({ isMac: isMacOSRuntime() });
 const pathname = globalThis.location?.pathname || "";
 const landingEntry = "./landing.js";
 const appEntry = "./app.js";

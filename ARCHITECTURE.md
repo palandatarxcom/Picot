@@ -106,6 +106,7 @@ Picot 是一个 Tauri 桌面应用，为每个工作区派生一个 headless `pi
 5. landing owner 首次 commit 后重绑为 Registered owner；窗口销毁清理、New Session 菜单状态与 Cmd+N 派发一律按 owner 注册表记录判定，不按 label 前缀（label 终身不变，非状态信号）
 6. workspace 权威性为 Registered-only：Git、terminal、文件/数据 scope、项目级 config/skills 与 Side Chat 拒绝 Landing/Temporary owner；Quick Chat 是唯一 landing 例外（自带一次性 temp cwd，显式准入路径单独测试）
 7. 用户自 landing 经 sidebar 进入工作区：session 行选择 / 工作区 `+ New Chat`（零会话工作区唯一入口）/ 添加项目后导航 / Focus 四条 seam 全部路由到 `enterWorkspace`
+8. **macOS 触控板三击兼容层**：`public/bootstrap-entry.js` 在 native 启动时安装 `public/ui/macos-tap-click.js`——针对 WebKit Bug 219670，仅在输入框聚焦且同一按钮的鼠标事件时间戳明确倒序时补发点击，不改动正常鼠标与键盘输入。上游修复 WebKit/WebKit#76581 尚未合并；受支持的 macOS 均包含该修复后移除此兼容层。
 
 ## 网络路径
 
