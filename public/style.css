@@ -10921,7 +10921,9 @@ html.macos-overlay .settings-content {
   -webkit-backdrop-filter: blur(var(--blur-heavy)) saturate(1.5);
   overflow: hidden;
   position: relative;
-  min-width: 320px;
+  /* JS width clamp owns MIN_PANEL_WIDTH and the chat budget; a CSS floor here
+     defeated the clamp when the chat budget was tighter than 320px. */
+  min-width: 0;
   transition:
     width 0.15s var(--ease),
     flex-basis 0.15s var(--ease);
@@ -11886,6 +11888,12 @@ html.macos-overlay .file-preview-tabs-bar {
 .ephemeral-messages {
   flex: 1 1 auto;
   min-height: 0;
+  /* Ephemeral chats are narrow panes/dialogs, not the main transcript: the
+     main .messages insets (52px top, 128px bottom for the composer overlay,
+     48/24px side rails) otherwise collapse the message area, especially in
+     Quick Chat where .main's inset variables inherit into the dialog. */
+  margin-bottom: 0;
+  padding: var(--space-3);
 }
 .ephemeral-usage,
 .ephemeral-dialog-container {
@@ -11947,6 +11955,8 @@ html.macos-overlay .file-preview-tabs-bar {
   cursor: grab;
   border-bottom: 1px solid var(--border);
   background: var(--bg-glass);
+  /* design-token-ignore: 1px inset matches the dialog's 1px border */
+  border-radius: calc(var(--radius-lg) - 1px) calc(var(--radius-lg) - 1px) 0 0;
   -webkit-app-region: no-drag;
   user-select: none;
 }
@@ -12095,13 +12105,8 @@ html.macos-overlay .file-preview-tabs-bar {
 }
 
 /* Transient (Side Chat) tabs + tab-bar actions */
-.file-preview-tab.transient-tab .file-preview-tab-name {
-  font-style: normal;
-}
-.transient-tab-status {
-  /* design-token-ignore: preserved literal sizing from private fork components */
-  font-size: 10px;
-  opacity: 0.8;
+.transient-tab-item {
+  -webkit-app-region: no-drag;
 }
 .file-preview-tab-action {
   flex: 0 0 auto;
@@ -13865,6 +13870,7 @@ body.chat-interface-tabs .sidebar-actions {
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-secondary);
+  font: inherit;
   font-size: var(--font-size-sm);
   cursor: pointer;
 }
@@ -14421,6 +14427,10 @@ dialog.tabs-modal::backdrop {
   }
 
   body:not(.landing-mode) .workspace-content > .main {
+    /* Chat column floor: --chat-min when the row has room; at the 800×600
+       minimum window it yields to the preview panel's 200px floor + rail so
+       the manual panel close controls stay reachable. */
+    min-width: min(var(--chat-min), calc(100% - 200px - var(--space-2)));
     background: var(--bg-solid);
     border: 1px solid var(--border);
     border-radius: var(--radius);
@@ -14432,6 +14442,7 @@ dialog.tabs-modal::backdrop {
 
   body:not(.landing-mode) .workspace-content > .main.preview-enlarged {
     border: 0;
+    min-width: 0;
   }
 
   body:not(.landing-mode) .workspace-content > .file-preview-panel {

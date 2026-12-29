@@ -324,6 +324,31 @@ describe("QuickChatDialog drag", () => {
   });
 });
 
+describe("QuickChatDialog window resize bounds", () => {
+  it("re-clamps the dialog into new bounds when the window resizes", async () => {
+    let bounds = { width: 1200, height: 800, left: 0, top: 0 };
+    const boundsElement = document.createElement("div");
+    boundsElement.getBoundingClientRect = () => ({
+      ...bounds,
+      right: bounds.width,
+      bottom: bounds.height,
+    });
+    const { dialog, dialogRoot } = makeDialog({ boundsElement });
+    await dialog.open();
+    expect(dialogRoot.style.width).toBe("520px");
+    expect(dialogRoot.style.height).toBe("640px");
+
+    bounds = { width: 500, height: 400, left: 0, top: 0 };
+    window.dispatchEvent(new Event("resize"));
+
+    expect(dialogRoot.style.width).toBe("500px");
+    expect(dialogRoot.style.height).toBe("400px");
+    expect(dialogRoot.style.left).toBe("0px");
+    expect(dialogRoot.style.top).toBe("0px");
+    dialog.destroy();
+  });
+});
+
 describe("QuickChatDialog overlay suspension", () => {
   // A full-window overlay (Settings) hides the chat without destroying it: the
   // descriptor, the runtime (and therefore the in-flight turn and the draft)

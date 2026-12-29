@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { FilePreviewPanel } from "./file-preview-panel.js";
 import { initI18n } from "./i18n.js";
@@ -16,6 +17,16 @@ beforeEach(async () => {
         json: async () => ({
           messages: { copied: "Copied!" },
           nav: { newSideChat: "New Side Chat" },
+          tabs: {
+            status: {
+              idle: "Idle — current tab",
+              none: "Idle",
+              working: "Running",
+              unread: "Finished, unread",
+            },
+            closeAction: "Close {name}",
+          },
+          ephemeral: { generating: "Generating", unread: "Unread", sideChat: "Side Chat" },
           git: {
             comparison: { staged: "Staged", changes: "Changes", untracked: "Untracked" },
             diffOriginal: "Original",
@@ -1095,6 +1106,62 @@ describe("FilePreviewPanel", () => {
     budgeted.destroy();
   });
 
+  test("open/restore, drag and window resize share one real-geometry width clamp", () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    host.appendChild(panel);
+    // At 900px the same desktop row (sidebar 280px + 8px rail + 8px gutter,
+    // 380px file sidebar) leaves a 200px slot for the chat column's 400px
+    // floor; at 1440px the budget grows to 356px.
+    const geometry = {
+      viewport: 900,
+      workspace: 612,
+      used: 280 + 380,
+      gutter: 24,
+      chatMin: 400,
+    };
+    Object.defineProperty(host, "offsetWidth", {
+      configurable: true,
+      get: () => geometry.workspace,
+    });
+    const budget = () =>
+      Math.max(200, geometry.viewport - geometry.chatMin - geometry.used - geometry.gutter);
+    const p = createPanel({
+      maxWidthPx: budget,
+      storage: {
+        getItem: (key) => (key === "picot-preview-panel-ratio" ? "0.7" : null),
+        setItem: () => {},
+        removeItem: () => {},
+      },
+    });
+    p.showPanel();
+    expect(p.panel.style.width).toBe("200px");
+    expect(p.panel.style.flexBasis).toBe("200px");
+
+    // Same clamp on the drag path.
+    p._applyPanelWidth(1000);
+    expect(p.panel.style.width).toBe("200px");
+
+    // Window widen re-clamps to the budget (356px); the drag/keyboard floor
+    // still honours MIN_PANEL_WIDTH (320px) under that budget.
+    geometry.viewport = 1440;
+    geometry.workspace = 1152;
+    window.dispatchEvent(new Event("resize"));
+    expect(p.panel.style.width).toBe("356px");
+    p._applyPanelWidth(100);
+    expect(p.panel.style.width).toBe("320px");
+    p.destroy();
+  });
+
+  test("CSS reuses the main session tab styles for transient Side Chat tabs", () => {
+    const css = readFileSync("public/style.css", "utf8");
+    expect(css).toMatch(/\.chat-tab-item\s*\{/);
+    expect(css).toMatch(/\.chat-tab\s*\{/);
+    expect(css).not.toContain(".transient-tab-status");
+    expect(css).not.toContain(".file-preview-tab.transient-tab");
+    expect(css).toMatch(/\.transient-tab-item\s*\{[^}]*-webkit-app-region:\s*no-drag/);
+  });
+
   test("tab bar renders close buttons", async () => {
     const p = createPanel();
     await p.openFile("/test/workspace/main.js");
@@ -1256,11 +1323,81 @@ describe("FilePreviewPanel transient tabs", () => {
       onDeactivate: () => {},
       onRequestClose: () => {},
     });
-    const transientTabs = tabBar.querySelectorAll('.file-preview-tab[data-transient-id="sc1"]');
+    const transientTabs = tabBar.querySelectorAll('.chat-tab[data-transient-id="sc1"]');
     expect(transientTabs.length).toBe(1);
     // Transient tab is rendered before any file tab.
-    const firstTab = tabBar.querySelector(".file-preview-tab");
+    const firstTab = tabBar.querySelector('[role="tab"]');
     expect(firstTab.dataset.transientId).toBe("sc1");
+    p.destroy();
+  });
+
+  test("transient tab reuses the main session chat-tab item, tab, status and close contract", () => {
+    const p = createPanel();
+    p.registerTransientTab({
+      id: "sc-style",
+      title: "Side Chat",
+      fullTitle: "Side Chat full title",
+      status: "streaming",
+      unread: false,
+      contentElement: document.createElement("div"),
+      onActivate: () => {},
+      onDeactivate: () => {},
+      onRequestClose: () => {},
+    });
+    p.activateContent({ kind: "transient", id: "sc-style" });
+
+    const item = tabBar.querySelector(".chat-tab-item");
+    expect(item).not.toBeNull();
+    expect(item.classList.contains("transient-tab-item")).toBe(true);
+    expect(item.classList.contains("active")).toBe(true);
+
+    const tab = item.querySelector(".chat-tab[data-transient-id='sc-style']");
+    expect(tab).not.toBeNull();
+    expect(tab.classList.contains("file-preview-tab")).toBe(false);
+    expect(tab.getAttribute("role")).toBe("tab");
+    expect(tab.getAttribute("aria-selected")).toBe("true");
+    expect(tab.getAttribute("aria-controls")).toBe("file-preview-tabpanel");
+    expect(tab.getAttribute("tabindex")).toBe("0");
+    expect(tab.title).toBe("Side Chat full title");
+
+    const status = tab.querySelector(".chat-tab-status");
+    expect(status).not.toBeNull();
+    expect(status.dataset.state).toBe("working");
+    expect(status.getAttribute("aria-label")).toBe("Generating");
+    expect(status.title).toBe("Generating");
+
+    const label = tab.querySelector(".chat-tab-label");
+    expect(label.textContent).toBe("Side Chat");
+    expect(label.title).toBe("Side Chat full title");
+
+    const close = item.querySelector(".chat-tab-close");
+    expect(close).not.toBeNull();
+    expect(tab.contains(close)).toBe(false);
+    expect(close.getAttribute("aria-label")).toBe("Close Side Chat");
+    expect(tabBar.querySelector(".transient-tab-status")).toBeNull();
+    p.destroy();
+  });
+
+  test("maps transient unread and idle states onto the shared chat-tab-status lights", () => {
+    const p = createPanel();
+    p.registerTransientTab({
+      id: "sc-status",
+      title: "Side Chat",
+      status: "ready",
+      unread: true,
+      contentElement: document.createElement("div"),
+      onActivate: () => {},
+      onDeactivate: () => {},
+      onRequestClose: () => {},
+    });
+    let status = tabBar.querySelector(".chat-tab-status");
+    expect(status.dataset.state).toBe("unread");
+    expect(status.getAttribute("aria-label")).toBe("Unread");
+
+    p.updateTransientTab("sc-status", { unread: false, status: "ready" });
+    status = tabBar.querySelector(".chat-tab-status");
+    expect(status.dataset.state).toBe("idle");
+    expect(status.getAttribute("aria-label")).toBe("Idle — current tab");
     p.destroy();
   });
 
@@ -1325,8 +1462,8 @@ describe("FilePreviewPanel transient tabs", () => {
     });
     // The close button is a sibling of the tab control (not a descendant),
     // so a descendant selector would return null.
-    const transientTab = tabBar.querySelector('.file-preview-tab[data-transient-id="sc1"]');
-    const closeBtn = transientTab?.parentElement.querySelector(".file-preview-tab-close");
+    const transientTab = tabBar.querySelector('.chat-tab[data-transient-id="sc1"]');
+    const closeBtn = transientTab?.parentElement.querySelector(".chat-tab-close");
     closeBtn?.click();
     expect(requested).toBe(true);
     p.destroy();
@@ -1348,7 +1485,7 @@ describe("FilePreviewPanel transient tabs", () => {
     });
     p.activateContent({ kind: "transient", id: "sc1" });
     p.unregisterTransientTab("sc1");
-    expect(tabBar.querySelector('.file-preview-tab[data-transient-id="sc1"]')).toBeFalsy();
+    expect(tabBar.querySelector('.chat-tab[data-transient-id="sc1"]')).toBeFalsy();
     expect(deactivated).toBe(true);
     p.destroy();
   });

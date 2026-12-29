@@ -47,6 +47,15 @@ export class QuickChatDialog {
 
     const doc = globalThis.document;
     this._buildDom(doc);
+    this._onWindowResize = () => this._clampGeometryToBounds();
+    window.addEventListener("resize", this._onWindowResize);
+    // The resize event can fire before the flex layout reflects the new
+    // viewport height; observing the bounds element also catches layout shifts
+    // (window resize, preview panel open/close) once they settle.
+    if (typeof ResizeObserver === "function" && this.boundsElement) {
+      this._boundsResizeObserver = new ResizeObserver(() => this._clampGeometryToBounds());
+      this._boundsResizeObserver.observe(this.boundsElement);
+    }
     this._unsubscribeLocale = onLocaleChange(() => this._updateLocalizedChrome());
     this._updateLocalizedChrome();
   }
@@ -219,6 +228,9 @@ export class QuickChatDialog {
       this._dialog?.removeEventListener("keydown", this._onDialogKeyDown);
     }
     if (this._onWindowBlur) window.removeEventListener("blur", this._onWindowBlur);
+    this._boundsResizeObserver?.disconnect();
+    this._boundsResizeObserver = null;
+    if (this._onWindowResize) window.removeEventListener("resize", this._onWindowResize);
     for (const handle of this._resizeHandles || []) {
       const handlers = this._resizePointerHandlers?.get(handle);
       if (handlers) {
@@ -416,6 +428,25 @@ export class QuickChatDialog {
       width,
       height,
     });
+  }
+
+  /** Window resize must not leave the dialog's transcript/composer offscreen. */
+  _clampGeometryToBounds() {
+    if (this.destroyed || !this._positioned || !this._dialog) return;
+    const bounds = this.boundsElement?.getBoundingClientRect?.();
+    if (!bounds || bounds.width <= 0 || bounds.height <= 0) return;
+    const style = this._dialog.style;
+    const width = Math.min(
+      Number.parseFloat(style.width) || 520,
+      Math.max(MIN_DIALOG_WIDTH, bounds.width),
+    );
+    const height = Math.min(
+      Number.parseFloat(style.height) || 640,
+      Math.max(MIN_DIALOG_HEIGHT, bounds.height),
+    );
+    const left = Math.max(0, Math.min(Number.parseFloat(style.left) || 0, bounds.width - width));
+    const top = Math.max(0, Math.min(Number.parseFloat(style.top) || 0, bounds.height - height));
+    this._applyGeometry({ left, top, width, height });
   }
 
   _onPointerDown(event) {

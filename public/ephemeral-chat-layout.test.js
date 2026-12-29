@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 const html = readFileSync(join(process.cwd(), "public/index.html"), "utf8");
+const css = readFileSync(join(process.cwd(), "public/style.css"), "utf8");
 
 describe("ephemeral chat entry points", () => {
   it("places native Quick Chat in the sidebar toolbar immediately after search", () => {
@@ -26,5 +27,13 @@ describe("ephemeral chat entry points", () => {
     shell.innerHTML = html;
 
     expect(shell.querySelector("#side-chat-btn").classList.contains("hidden")).toBe(true);
+  });
+});
+
+describe("ephemeral chat message layout", () => {
+  it("resets the main transcript insets shared by Side Chat and Quick Chat", () => {
+    const rule = css.match(/\.ephemeral-messages\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(rule).toMatch(/padding:\s*var\(--space-3\)/);
+    expect(rule).toMatch(/margin-bottom:\s*0/);
   });
 });

@@ -193,3 +193,20 @@ describe("workspace resize gutters", () => {
     expect(mobileScope).toMatch(/\.file-preview-resizer\s*\{[^}]*display:\s*none\s*!important/);
   });
 });
+
+describe("workspace panel width clamps", () => {
+  test("lets the preview panel follow the shared JS clamp instead of a CSS min-width floor", () => {
+    const preview = ruleBody(css, ".file-preview-panel");
+    expect(preview).toMatch(/min-width:\s*0/);
+    expect(preview).not.toMatch(/min-width:\s*320px/);
+  });
+
+  test("gives the desktop chat column a real width floor without breaking preview enlarge", () => {
+    const main = ruleBody(desktopScope, mainCard);
+    expect(main).toMatch(
+      /min-width:\s*min\(var\(--chat-min\),\s*calc\(100%\s*-\s*200px\s*-\s*var\(--space-2\)\)\)/,
+    );
+    const enlarged = ruleBody(desktopScope, `${mainCard}.preview-enlarged`);
+    expect(enlarged).toMatch(/min-width:\s*0/);
+  });
+});

@@ -793,7 +793,6 @@ export class FilePreviewPanel {
     title,
     icon,
     iconIsElement,
-    statusBadge,
     dirty,
     conflict,
     isActive,
@@ -857,7 +856,6 @@ export class FilePreviewPanel {
       warning.setAttribute("aria-label", t("files.preview.conflict"));
       tabEl.appendChild(warning);
     }
-    if (statusBadge) tabEl.appendChild(statusBadge);
 
     tabEl.addEventListener("click", () => onActivate());
     tabEl.addEventListener("keydown", (event) => this._onTabKeydown(event));
@@ -874,6 +872,67 @@ export class FilePreviewPanel {
     closeBtn.addEventListener("click", (event) => {
       event.stopPropagation();
       onClose();
+    });
+    item.appendChild(closeBtn);
+
+    return { item, tabEl };
+  }
+
+  /** Side Chat (transient) tabs reuse the main session tab DOM/CSS contract. */
+  _createTransientTabElement({ id, entry, isActive }) {
+    const title = entry.title || "";
+    const fullTitle = entry.fullTitle || title;
+    const item = document.createElement("div");
+    item.className = "chat-tab-item transient-tab-item";
+    item.classList.toggle("active", isActive);
+
+    const tabEl = document.createElement("button");
+    tabEl.type = "button";
+    tabEl.className = "chat-tab";
+    tabEl.dataset.transientId = id;
+    tabEl.setAttribute("role", "tab");
+    tabEl.setAttribute("aria-selected", String(isActive));
+    tabEl.setAttribute("aria-controls", "file-preview-tabpanel");
+    tabEl.setAttribute("tabindex", isActive ? "0" : "-1");
+    if (fullTitle) tabEl.title = fullTitle;
+    tabEl.disabled = this._interactionLocked;
+
+    const state = entry.status === "streaming" ? "working" : entry.unread ? "unread" : "idle";
+    const statusLabel =
+      state === "working"
+        ? t("ephemeral.generating")
+        : state === "unread"
+          ? t("ephemeral.unread")
+          : t("tabs.status.idle");
+    const status = document.createElement("span");
+    status.className = "chat-tab-status";
+    status.dataset.state = state;
+    status.setAttribute("aria-label", statusLabel);
+    status.title = statusLabel;
+    tabEl.appendChild(status);
+
+    const label = document.createElement("span");
+    label.className = "chat-tab-label";
+    label.textContent = title;
+    if (fullTitle) label.title = fullTitle;
+    tabEl.appendChild(label);
+
+    tabEl.addEventListener("click", () => {
+      if (!this._interactionLocked) this.activateContent({ kind: "transient", id });
+    });
+    tabEl.addEventListener("keydown", (event) => this._onTabKeydown(event));
+    item.appendChild(tabEl);
+
+    const closeBtn = document.createElement("button");
+    closeBtn.className = "chat-tab-close";
+    closeBtn.type = "button";
+    const closeLabel = t("tabs.closeAction", { name: title || t("ephemeral.sideChat") });
+    closeBtn.title = closeLabel;
+    closeBtn.setAttribute("aria-label", closeLabel);
+    closeBtn.disabled = this._interactionLocked;
+    closeBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      this.requestCloseTransientTab(id);
     });
     item.appendChild(closeBtn);
 
@@ -920,30 +979,7 @@ export class FilePreviewPanel {
     // registration order. They are in-memory only — never FileTabState.
     for (const [id, entry] of this.transientTabs) {
       const isActive = this.activeContent?.kind === "transient" && this.activeContent.id === id;
-      let statusBadge = null;
-      if (entry.status === "streaming" || entry.unread) {
-        statusBadge = document.createElement("span");
-        statusBadge.className = "transient-tab-status";
-        const label =
-          entry.status === "streaming" ? t("ephemeral.generating") : t("ephemeral.unread");
-        statusBadge.textContent = entry.status === "streaming" ? "⋯" : "●";
-        statusBadge.title = label;
-        statusBadge.setAttribute("aria-label", label);
-      }
-      const { item } = this._createTabElement({
-        kind: "transient",
-        id,
-        label: entry.title || "",
-        title: entry.fullTitle || entry.title || "",
-        icon: this._getTransientIcon(),
-        iconIsElement: true,
-        statusBadge,
-        isActive,
-        onActivate: () => {
-          if (!this._interactionLocked) this.activateContent({ kind: "transient", id });
-        },
-        onClose: () => this.requestCloseTransientTab(id),
-      });
+      const { item } = this._createTransientTabElement({ id, entry, isActive });
       this.tabBar.appendChild(item);
     }
 
@@ -1006,7 +1042,7 @@ export class FilePreviewPanel {
 
   _onTabKeydown(event) {
     if (this._interactionLocked) return;
-    const tabs = Array.from(this.tabBar.querySelectorAll(".file-preview-tab"));
+    const tabs = Array.from(this.tabBar.querySelectorAll('[role="tab"]'));
     const current = tabs.indexOf(event.currentTarget);
     if (current < 0) return;
     let target = current;
@@ -1029,7 +1065,7 @@ export class FilePreviewPanel {
   // make the first tab focusable so keyboard users can enter the strip.
   _ensureRovingTabindex() {
     if (!this.tabBar) return;
-    const tabs = Array.from(this.tabBar.querySelectorAll(".file-preview-tab"));
+    const tabs = Array.from(this.tabBar.querySelectorAll('[role="tab"]'));
     if (tabs.length === 0) return;
     if (tabs.some((tab) => tab.getAttribute("tabindex") === "0")) return;
     tabs[0].setAttribute("tabindex", "0");
@@ -1042,16 +1078,6 @@ export class FilePreviewPanel {
    */
   _getDiffIcon() {
     const icon = createIcon("git-compare", { size: 14 });
-    const span = document.createElement("span");
-    span.className = "file-preview-tab-icon";
-    span.setAttribute("aria-hidden", "true");
-    if (icon) span.appendChild(icon);
-    return span;
-  }
-
-  /** Side Chat / Quick Chat tabs: a chat glyph, for the same reason as diff. */
-  _getTransientIcon() {
-    const icon = createIcon("message-square", { size: 14 });
     const span = document.createElement("span");
     span.className = "file-preview-tab-icon";
     span.setAttribute("aria-hidden", "true");

@@ -18,3 +18,12 @@ describe("Quick Chat composer layout", () => {
     expect(css).toMatch(/\.quick-chat-resize-handle\s*\{\s*position:\s*absolute;\s*\}/);
   });
 });
+
+describe("Quick Chat title geometry", () => {
+  it("rounds the title's top corners to match the dialog's rounded border", () => {
+    const rule = css.match(/\.quick-chat-title\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(rule).toMatch(
+      /border-radius:\s*calc\(var\(--radius-lg\)\s*-\s*1px\)\s+calc\(var\(--radius-lg\)\s*-\s*1px\)\s+0\s+0/,
+    );
+  });
+});
