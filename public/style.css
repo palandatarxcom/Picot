@@ -14482,6 +14482,10 @@ dialog.tabs-modal::backdrop {
       height 0.12s var(--ease);
   }
 
+  body:not(.landing-mode) :where(.sidebar) + .sidebar-resizer::after {
+    top: calc(50% + var(--workspace-rail-handle-offset, 0px));
+  }
+
   body:not(.landing-mode) .sidebar-resizer:hover::after,
   body:not(.landing-mode) .sidebar-resizer.dragging::after,
   body:not(.landing-mode) .file-preview-resizer:hover::after,

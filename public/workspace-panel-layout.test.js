@@ -129,6 +129,24 @@ describe("workspace resize gutters", () => {
     expect(handle).toMatch(/pointer-events:\s*none/);
   });
 
+  test("centers the left workspace rail handle on the panel area with the other rails", () => {
+    const leftHandle = ruleBody(
+      desktopScope,
+      "body:not(.landing-mode) :where(.sidebar) + .sidebar-resizer::after",
+    );
+    expect(leftHandle).toMatch(
+      /top:\s*calc\(50%\s*\+\s*var\(--workspace-rail-handle-offset,\s*0px\)\)/,
+    );
+
+    const common = groupBody(desktopScope, [
+      `${workspaceSidebarRail}::after`,
+      `${workspacePreviewRail}::after`,
+    ]);
+    expect(common).toMatch(/top:\s*50%/);
+    expect(mobileScope).not.toContain("--workspace-rail-handle-offset");
+    expect(css).not.toMatch(/(?:^|\n)\.sidebar-resizer::after/);
+  });
+
   test("keeps landing and its resize rail on the original behavior", () => {
     const baseRail = ruleBody(css, ".sidebar-resizer");
     expect(baseRail).toMatch(/width:\s*4px/);

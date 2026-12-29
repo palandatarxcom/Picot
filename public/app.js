@@ -245,6 +245,7 @@ import {
   summarizeTurnRail,
 } from "./ui/turn-model.js";
 import { createWidgetMirrorRegistry, runtimeIdForTarget } from "./ui/widget-mirror-registry.js";
+import { setupWorkspaceRailAlignment } from "./ui/workspace-rail-alignment.js";
 import { WindowCloseCoordinator } from "./window-close-coordinator.js";
 import {
   openFolderAsWorkspace,
@@ -1340,6 +1341,12 @@ setupMessagesInsets({
   messages: messagesContainer,
   header: headerEl,
   inputArea: inputAreaEl,
+});
+
+setupWorkspaceRailAlignment({
+  appLayout: document.querySelector(".app-layout"),
+  header: headerEl,
+  target: mainContainer,
 });
 
 // Pane scrollbars draw their thumb only while scrolling (transcript, file
