@@ -227,9 +227,10 @@ export class GitHistoryPanel {
           "git-history-graph-viewport",
           createGraphSvg(layout.rows[index], layout.laneCount),
         ),
-        subject,
-        meta,
       );
+      const tags = this._createTags(commit.tags);
+      if (tags) row.append(tags);
+      row.append(subject, meta);
       row.addEventListener("click", () => this.selectCommit(commit.oid));
       this.list.append(row);
     }
@@ -253,6 +254,32 @@ export class GitHistoryPanel {
     viewport.append(svg);
     viewport.addEventListener("scroll", () => this._syncGraphScroll(viewport));
     return viewport;
+  }
+  _createTags(tags) {
+    if (!Array.isArray(tags) || !tags.length) return null;
+    const container = document.createElement("span");
+    container.className = "git-history-tags";
+    for (const name of tags.slice(0, 2)) {
+      const tag = document.createElement("span");
+      tag.className = "git-history-tag";
+      tag.textContent = name;
+      tag.title = name;
+      container.append(tag);
+    }
+    if (tags.length > 2) {
+      const more = document.createElement("span");
+      more.className = "git-history-tag git-history-tag-more";
+      const extra = document.createElement("span");
+      extra.className = "git-history-tag-more-extra";
+      extra.textContent = `+${tags.length - 2}`;
+      const total = document.createElement("span");
+      total.className = "git-history-tag-more-total";
+      total.textContent = `+${tags.length}`;
+      more.append(extra, total);
+      more.title = tags.join(", ");
+      container.append(more);
+    }
+    return container;
   }
   _createGraphScrollbar(layout) {
     const scrollbar = document.createElement("div");

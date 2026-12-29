@@ -9052,6 +9052,7 @@ details.sg-section > summary {
 }
 .git-history-list {
   gap: 0;
+  container-type: inline-size;
 }
 .git-history-row,
 .git-history-file {
@@ -9146,8 +9147,60 @@ details.sg-section > summary {
   flex: 1 1 72px;
   min-width: 80px;
 }
-.git-history-meta {
+.git-history-tags {
+  display: flex;
   flex: 0 1 auto;
+  min-width: 0;
+  gap: var(--space-1);
+  overflow: hidden;
+}
+.git-history-tag {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 88px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 var(--space-1);
+  border: 1px solid color-mix(in srgb, var(--text-primary) 35%, transparent);
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--text-primary) 12%, var(--bg-solid));
+  color: var(--text-primary);
+  font-size: 0.6875rem;
+  line-height: 1.5;
+}
+.git-history-tag-more {
+  flex: none;
+}
+.git-history-tag-more-total {
+  display: none;
+}
+/* Narrow sidebars keep the full-tag entry reachable instead of clipping it. */
+@container (max-width: 240px) {
+  .git-history-row:has(.git-history-tags) {
+    gap: var(--space-1);
+  }
+  .git-history-row:has(.git-history-tags) .git-history-meta {
+    display: none;
+  }
+  .git-history-tags {
+    gap: var(--space-0-5);
+  }
+  .git-history-tags:has(.git-history-tag-more) .git-history-tag:not(.git-history-tag-more) {
+    display: none;
+  }
+  .git-history-tag-more-extra {
+    display: none;
+  }
+  .git-history-tag-more-total {
+    display: inline;
+  }
+  .git-history-tag {
+    padding: 0 var(--space-0-5);
+  }
+}
+.git-history-meta {
+  flex: 0 100 auto; /* Drop secondary meta before tags so +N stays reachable. */
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;

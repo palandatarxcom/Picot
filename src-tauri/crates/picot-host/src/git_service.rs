@@ -174,6 +174,7 @@ pub struct GitLogEntry {
     pub subject: String,
     pub author_name: String,
     pub author_time: i64,
+    pub tags: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -222,7 +223,7 @@ pub const MAX_LOG_LIMIT: usize = 200;
 pub const MAX_LOG_FILES: usize = 2_000;
 pub const MAX_LOG_MESSAGE_BYTES: usize = 32 * 1024;
 pub const MAX_LOG_FILES_BYTES: usize = 256 * 1024;
-const LOG_LIST_FMT: &str = "%H%x00%P%x00%s%x00%an%x00%at";
+const LOG_LIST_FMT: &str = "%H%x00%P%x00%s%x00%an%x00%at%x00%D";
 const LOG_DETAIL_FMT: &str = "%H%x00%an%x00%at%x00%B";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -737,6 +738,9 @@ impl GitService {
             "--no-pager".into(),
             "log".into(),
             "--topo-order".into(),
+            "--no-color".into(),
+            "--decorate=full".into(),
+            "--decorate-refs=refs/tags/*".into(),
             format!("--skip={offset}").into(),
             format!("--max-count={}", limit + 1).into(),
             format!("--format={LOG_LIST_FMT}").into(),
@@ -746,7 +750,15 @@ impl GitService {
         let output = git_os(root, &args).map_err(|_| "log failed".to_string())?;
         let fields = output.split(|byte| *byte == 0).collect::<Vec<_>>();
         let mut commits = Vec::new();
-        for group in fields.as_chunks::<5>().0 {
+        for group in fields.as_chunks::<6>().0 {
+            // `--decorate-refs=refs/tags/*` plus `--decorate=full` yields only
+            // `tag: refs/tags/<name>` items joined by ", "; ref names cannot
+            // contain spaces, so a comma inside a tag name is still preserved.
+            let mut tags = String::from_utf8_lossy(group[5])
+                .split(", ")
+                .filter_map(|item| item.strip_prefix("tag: refs/tags/").map(str::to_owned))
+                .collect::<Vec<_>>();
+            tags.sort();
             commits.push(GitLogEntry {
                 oid: String::from_utf8_lossy(group[0]).into_owned(),
                 parents: String::from_utf8_lossy(group[1])
@@ -756,6 +768,7 @@ impl GitService {
                 subject: String::from_utf8_lossy(group[2]).into_owned(),
                 author_name: String::from_utf8_lossy(group[3]).into_owned(),
                 author_time: String::from_utf8_lossy(group[4]).parse().unwrap_or(0),
+                tags,
             });
         }
         let next_cursor = if commits.len() > limit {
@@ -2800,6 +2813,87 @@ mod tests {
         assert_eq!(parents(&merge), vec![main_commit.clone(), side.clone()]);
         assert_eq!(parents(&base), Vec::<String>::new());
         assert_eq!(page.next_cursor, None);
+    }
+
+    #[test]
+    fn log_attaches_only_reachable_tag_names_sorted_for_lightweight_and_annotated_tags() {
+        let (_dir, root) = test_repo();
+        let first = test_commit(&root, "first.txt", "first\n", "first");
+        let second = test_commit(&root, "second.txt", "second\n", "second");
+        git_ok(&root, &["checkout", "-q", "-b", "unmerged", &first]);
+        let hidden = test_commit(&root, "hidden.txt", "hidden\n", "hidden");
+        git_ok(&root, &["tag", "hidden-tag", &hidden]);
+        git_ok(&root, &["checkout", "-q", "main"]);
+
+        git_ok(&root, &["tag", "lightweight", &first]);
+        git_ok(
+            &root,
+            &["tag", "-a", "-m", "annotated", "annotated", &first],
+        );
+        git_ok(&root, &["tag", "-a", "-m", "nested", "nested", "annotated"]);
+        git_ok(&root, &["tag", "v1,2", &first]);
+        git_ok(&root, &["tag", "release/v1", &first]);
+        git_ok(&root, &["tag", "feat/<x>&\"y\"", &first]);
+        // Same-name non-tag refs and tags to non-commit objects never decorate a commit.
+        git_ok(&root, &["branch", "lightweight", &first]);
+        git_ok(
+            &root,
+            &["update-ref", "refs/remotes/origin/lightweight", &first],
+        );
+        git_ok(&root, &["tag", "blob-tag", "HEAD:first.txt"]);
+        git_ok(&root, &["tag", "tree-tag", "HEAD^{tree}"]);
+
+        let page = GitService::new().log("owner", &root, 1, 200, None).unwrap();
+        assert_eq!(page.commits.len(), 2);
+        let oids = page
+            .commits
+            .iter()
+            .map(|commit| commit.oid.as_str())
+            .collect::<Vec<_>>();
+        assert!(!oids.contains(&hidden.as_str()));
+        let tags = |oid: &str| {
+            page.commits
+                .iter()
+                .find(|commit| commit.oid == oid)
+                .unwrap()
+                .tags
+                .clone()
+        };
+        assert_eq!(tags(&second), Vec::<String>::new());
+        assert_eq!(
+            tags(&first),
+            vec![
+                "annotated".to_string(),
+                "feat/<x>&\"y\"".to_string(),
+                "lightweight".to_string(),
+                "nested".to_string(),
+                "release/v1".to_string(),
+                "v1,2".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn log_reads_current_tags_per_page_without_backfilling_loaded_pages() {
+        let (_dir, root) = test_repo();
+        test_commit(&root, "a.txt", "a\n", "first");
+        let second = test_commit(&root, "b.txt", "b\n", "second");
+        let third = test_commit(&root, "c.txt", "c\n", "third");
+        git_ok(&root, &["tag", "v1", &third]);
+        let service = GitService::new();
+        let page1 = service.log("owner", &root, 1, 1, None).unwrap();
+        assert_eq!(page1.commits[0].oid, third);
+        assert_eq!(page1.commits[0].tags, vec!["v1"]);
+        let cursor = page1.next_cursor.clone().unwrap();
+        git_ok(&root, &["tag", "-d", "v1"]);
+        git_ok(&root, &["tag", "v2", &second]);
+        let page2 = service.log("owner", &root, 1, 1, Some(cursor)).unwrap();
+        assert_eq!(page2.commits[0].oid, second);
+        assert_eq!(page2.commits[0].tags, vec!["v2"]);
+        assert_eq!(page1.commits[0].tags, vec!["v1"]);
+        let refreshed = service.log("owner", &root, 1, 1, None).unwrap();
+        assert_eq!(refreshed.commits[0].oid, third);
+        assert!(refreshed.commits[0].tags.is_empty());
     }
 
     #[test]

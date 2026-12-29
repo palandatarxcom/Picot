@@ -751,8 +751,10 @@ pub fn host_control_dispatch(state: Arc<DaemonState>) -> ControlHandler {
                                 generation, ..
                             } => generation,
                             window_owner::OwnerWorkspaceSnapshot::NoWorkspace => {
-                                return Err("config runtime requires a native owner window context"
-                                    .to_string());
+                                return Err(
+                                    "config runtime requires a native owner window context"
+                                        .to_string(),
+                                );
                             }
                         };
                         let cwd = host_ephemeral::config_runtime_cwd()?;
@@ -5433,10 +5435,12 @@ mod git_log_dispatch_tests {
     #[tokio::test]
     async fn git_log_emits_parents_cursor_and_fails_bad_cursor() {
         let (_dir, root, first, second) = repo();
+        git_ok(&root, &["tag", "-a", "-m", "release", "v1", &second]);
         let page = dispatch_log(&root, json!({ "limit": 1 })).await;
         assert_eq!(page["type"], "git_log");
         assert_eq!(page["commits"][0]["oid"], second);
         assert_eq!(page["commits"][0]["parents"], json!([first]));
+        assert_eq!(page["commits"][0]["tags"], json!(["v1"]));
         assert_eq!(
             page["nextCursor"],
             json!({ "headOid": second, "offset": 1 })
@@ -5447,6 +5451,7 @@ mod git_log_dispatch_tests {
         )
         .await;
         assert_eq!(next["commits"][0]["oid"], first);
+        assert_eq!(next["commits"][0]["tags"], json!([]));
         assert!(next["nextCursor"].is_null());
         let bad = dispatch_log(
             &root,

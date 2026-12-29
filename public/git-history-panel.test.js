@@ -307,6 +307,122 @@ describe("GitHistoryPanel", () => {
       }),
     );
   });
+  it("shows up to two tags as plain text before the subject and keeps all names available", () => {
+    const { panel, container, client } = makePanel();
+    panel.setActive(true);
+    panel.refresh();
+    panel.applyLog({
+      requestId: "log-1",
+      commits: [
+        {
+          oid: "tagged",
+          parents: [],
+          subject: "Tagged",
+          authorName: "Lin",
+          authorTime: 1,
+          tags: ["v1.0", "<img src=x onerror=alert(1)>", "release/v1,2"],
+        },
+        {
+          oid: "plain",
+          parents: [],
+          subject: "Plain",
+          authorName: "Lin",
+          authorTime: 1,
+        },
+      ],
+      nextCursor: null,
+    });
+    const rows = container.querySelectorAll(".git-history-row");
+    const tagged = rows[0];
+    const tags = tagged.querySelector(".git-history-tags");
+    expect(tagged.children[1]).toBe(tags);
+    expect(tagged.querySelector(".git-history-subject").previousElementSibling).toBe(tags);
+    const badges = tagged.querySelectorAll(".git-history-tag");
+    expect([...badges].slice(0, 2).map((badge) => badge.textContent)).toEqual([
+      "v1.0",
+      "<img src=x onerror=alert(1)>",
+    ]);
+    expect(badges[0].title).toBe("v1.0");
+    expect(badges[1].title).toBe("<img src=x onerror=alert(1)>");
+    expect(badges[2].title).toBe("v1.0, <img src=x onerror=alert(1)>, release/v1,2");
+    expect(badges[2].querySelector(".git-history-tag-more-extra").textContent).toBe("+1");
+    expect(badges[2].querySelector(".git-history-tag-more-total").textContent).toBe("+3");
+    expect(tagged.querySelector("img")).toBeNull();
+    expect(rows[1].querySelector(".git-history-tags")).toBeNull();
+    badges[0].click();
+    expect(client.logDetail).toHaveBeenCalledWith("tagged");
+    expect(container.querySelectorAll(".git-history-row.selected")).toHaveLength(1);
+    expect(container.querySelectorAll(".git-history-row")[0].classList.contains("selected")).toBe(
+      true,
+    );
+  });
+  it("labels the overflow badge with extra count and total hidden count in narrow mode", () => {
+    const { panel, container } = makePanel();
+    panel.setActive(true);
+    panel.refresh();
+    panel.applyLog({
+      requestId: "log-1",
+      commits: [
+        {
+          oid: "five",
+          parents: [],
+          subject: "Five",
+          authorName: "Lin",
+          authorTime: 1,
+          tags: ["v1", "v2", "v3", "v4", "v5"],
+        },
+        {
+          oid: "two",
+          parents: [],
+          subject: "Two",
+          authorName: "Lin",
+          authorTime: 1,
+          tags: ["v1", "v2"],
+        },
+      ],
+      nextCursor: null,
+    });
+    const rows = container.querySelectorAll(".git-history-row");
+    const more = rows[0].querySelector(".git-history-tag-more");
+    expect(more.querySelector(".git-history-tag-more-extra").textContent).toBe("+3");
+    expect(more.querySelector(".git-history-tag-more-total").textContent).toBe("+5");
+    expect(more.title).toBe("v1, v2, v3, v4, v5");
+    expect(rows[1].querySelector(".git-history-tag-more")).toBeNull();
+    expect([...rows[1].querySelectorAll(".git-history-tag")].map((tag) => tag.textContent)).toEqual(
+      ["v1", "v2"],
+    );
+  });
+  it("updates tags when the current history page is refreshed", () => {
+    const { panel, container } = makePanel();
+    panel.setActive(true);
+    panel.refresh();
+    panel.applyLog({
+      requestId: "log-1",
+      commits: [
+        { oid: "a", parents: [], subject: "A", authorName: "Lin", authorTime: 1, tags: ["old"] },
+      ],
+      nextCursor: null,
+    });
+    expect(container.querySelector(".git-history-tag")?.textContent).toBe("old");
+    panel.refresh();
+    panel.applyLog({
+      requestId: "log-2",
+      commits: [
+        {
+          oid: "a",
+          parents: [],
+          subject: "A",
+          authorName: "Lin",
+          authorTime: 1,
+          tags: ["new", "v2"],
+        },
+      ],
+      nextCursor: null,
+    });
+    expect(
+      [...container.querySelectorAll(".git-history-tag")].map((tag) => tag.textContent),
+    ).toEqual(["new", "v2"]);
+  });
   it("marks backend-truncated messages visibly", () => {
     const { panel, container } = makePanel();
     panel._renderDetail({
