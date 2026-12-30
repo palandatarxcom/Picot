@@ -140,6 +140,66 @@ in [`ARCHITECTURE.md`](ARCHITECTURE.md#内嵌-pi-版本与升级) and
 (`.agents/skills/pi-upgrade-impact`), bump the pin, run `bun run fetch:pi`,
 smoke-test, then commit only the version pin—not `src-tauri/resources/pi/`.
 
+## Picot Corp backport (corp → community)
+
+This repo is the community edition (`github.com/palandatarxcom/Picot`, branch
+`main`). Picot Corp (`project.palandata.com/palan/picot-corp`, branch
+`features-v3`) is the closed-source enterprise line built on top of this repo's
+history. Corp-only fixes that belong to the community edition are **backported
+corp → community by selective cherry-pick** — never by merging a corp branch.
+
+### Baseline
+
+The baseline is corp's last merge of this repo: `1a96bc2b` ("Merge upstream
+'palandatarxcom/Picot' main (1 提交): Tauri 生态 2.11.2 → 2.13.1", 2026-12-25).
+Only corp commits after that baseline are candidates:
+
+```bash
+git -C ~/tmp/PI/picot-corp log --no-merges --format='%h %s' 1a96bc2b..features-v3
+```
+
+Add the corp checkout as a remote to cherry-pick from it (local path is enough):
+
+```bash
+git remote add corp ~/tmp/PI/picot-corp && git fetch corp features-v3
+git cherry-pick -x <corp-commit>
+```
+
+### Selection
+
+- Sync only functional changes and their tests: bug fixes, non-enterprise
+  features, build/test infrastructure.
+- Do not sync corp's release chain (`chore(release)`, `docs(release)`,
+  `.pi/skills/release-corp/`, `scripts/build-test-version.sh`) or its version
+  numbers — this repo is not published from CI.
+- Do not sync commits this repo already has as equivalents; check the base
+  range first.
+
+### Enterprise exclusion (non-negotiable)
+
+Company features must never reach this repo. Excluded: SSO / DingTalk login,
+GitLab PAT settings, the "recommended" and "datarx-enterprise" extension
+catalogs, company account / install / trust surfaces, and their UI wiring.
+
+```bash
+grep -rniE 'company_account|company-account|companyChannel|company-install|datarx-enterprise|enterpriseCatalog|gitlab|oidc' \
+  public/ src-tauri/src/ src-tauri/crates/ scripts/ extensions/
+```
+
+The scan has known pre-existing hits — Corp table names in
+`metadata_store.rs` schema-compat tests, and `gitlab.com` git URLs in
+`extensions/package-skill-inventory.test.ts`. Anything beyond those is a leak.
+Corp's `public/app.js`, `public/index.html`, `public/landing.js` and
+the locales contain company cards and catalog tabs, so resolve those conflicts
+hunk by hunk — keep the functional change, drop every company row. This repo's
+extension browser serves the `community` catalog only.
+
+### Verification
+
+After a backport: `bun run check`, `bun run test`, `bun run check:rust`, and the
+zero-hit scan above. `cargo fmt --check` drift in files this repo did not touch
+is pre-existing; do not reformat unrelated files to silence it.
+
 ## Git worktrees
 
 Follow the `using-git-worktrees` skill, with these repository-specific rules:
