@@ -24,6 +24,7 @@
 //! (embedded form until T3's admin channel); that construction is Step 3's
 //! move into `DaemonState::start`.
 
+use crate::daemon::DaemonState;
 use crate::daemon::app_surface::AppSurface;
 use crate::daemon::owner_close::CloseOutcome;
 use crate::ephemeral_registry::EphemeralKind;

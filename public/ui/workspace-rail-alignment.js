@@ -1,3 +1,6 @@
+// ABOUTME: Keeps the full-height left workspace rail handle vertically aligned with the panel area.
+// ABOUTME: Measures live geometry so toolbar, window, terminal, and panel changes never misalign it.
+
 /**
  * Keep the full-height left workspace rail handle centered on the panel area
  * below the toolbar, matching the preview and right-sidebar rails.
