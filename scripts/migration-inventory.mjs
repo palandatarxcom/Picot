@@ -49,14 +49,66 @@ for (const file of files.sort()) {
   }
 }
 
-const hostControlSource = await readFile(resolve(root, "src-tauri/src/main.rs"), "utf8");
 const routerSource = await readFile(
   resolve(root, "src-tauri/crates/picot-host/src/host_router.rs"),
   "utf8",
 );
-const controls = unique(
-  [...hostControlSource.matchAll(/^\s*"([A-Za-z][A-Za-z0-9_.-]*)"\s*=>/gm)].map((m) => m[1]),
+
+// The control surface lives in the host dispatcher. The native-runtime split
+// moved every control arm out of `src-tauri/src/main.rs`, so reading the app
+// shell here finds no arms at all — and reading the dispatcher with a flat
+// regex mistakes nested matches (ephemeral kinds, pi-package sub-verbs) for
+// control commands. Read the three dispatch matches by their enclosing
+// function and keep only their own arms.
+const dispatcherSource = await readFile(
+  resolve(root, "src-tauri/crates/picot-host/src/host_control_dispatch.rs"),
+  "utf8",
 );
+const dispatcherLines = dispatcherSource.split("\n");
+
+function functionBody(signature) {
+  const start = dispatcherLines.findIndex((line) => line.includes(signature));
+  if (start < 0) {
+    throw new Error(`Cannot find ${signature} in host_control_dispatch.rs`);
+  }
+  for (let index = start + 1; index < dispatcherLines.length; index += 1) {
+    if (dispatcherLines[index] === "}") return dispatcherLines.slice(start, index + 1);
+  }
+  throw new Error(`Cannot find the end of ${signature}`);
+}
+
+function matchArms(signature, matchPattern) {
+  const body = functionBody(signature);
+  const matchIndex = body.findIndex((line) => matchPattern.test(line));
+  if (matchIndex < 0) {
+    throw new Error(`Cannot find the dispatch match inside ${signature}`);
+  }
+  const matchLine = body[matchIndex];
+  const baseIndent = matchLine.length - matchLine.trimStart().length;
+  const arms = [];
+  for (let index = matchIndex + 1; index < body.length; index += 1) {
+    const line = body[index];
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const indent = line.length - line.trimStart().length;
+    if (indent <= baseIndent) break;
+    // rustfmt puts an arm one level in; anything deeper belongs to a nested
+    // match inside that arm.
+    if (indent !== baseIndent + 4) continue;
+    const arm = /^((?:"[A-Za-z][A-Za-z0-9_.-]*"\s*\|\s*)*"[A-Za-z][A-Za-z0-9_.-]*")\s*=>/.exec(
+      trimmed,
+    );
+    if (!arm) continue;
+    for (const name of arm[1].matchAll(/"([A-Za-z][A-Za-z0-9_.-]*)"/g)) arms.push(name[1]);
+  }
+  return arms;
+}
+
+const controls = unique([
+  ...matchArms("pub fn host_control_dispatch(", /match command\.as_str\(\) \{/),
+  ...matchArms("async fn dispatch_git_host_operation(", /match operation \{/),
+  ...matchArms("async fn dispatch_device_navigation(", /match command \{/),
+]);
 const hostFrames = unique(
   [
     ...routerSource.matchAll(

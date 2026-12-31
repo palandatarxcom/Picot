@@ -106,9 +106,17 @@ elif [[ -x "$HOME/.cargo/bin/cargo" ]]; then
   CARGO_BIN="$HOME/.cargo/bin/cargo"
 fi
 if [[ -n "$CARGO_BIN" ]]; then
-  ( cd src-tauri && "$CARGO_BIN" update -p picot -p picot-daemon -p picot-host --offline >/dev/null 2>&1 \
-      || "$CARGO_BIN" update -p picot -p picot-daemon -p picot-host >/dev/null 2>&1 \
-      || true )
+  # Offline-first with an online fallback; a failure here is fatal. A stale
+  # Cargo.lock ships a version mismatch, and swallowing the failure let a
+  # broken bump sail through to the tag (the 0.3.6.2 four-segment incident:
+  # invalid semver made `cargo update` fail and `|| true` hid it).
+  MEMBER_UPDATES=(-p picot -p picot-host -p picot-daemon)
+  (cd src-tauri && "$CARGO_BIN" update "${MEMBER_UPDATES[@]}" --offline >/dev/null 2>&1) ||
+    (cd src-tauri && "$CARGO_BIN" update "${MEMBER_UPDATES[@]}" >/dev/null 2>&1) ||
+    {
+      echo "ERROR: cargo update of the workspace members failed (is the version valid semver?)" >&2
+      exit 1
+    }
 else
   echo "  (cargo not found; skipping Cargo.lock refresh)"
 fi
