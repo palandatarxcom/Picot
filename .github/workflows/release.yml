@@ -56,6 +56,7 @@ jobs:
       # "can't find crate for `core`". Read the pin instead of restating it.
       - name: Read pinned Rust toolchain
         id: rust-pin
+        shell: bash
         run: echo "channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust
