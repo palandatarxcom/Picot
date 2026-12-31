@@ -30,13 +30,17 @@ const files = [];
 for (const directory of ["public", "extensions", "tests"]) {
   const glob = new Bun.Glob(`${directory}/**/*.{js,ts,html,mjs}`);
   for await (const file of glob.scan({ cwd: root, onlyFiles: true })) {
+    // Glob.scan yields backslash separators on Windows; normalize so the
+    // committed inventory is identical on every platform.
+    const normalized = file.replaceAll("\\", "/");
     // Build outputs: extensions/dist is the extension bundle, public/vendor
     // holds the esbuild products of build-frontend.js (pdf.js, codemirror.js,
     // …). Both are absent from a fresh checkout, so their third-party fetch()
     // calls must not be part of the committed inventory — otherwise the check
     // drifts depending on whether the developer has built locally.
-    if (file.startsWith("extensions/dist/") || file.startsWith("public/vendor/")) continue;
-    files.push(file);
+    if (normalized.startsWith("extensions/dist/") || normalized.startsWith("public/vendor/"))
+      continue;
+    files.push(normalized);
   }
 }
 const callers = [];
