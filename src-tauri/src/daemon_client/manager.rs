@@ -63,7 +63,13 @@ pub const READY_DEADLINE: Duration = Duration::from_secs(15);
 /// Read-only probe poll interval while waiting for a daemon to come up.
 pub const READY_POLL: Duration = Duration::from_millis(100);
 /// The daemon binary's file name, shared by the dev and sidecar paths.
-pub const DAEMON_BINARY_NAME: &str = "picot-daemon";
+/// Windows resolves executables by the `.exe` suffix, and the bundler stages
+/// `picot-daemon-<triple>.exe`.
+pub const DAEMON_BINARY_NAME: &str = if cfg!(windows) {
+    "picot-daemon.exe"
+} else {
+    "picot-daemon"
+};
 /// How long a `daemon.stop` transaction may take to be *confirmed* (plan D12).
 pub const STOP_CONFIRM_DEADLINE: Duration = Duration::from_secs(10);
 /// Budget for one admin-channel transaction.
@@ -627,7 +633,7 @@ async fn read_frame(socket: &mut AdminSocket) -> Result<AdminFrame, String> {
                 return Ok(AdminFrame::Closed {
                     code: 0,
                     reason: "the daemon is shutting down".to_string(),
-                })
+                });
             }
             Err(_) => return Err("the admin channel did not answer in time".to_string()),
         };
@@ -873,7 +879,7 @@ impl DaemonManager {
                 return Err(DaemonManagerError::StopWithoutLease {
                     pid: file.pid,
                     manager_pid: file.manager.as_ref().and_then(|manager| manager.pid),
-                })
+                });
             }
             Err(message) => return Err(DaemonManagerError::Admin { message }),
         }
@@ -936,7 +942,7 @@ impl DaemonManager {
                 Decision::StopAndRespawn => {
                     return Err(
                         self.not_ready("a daemon with a different build is running".to_string())
-                    )
+                    );
                 }
             }
             if started.elapsed() >= deadline {

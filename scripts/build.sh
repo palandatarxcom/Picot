@@ -30,10 +30,10 @@
 #     right-click Open to bypass. Export APPLE_SIGNING_IDENTITY (plus
 #     APPLE_ID/APPLE_PASSWORD/APPLE_TEAM_ID for notarization) to build with
 #     a real Developer ID cert instead — Tauri picks these up directly.
-#   - Windows: bare .exe + zip. No MSI (requires Windows host tools). No
-#     daemon sidecar either: `bundle.externalBin` is macOS-only in Phase 1
-#     (plan D9, src-tauri/tauri.macos.conf.json); a Windows sidecar is a
-#     separately tracked follow-up.
+#   - Windows: bare .exe + zip. No MSI (requires Windows host tools). The
+#     daemon sidecar IS packaged here (`bundle.externalBin` lives in the
+#     platform conf: src-tauri/tauri.windows.conf.json), built and staged by
+#     scripts/build-daemon-sidecar.sh the same way macOS does.
 #   - macOS also builds the daemon sidecar first (scripts/build-daemon-sidecar.sh
 #     via build_sidecar below) and checks the packaged copy in the .app
 #     afterwards (verify_packaged_sidecar).
@@ -228,7 +228,7 @@ verify_packaged_sidecar() {
 
 	if [ ! -f "$sidecar" ]; then
 		log_error "The built app has no daemon sidecar: $sidecar is missing."
-		log_error "bundle.externalBin (src-tauri/tauri.macos.conf.json) promised it: run 'bun run build:daemon:sidecar $target' before 'tauri build'."
+		log_error "bundle.externalBin (src-tauri/tauri.{macos,windows}.conf.json) promised it: run 'bun run build:daemon:sidecar $target' before 'tauri build'."
 		detach_verify_dmg "$mount_point"
 		exit 1
 	fi
@@ -380,8 +380,9 @@ build_windows() {
 	local release_dir="src-tauri/target/$target/release"
 
 	# The daemon cleanup helper is a plain script, so it travels beside the exe
-	# instead of through Tauri's resource map (Windows builds ship no daemon
-	# sidecar yet, but the helper must still be in the zip for when they do).
+	# instead of through Tauri's resource map (the daemon sidecar itself is
+	# staged through bundle.externalBin, but the helper must still be in the
+	# zip next to the exe).
 	cp "$PROJECT_ROOT/scripts/cleanup-picot-daemon.ps1" "$release_dir/"
 	cp "$PROJECT_ROOT/scripts/cleanup-picot-daemon.bat" "$release_dir/"
 

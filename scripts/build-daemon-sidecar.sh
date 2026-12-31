@@ -85,14 +85,21 @@ build_one() {
 	log "cargo build --release -p $DAEMON_BIN --target $triple"
 	cargo build --manifest-path "$MANIFEST" --release --target "$triple" -p "$DAEMON_BIN"
 
-	local artifact="$PROJECT_ROOT/src-tauri/target/$triple/release/$DAEMON_BIN"
+	# Windows executables carry the .exe suffix, and Tauri's externalBin
+	# resolution expects it on the staged `picot-daemon-<triple>.exe` file.
+	local exe_suffix=""
+	case "$triple" in
+	*windows*) exe_suffix=".exe" ;;
+	esac
+
+	local artifact="$PROJECT_ROOT/src-tauri/target/$triple/release/$DAEMON_BIN$exe_suffix"
 	if [ ! -f "$artifact" ]; then
 		log_error "cargo reported success but $artifact is missing"
 		exit 1
 	fi
 	mkdir -p "$BINARIES_DIR"
-	install -m 755 "$artifact" "$BINARIES_DIR/$DAEMON_BIN-$triple"
-	log "staged $BINARIES_DIR/$DAEMON_BIN-$triple"
+	install -m 755 "$artifact" "$BINARIES_DIR/$DAEMON_BIN-$triple$exe_suffix"
+	log "staged $BINARIES_DIR/$DAEMON_BIN-$triple$exe_suffix"
 }
 
 main() {
@@ -112,8 +119,13 @@ main() {
 	*-apple-darwin)
 		build_one "$target"
 		;;
+	*-windows-*)
+		# The external daemon is the only runtime on Windows too, so the
+		# sidecar is packaged there (see tauri.windows.conf.json).
+		build_one "$target"
+		;;
 	*)
-		log "skipping: the daemon sidecar is macOS-only in Phase 1 (plan D9); target=$target"
+		log "skipping: no packaged daemon sidecar for target=$target (Linux keeps the app-only build)"
 		;;
 	esac
 }
