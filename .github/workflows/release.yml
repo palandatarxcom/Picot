@@ -17,9 +17,10 @@ jobs:
         include:
           # macOS Apple Silicon (arm64) host build.
           - os: macos-latest
-          # macOS Intel (x64) build. The macos-13 Intel runner was retired by
-          # GitHub, so we cross-compile x86_64 from an Apple Silicon runner.
-          - os: macos-14
+          # macOS Intel (x64) build. The macos-13/macos-14 runner images were
+          # retired by GitHub, so we cross-compile x86_64 from an Apple
+          # Silicon runner (macos-15).
+          - os: macos-15
             pi_target_platform: darwin-x64
             rust_target: x86_64-apple-darwin
           - os: windows-2022

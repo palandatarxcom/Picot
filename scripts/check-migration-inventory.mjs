@@ -4,8 +4,11 @@
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const root = new URL("..", import.meta.url).pathname;
+// import.meta.url.pathname yields "/D:/a/..." on Windows; fileURLToPath is the
+// only spelling that produces a path fs calls accept on every platform.
+const root = fileURLToPath(new URL("..", import.meta.url));
 const inventoryPath = join(root, "scripts/gen/inventory.json");
 const expected = JSON.parse(await readFile(inventoryPath, "utf8"));
 const temp = await mkdtemp(join(tmpdir(), "picot-inventory-"));
@@ -16,7 +19,10 @@ try {
     MIGRATION_INVENTORY_DOC: join(temp, "inventory.md"),
   };
   const result = Bun.spawnSync(
-    [process.execPath, new URL("./migration-inventory.mjs", import.meta.url).pathname],
+    [
+      process.execPath,
+      fileURLToPath(new URL("./migration-inventory.mjs", import.meta.url)),
+    ],
     { cwd: root, env, stdout: "pipe", stderr: "pipe" },
   );
   if (!result.success) throw new Error(new TextDecoder().decode(result.stderr));
