@@ -172,7 +172,9 @@ jobs:
           releaseBody: |
             Automated release for `${{ github.ref_name }}`.
             Download the installer for your platform from the assets below.
-          releaseDraft: false
+          # Draft first: Dr. Lin reviews the assets in GitHub Releases, then
+          # publishes manually. Flip to false once the pipeline is trusted.
+          releaseDraft: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           args: --bundles deb,rpm
           # tauri-action will only attach `latest.json` (the updater
@@ -235,7 +237,9 @@ jobs:
           releaseBody: |
             Automated release for `${{ github.ref_name }}`.
             Download the installer for your platform from the assets below.
-          releaseDraft: false
+          # Draft first: Dr. Lin reviews the assets in GitHub Releases, then
+          # publishes manually. Flip to false once the pipeline is trusted.
+          releaseDraft: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           # When a Rust target is set (Intel cross-build on an Apple Silicon
           # runner), pass it through so the bundler emits an x86_64 app.
